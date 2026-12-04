@@ -79,15 +79,29 @@ Ovis에 있는 아래 기능은 넣지 않는다. 필요해지면 사용자 승�
 
 ### Transport 인터페이스
 
+1단계에서 정한 형태다(2026-12-05, 전문은 `frontend/src/transport.ts`).
+
 ```ts
 interface Transport {
-  listPanes(): Promise<PaneInfo[]>;            // herdr pane list
-  attach(terminalId: string, cols: number, rows: number, opts: { takeover?: boolean }): Stream;
-  write(data: string): void;                    // 원시 바이트 (키 바·입력부 결과)
+  listPanes(): Promise<PaneInfo[]>;             // herdr pane list. PaneInfo에 호스트(linux, macos, wsl)가 들어 있다
+  attach(hostId: string, terminalId: string, cols: number, rows: number,
+    opts: { takeover?: boolean }): Stream;
+  readKeybindings(hostId: string, path?: string): Promise<string | null>; // 파일이 없으면 null
+}
+
+interface Stream {                                // 모든 동작은 이 attach 하나에만 적용된다
+  output: AsyncIterable<{ data: Uint8Array; offset: number }>;
+  inputReady: Promise<boolean>;                  // input-ready 전에는 입력을 막는다
+  ended: Promise<StreamEnd>;                     // normal, takeover, flow-control(4008), pty-exit, error
+  write(data: string): Promise<void>;            // 원시 바이트
+  sendKeys(keys: readonly string[]): Promise<void>; // herdr 논리 키
   resize(cols: number, rows: number): void;
-  ack(offset: number): void;                    // 웹 흐름 제어용. 앱은 SSH 창 크기로 대신한다
+  ack(offset: number): void;                     // 화면에 반영한 출력까지. 앱은 SSH 창 크기로 대신할 수 있다
+  close(): void;
 }
 ```
+
+- `write`와 `sendKeys`는 한 대기열에서 부른 순서대로 보낸다. 두 입력이 다른 채널(attach PTY와 herdr 소켓 API)로 가도 순서가 바뀌지 않게, 앞 입력을 호스트가 받은 뒤 다음 입력을 보낸다. 연결이 끊기면 보내지 못한 입력은 버리고 자동으로 다시 보내지 않는다.
 
 ### 앱 경로 (Tauri 2)
 
@@ -145,6 +159,8 @@ pi의 주요 단축키는 수식키가 붙은 Enter·Tab·화살표다(Shift+Ent
 - Ovis처럼 수식키 조합은 herdr에 논리 키 이름으로 보낸다(`herdr pane send-keys <pane> shift+enter`와 같은 의미). herdr가 pane의 키보드 모드에 맞춰 인코딩한다.
 - 앱은 키마다 프로세스를 띄우지 않도록 SSH의 Unix 소켓 포워딩(`direct-streamlocal@openssh.com`)으로 herdr 소켓 API에 직접 연결하는 방법을 스파이크에서 확인한다. 게이트웨이는 호스트에서 소켓에 바로 연결한다.
 - 일반 글자와 IME 커밋, 붙여넣기는 attach 입력으로 그대로 보낸다.
+- 예외(2026-12-05 확인): herdr 0.9.5의 `send-keys`는 Home, End, PageUp, PageDown, Insert, Delete, Clear 이름을 받지 않는다. Clear를 뿐 여섯 키는 수식키가 있든 없든 attach 입력으로 CSI(예: `\x1b[5~`, `\x1b[5;5~`)를 보낸다. 격리 실측에서 대체 화면(pi 전체 화면)은 14개 모두 그대로 도착했다. 기본 화면에서는 수식키 없는 PgUp/PgDn만 herdr가 자체 스크롤로 사용한다. Clear는 보낼 방법이 없어 비활성으로 표시한다.
+- Ctrl/Alt/Shift 고정은 화면 키보드로 친 한 글자에도 적용해 논리 키로 보낸다(Ovis 규칙). 붙여넣기와 조합 중인 입력에는 적용하지 않는다. 비라틴 자판과 macOS Option 문자는 물리 키 위치(`event.code`)로 보정한다.
 
 ### 키 바 프리셋
 
@@ -153,13 +169,13 @@ pi의 주요 단축키는 수식키가 붙은 Enter·Tab·화살표다(Shift+Ent
 | 에이전트 | 키 바 (기본값 기준) |
 |---|---|
 | pi | Esc(중단), ^C, Shift+Tab(생각 수준), Shift+Enter(줄바꿈), Alt+Enter(후속 메시지), Ctrl+O(도구 출력), Ctrl+T(생각 블록), Ctrl+L(모델 선택), Ctrl+P(모델 순환), 화살표, PgUp/PgDn |
-| Claude Code, Codex | 스파이크에서 각 기본 단축키를 확인해 정한다 |
+| Claude Code, Codex | 임시값: 셸 프리셋에 Shift+Tab을 더한다. 개발 호스트에 두 CLI가 없어 기본 단축키를 확인하지 못했다(2026-12-05). 확인한 뒤 정한다 |
 | 셸과 기타 | Esc, Tab, ^C, Ctrl/Alt/Shift 고정, 화살표, Enter |
 
 ### pi `keybindings.json` 반영
 
 - pi 프로필의 버튼은 키가 아니라 pi 동작 이름(예: `app.thinking.cycle`, `app.message.followUp`, `tui.input.newLine`)을 가리킨다.
-- 연결할 때 호스트의 `~/.pi/agent/keybindings.json`을 읽어 동작마다 실제 키를 정한다. 파일이 없거나 동작이 빠져 있으면 pi 기본값을 쓴다. 값이 목록이면 첫 키를 쓴다.
+- 연결할 때 호스트의 `~/.pi/agent/keybindings.json`을 읽어 동작마다 실제 키를 정한다. 파일이 없거나 동작이 빠져 있으면 pi 기본값을 쓴다. 값이 목록이면 첫 키를 쓴다. pi 기본값은 호스트 플랫폼마다 다르므로(WSL은 후속 메시지 `ctrl+q` 등) Transport가 알려 주는 플랫폼(linux, macos, wsl)에 맞춰 고른다.
 - 빈 목록으로 꺼 둔 동작의 버튼은 비활성으로 표시하고 이유를 보여 준다.
 - pi 에이전트 디렉터리를 바꾼 호스트를 위해 호스트 프로필에 경로를 지정할 수 있게 한다. 파일을 다시 읽는 시점은 연결할 때와 사용자가 새로고침할 때다.
 - pi 키 문법(`ctrl+shift+x`, `super+k` 등)을 herdr 논리 키 이름으로 변환하는 표를 만들고, herdr가 받지 않는 키는 버튼에 표시한다.
@@ -244,6 +260,8 @@ pi의 주요 단축키는 수식키가 붙은 Enter·Tab·화살표다(Shift+Ent
 - 커밋 기록에 비밀 값, 호스트 이름, tailnet 주소, 홈 경로가 없는지 확인하고 보안 검토를 받는다.
 - `THIRD_PARTY_NOTICES.md`: Ghostty(MIT), Wuffs(Apache-2.0), ghostty-web(MIT), Ovis(MIT), xterm PR #6090(MIT), herdr-terminal-android(MIT, `herdr-gen1`은 herdr에서 온 Apache-2.0).
 - 기기 검증 위치: Android 에뮬레이터는 개발 호스트(Linux), iOS 빌드는 Mac.
+- 이전 커밋 메시지에 개발 호스트 이름이 남아 있다. 공개 전에 커밋 기록을 정리한다.
+- `frontend/package.json`의 ghostty-web 의존성 `file:../../beardr-ghostty-web`을 공개한 포크의 `github:zerodice0/ghostty-web#<커밋>`으로 바꾼다(2026-12-05 사용자 결정). 포크는 dist와 wasm을 커밋하지 않으므로, git 의존성으로 설치할 때 빌드되는지 확인한다.
 
 ## 남은 질문
 
