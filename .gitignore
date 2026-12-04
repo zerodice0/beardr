@@ -1,4 +1,5 @@
 .handoff/
+/target/
 spike/target/
 spike/output/
 spike/web/node_modules/
