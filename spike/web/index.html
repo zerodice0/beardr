@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>beardr SSH attach spike</title>
+<link rel="icon" href="data:,">
+<style>
+  html, body { height: 100%; margin: 0; background: #151821; color: #e6edf5; }
+  body { display: grid; grid-template-rows: auto minmax(0, 1fr); font: 14px system-ui; }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 12px; }
+  #terminal { overflow: hidden; }
+</style>
+<header>
+  <strong>beardr SSH attach</strong>
+  <span id="status" role="status">Starting</span>
+  <button data-key="shift+enter" disabled>Shift+Enter</button>
+  <button data-key="alt+enter" disabled>Alt+Enter</button>
+  <button data-key="shift+tab" disabled>Shift+Tab</button>
+  <button data-key="ctrl+shift+up" disabled>Ctrl+Shift+Up</button>
+</header>
+<div id="terminal" aria-label="Attached terminal"></div>
+<script type="module">
+  import { FitAddon, Terminal, init } from '/ghostty-web.js';
+  const status = document.querySelector('#status');
+  const terminal = document.querySelector('#terminal');
+  const controls = [...document.querySelectorAll('[data-key]')];
+  const messages = [];
+  const outbound = [];
+  try {
+    await init();
+    const term = new Terminal({
+      fontSize: 16,
+      fontFamily: 'monospace, "Noto Sans CJK KR", "Noto Color Emoji"',
+      cursorBlink: false,
+      theme: { background: '#151821', foreground: '#e6edf5' },
+    });
+    const fit = new FitAddon();
+    term.loadAddon(fit);
+    term.open(terminal);
+    await document.fonts.ready;
+    fit.fit();
+    const encoder = new TextEncoder();
+    const ws = new WebSocket(`ws://${location.host}/ws`);
+    ws.binaryType = 'arraybuffer';
+    const resize = ({cols, rows}) => {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({type: 'resize', cols, rows}));
+        status.textContent = `${cols}×${rows}`;
+      }
+    };
+    ws.addEventListener('open', () => {
+      resize(term);
+      controls.forEach(button => { button.disabled = false; });
+      term.focus();
+    });
+    ws.addEventListener('message', event => {
+      if (typeof event.data === 'string') messages.push(JSON.parse(event.data));
+      else term.write(new Uint8Array(event.data));
+    });
+    ws.addEventListener('close', () => {
+      status.textContent = 'Disconnected';
+      controls.forEach(button => { button.disabled = true; });
+    });
+    term.onData(data => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      const raw = encoder.encode(data);
+      outbound.push([...raw].map(b => b.toString(16).padStart(2, '0')).join(' '));
+      ws.send(raw);
+    });
+    term.onResize(resize);
+    new ResizeObserver(() => fit.fit()).observe(terminal);
+    controls.forEach(button => button.addEventListener('click', () => {
+      ws.send(JSON.stringify({type: 'logical', key: button.dataset.key}));
+      term.focus();
+    }));
+    // Expose Ghostty's parsed buffer and emitted input for the spike assertions.
+    window.spike = {
+      term, messages, outbound,
+      screen: () => Array.from({length: term.buffer.active.length}, (_, y) =>
+        term.buffer.active.getLine(y)?.translateToString(true) ?? '').join('\n'),
+    };
+  } catch (error) {
+    status.textContent = error.message;
+    throw error;
+  }
+</script>
+</html>
