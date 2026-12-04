@@ -49,7 +49,7 @@ Ovis에 있는 아래 기능은 넣지 않는다. 필요해지면 사용자 승�
 | 이름 | beardr (bear + herdr) |
 | 키 바 | 호스트의 pi `keybindings.json`을 반영하고, 사용자가 키 바를 편집할 수 있게 한다 |
 | 인라인 이미지 (2026-12-05) | herdr gen-1 `remote-client-bridge`의 `SurfaceGraphicsScene`(`direct_graphics:false`)으로 이미지와 배치만 따로 받아 ghostty-web 화면 위에 그린다. 화면 글자는 계속 `terminal attach`로 받는다. herdr 0.9.5에서는 부작용이 있으므로 기본은 꺼 두고, 사용자가 부작용 경고를 본 뒤 직접 켜는 기능으로 둔다. 꺼 둔 동안은 `PI_IMAGE_PROTOCOL=none`을 안내한다 |
-| Kitty 이미지 저장소 한도 (2026-12-05) | ghostty-web 포크의 기본값은 화면마다 64MB이며 옵션으로 바꿀 수 있다. 브라우저 쪽 비트맵 메모리도 터미널마다 64MB(옵션)로 제한한다 |
+| Kitty 이미지 저장소 한도 (2026-12-05) | ghostty-web 포크의 기본값은 화면마다 64MB이며 옵션으로 바꿀 수 있다. 브라우저 쪽 비트맵 메모리도 터미널마다 64MB(옵션)로 제한한다. 한도는 항목마다 따로 걸리므로(주·대체 화면 저장소, APC 버퍼, 전송·디코딩 버퍼) wasm 메모리는 최악의 경우 300MB를 넘을 수 있고 다시 줄지 않는다. 2단계에서 모바일 WebView로 실측한다 |
 | Kitty 검토 지적 (2026-12-05) | `kitty-graphics` 검토의 P1·P2를 모두 고치고 빠진 시험을 채운다 |
 
 ## 배경 사실
@@ -239,6 +239,14 @@ pi의 주요 단축키는 수식키가 붙은 Enter·Tab·화살표다(Shift+Ent
 
 - Mac에서 Tauri 2 iOS 빌드, Keychain 보관, 백그라운드 복귀 재연결
 - iPhone 화면 키보드와 iPad 하드웨어 키보드 한글 입력
+
+## 보안 후속 과제 (2026-12-05 공개 전 보안 검토)
+
+공개를 막지 않지만 해당 단계에서 처리한다.
+
+- 2단계 전(실제 Transport를 붙이기 전): ghostty-web은 붙여넣은 텍스트를 걸러내지 않고 bracketed paste로 감싼다. 텍스트에 `\x1b[201~`가 들어 있으면 뒤의 글자가 명령처럼 실행된다. ESC 등 제어 문자를 없애거나 확인 창을 둔다(Ghostty `src/terminal/c/paste.zig` 참고).
+- 2단계: 개인키와 암호를 메모리에서 지운다(zeroize). 페어링으로 추가하는 `authorized_keys` 줄의 주석을 beardr 이름으로 바꾸고 `restrict` 같은 제한 옵션을 검토한다. russh known_hosts 해석기는 `@revoked`를 무시하므로 앱은 지문 고정만 쓴다. 터미널 응답(DA, DSR 등)은 원격으로 가지만 클립보드(OSC 52) 읽기 콜백은 연결하지 않는다. russh를 통해 들어온 `rsa 0.9.10`(RUSTSEC-2023-0071)은 RSA 개인키를 거부하므로 노출 경로가 없다.
+- 4단계: `Tailscale-User-Login` 헤더만 믿으면 같은 호스트의 다른 프로세스가 헤더를 위조할 수 있다. tailscale serve만 접근할 수 있는 경로(권한을 제한한 Unix 소켓 등)와 tailscaled LocalAPI `whois` 확인, WebSocket Origin 검사, CSP(`script-src 'self' 'wasm-unsafe-eval'`), 6자리 코드 시도 속도 제한을 정한다. `readKeybindings`의 경로는 pi 에이전트 디렉터리 안으로 제한한다.
 
 ## 위험
 
