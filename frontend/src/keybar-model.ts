@@ -1,0 +1,152 @@
+import { type Latch, type ResolvedKey, chordCaption, modifiers, parseChord, resolveChord } from './keys.ts';
+
+export const profileNames = { pi: 'pi', claude: 'Claude Code', codex: 'Codex', shell: '셸과 기타' } as const;
+export type Profile = keyof typeof profileNames;
+export type KeyEntry = { id: string; label: string } & (
+  { type: 'key'; value: string } | { type: 'action'; value: string } | { type: 'latch'; value: Latch });
+export type Keybindings = ReadonlyMap<string, string | readonly string[]>;
+
+const entry = (type: 'key' | 'action', value: string, label: string): KeyEntry => ({ id: value, type, value, label });
+const key = (value: string, label: string) => entry('key', value, label);
+const action = (value: string, label: string) => entry('action', value, label);
+const arrows = [key('left', '←'), key('down', '↓'), key('up', '↑'), key('right', '→')];
+const latches = (['ctrl', 'alt', 'shift'] as const).map((value): KeyEntry =>
+  ({ id: `latch-${value}`, label: value[0].toUpperCase() + value.slice(1), type: 'latch', value }));
+const shell = [key('esc', 'Esc'), key('tab', 'Tab'), key('ctrl+c', '^C'), ...latches, ...arrows, key('enter', 'Enter')];
+const agentShell = [...shell.slice(0, 3), key('shift+tab', 'Shift+Tab'), ...shell.slice(3)];
+const defaults: Record<Profile, readonly KeyEntry[]> = {
+  shell,
+  claude: agentShell,
+  codex: agentShell,
+  pi: [
+    action('app.interrupt', '중단'), action('app.clear', '^C'),
+    action('app.thinking.cycle', '생각 수준'), action('tui.input.newLine', '줄바꿈'),
+    action('app.message.followUp', '후속 메시지'), action('app.tools.expand', '도구 출력'),
+    action('app.thinking.toggle', '생각 블록'), action('app.model.select', '모델 선택'),
+    action('app.model.cycleForward', '모델 순환'), ...latches, ...arrows,
+    action('tui.altScreen.pageUp', 'PgUp'), action('tui.altScreen.pageDown', 'PgDn'),
+  ],
+};
+
+// First documented pi 1.8.0 key for each action, on Linux/macOS hosts.
+export const piDefaults = new Map(Object.entries({
+  'tui.editor.cursorUp': 'up', 'tui.editor.cursorDown': 'down',
+  'tui.editor.historyPrevious': null, 'tui.editor.historyNext': null,
+  'tui.editor.cursorLeft': 'left', 'tui.editor.cursorRight': 'right',
+  'tui.editor.cursorWordLeft': 'alt+left', 'tui.editor.cursorWordRight': 'alt+right',
+  'tui.editor.cursorLineStart': 'home', 'tui.editor.cursorLineEnd': 'end',
+  'tui.editor.jumpForward': 'ctrl+]', 'tui.editor.jumpBackward': 'ctrl+alt+]',
+  'tui.editor.pageUp': 'pageUp', 'tui.editor.pageDown': 'pageDown',
+  'tui.editor.deleteCharBackward': 'backspace', 'tui.editor.deleteCharForward': 'delete',
+  'tui.editor.deleteWordBackward': 'ctrl+w', 'tui.editor.deleteWordForward': 'alt+d',
+  'tui.editor.deleteToLineStart': 'ctrl+u', 'tui.editor.deleteToLineEnd': 'ctrl+k',
+  'tui.editor.yank': 'ctrl+y', 'tui.editor.yankPop': 'alt+y', 'tui.editor.undo': 'ctrl+-',
+  'tui.input.newLine': 'shift+enter', 'tui.input.submit': 'enter', 'tui.input.tab': 'tab', 'tui.input.copy': 'ctrl+c',
+  'tui.select.up': 'up', 'tui.select.down': 'down', 'tui.select.pageUp': 'pageUp', 'tui.select.pageDown': 'pageDown',
+  'tui.select.confirm': 'enter', 'tui.select.cancel': 'escape',
+  'tui.altScreen.pageUp': 'pageUp', 'tui.altScreen.pageDown': 'pageDown',
+  'tui.altScreen.halfPageUp': null, 'tui.altScreen.halfPageDown': null, 'tui.altScreen.lineUp': null,
+  'tui.altScreen.lineDown': null, 'tui.altScreen.previousPrompt': 'ctrl+shift+up',
+  'tui.altScreen.nextPrompt': 'ctrl+shift+down', 'tui.altScreen.search': 'ctrl+shift+f',
+  'tui.altScreen.searchNext': 'enter', 'tui.altScreen.searchPrevious': 'shift+enter',
+  'tui.altScreen.searchClose': 'escape', 'tui.altScreen.top': 'ctrl+home', 'tui.altScreen.bottom': 'ctrl+end',
+  'app.interrupt': 'escape', 'app.clear': 'ctrl+c', 'app.exit': 'ctrl+d', 'app.suspend': 'ctrl+z',
+  'app.editor.external': 'ctrl+g', 'app.clipboard.pasteImage': 'ctrl+v',
+  'app.session.new': null, 'app.session.tree': null, 'app.session.fork': null, 'app.session.resume': null,
+  'app.session.togglePath': 'ctrl+p', 'app.session.toggleSort': 'ctrl+s', 'app.session.toggleNamedFilter': 'ctrl+n',
+  'app.session.rename': 'ctrl+r', 'app.session.delete': 'ctrl+d', 'app.session.deleteNoninvasive': 'ctrl+backspace',
+  'app.model.select': 'ctrl+l', 'app.model.cycleForward': 'ctrl+p', 'app.model.cycleBackward': 'shift+ctrl+p',
+  'app.models.save': 'ctrl+s', 'app.thinking.cycle': 'shift+tab',
+  'app.thinking.save': 'ctrl+s', 'app.thinking.toggle': 'ctrl+t', 'app.tools.expand': 'ctrl+o',
+  'app.message.copy': 'ctrl+x', 'app.message.followUp': 'alt+enter', 'app.message.dequeue': 'alt+up',
+  'app.tree.foldOrUp': 'ctrl+left', 'app.tree.unfoldOrDown': 'ctrl+right', 'app.tree.editLabel': 'shift+l',
+  'app.tree.toggleLabelTimestamp': 'shift+t', 'app.tree.filter.default': 'ctrl+d', 'app.tree.filter.noTools': 'ctrl+t',
+  'app.tree.filter.userOnly': 'ctrl+u', 'app.tree.filter.labeledOnly': 'ctrl+l', 'app.tree.filter.all': 'ctrl+a',
+  'app.tree.filter.cycleForward': 'ctrl+o', 'app.tree.filter.cycleBackward': 'shift+ctrl+o',
+  'app.models.enableAll': 'ctrl+a', 'app.models.clearAll': 'ctrl+x', 'app.models.toggleProvider': 'ctrl+p',
+  'app.models.reorderUp': 'alt+up', 'app.models.reorderDown': 'alt+down',
+}));
+
+export function paneProfile(agent?: string): Profile {
+  switch (agent) {
+    case 'pi': case 'claude': case 'codex': return agent;
+    default: return 'shell';
+  }
+}
+
+export function defaultEntries(profile: Profile): KeyEntry[] {
+  return defaults[profile].map(item => ({ ...item }));
+}
+
+export function parseKeybindings(contents: string | null): Keybindings {
+  const pairs = new Map<string, string | readonly string[]>();
+  if (contents === null) return pairs;
+  const parsed: unknown = JSON.parse(contents);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('키 설정은 JSON 객체여야 합니다.');
+  for (const [name, value] of Object.entries(parsed)) {
+    if (name === '$schema') continue;
+    if (typeof value === 'string' || (Array.isArray(value) && value.every((part: unknown) => typeof part === 'string'))) {
+      pairs.set(name, value);
+    } else {
+      throw new Error(`동작 ${name}에 문자열 또는 문자열 목록을 지정하세요.`);
+    }
+  }
+  return pairs;
+}
+
+export function resolveEntry(item: Exclude<KeyEntry, { type: 'latch' }>, bindings: Keybindings,
+  held: ReadonlySet<Latch>): ResolvedKey {
+  let input: string | undefined;
+  if (item.type === 'action') {
+    const actual = bindings.get(item.value);
+    if (actual && typeof actual !== 'string' && actual.length === 0) {
+      return { kind: 'disabled', reason: '호스트 키 설정에서 이 동작을 빈 목록으로 껐습니다.' };
+    }
+    input = typeof actual === 'string' ? actual : actual?.[0] ?? piDefaults.get(item.value) ?? undefined;
+  } else {
+    input = item.value;
+  }
+  if (input === undefined) return { kind: 'disabled', reason: '이 pi 동작에 지정된 키가 없습니다.' };
+  const chord = parseChord(input);
+  if (!chord) return { kind: 'disabled', reason: `${input || '(빈 키)'}은 지원하는 키 표기가 아닙니다.` };
+  if (item.type === 'key' && chord.mods.length === 0) {
+    const mods = modifiers.filter(mod => mod !== 'super' && held.has(mod));
+    const text = chord.key === 'space' ? ' ' : chord.key === 'plus' ? '+' : [...chord.key].length === 1 ? chord.key : undefined;
+    if (!mods.length && text) return { kind: 'raw', value: text, caption: chordCaption(chord), repeats: false };
+    return resolveChord({ key: chord.key, mods }, true);
+  }
+  return resolveChord(chord);
+}
+
+const storageKey = 'beardr.keybar.v1:';
+export type BarStorage = Pick<Storage, 'getItem' | 'setItem'>;
+
+function validEntry(value: unknown, profile: Profile): value is KeyEntry {
+  if (!value || typeof value !== 'object') return false;
+  const obj = value as Record<string, unknown>;
+  return typeof obj.id === 'string' && typeof obj.label === 'string' && obj.label.trim().length > 0 &&
+    typeof obj.value === 'string' && (obj.type === 'key' && parseChord(obj.value) !== null ||
+      obj.type === 'latch' && ['ctrl', 'alt', 'shift'].includes(obj.value) ||
+      obj.type === 'action' && profile === 'pi' && /^[\w.-]+$/.test(obj.value));
+}
+
+export function loadEntries(storage: BarStorage | undefined, profile: Profile): KeyEntry[] {
+  try {
+    const raw: unknown = JSON.parse(storage?.getItem(storageKey + profile) ?? 'null');
+    if (Array.isArray(raw) && raw.every(item => validEntry(item, profile)) &&
+      new Set(raw.map(item => item.id)).size === raw.length) return raw;
+  } catch {
+    // Unavailable storage and invalid preferences both use the defaults.
+  }
+  return defaultEntries(profile);
+}
+
+export function saveEntries(storage: BarStorage | undefined, profile: Profile, items: KeyEntry[]): boolean {
+  if (!storage) return false;
+  try {
+    storage.setItem(storageKey + profile, JSON.stringify(items));
+    return true;
+  } catch {
+    return false;
+  }
+}

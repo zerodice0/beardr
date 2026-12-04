@@ -1,0 +1,386 @@
+import { FitAddon, Ghostty, Terminal } from 'ghostty-web';
+import wasmUrl from 'ghostty-web/ghostty-vt.wasm?url';
+import { byId, createEditor } from './editor.ts';
+import { bindKeyGesture } from './key-gesture.ts';
+import { loadEntries, paneProfile, parseKeybindings, profileNames, resolveEntry, saveEntries,
+  type Keybindings, type KeyEntry, type Profile } from './keybar-model.ts';
+import { physicalChord, resolveChord, type Latch, type ResolvedKey } from './keys.ts';
+import type { NamedId, PaneInfo, Stream, Transport } from './transport.ts';
+import './style.css';
+
+const panel = byId('pane-panel');
+const toggle = byId<HTMLButtonElement>('pane-toggle');
+const paneList = byId('pane-list');
+const title = byId('pane-title');
+const path = byId('pane-path');
+const status = byId('connection-status');
+const dimensions = byId('dimensions');
+const container = byId('terminal');
+const bar = byId('keybar');
+const notice = byId('key-notice');
+const edit = byId<HTMLButtonElement>('edit-keybar');
+const openEditor = createEditor(edit);
+const narrow = window.matchMedia('(max-width: 719px)');
+
+function showPanel(open: boolean, restore = false) {
+  panel.classList.toggle('open', open);
+  toggle.setAttribute('aria-expanded', String(open));
+  if (open) (panel.querySelector<HTMLButtonElement>('[aria-current="true"]') ?? panel.querySelector('button'))?.focus();
+  if (!open && restore) toggle.focus();
+}
+
+toggle.addEventListener('click', () => showPanel(!panel.classList.contains('open')));
+panel.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && narrow.matches && panel.classList.contains('open')) showPanel(false, true);
+});
+window.addEventListener('pointerdown', event => {
+  if (narrow.matches && event.target instanceof Node && !toggle.contains(event.target) && !panel.contains(event.target)) showPanel(false);
+});
+
+function setStatus(text: string, ready = false) {
+  status.textContent = text;
+  if (status.parentElement) status.parentElement.dataset.ready = String(ready);
+}
+function message(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export async function start(transport: Transport) {
+  const [ghostty, panes] = await Promise.all([Ghostty.load(wasmUrl), transport.listPanes(), document.fonts.ready]);
+  const memory = new Map<Profile, KeyEntry[]>();
+  const paths = new Map<string, string>();
+  let storage: Storage | undefined;
+  try { storage = localStorage; } catch { /* Storage may be blocked by the browser. */ }
+  let session: { pane: PaneInfo; terminal: Terminal; fit: FitAddon; stream?: Stream; observer?: ResizeObserver } | undefined;
+  const held = new Set<Latch>();
+  let entries: KeyEntry[] = [];
+  let bindings: Keybindings = new Map();
+  let bindingPending = false;
+  let bindingError: string | undefined;
+  let bindingGeneration = 0;
+  let ready = false;
+  let cancelGestures: (() => void)[] = [];
+  let refreshButtons: (() => void)[] = [];
+  const paneButtons = new Map<PaneInfo, HTMLButtonElement>();
+  const pathKey = (hostId: string) => `beardr.pi.path.v1:${hostId}`;
+
+  function readPath(hostId: string): string {
+    try { return paths.get(hostId) ?? storage?.getItem(pathKey(hostId)) ?? ''; }
+    catch { return paths.get(hostId) ?? ''; }
+  }
+
+  function showNotice(text = '') {
+    notice.textContent = text;
+    notice.hidden = !text;
+  }
+
+  function send(resolved: ResolvedKey) {
+    const current = session;
+    if (resolved.kind === 'disabled') {
+      showNotice(resolved.reason);
+      return;
+    }
+    if (!current || !ready) {
+      showNotice('터미널에 연결된 뒤 키를 보낼 수 있습니다.');
+      return;
+    }
+    showNotice();
+    if (resolved.kind === 'raw') transport.write(resolved.value);
+    else void transport.sendKeys(current.pane.host.id, current.pane.paneId, [resolved.value])
+      .catch(error => { if (session === current) showNotice(`키를 보내지 못했습니다. ${message(error)}`); });
+  }
+
+  function resolve(item: Exclude<KeyEntry, { type: 'latch' }>): ResolvedKey {
+    if (!ready) return { kind: 'disabled', reason: '터미널에 연결된 뒤 키를 보낼 수 있습니다.' };
+    if (item.type === 'action') {
+      if (bindingPending) return { kind: 'disabled', reason: '호스트의 pi 키 설정을 읽는 중입니다.' };
+      if (bindingError) return { kind: 'disabled', reason: bindingError };
+    }
+    return resolveEntry(item, bindings, held);
+  }
+
+  function renderBar() {
+    const previousScroll = bar.scrollLeft;
+    const pendingFocus = bar.contains(document.activeElement) && document.activeElement instanceof HTMLElement
+      ? document.activeElement.dataset.entryId : undefined;
+    cancelGestures.forEach(cancel => cancel());
+    cancelGestures = [];
+    refreshButtons = [];
+    bar.replaceChildren();
+    if (!entries.length) {
+      const empty = document.createElement('li');
+      empty.textContent = '표시할 키가 없습니다.';
+      bar.append(empty);
+    }
+    for (const [index, item] of entries.entries()) {
+      const li = document.createElement('li');
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'keycap';
+      button.dataset.entryId = item.id;
+      const label = document.createElement('span');
+      label.textContent = item.label;
+      const description = document.createElement('small');
+      description.id = `key-description-${index}`;
+      button.append(label, description);
+      if (item.type === 'latch') {
+        refreshButtons.push(() => button.setAttribute('aria-pressed', String(held.has(item.value))));
+        cancelGestures.push(bindKeyGesture(button, () => {
+          if (!ready) return;
+          if (held.has(item.value)) held.delete(item.value);
+          else held.add(item.value);
+          refreshButtons.forEach(refresh => refresh());
+          showNotice();
+        }, () => false));
+        description.textContent = '고정';
+      } else {
+        let resolved = resolve(item);
+        const update = () => {
+          const next = resolve(item);
+          resolved = next;
+          const disabled = next.kind === 'disabled';
+          button.setAttribute('aria-disabled', String(disabled));
+          button.setAttribute('aria-describedby', description.id);
+          description.textContent = disabled ? '보낼 수 없음' : next.caption;
+          description.hidden = !disabled && next.caption === item.label;
+          button.title = disabled ? next.reason : next.caption;
+          const oldReason = li.querySelector('.visually-hidden');
+          oldReason?.remove();
+          if (disabled) {
+            const explanation = document.createElement('span');
+            explanation.className = 'visually-hidden';
+            explanation.id = `${description.id}-reason`;
+            explanation.textContent = next.reason;
+            li.append(explanation);
+            button.setAttribute('aria-describedby', `${description.id} ${explanation.id}`);
+          }
+        };
+        refreshButtons.push(update);
+        cancelGestures.push(bindKeyGesture(button, () => send(resolved),
+          () => resolved.kind !== 'disabled' && resolved.repeats));
+      }
+      li.append(button);
+      bar.append(li);
+      button.setAttribute('aria-label', item.label === '←' || item.label === '→' || item.label === '↑' || item.label === '↓'
+        ? ({ '←': '왼쪽', '→': '오른쪽', '↑': '위', '↓': '아래' })[item.label] : item.label);
+      if (item.id === pendingFocus) button.focus({ preventScroll: true });
+    }
+    refreshButtons.forEach(refresh => refresh());
+    bar.scrollLeft = previousScroll;
+  }
+
+  function detach() {
+    const current = session;
+    session = undefined;
+    ready = false;
+    cancelGestures.forEach(cancel => cancel());
+    held.clear();
+    current?.observer?.disconnect();
+    current?.stream?.close();
+    current?.terminal.dispose();
+    container.replaceChildren();
+  }
+
+  async function refreshBindings(current: NonNullable<typeof session>, bindingPath: string): Promise<string> {
+    const generation = ++bindingGeneration;
+    bindingPending = true;
+    bindingError = undefined;
+    renderBar();
+    let result: string;
+    try {
+      const contents = await transport.readKeybindings(current.pane.host.id, bindingPath || undefined);
+      if (session !== current || bindingGeneration !== generation) return '';
+      bindings = parseKeybindings(contents);
+      result = contents === null ? '호스트에 키 설정 파일이 없어 pi 기본값을 씁니다.' : '호스트의 pi 키 설정을 읽었습니다.';
+    } catch (error) {
+      if (session !== current || bindingGeneration !== generation) return '';
+      bindings = new Map();
+      result = bindingError = `호스트의 pi 키 설정을 읽지 못했습니다. ${message(error)}`;
+    }
+    bindingPending = false;
+    renderBar();
+    if (bindingError) showNotice(bindingError);
+    return result;
+  }
+
+  async function consume(current: NonNullable<typeof session>, stream: Stream) {
+    try {
+      for await (const chunk of stream.output) {
+        if (session !== current) return;
+        await new Promise<void>(resolveWrite => current.terminal.write(chunk.data, resolveWrite));
+        if (session !== current) return;
+        transport.ack(chunk.offset);
+      }
+      if (session === current) setStatus('연결 끊김');
+    } catch (error) {
+      if (session === current) {
+        setStatus('연결 오류');
+        showNotice(message(error));
+      }
+    } finally {
+      stream.close();
+      if (session === current) {
+        ready = false;
+        held.clear();
+        edit.disabled = true;
+        renderBar();
+      }
+    }
+  }
+
+  function selectPane(pane: PaneInfo) {
+    if (session?.pane === pane && ready) return;
+    detach();
+    showNotice();
+    setStatus('연결 중');
+    dimensions.textContent = '';
+    bar.scrollLeft = 0;
+    title.textContent = pane.label;
+    path.textContent = [pane.host.label, pane.workspace.label, pane.tab.label].join(' / ');
+    for (const [target, button] of paneButtons) button.setAttribute('aria-current', String(target === pane));
+    const profile = paneProfile(pane.agent);
+    byId('profile').textContent = profileNames[profile];
+    entries = memory.get(profile) ?? loadEntries(storage, profile);
+    memory.set(profile, entries);
+    bindings = new Map();
+    bindingError = undefined;
+    bindingPending = profile === 'pi';
+    edit.disabled = true;
+    const terminal = new Terminal({ ghostty, fontSize: 15, cursorBlink: false,
+      fontFamily: 'ui-monospace, "DejaVu Sans Mono", monospace, "Noto Sans CJK KR", "Noto Color Emoji"',
+      theme: { background: '#101a21', foreground: '#eff5ed', cursor: '#91ddcb' },
+    });
+    const fit = new FitAddon();
+    const current: NonNullable<typeof session> = { pane, terminal, fit };
+    session = current;
+    try {
+      terminal.loadAddon(fit);
+      terminal.open(container);
+      const input = container.querySelector('textarea');
+      input?.setAttribute('aria-label', `${pane.label} 터미널 입력`);
+      input?.setAttribute('aria-describedby', 'terminal-instructions');
+      fit.fit();
+      const updateSize = ({ cols, rows }: { cols: number; rows: number }) => {
+        dimensions.textContent = `${cols}×${rows}`;
+        if (current.stream) transport.resize(cols, rows);
+      };
+      updateSize(terminal);
+      current.stream = transport.attach(pane.host.id, pane.terminalId, terminal.cols, terminal.rows, {});
+      terminal.onResize(updateSize);
+      terminal.onData(data => { if (session === current && ready) transport.write(data); });
+      terminal.attachCustomKeyEventHandler(event => {
+        if (event.key === 'F6' && !event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey && held.size === 0) {
+          edit.focus();
+          return true;
+        }
+        const chord = physicalChord(event, held);
+        if (!chord) return false;
+        send(resolveChord(chord));
+        return true;
+      });
+      current.observer = new ResizeObserver(() => fit.fit());
+      current.observer.observe(container);
+      ready = true;
+      edit.disabled = false;
+      setStatus('재생 중', true);
+      renderBar();
+      void consume(current, current.stream);
+      if (profile === 'pi') void refreshBindings(current, readPath(pane.host.id));
+    } catch (error) {
+      detach();
+      setStatus('연결 오류');
+      showNotice(message(error));
+      renderBar();
+    }
+  }
+
+  function group(list: HTMLElement, classes: string, label: string): HTMLUListElement {
+    const node = document.createElement('li');
+    const heading = document.createElement('span');
+    heading.className = `tree-label ${classes}`;
+    heading.textContent = label;
+    const children = document.createElement('ul');
+    node.append(heading, children);
+    list.append(node);
+    return children;
+  }
+
+  function groups<T extends NamedId>(items: PaneInfo[], key: (pane: PaneInfo) => T) {
+    const result = new Map<string, { name: T; items: PaneInfo[] }>();
+    for (const pane of items) {
+      const name = key(pane);
+      const existing = result.get(name.id);
+      if (existing) existing.items.push(pane);
+      else result.set(name.id, { name, items: [pane] });
+    }
+    return result.values();
+  }
+
+  const tree = document.createElement('ul');
+  tree.className = 'tree';
+  for (const host of groups(panes, pane => pane.host)) {
+    const hostList = group(tree, 'host-label', host.name.label);
+    for (const workspace of groups(host.items, pane => pane.workspace)) {
+      const areaList = group(hostList, 'workspace-label', workspace.name.label);
+      for (const tab of groups(workspace.items, pane => pane.tab)) {
+        const tabList = group(areaList, 'tab-label', tab.name.label);
+        for (const pane of tab.items) {
+          const li = document.createElement('li');
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.className = 'pane-choice';
+          button.textContent = pane.label;
+          button.addEventListener('click', () => {
+            selectPane(pane);
+            if (narrow.matches) showPanel(false, true);
+          });
+          paneButtons.set(pane, button);
+          li.append(button);
+          tabList.append(li);
+        }
+      }
+    }
+  }
+  paneList.append(tree);
+  edit.addEventListener('click', () => {
+    const initial = session;
+    if (!initial) return;
+    const hostId = initial.pane.host.id;
+    const profile = paneProfile(initial.pane.agent);
+    cancelGestures.forEach(cancel => cancel());
+    openEditor({ profile, items: entries, bindingPath: readPath(hostId), save(items) {
+      memory.set(profile, items);
+      if (session === initial) {
+        entries = items;
+        for (const mod of held) if (!items.some(item => item.type === 'latch' && item.value === mod)) held.delete(mod);
+        renderBar();
+        showNotice();
+      }
+      return saveEntries(storage, profile, items);
+    }, async refresh(bindingPath) {
+      paths.set(hostId, bindingPath);
+      let saved = false;
+      try { storage?.setItem(pathKey(hostId), bindingPath); saved = Boolean(storage); } catch { /* Keep it in memory. */ }
+      if (session !== initial) return 'pane을 먼저 선택하세요.';
+      showNotice();
+      const refreshed = await refreshBindings(initial, bindingPath);
+      return saved ? refreshed : `${refreshed} 경로는 이 페이지에서만 유지됩니다.`;
+    } });
+  });
+  window.addEventListener('blur', () => cancelGestures.forEach(cancel => cancel()));
+  window.addEventListener('pagehide', detach);
+  window.addEventListener('pageshow', event => {
+    if (event.persisted && panes[0]) {
+      const selected = panes.find(pane => paneButtons.get(pane)?.getAttribute('aria-current') === 'true');
+      selectPane(selected ?? panes[0]);
+    }
+  });
+  if (panes[0]) selectPane(panes[0]);
+  else setStatus('선택할 pane이 없습니다.');
+}
+
+export function showStartupError(error: unknown) {
+  setStatus('불러오기 실패');
+  notice.hidden = false;
+  notice.textContent = message(error);
+}

@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="description" content="herdr pane과 키 바를 보여 주는 beardr 데모입니다.">
+  <link rel="icon" href="data:,">
+  <title>beardr</title>
+</head>
+<body>
+  <header class="masthead">
+    <h1 class="wordmark"><span aria-hidden="true" class="mark">›_</span> beardr</h1>
+    <span class="demo-badge">로컬 데모</span>
+    <button id="pane-toggle" class="pane-toggle" type="button" aria-expanded="false" aria-controls="pane-panel">pane 목록</button>
+  </header>
+  <div class="workbench">
+    <nav id="pane-panel" aria-labelledby="panes-title">
+      <h2 id="panes-title">pane 목록</h2>
+      <div id="pane-list"></div>
+    </nav>
+    <main aria-labelledby="pane-title">
+      <header class="pane-header">
+        <div class="pane-heading">
+          <p id="pane-path" class="path"></p>
+          <h2 id="pane-title">선택한 pane</h2>
+        </div>
+        <p class="terminal-state"><span aria-hidden="true" class="status-dot"></span><span id="connection-status" role="status">불러오는 중</span><span id="dimensions"></span></p>
+      </header>
+      <div class="terminal-stage">
+        <div id="terminal" role="region" aria-labelledby="pane-title" aria-describedby="terminal-instructions"></div>
+        <span id="terminal-instructions" class="visually-hidden">터미널 입력 중 F6을 누르면 키 바 편집 버튼으로 이동합니다.</span>
+      </div>
+      <section class="key-deck" aria-labelledby="keybar-title">
+        <header class="deck-header">
+          <h3 id="keybar-title">키 바 <span id="profile" class="profile-token"></span></h3>
+          <button id="edit-keybar" type="button" disabled>키 바 편집</button>
+        </header>
+        <p id="key-notice" role="status" hidden></p>
+        <ul id="keybar" aria-label="터미널 키"></ul>
+      </section>
+    </main>
+  </div>
+  <dialog id="key-editor" aria-labelledby="editor-title">
+    <header class="editor-header">
+      <h2 id="editor-title">키 바 편집</h2>
+      <button id="close-editor" type="button" autofocus>닫기</button>
+    </header>
+    <p id="editor-saving" role="status">변경 사항은 이 브라우저에 저장됩니다.</p>
+    <ol id="editor-items" aria-label="키 순서"></ol>
+    <form id="add-key" class="editor-form">
+      <label for="key-kind">종류</label>
+      <select id="key-kind"><option value="key">키 또는 조합</option><option value="latch">수식키 고정</option><option value="action">pi 동작</option></select>
+      <label for="key-value" id="key-value-label">키</label>
+      <input id="key-value" type="text" required autocomplete="off" aria-describedby="key-help key-error">
+      <select id="latch-value" aria-label="고정할 수식키" hidden disabled><option value="ctrl">Ctrl</option><option value="alt">Alt</option><option value="shift">Shift</option></select>
+      <p id="key-help"></p>
+      <p id="key-error" role="alert" hidden></p>
+      <label for="key-label">버튼 이름</label>
+      <input id="key-label" type="text" maxlength="40" autocomplete="off" placeholder="비워 두면 키 이름을 씁니다">
+      <datalist id="pi-actions"></datalist>
+      <button type="submit">키 추가</button>
+    </form>
+    <section id="binding-settings" hidden aria-labelledby="binding-title">
+      <h3 id="binding-title">호스트의 pi 키 설정</h3>
+      <form id="binding-form" class="editor-form">
+        <label for="binding-path">keybindings.json 경로</label>
+        <input id="binding-path" type="text" placeholder="~/.pi/agent/keybindings.json" autocomplete="off">
+        <button type="submit">키 설정 다시 읽기</button>
+      </form>
+    </section>
+    <footer class="editor-footer"><button id="reset-keys" type="button">기본값으로 되돌리기</button></footer>
+  </dialog>
+  <script type="module" src="/src/demo.ts"></script>
+</body>
+</html>

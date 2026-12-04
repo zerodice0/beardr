@@ -1,0 +1,69 @@
+# beardr
+
+beardr는 herdr의 pane을 원격에서 보고 입력하는 최소 클라이언트입니다. 현재는 실제 호스트에 연결하지 않고, 녹화한 터미널 화면을 재생하는 공통 프런트엔드 데모를 실행할 수 있습니다. 전체 계획은 [docs/plan.ko.md](docs/plan.ko.md)에 있습니다.
+
+## 데모 실행
+
+Node.js 22.12 이상과 npm이 필요합니다. 프런트엔드는 프레임워크 없이 TypeScript와 Vite로 구성했습니다.
+
+1. `beardr`와 같은 상위 디렉터리에 `beardr-ghostty-web`을 둡니다. 현재 데모는 포크의 `kitty-graphics` 브랜치 커밋 `5c20653`을 사용합니다. 포크가 이미 있으면 새로 복제하지 않아도 됩니다.
+
+   ```sh
+   # beardr 디렉터리에서 실행합니다.
+   git clone --recurse-submodules --branch kitty-graphics \
+     https://github.com/zerodice0/ghostty-web.git ../beardr-ghostty-web
+   git -C ../beardr-ghostty-web checkout 5c20653
+   git -C ../beardr-ghostty-web submodule update --init --recursive
+   ```
+
+2. 포크의 `dist/`에 라이브러리와 `ghostty-vt.wasm`이 없다면 Bun과 Zig 0.17.0을 설치한 뒤 포크를 빌드합니다. WASM은 렌더러와 함께 빌드한 파일을 써야 합니다.
+
+   ```sh
+   (cd ../beardr-ghostty-web && bun install --frozen-lockfile && bun run build)
+   ```
+
+3. 프런트엔드를 빌드하고 개발 서버를 실행합니다.
+
+   ```sh
+   cd frontend
+   npm ci --ignore-scripts
+   npm run build
+   npm run dev
+   ```
+
+   브라우저에서 Vite가 표시한 주소(기본값 `http://127.0.0.1:5173`)를 엽니다. 빌드 결과는 `frontend/dist/`에 있습니다. 이 단계에서는 로컬 포크를 `file:` 의존성으로 읽으며, 공개할 때는 GitHub 커밋을 고정한 의존성으로 바꿉니다.
+
+## 키 바 사용
+
+- `lab`의 pi pane은 설정 파일이 없어 기본값을 씁니다. `review`에서는 **생각 수준** 버튼이 `ctrl+shift+x`를 보내고, `quiet`에서는 해당 동작이 빈 목록이므로 버튼이 비활성으로 표시됩니다. 비활성 버튼에 포커스를 두거나 누르면 이유를 확인할 수 있습니다.
+- **키 바 편집**에서 버튼을 추가하거나 이름과 순서를 바꾸고, 삭제하거나 기본값으로 되돌릴 수 있습니다. 변경 사항은 이 브라우저에 프로필별로 저장됩니다. pi 프로필에서는 호스트별 설정 경로를 지정하고 설정 파일을 다시 읽을 수 있습니다. 데모는 기본 경로에 있는 가짜 설정만 읽습니다.
+- Ctrl, Alt, Shift 고정 버튼은 다시 눌러 해제합니다. 고정한 수식키는 일반 키에만 적용되며, 저장한 조합이나 pi 동작과 섞이지 않습니다. pane을 바꾸면 고정 상태가 해제됩니다. 화살표와 일부 편집 키는 누르고 있으면 반복됩니다.
+- 터미널에 포커스가 있을 때 F6을 누르면 키 바 편집 버튼으로 이동합니다. 일반 문자와 붙여넣기는 원시 입력으로 전달하며, Shift+Enter와 같은 조합은 herdr 논리 키로 전달합니다. 가짜 Transport는 글자를 화면에 되돌려 쓰고, 받은 논리 키 이름을 `key›` 뒤에 표시합니다.
+
+| pi 키 표기 또는 동작 | herdr v0.9.5 전송 |
+| --- | --- |
+| `escape`, `return`, `space`, `backspace` | `esc`, `enter`, `space`, `backspace` |
+| `shift+enter`, `shift+tab`, `alt+enter` | 그대로 보냅니다. |
+| `alt+ctrl+x`, `shift+ctrl+up`, `ctrl+super+k` | `ctrl+alt+x`, `ctrl+shift+up`, `ctrl+super+k`처럼 수식키 순서를 통일합니다. |
+| `ctrl++`, `+` | `ctrl+plus`, `plus` |
+| `a`–`z`, `0`–`9`, `f1`–`f12`, 방향키, 나머지 기호 | 키 이름을 그대로 보냅니다. |
+| `home`, `end`, `pageUp`, `pageDown`, `insert`, `delete`, `clear` | pi 동작이나 수식키 조합에서는 비활성으로 표시합니다. 직접 추가한 수식키 없는 탐색 키는 `clear`를 제외하고 원시 입력으로 보냅니다. |
+
+## 검증
+
+```sh
+cd frontend
+npm test
+npm run typecheck
+npm run lint
+npx playwright install chromium
+npm run test:browser
+```
+
+브라우저 시험은 임시 Vite 서버를 띄우고 데스크톱과 390×844 화면을 검사합니다. 스크린샷은 `spike/output/phase1/`에 저장되며 커밋하지 않습니다. 설치한 Chromium을 쓰려면 `CHROMIUM_PATH`에 실행 파일 경로를 지정합니다.
+
+`frontend/fixtures/herdr-0.9.5.json`에는 격리된 herdr 세션의 `terminal attach` 출력과 `pane read` 참조값이 들어 있습니다. 브라우저 시험은 재생한 화면의 텍스트, 박스 문자, 트루컬러 및 한글·이모지의 셀 폭을 이 참조값과 비교합니다. 녹화를 갱신하려면 Linux에서 herdr 0.9.5를 PATH에 둔 뒤 저장소 루트에서 다음 명령을 실행합니다. 사용자 기본 세션에는 붙지 않습니다.
+
+```sh
+python3 frontend/scripts/record-fixture.py frontend/fixtures/herdr-0.9.5.json
+```
