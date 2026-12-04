@@ -124,6 +124,7 @@ Ovis 설계에서 터미널에 필요한 부분만 가져온다.
 - 터미널
   - `herdr terminal attach`를 PTY로 실행하고, 같은 pane을 보는 브라우저는 attach 하나를 공유한다
   - ACK 흐름 제어: 미확인 256 KiB에서 PTY 읽기 정지, 64 KiB 이하에서 재개, ACK가 2초 이상 멈춘 클라이언트는 4008로 종료, 재접속 때 최근 128 KiB 재전송
+  - 정할 것(2026-12-05 검토): 1단계 프런트엔드는 ghostty-web의 write callback 뒤에 ACK를 보낸다. 이 callback은 `requestAnimationFrame`으로 불리므로 탭이나 WebView가 숨겨지면 ACK가 멈추고 4008로 끊길 수 있다. 게이트웨이를 만들 때 wasm에 동기로 쓴 직후 ACK하거나 `document.hidden`일 때의 ACK 방식을 정한다
   - 출력이 멈춘 동안에도 입력과 Ctrl+C는 전달한다
 - WebSocket 메시지는 `attach`, `detach`, `input`, `resize`, `pty-ack`, `take-over` / `snapshot`, `pty-data`, `pty-exit`, `input-ready`, `error`로 한정한다.
 - Rust로 작성한다. PTY 라이브러리(예: portable-pty)는 출력 읽기를 멈출 수 있어야 한다. Ovis가 Bun.Terminal 대신 node-pty를 쓴 이유도 출력 pause였다.
@@ -159,7 +160,7 @@ pi의 주요 단축키는 수식키가 붙은 Enter·Tab·화살표다(Shift+Ent
 - Ovis처럼 수식키 조합은 herdr에 논리 키 이름으로 보낸다(`herdr pane send-keys <pane> shift+enter`와 같은 의미). herdr가 pane의 키보드 모드에 맞춰 인코딩한다.
 - 앱은 키마다 프로세스를 띄우지 않도록 SSH의 Unix 소켓 포워딩(`direct-streamlocal@openssh.com`)으로 herdr 소켓 API에 직접 연결하는 방법을 스파이크에서 확인한다. 게이트웨이는 호스트에서 소켓에 바로 연결한다.
 - 일반 글자와 IME 커밋, 붙여넣기는 attach 입력으로 그대로 보낸다.
-- 예외(2026-12-05 확인): herdr 0.9.5의 `send-keys`는 Home, End, PageUp, PageDown, Insert, Delete, Clear 이름을 받지 않는다. Clear를 뿐 여섯 키는 수식키가 있든 없든 attach 입력으로 CSI(예: `\x1b[5~`, `\x1b[5;5~`)를 보낸다. 격리 실측에서 대체 화면(pi 전체 화면)은 14개 모두 그대로 도착했다. 기본 화면에서는 수식키 없는 PgUp/PgDn만 herdr가 자체 스크롤로 사용한다. Clear는 보낼 방법이 없어 비활성으로 표시한다.
+- 예외(2026-12-05 확인): herdr 0.9.5의 `send-keys`는 Home, End, PageUp, PageDown, Insert, Delete, Clear 이름을 받지 않는다. Clear를 뺀 여섯 키는 수식키가 있든 없든 attach 입력으로 CSI(예: `\x1b[5~`, `\x1b[5;5~`)를 보낸다. 격리 실측에서 대체 화면(pi 전체 화면)은 14개 모두 그대로 도착했다. 기본 화면에서는 수식키 없는 PgUp/PgDn만 herdr가 자체 스크롤로 사용한다. Clear는 보낼 방법이 없어 비활성으로 표시한다.
 - Ctrl/Alt/Shift 고정은 화면 키보드로 친 한 글자에도 적용해 논리 키로 보낸다(Ovis 규칙). 붙여넣기와 조합 중인 입력에는 적용하지 않는다. 비라틴 자판과 macOS Option 문자는 물리 키 위치(`event.code`)로 보정한다.
 
 ### 키 바 프리셋
