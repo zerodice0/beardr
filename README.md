@@ -4,15 +4,16 @@ beardr는 herdr의 pane을 원격에서 보고 입력하는 최소 클라이언�
 
 ## 데모 실행
 
-Node.js 22.12 이상과 npm이 필요합니다. 프런트엔드는 프레임워크 없이 TypeScript와 Vite로 구성했습니다.
+Git, Node.js 22.12 이상, npm이 필요합니다. 프런트엔드는 프레임워크 없이 TypeScript와 Vite로 구성했습니다.
 
-1. `beardr`와 같은 상위 디렉터리에 `beardr-ghostty-web`을 둡니다. 현재 데모는 포크의 `kitty-graphics` 브랜치 커밋 `5c20653`을 사용합니다. 포크가 이미 있으면 새로 복제하지 않아도 됩니다.
+1. `beardr`와 같은 상위 디렉터리에 `beardr-ghostty-web`을 둡니다. 현재 데모는 포크의 `kitty-graphics` 브랜치 커밋 `5c20653`을 사용합니다. GitHub에서 포크에 접근할 수 없다면 해당 커밋을 포함한 로컬 포크나 접근 가능한 미러가 필요합니다. 대상 경로에 이미 포크가 있다면 `git clone`을 건너뜁니다.
 
    ```sh
    # beardr 디렉터리에서 실행합니다.
-   git clone --recurse-submodules --branch kitty-graphics \
-     https://github.com/zerodice0/ghostty-web.git ../beardr-ghostty-web
-   git -C ../beardr-ghostty-web checkout 5c20653
+   fork_source=https://github.com/zerodice0/ghostty-web.git
+   # 로컬 포크로 복제하려면 fork_source에 해당 저장소의 절대 경로를 지정합니다.
+   git clone --branch kitty-graphics "$fork_source" ../beardr-ghostty-web
+   git -C ../beardr-ghostty-web checkout 5c2065391b032944cd997fb66babe02b41bc2c47
    git -C ../beardr-ghostty-web submodule update --init --recursive
    ```
 
@@ -38,7 +39,7 @@ Node.js 22.12 이상과 npm이 필요합니다. 프런트엔드는 프레임워�
 - `lab`의 pi pane은 설정 파일이 없어 기본값을 씁니다. `review`에서는 **생각 수준** 버튼이 `ctrl+shift+x`를 보내고, `quiet`에서는 해당 동작이 빈 목록이므로 버튼이 비활성으로 표시됩니다. 비활성 버튼에 포커스를 두거나 누르면 이유를 확인할 수 있습니다.
 - **키 바 편집**에서 버튼을 추가하거나 이름과 순서를 바꾸고, 삭제하거나 기본값으로 되돌릴 수 있습니다. 변경 사항은 이 브라우저에 프로필별로 저장됩니다. pi 프로필에서는 호스트별 설정 경로를 지정하고 설정 파일을 다시 읽을 수 있습니다. 데모는 기본 경로에 있는 가짜 설정만 읽습니다.
 - Ctrl, Alt, Shift 고정 버튼은 다시 눌러 해제합니다. 고정한 수식키는 일반 키에만 적용되며, 저장한 조합이나 pi 동작과 섞이지 않습니다. pane을 바꾸면 고정 상태가 해제됩니다. 화살표와 일부 편집 키는 누르고 있으면 반복됩니다.
-- 터미널에 포커스가 있을 때 F6을 누르면 키 바 편집 버튼으로 이동합니다. 일반 문자와 붙여넣기는 원시 입력으로 전달하며, Shift+Enter와 같은 조합은 herdr 논리 키로 전달합니다. 가짜 Transport는 글자를 화면에 되돌려 쓰고, 받은 논리 키 이름을 `key›` 뒤에 표시합니다.
+- 일반 문자와 붙여넣기는 원시 입력으로 전달하며, Shift+Enter와 같은 조합은 herdr 논리 키로 전달합니다. 가짜 Transport는 글자를 화면에 되돌려 쓰고, 받은 논리 키 이름을 `key›` 뒤에 표시합니다.
 
 | pi 키 표기 또는 동작 | herdr v0.9.5 전송 |
 | --- | --- |
@@ -47,7 +48,7 @@ Node.js 22.12 이상과 npm이 필요합니다. 프런트엔드는 프레임워�
 | `alt+ctrl+x`, `shift+ctrl+up`, `ctrl+super+k` | `ctrl+alt+x`, `ctrl+shift+up`, `ctrl+super+k`처럼 수식키 순서를 통일합니다. |
 | `ctrl++`, `+` | `ctrl+plus`, `plus` |
 | `a`–`z`, `0`–`9`, `f1`–`f12`, 방향키, 나머지 기호 | 키 이름을 그대로 보냅니다. |
-| `home`, `end`, `pageUp`, `pageDown`, `insert`, `delete`, `clear` | pi 동작이나 수식키 조합에서는 비활성으로 표시합니다. 직접 추가한 수식키 없는 탐색 키는 `clear`를 제외하고 원시 입력으로 보냅니다. |
+| `home`, `end`, `pageUp`, `pageDown`, `insert`, `delete`, `clear` | Clear를 뺀 여섯 키는 수식키가 있든 없든 attach 입력의 CSI로 보냅니다. herdr 기본 화면에서는 수식키 없는 PgUp/PgDn을 herdr가 자체 스크롤로 씁니다. Clear는 전송할 수 없어 키 바에서 비활성으로 표시합니다. |
 
 ## 검증
 
@@ -60,7 +61,7 @@ npx playwright install chromium
 npm run test:browser
 ```
 
-브라우저 시험은 임시 Vite 서버를 띄우고 데스크톱과 390×844 화면을 검사합니다. 스크린샷은 `spike/output/phase1/`에 저장되며 커밋하지 않습니다. 설치한 Chromium을 쓰려면 `CHROMIUM_PATH`에 실행 파일 경로를 지정합니다.
+브라우저 시험은 임시 Vite 서버를 띄우고 데스크톱(1440×900)과 휴대전화(390×844) 화면을 검사합니다. 휴대전화에서는 키 바를 오른쪽 끝까지 이동한 상태도 확인합니다. 스크린샷은 `spike/output/phase1-final/`에 저장하며 커밋하지 않습니다. 설치한 Chromium을 쓰려면 `CHROMIUM_PATH`에 실행 파일 경로를 지정합니다.
 
 `frontend/fixtures/herdr-0.9.5.json`에는 격리된 herdr 세션의 `terminal attach` 출력과 `pane read` 참조값이 들어 있습니다. 브라우저 시험은 재생한 화면의 텍스트, 박스 문자, 트루컬러 및 한글·이모지의 셀 폭을 이 참조값과 비교합니다. 녹화를 갱신하려면 Linux에서 herdr 0.9.5를 PATH에 둔 뒤 저장소 루트에서 다음 명령을 실행합니다. 사용자 기본 세션에는 붙지 않습니다.
 

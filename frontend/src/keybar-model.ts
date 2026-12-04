@@ -20,7 +20,7 @@ const defaults: Record<Profile, readonly KeyEntry[]> = {
   claude: agentShell,
   codex: agentShell,
   pi: [
-    action('app.interrupt', 'Esc'), action('app.clear', '^C'),
+    action('app.interrupt', '중단'), action('app.clear', '^C'),
     action('app.thinking.cycle', '생각 수준'), action('tui.input.newLine', '줄바꿈'),
     action('app.message.followUp', '후속 메시지'), action('app.tools.expand', '도구 출력'),
     action('app.thinking.toggle', '생각 블록'), action('app.model.select', '모델 선택'),
@@ -166,7 +166,10 @@ export function saveEntries(storage: BarStorage | undefined, profile: Profile, i
     const key = storageKey + profile;
     const raw = storage.getItem(key);
     if (raw !== null && recoverEntries(raw, profile).damaged) {
-      storage.setItem(`beardr.keybar.v1.backup:${profile}`, raw);
+      const timestamp = `beardr.keybar.v1.backup:${profile}:${Date.now()}`;
+      let backup = timestamp;
+      for (let index = 1; storage.getItem(backup) !== null; index++) backup = `${timestamp}:${index}`;
+      storage.setItem(backup, raw);
     }
     storage.setItem(key, JSON.stringify(items));
     return true;

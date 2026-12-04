@@ -27,8 +27,13 @@ const openEditor = createEditor(edit);
 const narrow = window.matchMedia('(max-width: 719px)');
 
 function updateOverflow() {
-  const overflow = bar.scrollWidth > bar.clientWidth + prevKeys.offsetWidth + nextKeys.offsetWidth;
-  prevKeys.hidden = nextKeys.hidden = !overflow;
+  const { paddingLeft, paddingRight } = getComputedStyle(strip);
+  const available = strip.clientWidth - parseFloat(paddingLeft) - parseFloat(paddingRight);
+  prevKeys.hidden = nextKeys.hidden = bar.scrollWidth <= available;
+  updateScrollButtons();
+}
+
+function updateScrollButtons() {
   prevKeys.setAttribute('aria-disabled', String(bar.scrollLeft <= 1));
   nextKeys.setAttribute('aria-disabled', String(bar.scrollLeft + bar.clientWidth >= bar.scrollWidth - 1));
 }
@@ -39,7 +44,7 @@ for (const [button, direction] of [[prevKeys, -1], [nextKeys, 1]] as const) {
     bar.scrollBy(direction * Math.max(44, bar.clientWidth - 44), 0);
   });
 }
-bar.addEventListener('scroll', updateOverflow);
+bar.addEventListener('scroll', updateScrollButtons);
 
 function showPanel(open: boolean, restore = false) {
   panel.classList.toggle('open', open);

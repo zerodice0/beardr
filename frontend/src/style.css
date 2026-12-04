@@ -59,7 +59,7 @@ main { min-width: 0; display: grid; grid-template-rows: auto minmax(0, 1fr) auto
 .profile-token { color: var(--mint); font-family: var(--mono); font-weight: 500; }
 #edit-keybar { min-height: 44px; border-color: transparent; color: var(--mint); }
 #edit-keybar:disabled { color: var(--muted); }
-.key-strip { display: flex; align-items: flex-start; padding-inline: 14px; }
+.key-strip { display: flex; align-items: flex-start; gap: 4px; padding-inline: 14px; }
 .scroll-keys { flex: 0 0 44px; min-height: 52px; padding: 0; margin-block: 5px; color: var(--mint); font: 1.45rem var(--mono); }
 .scroll-keys[aria-disabled='true'] { color: var(--muted); border-style: dashed; cursor: default; }
 #keybar { flex: 1; min-width: 0; display: flex; gap: 7px; margin: 0; padding: 5px 4px 10px; list-style: none; overflow-x: auto; scrollbar-width: thin; }
@@ -87,6 +87,9 @@ input, select { min-height: 40px; padding: 6px 8px; width: 100%; min-width: 0; b
 .editor-footer, #binding-settings { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--line); }
 @media (max-width: 719px) {
   button, input, select { min-height: 44px; }
+  .key-strip { padding-inline: 8px; }
+  #keybar { gap: 5px; }
+  .keycap { padding-inline: 5px; }
 }
 @media (min-width: 720px) {
   .masthead { padding-inline: 20px; }

@@ -36,7 +36,9 @@ export interface Stream {
    * Both input methods share a FIFO. They reject before input-ready/after close;
    * unsent inputs are discarded on disconnect. Completion means the host accepted
    * the input in order, not just that bytes were locally queued. A failed send
-   * does not stall the queue and must not be retried automatically.
+   * does not stall the queue and must not be retried automatically. On disconnect,
+   * the Transport must reject any in-flight send so queued input promises can
+   * also settle.
    */
   write(data: string): Promise<void>;
   sendKeys(keys: readonly string[]): Promise<void>;

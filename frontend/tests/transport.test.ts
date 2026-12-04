@@ -48,23 +48,34 @@ test('raw and logical input share one stream FIFO, including asynchronous sends 
   assert.equal(await cancelled.inputReady, false);
 });
 
-test('closing while a send is in flight discards waiting input', async () => {
-  const first = deferred();
-  const started = deferred();
-  const actions: string[] = [];
-  const fake = new FakeTransport(async input => {
-    actions.push(input.kind);
-    started.resolve();
-    await first.promise;
+for (const end of ['normal', 'takeover'] as const) {
+  test(`${end} rejects the active send and discards waiting input`, async () => {
+    const recorder = deferred();
+    const started = deferred();
+    const actions: string[] = [];
+    const fake = new FakeTransport(async input => {
+      actions.push(input.kind);
+      started.resolve();
+      await recorder.promise;
+    });
+    const [pane] = await fake.listPanes();
+    const attach = (takeover = false) => fake.attach(pane.host.id, pane.terminalId, 40, 16, { takeover });
+    const stream = attach();
+    try {
+      await stream.inputReady;
+      const send = end === 'normal' ? stream.sendKeys(['up']) : stream.write('raw');
+      const waiting = end === 'normal' ? stream.write('not sent') : stream.sendKeys(['up']);
+      const rejected = assert.rejects(send, /보내는 중에 연결이 끊겼습니다/);
+      const skipped = assert.rejects(waiting);
+      await started.promise;
+      if (end === 'normal') stream.close();
+      else attach(true).close();
+      assert.deepEqual(await stream.ended, { kind: end });
+      await Promise.all([rejected, skipped]);
+      assert.deepEqual(actions, [end === 'normal' ? 'logical' : 'raw']);
+    } finally {
+      recorder.resolve();
+      stream.close();
+    }
   });
-  const [pane] = await fake.listPanes();
-  const stream = fake.attach(pane.host.id, pane.terminalId, 40, 16, {});
-  await stream.inputReady;
-  const pending = stream.sendKeys(['up']);
-  const skipped = assert.rejects(stream.write('not sent'));
-  await started.promise;
-  stream.close();
-  first.resolve();
-  await Promise.all([pending, skipped]);
-  assert.deepEqual(actions, ['logical']);
-});
+}

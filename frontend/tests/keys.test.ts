@@ -146,8 +146,12 @@ test('soft keyboard data uses only held modifiers and never treats a text run as
 test('pi uses the plan preset, WSL defaults, and explicit bindings before defaults', () => {
   const defaults = defaultEntries('pi');
   assert.deepEqual(defaults.map(item => item.label),
-    ['Esc', '^C', '생각 수준', '줄바꿈', '후속 메시지', '도구 출력', '생각 블록', '모델 선택', '모델 순환', '←', '↓', '↑', '→', 'PgUp', 'PgDn']);
+    ['중단', '^C', '생각 수준', '줄바꿈', '후속 메시지', '도구 출력', '생각 블록', '모델 선택', '모델 순환', '←', '↓', '↑', '→', 'PgUp', 'PgDn']);
   assert.ok(defaults.every(item => item.type !== 'latch'));
+  assert.deepEqual(defaults.slice(0, 9).map(item => {
+    const key = resolveEntry(item, new Map(), held, 'linux');
+    return key.kind === 'logical' && key.value;
+  }), ['esc', 'ctrl+c', 'shift+tab', 'shift+enter', 'alt+enter', 'ctrl+o', 'ctrl+t', 'ctrl+l', 'ctrl+p']);
   for (const [value, expected] of Object.entries({
     'app.message.followUp': 'ctrl+q', 'app.message.dequeue': 'alt+q', 'tui.editor.undo': 'alt+z',
     'tui.altScreen.search': 'ctrl+f', 'app.model.cycleBackward': 'alt+p', 'app.clipboard.pasteImage': 'alt+v',
@@ -161,12 +165,14 @@ test('pi uses the plan preset, WSL defaults, and explicit bindings before defaul
   assert.equal(override.kind === 'logical' && override.value, 'alt+enter');
 });
 
-test('damaged storage keeps valid unique entries and backs up the original before saving', () => {
+test('damaged storage keeps valid unique entries and preserves every backup, even at the same time', t => {
+  t.mock.method(Date, 'now', () => 1234567890);
   const key = 'beardr.keybar.v1:shell';
-  const backup = 'beardr.keybar.v1.backup:shell';
+  const oldBackup = 'beardr.keybar.v1.backup:shell';
+  const backup = `${oldBackup}:1234567890`;
   const entries = defaultEntries('shell').slice(0, 2);
   const raw = JSON.stringify([entries[0], null, { ...entries[0], label: 'duplicate' }, entries[1]]);
-  const map = new Map([[key, raw]]);
+  const map = new Map([[key, raw], [oldBackup, 'legacy']]);
   const storage = { getItem: (name: string) => map.get(name) ?? null,
     setItem: (name: string, value: string) => { map.set(name, value); } };
   assert.deepEqual(loadEntries(storage, 'shell'), { entries, damaged: true });
@@ -177,4 +183,8 @@ test('damaged storage keeps valid unique entries and backs up the original befor
   assert.deepEqual(loadEntries(storage, 'shell'), { entries, damaged: false });
   map.set(key, '[');
   assert.deepEqual(loadEntries(storage, 'shell'), { entries: defaultEntries('shell'), damaged: true });
+  assert.equal(saveEntries(storage, 'shell', entries), true);
+  assert.equal(map.get(oldBackup), 'legacy');
+  assert.equal(map.get(backup), raw);
+  assert.equal(map.get(`${backup}:1`), '[');
 });

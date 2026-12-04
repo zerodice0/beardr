@@ -7,7 +7,7 @@ import type { DemoInput } from '../src/fake-transport.ts';
 
 declare global { interface Window { demoInputs: DemoInput[] } }
 const root = fileURLToPath(new URL('../', import.meta.url));
-const evidence = fileURLToPath(new URL('../../spike/output/phase1-fix/', import.meta.url));
+const evidence = fileURLToPath(new URL('../../spike/output/phase1-final/', import.meta.url));
 const server = await createServer({ root, server: { host: '127.0.0.1', port: 0 } });
 
 async function ready(page: Page) {
@@ -19,17 +19,17 @@ function key(page: Page, name: string) { return page.locator('#keybar').getByRol
 
 async function reachLastKey(page: Page) {
   const next = page.getByRole('button', { name: '다음 키 보기' });
-  for (let step = 0; step < 10 && !await keyRange(page) && await next.isVisible(); step++) {
-    await next.click({ force: true });
+  const bar = page.locator('#keybar');
+  const atEnd = () => bar.evaluate(el => el.scrollLeft + el.clientWidth >= el.scrollWidth - 1);
+  for (let step = 0; step < 10 && !await atEnd() && await next.isVisible(); step++) {
+    await next.click();
   }
-  assert.equal(await keyRange(page), true);
-  function keyRange(page: Page) {
-    return page.locator('#keybar').evaluate(bar => {
-      const region = bar.getBoundingClientRect();
-      const last = bar.lastElementChild?.getBoundingClientRect();
-      return !!last && last.left >= region.left && last.right <= region.right;
-    });
-  }
+  assert.equal(await atEnd(), true);
+  assert.equal(await bar.evaluate(el => {
+    const region = el.getBoundingClientRect();
+    const last = el.lastElementChild?.getBoundingClientRect();
+    return !!last && last.left >= region.left && last.right <= region.right;
+  }), true);
 }
 
 async function softKey(page: Page, key: 'Unidentified' | 'Process', data: string) {
@@ -63,6 +63,8 @@ try {
     }));
     const fixture = await desktop.evaluate(async path => (await import(path)).checkFixture(), '/tests/fixture-browser.ts');
     console.log('herdr fixture:', JSON.stringify(fixture));
+    assert.equal(await key(desktop, '중단').locator('small').textContent(), 'Esc');
+    assert.equal(await key(desktop, '중단').locator('small').isVisible(), true);
     await desktop.screenshot({ path: `${evidence}desktop-1440x900.png` });
     await reachLastKey(desktop);
 
@@ -220,11 +222,29 @@ try {
     await phone.waitForFunction(() => document.querySelector('#keybar button[aria-label="생각 수준"]')?.getAttribute('aria-disabled') === 'false');
     await phone.screenshot({ path: `${evidence}phone-390x844.png` });
     assert.equal(await phone.evaluate(() => document.documentElement.scrollWidth), 390);
-    assert.equal(await phone.getByRole('button', { name: '다음 키 보기' }).isVisible(), true);
+    const next = phone.getByRole('button', { name: '다음 키 보기' });
+    assert.equal(await next.isVisible(), true);
+    assert.deepEqual(await key(phone, '줄바꿈').evaluate(button => {
+      const bar = button.closest('ul')!.getBoundingClientRect();
+      const right = document.querySelector('#next-keys')!.getBoundingClientRect();
+      return {
+        separated: bar.right < right.left,
+        labels: [...button.children].map(label => {
+          const box = label.getBoundingClientRect();
+          return [label.textContent, box.width > 0 && box.left >= bar.left && box.right <= bar.right];
+        }),
+      };
+    }), { separated: true, labels: [['줄바꿈', true], ['Shift+Enter', true]] });
     const sizes = await phone.locator('.key-strip button').evaluateAll(items => items.map(button => [button.clientWidth, button.clientHeight]));
     // Border-box target includes the two 1px border edges.
     assert.ok(sizes.every(([width, height]) => width + 2 >= 44 && height + 2 >= 44));
     await reachLastKey(phone);
+    const waitForNext = (disabled: boolean) => phone.waitForFunction(state =>
+      document.querySelector('#next-keys')?.getAttribute('aria-disabled') === String(state), disabled);
+    await waitForNext(true);
+    await phone.screenshot({ path: `${evidence}phone-390x844-end.png` });
+    await phone.getByRole('button', { name: '이전 키 보기' }).click();
+    await waitForNext(false);
     const chooser = phone.getByRole('button', { name: 'pane 목록' });
     await chooser.tap();
     assert.equal(await chooser.getAttribute('aria-expanded'), 'true');
@@ -244,7 +264,9 @@ try {
     await phone.locator('#storage-notice').filter({ hasText: '원본을 따로 보관합니다.' }).waitFor();
     await phone.getByRole('button', { name: '키 바 편집' }).tap();
     await phone.getByRole('button', { name: '기본값으로 되돌리기' }).tap();
-    assert.equal(await phone.evaluate(() => localStorage.getItem('beardr.keybar.v1.backup:shell')), damaged);
+    assert.deepEqual(await phone.evaluate(() => Object.keys(localStorage)
+      .filter(key => /^beardr\.keybar\.v1\.backup:shell:\d+$/.test(key))
+      .map(key => localStorage.getItem(key))), [damaged]);
     console.log('Browser checks passed: navigation, bindings, soft/hardware input, repeat, storage and mobile reachability');
   } finally { await browser.close(); }
 } finally { await server.close(); }
