@@ -161,7 +161,8 @@ pi의 주요 단축키는 수식키가 붙은 Enter·Tab·화살표다(Shift+Ent
 - 앱은 키마다 프로세스를 띄우지 않도록 SSH의 Unix 소켓 포워딩(`direct-streamlocal@openssh.com`)으로 herdr 소켓 API에 직접 연결하는 방법을 스파이크에서 확인한다. 게이트웨이는 호스트에서 소켓에 바로 연결한다.
 - 일반 글자와 IME 커밋, 붙여넣기는 attach 입력으로 그대로 보낸다.
 - 예외(2026-12-05 확인): herdr 0.9.5의 `send-keys`는 Home, End, PageUp, PageDown, Insert, Delete, Clear 이름을 받지 않는다. Clear를 뺀 여섯 키는 수식키가 있든 없든 attach 입력으로 CSI(예: `\x1b[5~`, `\x1b[5;5~`)를 보낸다. 격리 실측에서 대체 화면(pi 전체 화면)은 14개 모두 그대로 도착했다. 기본 화면에서는 수식키 없는 PgUp/PgDn만 herdr가 자체 스크롤로 사용한다. Clear는 보낼 방법이 없어 비활성으로 표시한다.
-- Ctrl/Alt/Shift 고정은 화면 키보드로 친 한 글자에도 적용해 논리 키로 보낸다(Ovis 규칙). 붙여넣기와 조합 중인 입력에는 적용하지 않는다. 비라틴 자판과 macOS Option 문자는 물리 키 위치(`event.code`)로 보정한다.
+- Ctrl/Alt/Shift 고정은 화면 키보드로 친 한 글자에도 적용해 논리 키로 보낸다(Ovis 규칙). 붙여넣기와 조합 중인 입력에는 적용하지 않는다. 비라틴 자판의 단축키는 물리 키 위치(`event.code`)로 보정한다.
+- macOS Option(2026-12-05 사용자 결정, Ovis 방식): 고정한 수식키나 Ctrl·Command 없이 Option으로 문자를 입력하면 자판이 만든 문자(예: 독일어 자판의 `@`)를 원시 입력으로 보낸다. Enter·Tab·화살표처럼 문자를 만들지 않는 키와 키 바에서 Alt를 고정한 경우는 Alt 조합으로 보낸다. Mac에서 Option+글자 pi 단축키는 Alt 고정으로 대신한다.
 
 ### 키 바 프리셋
 
