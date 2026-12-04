@@ -252,7 +252,7 @@ pi의 주요 단축키는 수식키가 붙은 Enter·Tab·화살표다(Shift+Ent
 | 항목 | 결정 |
 |---|---|
 | 공개 시점 | 1단계(공통 프런트엔드) 완료 후. README대로 빌드하면 화면이 뜨는 상태에서 `zerodice0/beardr`(MIT)를 공개한다 |
-| ghostty-web | GitHub에서 coder/ghostty-web을 포크해 공개한다. v1.4.0 업그레이드와 Kitty 이미지 그리기는 업스트림에 이슈로 먼저 제안하고 PR은 변경 하나씩 낸다 |
+| ghostty-web | GitHub에서 coder/ghostty-web을 포크해 공개한다. v1.4.0 업그레이드와 Kitty 이미지 그리기는 업스트림에 이슈로 먼저 제안하고 PR은 변경 하나씩 낸다. beardr는 포크를 빌드해 npm에 `@zerodice0/ghostty-web`으로 게시한 패키지를 쓴다(2026-12-05 사용자 결정) |
 | herdr-ssh, herdr-pairing | herdr-terminal-android에서 복사하고 출처를 기록한다 |
 | 워크스페이스 | 개발 호스트의 herdr 워크스페이스 `beardr`에서 관리한다. 작업별 변경은 worktree로 나누고 저장소 조율은 HAM main 하나가 맡는다 |
 
@@ -262,7 +262,7 @@ pi의 주요 단축키는 수식키가 붙은 Enter·Tab·화살표다(Shift+Ent
 - `THIRD_PARTY_NOTICES.md`: Ghostty(MIT), Wuffs(Apache-2.0), ghostty-web(MIT), Ovis(MIT), xterm PR #6090(MIT), herdr-terminal-android(MIT, `herdr-gen1`은 herdr에서 온 Apache-2.0).
 - 기기 검증 위치: Android 에뮬레이터는 개발 호스트(Linux), iOS 빌드는 Mac.
 - 이전 커밋 메시지에 개발 호스트 이름이 남아 있다. 공개 전에 커밋 기록을 정리한다.
-- `frontend/package.json`의 ghostty-web 의존성 `file:../../beardr-ghostty-web`을 공개한 포크의 `github:zerodice0/ghostty-web#<커밋>`으로 바꾼다(2026-12-05 사용자 결정). 포크는 dist와 wasm을 커밋하지 않으므로, git 의존성으로 설치할 때 빌드되는지 확인한다.
+- `frontend/package.json`의 ghostty-web 의존성 `file:../../beardr-ghostty-web`을 npm에 게시한 `@zerodice0/ghostty-web`의 고정 버전으로 바꾼다(2026-12-05 사용자 결정). 패키지에는 dist, wasm, 라이선스 고지(ghostty-web, Ghostty, Wuffs)가 들어가고, 패키지 메타데이터의 저장소는 공개한 포크를 가리킨다. 게시 뒤 새로 클론한 beardr가 README대로 빌드되는지 확인한다.
 
 ## 남은 질문
 
