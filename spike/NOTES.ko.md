@@ -56,3 +56,43 @@ SPIKE_PWCLI=/path/to/playwright-cli SPIKE_CHROME=/path/to/chromium python3 spike
 ```
 
 실제 실행은 저장소 루트에서 사용자 `systemd-run --user --slice=ally-jobs.slice -p MemoryMax=3G -p MemorySwapMax=1G`로 제한했다. `PATH`, `SPIKE_PWCLI`, `SPIKE_CHROME`, 작업 디렉터리를 서비스에 명시했다.
+
+## gen-1 그래픽과 직접 attach 스파이크
+
+- 계획과 기존 소스 조사 결과를 확인했다. 설치된 herdr 0.9.5로 새 named server를 열고, 원래 세션과 자격 증명을 상속하지 않는다. 외부 저장소의 코드를 복사하거나 경로 의존성을 두지 않고, 스파이크에서 사용하는 gen-1 메시지만 기록한다.
+- 첫 격리 실행에서 비활성 연결은 포커스 여부와 관계없이 scene을 받지 못했다. 활성 연결은 대상 탭 또는 현재 열린 다른 탭의 그래픽을 받았다. 대상 PTY는 40×20을 유지했지만 소켓 API가 보고한 공유 레이아웃은 바뀌었다. 출력 스크롤과 Kitty 삭제로 배치가 바뀌었다. 다음에는 부분 갱신을 포함한 VT 출력을 재생해 실제 TUI 탭·포커스와 attach의 좌표를 따로 확인한다.
+
+### 결론
+
+herdr 0.9.5에서는 `terminal attach`를 유지한 채 gen-1 scene을 받을 수 있지만, **부작용 없이 대상 pane의 그래픽만 계속 받는 방법은 확인하지 못했다.** 비활성 surface는 메타데이터만 보낸다. 활성 surface는 탭 단위로 동작하고, 포커스를 요청하지 않아도 공유 레이아웃을 바꾼다. 같은 40×20을 선언해도 탭 전체를 40×20으로 그리므로 분할 pane에서 attach에 보이는 이미지가 누락될 수 있다.
+
+### 실측 결과
+
+herdr 0.9.5의 격리된 named server를 사용했다. 탭 A에는 좌우로 나뉜 두 pane이 있고, 대상은 오른쪽 pane이다. 탭 B에는 pane이 하나 있다. 로컬 TUI는 100×32 PTY에, 대상 `terminal attach`는 40×20 PTY에 연결했다. pane 안에서 16×16 PNG를 Kitty `a=T,f=100`으로 출력하고, 같은 커서 위치에 텍스트 좌표 표식 `@`와 `&`를 남겼다. 좌표는 0부터 세며, 크기는 열×행이다. 모든 gen-1 연결은 로컬 `remote-client-bridge`에서 `direct_graphics:false`를 사용했다.
+
+| 시험 | 받은 그래픽 | attach와 TUI에 미친 영향 |
+|---|---|---|
+| 1. 비활성, TUI가 A를 보는 상태 | welcome과 snapshot은 왔지만 `PaneSurface`는 0건이었다. 새 이미지를 출력하고 1초 이상 기다려도 같았다. | 대상 PTY는 40×20이었다. 새 표식이 계속 도착했고 TUI는 A와 오른쪽 pane 강조를 유지했다. 공유 탭 영역은 74×31을 유지했다. |
+| 1. 비활성, TUI가 B를 보는 상태 | `PaneSurface`는 0건이었다. | 대상 PTY와 attach는 유지됐고 TUI는 B에 남았다. 공유 탭 영역도 그대로였다. |
+| 2. A에서 100×32 surface 활성화, `tab.focus` 생략 | A의 두 pane에서 scene을 받았다. | 대상 PTY는 40×20, 왼쪽 PTY는 34×29였다. TUI에 보이는 분할 위치와 오른쪽 pane 강조는 그대로였지만, 소켓 API가 보고한 공유 영역은 74×31에서 100×32로 바뀌었다. |
+| 2·4. A에서 attach와 같은 40×20 surface 활성화, `tab.focus` 생략 | A의 scene은 왔지만 대상 pane이 surface에서 17×18이어서, attach에 보이는 `(30,14)`의 이미지가 빠졌다. `(6,5)`의 이미지는 3×2였다. | 대상 PTY와 TUI의 탭·강조·분할 위치는 유지됐다. 공유 영역은 74×31에서 40×20으로 바뀌었다. |
+| 2. B에서 100×32 surface 활성화, `tab.focus` 생략 | B의 그래픽만 왔다. 배경 탭 A의 대상 그래픽은 오지 않았다. | attach는 40×20으로 유지됐고 TUI는 B에 남았다. 공유 영역은 74×31에서 100×32로 바뀌었다. |
+| 2. B에서 100×32 surface 활성화 후 gen-1으로 `tab.focus(A)` 호출 | gen-1 scene이 B에서 A로 바뀌어 대상 그래픽을 받았다. | 실제 TUI는 B에 남았지만 소켓 API가 보고한 포커스는 B의 pane에서 A의 대상 pane으로 바뀌었다. A 왼쪽 pane의 실제 PTY는 34×29에서 47×30으로 바뀌었다가 브리지를 닫자 복구됐다. 대상 attach는 40×20을 유지했다. |
+| 3·4. 좌표·크기 | 100×32 surface에서 오른쪽 `inner_rect` 원점 `(51,1)`을 배치 `(57,6)`, `(81,15)`에서 빼면 attach의 `@` `(6,5)`, `&` `(30,14)`와 각각 일치했다. 두 배치 모두 요청한 3×2였다. PNG는 16×16 RGBA 1,024바이트로 전달됐으며 테스트 픽셀의 해시와 일치했다. | 배치의 원점과 잘리는 범위는 **gen-1 탭 surface**를 따르지만, 잘리지 않은 배치의 상대 위치는 **실제 attach PTY**의 글자와 맞았다. `pane layout`과 `api snapshot`은 바깥 `rect`를 준다. 같은 100×32에서 우측 `rect`는 `(50,0)`으로, 그 값을 빼면 한 셀씩 어긋났다. `pane list`에는 사각형이 없었다. |
+| 5. 출력 스크롤, attach 스크롤, 삭제 | 출력 줄바꿈 두 번에 `@` 배치 `(6,5)→(6,3)`을 받았다. attach PageUp은 다시 `(6,5)`로, PageDown은 `(6,3)`으로 되돌렸다. 각 위치는 attach 글자와 맞았다. Kitty 삭제는 해당 배치를 다음 `PaneSurface`에서 빼고 나머지는 유지했다. | attach는 연결을 유지했다. PageUp/Down 때 같은 탭을 보던 TUI의 내용도 함께 스크롤했다. 서버가 스크롤을 반영한 좌표를 보내므로 오프셋을 다시 더하거나 빼지 않는다. |
+
+### 권장 절차와 계획에 반영할 점
+
+- 0.9.5 제품 경로에서는 그래픽 연결을 기본으로 활성화하거나, 대상 탭을 보려고 `tab.focus`를 자동 호출하지 않는다. 부작용을 허용한 격리 검증에서만 `direct_graphics:false`로 연결한 뒤 surface를 활성화한다. 대상 탭이 이미 선택돼 있다면 `tab.focus`를 생략한다. `surface_size`는 pane 크기가 아니라 탭 전체 크기이므로 attach 크기와 단순히 같게 선언하지 않는다.
+- 격리 검증에서 그리려면 snapshot과 같은 탭을 나타내는 `PaneSurface`에서 대상 pane ID로 placement를 골라 `inner_rect` 원점을 뺀다. 이미지 키로 asset을 보관하고, 이후 scene에 빠진 placement는 지운다. 장면의 좌표에는 스크롤과 잘림이 이미 반영되어 있다. surface에서 이미 잘려 사라진 배치는 클라이언트가 복원할 수 없다.
+- herdr에 필요한 것은 foreground 승격, 크기 claim, `tab.focus` 없이 pane 또는 terminal ID를 지정해 **attach와 같은 표시 범위**의 이미지·배치를 읽는 구독이다. 그 구독은 pane 기준 원점과 실제 뷰포트를 알려 주고 스크롤·잘림·삭제를 반영해야 한다. `docs/plan.ko.md`의 0단계 완료 기준에는 attach PTY 불변뿐 아니라 공유 레이아웃, 다른 pane PTY, TUI 탭·포커스를 보존하는 조건도 적는 편이 좋다. 제품 적용은 이 조건을 확인한 뒤로 미룬다.
+- 이번 시험은 로컬 Linux, 고정 폭·높이의 Kitty PNG와 현재 herdr 버전에 한정한다. pi 자체, SSH, 브라우저 합성, resize 중 독립 스트림의 동기화는 검증하지 않았다.
+
+### 재현과 증거
+
+```sh
+python3 -m py_compile spike/gen1_graphics{,_wire,_vt}.py
+python3 spike/gen1_graphics.py       # Linux, PATH에 herdr 0.9.5가 필요하다
+```
+
+이 호스트에서는 `systemd-run --user --slice=ally-jobs.slice -p MemoryMax=512M -p MemorySwapMax=128M --wait --pipe` 아래에서 실행했다. 최종 증거는 `spike/output/gen1-graphics/run-jhjapnzn/`에 있다. `timeline.jsonl`에는 PTY 크기, API 포커스·레이아웃, 연결 상태가, `screens.jsonl`에는 `attach.pty.bin`과 `tui.pty.bin`을 재생한 화면과 TUI 강조가 있다. 브리지별 `*.jsonl`에는 디코딩한 scene이, `*.frames.bin`에는 원래 프레임이 있다. 정상 실행과 SIGTERM 중단 실행(`run-0yoyma2a/`) 모두 `cleanup.jsonl`에 남은 PID `[]`와 소켓 없음이 기록됐다. 산출물은 Git에서 제외했다.
