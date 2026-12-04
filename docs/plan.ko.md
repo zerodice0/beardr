@@ -222,6 +222,21 @@ pi의 주요 단축키는 수식키가 붙은 Enter·Tab·화살표다(Shift+Ent
 - attach 독점: Ovis나 다른 클라이언트와 같은 pane을 놓고 서로 가져갈 수 있다.
 - attach 때 pane 크기가 휴대전화 크기로 바뀐다.
 
+## 공개와 운영 (2026-12-04 사용자 결정)
+
+| 항목 | 결정 |
+|---|---|
+| 공개 시점 | 1단계(공통 프런트엔드) 완료 후. README대로 빌드하면 화면이 뜨는 상태에서 `zerodice0/beardr`(MIT)를 공개한다 |
+| ghostty-web | GitHub에서 coder/ghostty-web을 포크해 공개한다. v1.4.0 업그레이드와 Kitty 이미지 그리기는 업스트림에 이슈로 먼저 제안하고 PR은 변경 하나씩 낸다 |
+| herdr-ssh, herdr-pairing | herdr-terminal-android에서 복사하고 출처를 기록한다 |
+| 워크스페이스 | 개발 호스트의 herdr 워크스페이스 `beardr`에서 관리한다. 작업별 변경은 worktree로 나누고 저장소 조율은 HAM main 하나가 맡는다 |
+
+공개 전 점검:
+
+- 커밋 기록에 비밀 값, 호스트 이름, tailnet 주소, 홈 경로가 없는지 확인하고 보안 검토를 받는다.
+- `THIRD_PARTY_NOTICES.md`: Ghostty(MIT), Wuffs(Apache-2.0), ghostty-web(MIT), Ovis(MIT), xterm PR #6090(MIT), herdr-terminal-android(MIT).
+- 기기 검증 위치: Android 에뮬레이터는 개발 호스트(Linux), iOS 빌드는 Mac.
+
 ## 남은 질문
 
 - 없음 (2026-12-04 기준)
