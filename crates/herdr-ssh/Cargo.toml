@@ -1,0 +1,12 @@
+[package]
+name = "herdr-ssh"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+russh = { version = "=0.64.1", default-features = false, features = ["ring"] }
+tokio = { version = "1", default-features = false, features = ["rt", "net", "sync", "time", "macros"] }
+bytes = "1"
+serde_json.workspace = true
