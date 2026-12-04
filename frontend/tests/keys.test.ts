@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { FakeTransport } from '../src/fake-transport.ts';
 import { defaultEntries, loadEntries, parseKeybindings, resolveEntry, saveEntries, type KeyEntry } from '../src/keybar-model.ts';
-import { parseChord, physicalChord, resolveChord, type Latch } from '../src/keys.ts';
+import { chordFromData, parseChord, physicalChord, resolveChord, type Latch } from '../src/keys.ts';
 
 const thinking = { type: 'action', value: 'app.thinking.cycle', id: 'thinking', label: '생각 수준' } as const;
 const held = new Set<Latch>();
@@ -10,15 +10,16 @@ const held = new Set<Latch>();
 test('a missing file uses pi defaults, an override sends its first key, and an empty array sends nothing', async () => {
   for (const [hostId, expected] of [['lab', 'shift+tab'], ['review', 'ctrl+shift+x'], ['quiet', null]] as const) {
     const recorded: unknown[] = [];
-    const fake = new FakeTransport(input => recorded.push(input));
+    const fake = new FakeTransport(input => { recorded.push(input); });
     const pane = (await fake.listPanes()).find(item => item.host.id === hostId)!;
     const stream = fake.attach(hostId, pane.terminalId, 40, 16, {});
     try {
-      const key = resolveEntry(thinking, parseKeybindings(await fake.readKeybindings(hostId)), held);
+      const key = resolveEntry(thinking, parseKeybindings(await fake.readKeybindings(hostId)), held, pane.host.platform);
       if (key.kind === 'disabled') assert.match(key.reason, /빈 목록/);
       else {
         assert.equal(key.kind, 'logical');
-        await fake.sendKeys(hostId, pane.paneId, [key.value]);
+        assert.equal(await stream.inputReady, true);
+        await stream.sendKeys([key.value]);
       }
       assert.deepEqual(recorded, expected ? [{ kind: 'logical', keys: [expected] }] : []);
       const chunks = [];
@@ -31,11 +32,11 @@ test('a missing file uses pi defaults, an override sends its first key, and an e
 });
 
 test('missing actions use defaults, while unknown, invalid and unsupported host keys remain disabled', () => {
-  assert.equal(resolveEntry(thinking, parseKeybindings('{"$schema":"example"}'), held).kind, 'logical');
-  for (const value of ['PageUp', '', 'combo+enter', 'Clear', 'ctrl+delete']) {
-    assert.equal(resolveEntry(thinking, parseKeybindings(JSON.stringify({ [thinking.value]: value })), held).kind, 'disabled');
+  assert.equal(resolveEntry(thinking, parseKeybindings('{"$schema":"example"}'), held, 'linux').kind, 'logical');
+  for (const value of ['', 'combo+enter', 'Clear']) {
+    assert.equal(resolveEntry(thinking, parseKeybindings(JSON.stringify({ [thinking.value]: value })), held, 'linux').kind, 'disabled');
   }
-  assert.equal(resolveEntry({ ...thinking, value: 'future.action' }, new Map(), held).kind, 'disabled');
+  assert.equal(resolveEntry({ ...thinking, value: 'future.action' }, new Map(), held, 'linux').kind, 'disabled');
   assert.throws(() => parseKeybindings('{"app.thinking.cycle":[0]}'), /문자열/);
   assert.throws(() => parseKeybindings('[]'), /객체/);
 });
@@ -50,15 +51,14 @@ test('herdr aliases, symbols, modifiers and raw navigation are resolved without 
     assert.equal(result.kind === 'logical' && result.value, logical, key);
   }
   assert.equal(parseChord('ctrl+ctrl+w'), null);
-  assert.equal(resolveChord(parseChord('PageDown')!, true).kind, 'raw');
-  assert.equal(resolveChord(parseChord('ctrl+PageDown')!, true).kind, 'disabled');
+
 });
 
 test('ordinary buttons use held modifiers; saved chords and pi actions do not alter the held set', () => {
   const latch = new Set<Latch>(['alt', 'shift']);
   function logical(chord: KeyEntry) {
     if (chord.type === 'latch') throw new Error('expected a key');
-    const key = resolveEntry(chord, new Map(), latch);
+    const key = resolveEntry(chord, new Map(), latch, 'linux');
     return key.kind === 'logical' && key.value;
   }
   const arrow = { id: 'up', type: 'key', value: 'up', label: 'Up' } as const;
@@ -71,9 +71,9 @@ test('ordinary buttons use held modifiers; saved chords and pi actions do not al
 test('standalone text buttons send raw input unless a modifier is fixed', () => {
   for (const [value, text] of [['a', 'a'], ['한', '한'], ['plus', '+'], ['space', ' ']]) {
     const item = { type: 'key', id: value, label: value, value } as const;
-    const raw = resolveEntry(item, new Map(), held);
+    const raw = resolveEntry(item, new Map(), held, 'linux');
     assert.equal(raw.kind === 'raw' && raw.value, text);
-    const logical = resolveEntry(item, new Map(), new Set<Latch>(['alt']));
+    const logical = resolveEntry(item, new Map(), new Set<Latch>(['alt']), 'linux');
     assert.equal(logical.kind === 'logical' && logical.value, `alt+${value}`);
   }
 });
@@ -93,9 +93,88 @@ test('key bar preferences retain customized order and an intentionally empty pro
   const edited = defaultEntries('shell').slice(0, 2).reverse();
   edited[0].label = 'renamed';
   assert.equal(saveEntries(storage, 'shell', edited), true);
-  assert.deepEqual(loadEntries(storage, 'shell'), edited);
+  assert.deepEqual(loadEntries(storage, 'shell').entries, edited);
   assert.equal(saveEntries(storage, 'pi', []), true);
-  assert.deepEqual(loadEntries(storage, 'pi'), []);
-  assert.deepEqual(loadEntries(storage, 'codex'), defaultEntries('codex'));
+  assert.deepEqual(loadEntries(storage, 'pi').entries, []);
+  assert.deepEqual(loadEntries(storage, 'codex').entries, defaultEntries('codex'));
   assert.equal(saveEntries(undefined, 'pi', edited), false);
+});
+
+test('pi actions, saved chords and hardware navigation share the same raw CSI encoder', () => {
+  const event = { key: '', code: '', shiftKey: false, ctrlKey: false, altKey: false, metaKey: false,
+    getModifierState: () => false };
+  for (const [key, tail, modified] of [
+    ['Home', 'H', '1;5H'], ['End', 'F', '1;5F'], ['PageUp', '5~', '5;5~'],
+    ['PageDown', '6~', '6;5~'], ['Insert', '2~', '2;5~'], ['Delete', '3~', '3;5~'],
+  ]) {
+    for (const [input, value, ctrlKey] of [[key, tail, false], [`ctrl+${key}`, modified, true]] as const) {
+      for (const resolved of [
+        resolveEntry(thinking, new Map([[thinking.value, input]]), held, 'linux'),
+        resolveEntry({ type: 'key', id: 'nav', label: key, value: input }, new Map(), held, 'linux'),
+        resolveChord(physicalChord({ ...event, key, code: key, ctrlKey }, held)!),
+      ]) assert.equal(resolved.kind === 'raw' && resolved.value, `\x1b[${value}`);
+    }
+  }
+  const all = resolveChord(parseChord('super+ctrl+alt+shift+Delete')!);
+  assert.equal(all.kind === 'raw' && all.value, '\x1b[3;16~');
+  assert.equal(resolveChord(parseChord('Clear')!).kind, 'disabled');
+});
+
+test('hardware chords use a physical letter for non-Latin and Option keys, but preserve Latin layouts', () => {
+  const event = { key: 'ㅊ', code: 'KeyC', shiftKey: false, ctrlKey: true, altKey: false, metaKey: false,
+    getModifierState: () => false };
+  assert.deepEqual(physicalChord(event, held), { key: 'c', mods: ['ctrl'] });
+  assert.deepEqual(physicalChord({ ...event, key: 'C', code: 'KeyI', shiftKey: true }, held), { key: 'c', mods: ['ctrl', 'shift'] });
+  for (const key of ['∂', 'Dead']) {
+    assert.deepEqual(physicalChord({ ...event, key, code: 'KeyD', ctrlKey: false, altKey: true }, held), { key: 'd', mods: ['alt'] });
+  }
+  for (const key of ['Unidentified', 'Process']) assert.equal(physicalChord({ ...event, key }, held), null);
+  assert.equal(physicalChord({ ...event, key: 'ㅍ', code: 'KeyV' }, held), null);
+  assert.equal(physicalChord({ ...event, getModifierState: () => true }, held), null);
+});
+
+test('soft keyboard data uses only held modifiers and never treats a text run as a chord', () => {
+  const fixed = new Set<Latch>(['ctrl', 'alt', 'shift']);
+  for (const [data, key] of [['c', 'c'], ['C', 'C'], ['+', 'plus'], [' ', 'space'], ['\r', 'enter'], ['\x7f', 'backspace'],
+    ['\x1b', 'esc'], ['\x1b[A', 'up'], ['\x1bOD', 'left']]) {
+    assert.deepEqual(chordFromData(data, fixed), { key, mods: ['ctrl', 'alt', 'shift'] });
+  }
+  assert.equal(chordFromData('two', fixed), null);
+  assert.equal(chordFromData('c', held), null);
+});
+
+test('pi uses the plan preset, WSL defaults, and explicit bindings before defaults', () => {
+  const defaults = defaultEntries('pi');
+  assert.deepEqual(defaults.map(item => item.label),
+    ['Esc', '^C', '생각 수준', '줄바꿈', '후속 메시지', '도구 출력', '생각 블록', '모델 선택', '모델 순환', '←', '↓', '↑', '→', 'PgUp', 'PgDn']);
+  assert.ok(defaults.every(item => item.type !== 'latch'));
+  for (const [value, expected] of Object.entries({
+    'app.message.followUp': 'ctrl+q', 'app.message.dequeue': 'alt+q', 'tui.editor.undo': 'alt+z',
+    'tui.altScreen.search': 'ctrl+f', 'app.model.cycleBackward': 'alt+p', 'app.clipboard.pasteImage': 'alt+v',
+    'tui.altScreen.previousPrompt': 'ctrl+up', 'tui.altScreen.nextPrompt': 'ctrl+down',
+  })) {
+    const result = resolveEntry({ ...thinking, value }, new Map(), held, 'wsl');
+    assert.equal(result.kind === 'logical' && result.value, expected);
+  }
+  const action = { ...thinking, value: 'app.message.followUp' };
+  const override = resolveEntry(action, new Map([[action.value, 'alt+enter']]), held, 'wsl');
+  assert.equal(override.kind === 'logical' && override.value, 'alt+enter');
+});
+
+test('damaged storage keeps valid unique entries and backs up the original before saving', () => {
+  const key = 'beardr.keybar.v1:shell';
+  const backup = 'beardr.keybar.v1.backup:shell';
+  const entries = defaultEntries('shell').slice(0, 2);
+  const raw = JSON.stringify([entries[0], null, { ...entries[0], label: 'duplicate' }, entries[1]]);
+  const map = new Map([[key, raw]]);
+  const storage = { getItem: (name: string) => map.get(name) ?? null,
+    setItem: (name: string, value: string) => { map.set(name, value); } };
+  assert.deepEqual(loadEntries(storage, 'shell'), { entries, damaged: true });
+  assert.equal(saveEntries({ ...storage, setItem: () => { throw new Error('full'); } }, 'shell', entries), false);
+  assert.equal(map.get(key), raw);
+  assert.equal(saveEntries(storage, 'shell', entries), true);
+  assert.equal(map.get(backup), raw);
+  assert.deepEqual(loadEntries(storage, 'shell'), { entries, damaged: false });
+  map.set(key, '[');
+  assert.deepEqual(loadEntries(storage, 'shell'), { entries: defaultEntries('shell'), damaged: true });
 });

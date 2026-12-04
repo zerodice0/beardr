@@ -4,8 +4,8 @@ import { byId, createEditor } from './editor.ts';
 import { bindKeyGesture } from './key-gesture.ts';
 import { loadEntries, paneProfile, parseKeybindings, profileNames, resolveEntry, saveEntries,
   type Keybindings, type KeyEntry, type Profile } from './keybar-model.ts';
-import { physicalChord, resolveChord, type Latch, type ResolvedKey } from './keys.ts';
-import type { NamedId, PaneInfo, Stream, Transport } from './transport.ts';
+import { chordFromData, physicalChord, resolveChord, type Latch, type ResolvedKey } from './keys.ts';
+import type { NamedId, PaneInfo, Stream, StreamEnd, Transport } from './transport.ts';
 import './style.css';
 
 const panel = byId('pane-panel');
@@ -17,10 +17,29 @@ const status = byId('connection-status');
 const dimensions = byId('dimensions');
 const container = byId('terminal');
 const bar = byId('keybar');
+const strip = byId('key-strip');
+const prevKeys = byId<HTMLButtonElement>('prev-keys');
+const nextKeys = byId<HTMLButtonElement>('next-keys');
 const notice = byId('key-notice');
+const storageNotice = byId('storage-notice');
 const edit = byId<HTMLButtonElement>('edit-keybar');
 const openEditor = createEditor(edit);
 const narrow = window.matchMedia('(max-width: 719px)');
+
+function updateOverflow() {
+  const overflow = bar.scrollWidth > bar.clientWidth + prevKeys.offsetWidth + nextKeys.offsetWidth;
+  prevKeys.hidden = nextKeys.hidden = !overflow;
+  prevKeys.setAttribute('aria-disabled', String(bar.scrollLeft <= 1));
+  nextKeys.setAttribute('aria-disabled', String(bar.scrollLeft + bar.clientWidth >= bar.scrollWidth - 1));
+}
+
+for (const [button, direction] of [[prevKeys, -1], [nextKeys, 1]] as const) {
+  button.addEventListener('click', () => {
+    if (button.getAttribute('aria-disabled') === 'true') return;
+    bar.scrollBy(direction * Math.max(44, bar.clientWidth - 44), 0);
+  });
+}
+bar.addEventListener('scroll', updateOverflow);
 
 function showPanel(open: boolean, restore = false) {
   panel.classList.toggle('open', open);
@@ -51,7 +70,10 @@ export async function start(transport: Transport) {
   const paths = new Map<string, string>();
   let storage: Storage | undefined;
   try { storage = localStorage; } catch { /* Storage may be blocked by the browser. */ }
-  let session: { pane: PaneInfo; terminal: Terminal; fit: FitAddon; stream?: Stream; observer?: ResizeObserver } | undefined;
+  let session: { pane: PaneInfo; terminal: Terminal; stream?: Stream; observer?: ResizeObserver; finished?: boolean } | undefined;
+  const damagedProfiles = new Set<Profile>();
+  const overflowObserver = new ResizeObserver(updateOverflow);
+  overflowObserver.observe(strip);
   const held = new Set<Latch>();
   let entries: KeyEntry[] = [];
   let bindings: Keybindings = new Map();
@@ -74,20 +96,26 @@ export async function start(transport: Transport) {
     notice.hidden = !text;
   }
 
-  function send(resolved: ResolvedKey) {
-    const current = session;
+  async function send(resolved: ResolvedKey | { kind: 'raw'; value: string }, current = session) {
+    if (!current || session !== current) return;
     if (resolved.kind === 'disabled') {
       showNotice(resolved.reason);
       return;
     }
-    if (!current || !ready) {
-      showNotice('터미널에 연결된 뒤 키를 보낼 수 있습니다.');
-      return;
-    }
+    if (!current.stream || !ready) return;
     showNotice();
-    if (resolved.kind === 'raw') transport.write(resolved.value);
-    else void transport.sendKeys(current.pane.host.id, current.pane.paneId, [resolved.value])
-      .catch(error => { if (session === current) showNotice(`키를 보내지 못했습니다. ${message(error)}`); });
+    try {
+      if (resolved.kind === 'raw') await current.stream.write(resolved.value);
+      else await current.stream.sendKeys([resolved.value]);
+    } catch (error) {
+      if (session === current && ready) showNotice(`키를 보내지 못했습니다. ${message(error)}`);
+    }
+  }
+
+  function showStorageNotice(profile: Profile) {
+    storageNotice.hidden = !damagedProfiles.has(profile);
+    storageNotice.textContent = storageNotice.hidden ? '' :
+      '저장한 키 바에 읽을 수 없는 항목이 있습니다. 다음에 저장할 때 원본을 따로 보관합니다.';
   }
 
   function resolve(item: Exclude<KeyEntry, { type: 'latch' }>): ResolvedKey {
@@ -96,11 +124,12 @@ export async function start(transport: Transport) {
       if (bindingPending) return { kind: 'disabled', reason: '호스트의 pi 키 설정을 읽는 중입니다.' };
       if (bindingError) return { kind: 'disabled', reason: bindingError };
     }
-    return resolveEntry(item, bindings, held);
+    return resolveEntry(item, bindings, held, session?.pane.host.platform ?? 'linux');
   }
 
   function renderBar() {
     const previousScroll = bar.scrollLeft;
+    let restoreFocus: HTMLButtonElement | undefined;
     const pendingFocus = bar.contains(document.activeElement) && document.activeElement instanceof HTMLElement
       ? document.activeElement.dataset.entryId : undefined;
     cancelGestures.forEach(cancel => cancel());
@@ -124,7 +153,10 @@ export async function start(transport: Transport) {
       description.id = `key-description-${index}`;
       button.append(label, description);
       if (item.type === 'latch') {
-        refreshButtons.push(() => button.setAttribute('aria-pressed', String(held.has(item.value))));
+        refreshButtons.push(() => {
+          button.setAttribute('aria-pressed', String(held.has(item.value)));
+          button.setAttribute('aria-disabled', String(!ready));
+        });
         cancelGestures.push(bindKeyGesture(button, () => {
           if (!ready) return;
           if (held.has(item.value)) held.delete(item.value);
@@ -156,6 +188,9 @@ export async function start(transport: Transport) {
           }
         };
         refreshButtons.push(update);
+        button.addEventListener('focus', () => {
+          if (resolved.kind === 'disabled') showNotice(resolved.reason);
+        });
         cancelGestures.push(bindKeyGesture(button, () => send(resolved),
           () => resolved.kind !== 'disabled' && resolved.repeats));
       }
@@ -163,10 +198,12 @@ export async function start(transport: Transport) {
       bar.append(li);
       button.setAttribute('aria-label', item.label === '←' || item.label === '→' || item.label === '↑' || item.label === '↓'
         ? ({ '←': '왼쪽', '→': '오른쪽', '↑': '위', '↓': '아래' })[item.label] : item.label);
-      if (item.id === pendingFocus) button.focus({ preventScroll: true });
+      if (item.id === pendingFocus) restoreFocus = button;
     }
     refreshButtons.forEach(refresh => refresh());
+    updateOverflow();
     bar.scrollLeft = previousScroll;
+    restoreFocus?.focus({ preventScroll: true });
   }
 
   function detach() {
@@ -203,33 +240,38 @@ export async function start(transport: Transport) {
     return result;
   }
 
+  function endSession(current: NonNullable<typeof session>, reason: StreamEnd) {
+    if (session !== current || current.finished) return;
+    current.finished = true;
+    ready = false;
+    held.clear();
+    edit.disabled = true;
+    switch (reason.kind) {
+      case 'normal': setStatus('연결 종료'); break;
+      case 'takeover': setStatus('다른 클라이언트가 연결을 가져갔습니다.'); break;
+      case 'flow-control': setStatus(`출력 확인 지연으로 연결이 끊겼습니다. (${reason.code})`); break;
+      case 'pty-exit': setStatus(reason.exitCode === undefined ? '터미널 종료' : `터미널 종료 (${reason.exitCode})`); break;
+      case 'error': setStatus('연결 오류'); showNotice(message(reason.error)); break;
+    }
+    renderBar();
+  }
+
   async function consume(current: NonNullable<typeof session>, stream: Stream) {
     try {
       for await (const chunk of stream.output) {
         if (session !== current) return;
         await new Promise<void>(resolveWrite => current.terminal.write(chunk.data, resolveWrite));
         if (session !== current) return;
-        transport.ack(chunk.offset);
+        stream.ack(chunk.offset);
       }
-      if (session === current) setStatus('연결 끊김');
     } catch (error) {
-      if (session === current) {
-        setStatus('연결 오류');
-        showNotice(message(error));
-      }
-    } finally {
+      endSession(current, { kind: 'error', error });
       stream.close();
-      if (session === current) {
-        ready = false;
-        held.clear();
-        edit.disabled = true;
-        renderBar();
-      }
     }
   }
 
   function selectPane(pane: PaneInfo) {
-    if (session?.pane === pane && ready) return;
+    if (session?.pane === pane && !session.finished) return;
     detach();
     showNotice();
     setStatus('연결 중');
@@ -240,8 +282,15 @@ export async function start(transport: Transport) {
     for (const [target, button] of paneButtons) button.setAttribute('aria-current', String(target === pane));
     const profile = paneProfile(pane.agent);
     byId('profile').textContent = profileNames[profile];
-    entries = memory.get(profile) ?? loadEntries(storage, profile);
-    memory.set(profile, entries);
+    const cached = memory.get(profile);
+    if (cached) entries = cached;
+    else {
+      const loaded = loadEntries(storage, profile);
+      entries = loaded.entries;
+      memory.set(profile, entries);
+      if (loaded.damaged) damagedProfiles.add(profile);
+    }
+    showStorageNotice(profile);
     bindings = new Map();
     bindingError = undefined;
     bindingPending = profile === 'pi';
@@ -251,40 +300,56 @@ export async function start(transport: Transport) {
       theme: { background: '#101a21', foreground: '#eff5ed', cursor: '#91ddcb' },
     });
     const fit = new FitAddon();
-    const current: NonNullable<typeof session> = { pane, terminal, fit };
+    const current: NonNullable<typeof session> = { pane, terminal };
     session = current;
     try {
       terminal.loadAddon(fit);
       terminal.open(container);
       const input = container.querySelector('textarea');
       input?.setAttribute('aria-label', `${pane.label} 터미널 입력`);
-      input?.setAttribute('aria-describedby', 'terminal-instructions');
       fit.fit();
+      const stream = current.stream = transport.attach(pane.host.id, pane.terminalId, terminal.cols, terminal.rows, {});
       const updateSize = ({ cols, rows }: { cols: number; rows: number }) => {
         dimensions.textContent = `${cols}×${rows}`;
-        if (current.stream) transport.resize(cols, rows);
+        if (!current.finished) stream.resize(cols, rows);
       };
-      updateSize(terminal);
-      current.stream = transport.attach(pane.host.id, pane.terminalId, terminal.cols, terminal.rows, {});
+      dimensions.textContent = `${terminal.cols}×${terminal.rows}`;
       terminal.onResize(updateSize);
-      terminal.onData(data => { if (session === current && ready) transport.write(data); });
+      // Like Ovis (MIT), exclude paste and composition commits from held-key chords.
+      // Only mark the synchronous data that Ghostty handles in ordinary beforeinput.
+      let composing = false;
+      let softInput: InputEvent | undefined;
+      input?.addEventListener('compositionstart', () => { composing = true; softInput = undefined; }, true);
+      input?.addEventListener('compositionend', () => { composing = false; softInput = undefined; }, true);
+      input?.addEventListener('beforeinput', event => {
+        softInput = !composing && !event.isComposing && ['insertText', 'insertLineBreak', 'insertParagraph',
+          'deleteContentBackward', 'deleteContentForward'].includes(event.inputType) ? event : undefined;
+        queueMicrotask(() => { if (softInput === event) softInput = undefined; });
+      }, true);
+      terminal.onData(data => {
+        const chord = softInput && chordFromData(data, held);
+        softInput = undefined;
+        void send(chord ? resolveChord(chord) : { kind: 'raw', value: data }, current);
+      });
       terminal.attachCustomKeyEventHandler(event => {
-        if (event.key === 'F6' && !event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey && held.size === 0) {
-          edit.focus();
-          return true;
-        }
+        if (session !== current || !ready || composing || event.isComposing || event.keyCode === 229) return false;
         const chord = physicalChord(event, held);
         if (!chord) return false;
-        send(resolveChord(chord));
+        void send(resolveChord(chord), current);
         return true;
       });
       current.observer = new ResizeObserver(() => fit.fit());
       current.observer.observe(container);
-      ready = true;
-      edit.disabled = false;
-      setStatus('재생 중', true);
       renderBar();
-      void consume(current, current.stream);
+      void stream.inputReady.then(allowed => {
+        if (!allowed || session !== current || current.finished) return;
+        ready = true;
+        edit.disabled = false;
+        setStatus('재생 중', true);
+        renderBar();
+      });
+      void stream.ended.then(reason => endSession(current, reason));
+      void consume(current, stream);
       if (profile === 'pi') void refreshBindings(current, readPath(pane.host.id));
     } catch (error) {
       detach();
@@ -350,13 +415,18 @@ export async function start(transport: Transport) {
     cancelGestures.forEach(cancel => cancel());
     openEditor({ profile, items: entries, bindingPath: readPath(hostId), save(items) {
       memory.set(profile, items);
+      const stored = saveEntries(storage, profile, items);
+      if (stored && damagedProfiles.delete(profile) && session === initial) {
+        storageNotice.hidden = false;
+        storageNotice.textContent = '읽을 수 없던 키 바 원본을 따로 보관했습니다.';
+      }
       if (session === initial) {
         entries = items;
         for (const mod of held) if (!items.some(item => item.type === 'latch' && item.value === mod)) held.delete(mod);
         renderBar();
         showNotice();
       }
-      return saveEntries(storage, profile, items);
+      return stored;
     }, async refresh(bindingPath) {
       paths.set(hostId, bindingPath);
       let saved = false;

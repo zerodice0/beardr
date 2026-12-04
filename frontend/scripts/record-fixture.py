@@ -30,8 +30,39 @@ TEXT = (
     '\x1b[38;2;91;199;163mTruecolor\x1b[0m\r\n'
     '|한글|\r\n'
     '|😀|\r\n'
+    '|👩\u200d💻|\r\n'  # ZWJ sequence
+    '|\u2764\ufe0f|\r\n'  # VS16 sequence
+    '|\u1112\u1161\u11ab\u1100\u1173\u11af|\r\n'  # 한글 in NFD
     'fixture-ready'
 )
+NAVIGATION = {
+    'Home': b'\x1b[H', 'Ctrl+Home': b'\x1b[1;5H',
+    'End': b'\x1b[F', 'Ctrl+End': b'\x1b[1;5F',
+    'PageUp': b'\x1b[5~', 'Ctrl+PageUp': b'\x1b[5;5~',
+    'PageDown': b'\x1b[6~', 'Alt+PageDown': b'\x1b[6;3~',
+    'Insert': b'\x1b[2~', 'Alt+Insert': b'\x1b[2;3~',
+    'Delete': b'\x1b[3~', 'Shift+Delete': b'\x1b[3;2~',
+    'Ctrl+Alt+Shift+PageUp': b'\x1b[5;8~', 'Super+Delete': b'\x1b[3;9~',
+}
+
+
+def probe_navigation(master, received, drain):
+    results = []
+    for key, data in NAVIGATION.items():
+        count = received.stat().st_size if received.exists() else 0
+        os.write(master, data)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            drain()
+            if received.exists() and received.stat().st_size > count:
+                break
+        # Give the reader time to catch any trailing bytes from this input.
+        quiet_until = time.monotonic() + .2
+        while time.monotonic() < quiet_until:
+            drain()
+        delivered = received.read_bytes()[count:] if received.exists() else b''
+        results.append(dict(key=key, attach=data.hex(' '), pane=delivered.hex(' ')))
+    return results
 
 
 def wait_for(test, timeout=8):
@@ -108,9 +139,23 @@ def record(root):
             trigger = root / 'render'
             # Keep the fixture alive so no shell prompt can overwrite the snapshot.
             script = root / 'fixture.py'
-            script.write_text('import os, time\n' +
+            received = root / 'received'
+            alternate = root / 'alternate'
+            script.write_text('import os, select, time, tty\n' +
+                              'tty.setraw(0)\n' +
                               f'while not os.path.exists({str(trigger)!r}): time.sleep(.02)\n' +
-                              f'os.write(1, {TEXT.encode()!r})\nwhile True: time.sleep(1)\n')
+                              f'os.write(1, {TEXT.encode()!r})\n' +
+                              f'with open({str(received)!r}, "ab", buffering=0) as log:\n' +
+                              '    switched = False\n' +
+                              '    while True:\n' +
+                              f'        if not switched and os.path.exists({str(alternate)!r}):\n' +
+                              '            os.write(1, b"\\x1b[?1049h\\x1b[Halternate-ready")\n' +
+                              '            switched = True\n' +
+                              '        if not select.select([0], [], [], .05)[0]: continue\n' +
+                              '        data = os.read(0, 4096)\n' +
+                              '        if not data: break\n' +
+                              '        log.write(data)\n' +
+                              '        print("\\r\\n" + data.hex(" "), end="", flush=True)\n')
             cli('pane', 'run', pane['pane_id'], 'exec ' + shlex.join([sys.executable, str(script)]))
             master, slave = pty.openpty()
             try:
@@ -144,8 +189,12 @@ def record(root):
                 expected = read_pane(pane['pane_id'], 'text')
             drain()
             ansi = read_pane(pane['pane_id'], 'ansi')
-            return dict(herdr='0.9.5', cols=COLS, rows=ROWS, attachBase64=base64.b64encode(capture).decode(),
-                        paneText=expected, paneAnsi=ansi)
+            fixture = dict(herdr='0.9.5', cols=COLS, rows=ROWS, attachBase64=base64.b64encode(capture).decode(),
+                           paneText=expected, paneAnsi=ansi)
+            primary = probe_navigation(master, received, drain)
+            alternate.touch()
+            wait_for(lambda: 'alternate-ready' in read_pane(pane['pane_id'], 'text'))
+            return fixture, dict(primary=primary, alternate=probe_navigation(master, received, drain))
         finally:
             try:
                 stop(attach)
@@ -166,11 +215,14 @@ def interrupted(signum, _frame):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path)
+    parser.add_argument('--navigation-output', type=Path)
     args = parser.parse_args()
     signal.signal(signal.SIGTERM, interrupted)
     with tempfile.TemporaryDirectory(prefix='br-fixture-') as directory:
-        data = record(Path(directory))
-    args.output.write_text(json.dumps(data, indent=2, ensure_ascii=False) + '\n')
+        fixture, navigation = record(Path(directory))
+    args.output.write_text(json.dumps(fixture, indent=2, ensure_ascii=False) + '\n')
+    if args.navigation_output:
+        args.navigation_output.write_text(json.dumps(navigation, indent=2) + '\n')
 
 
 if __name__ == '__main__':

@@ -26,18 +26,22 @@
         </div>
         <p class="terminal-state"><span aria-hidden="true" class="status-dot"></span><span id="connection-status" role="status">불러오는 중</span><span id="dimensions"></span></p>
       </header>
-      <div class="terminal-stage">
-        <div id="terminal" role="region" aria-labelledby="pane-title" aria-describedby="terminal-instructions"></div>
-        <span id="terminal-instructions" class="visually-hidden">터미널 입력 중 F6을 누르면 키 바 편집 버튼으로 이동합니다.</span>
-      </div>
       <section class="key-deck" aria-labelledby="keybar-title">
         <header class="deck-header">
           <h3 id="keybar-title">키 바 <span id="profile" class="profile-token"></span></h3>
           <button id="edit-keybar" type="button" disabled>키 바 편집</button>
         </header>
-        <p id="key-notice" role="status" hidden></p>
-        <ul id="keybar" aria-label="터미널 키"></ul>
+        <p id="storage-notice" class="key-notice" role="status" hidden></p>
+        <p id="key-notice" class="key-notice" role="status" hidden></p>
+        <div id="key-strip" class="key-strip">
+          <button id="prev-keys" class="scroll-keys" type="button" aria-label="이전 키 보기" aria-controls="keybar" hidden>‹</button>
+          <ul id="keybar" aria-label="터미널 키"></ul>
+          <button id="next-keys" class="scroll-keys" type="button" aria-label="다음 키 보기" aria-controls="keybar" hidden>›</button>
+        </div>
       </section>
+      <div class="terminal-stage">
+        <div id="terminal" role="region" aria-labelledby="pane-title"></div>
+      </div>
     </main>
   </div>
   <dialog id="key-editor" aria-labelledby="editor-title">

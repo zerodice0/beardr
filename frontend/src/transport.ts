@@ -3,20 +3,47 @@ export interface NamedId {
   label: string;
 }
 
+export type HostPlatform = 'linux' | 'macos' | 'wsl';
+export interface HostInfo extends NamedId { platform: HostPlatform }
+
 export interface PaneInfo {
   /** Native IDs are only unique within a host. */
   paneId: string;
   terminalId: string;
   label: string;
-  host: NamedId;
+  host: HostInfo;
   workspace: NamedId;
   tab: NamedId;
   agent?: string;
 }
 
+export type StreamEnd =
+  | { kind: 'normal' }
+  | { kind: 'takeover' }
+  | { kind: 'flow-control'; code: 4008 }
+  | { kind: 'pty-exit'; exitCode?: number }
+  | { kind: 'error'; error: unknown };
+
+/** All operations address this exact attachment, never a replacement. */
 export interface Stream {
-  /** The iterator ends on detach and can reject on connection errors. */
+  /** Ordered output with cumulative byte offsets. Ends after the final chunk; use ended for the reason. */
   readonly output: AsyncIterable<{ data: Uint8Array; offset: number }>;
+  /** Resolves true on the first input-ready event, or false if the stream ends first. */
+  readonly inputReady: Promise<boolean>;
+  /** Resolves at disconnect (possibly before the consumer finishes rendering buffered output). */
+  readonly ended: Promise<StreamEnd>;
+  /**
+   * Both input methods share a FIFO. They reject before input-ready/after close;
+   * unsent inputs are discarded on disconnect. Completion means the host accepted
+   * the input in order, not just that bytes were locally queued. A failed send
+   * does not stall the queue and must not be retried automatically.
+   */
+  write(data: string): Promise<void>;
+  sendKeys(keys: readonly string[]): Promise<void>;
+  resize(cols: number, rows: number): void;
+  /** Acknowledge this stream's rendered output, not just received bytes. */
+  ack(offset: number): void;
+  /** Idempotent local detach; it does not overwrite a previously reported end reason. */
   close(): void;
 }
 
@@ -24,11 +51,21 @@ export interface Transport {
   listPanes(): Promise<PaneInfo[]>;
   attach(hostId: string, terminalId: string, cols: number, rows: number,
     opts: { takeover?: boolean }): Stream;
-  /** Raw input and viewport commands target the current attachment. */
-  write(data: string): void;
-  resize(cols: number, rows: number): void;
-  ack(offset: number): void;
-  sendKeys(hostId: string, paneId: string, keys: readonly string[]): Promise<void>;
   /** Read errors reject; a missing file resolves to null. */
   readKeybindings(hostId: string, path?: string): Promise<string | null>;
+}
+
+/** Use one instance per stream for both input routes. */
+export function orderedInput(canSend: () => boolean) {
+  let tail = Promise.resolve();
+  const blocked = () => new Error('이 연결로 아직 입력을 보낼 수 없거나 이미 연결이 끊겼습니다.');
+  return (send: () => void | Promise<void>): Promise<void> => {
+    if (!canSend()) return Promise.reject(blocked());
+    const next = tail.then(() => {
+      if (!canSend()) throw blocked();
+      return send();
+    });
+    tail = next.catch(() => {});
+    return next;
+  };
 }

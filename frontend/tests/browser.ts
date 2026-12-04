@@ -7,7 +7,7 @@ import type { DemoInput } from '../src/fake-transport.ts';
 
 declare global { interface Window { demoInputs: DemoInput[] } }
 const root = fileURLToPath(new URL('../', import.meta.url));
-const evidence = fileURLToPath(new URL('../../spike/output/phase1/', import.meta.url));
+const evidence = fileURLToPath(new URL('../../spike/output/phase1-fix/', import.meta.url));
 const server = await createServer({ root, server: { host: '127.0.0.1', port: 0 } });
 
 async function ready(page: Page) {
@@ -16,6 +16,28 @@ async function ready(page: Page) {
   await page.waitForFunction(() => document.querySelector('#dimensions')?.textContent?.includes('×'));
 }
 function key(page: Page, name: string) { return page.locator('#keybar').getByRole('button', { name, exact: true }); }
+
+async function reachLastKey(page: Page) {
+  const next = page.getByRole('button', { name: '다음 키 보기' });
+  for (let step = 0; step < 10 && !await keyRange(page) && await next.isVisible(); step++) {
+    await next.click({ force: true });
+  }
+  assert.equal(await keyRange(page), true);
+  function keyRange(page: Page) {
+    return page.locator('#keybar').evaluate(bar => {
+      const region = bar.getBoundingClientRect();
+      const last = bar.lastElementChild?.getBoundingClientRect();
+      return !!last && last.left >= region.left && last.right <= region.right;
+    });
+  }
+}
+
+async function softKey(page: Page, key: 'Unidentified' | 'Process', data: string) {
+  await page.locator('#terminal textarea').evaluate((input, event) => {
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: event.key, bubbles: true, cancelable: true, keyCode: 229 }));
+    input.dispatchEvent(new InputEvent('beforeinput', { inputType: 'insertText', data: event.data, bubbles: true, cancelable: true }));
+  }, { key, data });
+}
 
 try {
   await server.listen();
@@ -41,7 +63,8 @@ try {
     }));
     const fixture = await desktop.evaluate(async path => (await import(path)).checkFixture(), '/tests/fixture-browser.ts');
     console.log('herdr fixture:', JSON.stringify(fixture));
-    await desktop.screenshot({ path: `${evidence}desktop.png` });
+    await desktop.screenshot({ path: `${evidence}desktop-1440x900.png` });
+    await reachLastKey(desktop);
 
     // Use the same application with a recording FakeTransport; the production
     // entry does not expose a global or add test events to the application.
@@ -49,10 +72,19 @@ try {
       import { FakeTransport } from '/src/fake-transport.ts';
       import { start, showStartupError } from '/src/main.ts';
       window.demoInputs = [];
-      start(new FakeTransport(input => window.demoInputs.push(input))).catch(showStartupError);` }));
+      start(new FakeTransport(async input => {
+        window.demoInputs.push(input);
+        if (window.holdDemoSend) await window.holdDemoSend;
+      })).catch(showStartupError);` }));
     await desktop.reload();
     await ready(desktop);
     await key(desktop, '생각 수준').click();
+    await key(desktop, 'PgUp').click();
+    await desktop.locator('#terminal textarea').focus();
+    await desktop.keyboard.press('Control+PageUp');
+    await desktop.keyboard.press('Shift+Delete');
+    assert.deepEqual(await desktop.evaluate(() => window.demoInputs.filter(input => input.kind === 'raw').map(input => input.data).slice(-3)),
+      ['\x1b[5~', '\x1b[5;5~', '\x1b[3;2~']);
     await desktop.getByRole('button', { name: 'pi · 키 변경', exact: true }).click();
     await ready(desktop);
     await key(desktop, '생각 수준').click();
@@ -61,9 +93,13 @@ try {
     await desktop.waitForFunction(() => document.querySelector('#keybar button[aria-label="생각 수준"]')?.textContent?.includes('보낼 수 없음'));
     await key(desktop, '생각 수준').focus();
     await desktop.keyboard.press('Enter');
-    await desktop.getByText(/호스트 키 설정에서 이 동작을 빈 목록으로/).last().waitFor();
+    await desktop.locator('#key-notice').filter({ hasText: '호스트 키 설정에서 이 동작을 빈 목록으로' }).waitFor();
     const logical = () => desktop.evaluate(() => window.demoInputs.flatMap(input => input.kind === 'logical' ? input.keys : []));
     assert.deepEqual(await logical(), ['shift+tab', 'ctrl+shift+x']);
+    await desktop.getByRole('button', { name: 'pi · WSL', exact: true }).click();
+    await ready(desktop);
+    await key(desktop, '후속 메시지').click();
+    assert.equal((await logical()).at(-1), 'ctrl+q');
 
     const shell = desktop.getByRole('button', { name: '셸', exact: true });
     await shell.click();
@@ -73,7 +109,24 @@ try {
     await key(desktop, '^C').click();
     assert.deepEqual((await logical()).slice(-2), ['ctrl+up', 'ctrl+c']);
     assert.equal(await key(desktop, 'Ctrl').getAttribute('aria-pressed'), 'true');
+    await softKey(desktop, 'Unidentified', 'c');
+    await key(desktop, 'Alt').click();
+    await key(desktop, 'Shift').click();
+    await softKey(desktop, 'Process', 'd');
+    await desktop.locator('#terminal textarea').evaluate(input => {
+      input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      input.dispatchEvent(new InputEvent('beforeinput', { inputType: 'insertText', data: 'ᄒ', isComposing: true, bubbles: true }));
+      input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '한' }));
+      input.dispatchEvent(new InputEvent('beforeinput', { inputType: 'insertFromPaste', data: 'p', bubbles: true, cancelable: true }));
+    });
+    assert.deepEqual((await logical()).slice(-2), ['ctrl+c', 'ctrl+alt+shift+d']);
+    const softRaw = await desktop.evaluate(() => window.demoInputs.filter(input => input.kind === 'raw').map(input => input.data));
+    assert.ok(softRaw.includes('한'));
+    assert.ok(softRaw.some(value => value.includes('p')));
+    assert.ok(!softRaw.includes('ᄒ'));
     await key(desktop, 'Ctrl').click();
+    await key(desktop, 'Alt').click();
+    await key(desktop, 'Shift').click();
     const arrow = await key(desktop, '위').boundingBox();
     assert.ok(arrow);
     const priorLength = (await logical()).length;
@@ -88,6 +141,22 @@ try {
     await desktop.mouse.move(arrow.x + arrow.width + 20, arrow.y + arrow.height / 2, { steps: 4 });
     await desktop.mouse.up();
     assert.equal((await logical()).length, afterHold);
+    await desktop.evaluate(() => {
+      const state = window as Window & { holdDemoSend?: Promise<void>; releaseDemoSend?: () => void };
+      state.holdDemoSend = new Promise(resolve => { state.releaseDemoSend = resolve; });
+    });
+    await desktop.mouse.move(arrow.x + arrow.width / 2, arrow.y + arrow.height / 2);
+    await desktop.mouse.down();
+    try {
+      await desktop.waitForFunction(count => window.demoInputs.filter(input => input.kind === 'logical').length === count + 1, afterHold);
+      // Let several 50ms repeat periods pass while completion is blocked.
+      await desktop.waitForTimeout(220);
+    } finally {
+      await desktop.mouse.up();
+      await desktop.evaluate(() => (window as Window & { releaseDemoSend?: () => void }).releaseDemoSend?.());
+    }
+    await key(desktop, 'Tab').click();
+    assert.deepEqual((await logical()).slice(afterHold), ['up', 'tab']);
 
     await desktop.locator('#terminal textarea').focus();
     await desktop.keyboard.type('text');
@@ -103,7 +172,12 @@ try {
     assert.ok(raw.includes('붙여넣기'));
     await desktop.keyboard.press('F6');
     const opener = desktop.getByRole('button', { name: '키 바 편집', exact: true });
-    assert.equal(await opener.evaluate(el => document.activeElement === el), true);
+    assert.equal(await opener.evaluate(el => document.activeElement === el), false);
+    assert.equal(await desktop.evaluate(() => {
+      const input = window.demoInputs.at(-1);
+      return input?.kind === 'raw' && input.data;
+    }), '\x1b[17~');
+    await desktop.evaluate(() => Object.defineProperty(crypto, 'randomUUID', { value: undefined, configurable: true }));
     await opener.click();
     const dialog = desktop.getByRole('dialog');
     await dialog.waitFor();
@@ -146,12 +220,31 @@ try {
     await phone.waitForFunction(() => document.querySelector('#keybar button[aria-label="생각 수준"]')?.getAttribute('aria-disabled') === 'false');
     await phone.screenshot({ path: `${evidence}phone-390x844.png` });
     assert.equal(await phone.evaluate(() => document.documentElement.scrollWidth), 390);
+    assert.equal(await phone.getByRole('button', { name: '다음 키 보기' }).isVisible(), true);
+    const sizes = await phone.locator('.key-strip button').evaluateAll(items => items.map(button => [button.clientWidth, button.clientHeight]));
+    // Border-box target includes the two 1px border edges.
+    assert.ok(sizes.every(([width, height]) => width + 2 >= 44 && height + 2 >= 44));
+    await reachLastKey(phone);
     const chooser = phone.getByRole('button', { name: 'pane 목록' });
     await chooser.tap();
     assert.equal(await chooser.getAttribute('aria-expanded'), 'true');
-    await phone.getByRole('button', { name: '셸', exact: true }).tap();
+    await phone.getByRole('button', { name: 'pi · 빈 목록', exact: true }).tap();
     assert.equal(await chooser.getAttribute('aria-expanded'), 'false');
+    await phone.waitForFunction(() => document.querySelector('#keybar button[aria-label="생각 수준"]')?.getAttribute('title')?.includes('빈 목록'));
+    await key(phone, '생각 수준').tap({ force: true });
+    const reason = phone.locator('#key-notice');
+    await reason.filter({ hasText: '빈 목록으로 껐습니다.' }).waitFor();
+    assert.equal(await reason.evaluate(el => el.scrollWidth <= el.clientWidth), true);
+    const damaged = '[{"id":"survivor","label":"보존 키","type":"key","value":"ctrl+home"},null]';
+    await phone.evaluate(raw => localStorage.setItem('beardr.keybar.v1:shell', raw), damaged);
+    await chooser.tap();
+    await phone.getByRole('button', { name: '셸', exact: true }).tap();
     assert.equal(await phone.locator('#profile').textContent(), '셸과 기타');
-    console.log('Browser checks passed: routes, modifiers, repeat, drag, editing, reload, reset and mobile layout');
+    await key(phone, '보존 키').waitFor();
+    await phone.locator('#storage-notice').filter({ hasText: '원본을 따로 보관합니다.' }).waitFor();
+    await phone.getByRole('button', { name: '키 바 편집' }).tap();
+    await phone.getByRole('button', { name: '기본값으로 되돌리기' }).tap();
+    assert.equal(await phone.evaluate(() => localStorage.getItem('beardr.keybar.v1.backup:shell')), damaged);
+    console.log('Browser checks passed: navigation, bindings, soft/hardware input, repeat, storage and mobile reachability');
   } finally { await browser.close(); }
 } finally { await server.close(); }

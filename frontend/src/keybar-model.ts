@@ -1,4 +1,5 @@
 import { type Latch, type ResolvedKey, chordCaption, modifiers, parseChord, resolveChord } from './keys.ts';
+import type { HostPlatform } from './transport.ts';
 
 export const profileNames = { pi: 'pi', claude: 'Claude Code', codex: 'Codex', shell: '셸과 기타' } as const;
 export type Profile = keyof typeof profileNames;
@@ -19,11 +20,11 @@ const defaults: Record<Profile, readonly KeyEntry[]> = {
   claude: agentShell,
   codex: agentShell,
   pi: [
-    action('app.interrupt', '중단'), action('app.clear', '^C'),
+    action('app.interrupt', 'Esc'), action('app.clear', '^C'),
     action('app.thinking.cycle', '생각 수준'), action('tui.input.newLine', '줄바꿈'),
     action('app.message.followUp', '후속 메시지'), action('app.tools.expand', '도구 출력'),
     action('app.thinking.toggle', '생각 블록'), action('app.model.select', '모델 선택'),
-    action('app.model.cycleForward', '모델 순환'), ...latches, ...arrows,
+    action('app.model.cycleForward', '모델 순환'), ...arrows,
     action('tui.altScreen.pageUp', 'PgUp'), action('tui.altScreen.pageDown', 'PgDn'),
   ],
 };
@@ -67,6 +68,13 @@ export const piDefaults = new Map(Object.entries({
   'app.models.reorderUp': 'alt+up', 'app.models.reorderDown': 'alt+down',
 }));
 
+const wslDefaults = new Map(Object.entries({
+  'tui.editor.undo': 'alt+z',
+  'tui.altScreen.previousPrompt': 'ctrl+up', 'tui.altScreen.nextPrompt': 'ctrl+down',
+  'tui.altScreen.search': 'ctrl+f', 'app.clipboard.pasteImage': 'alt+v',
+  'app.model.cycleBackward': 'alt+p', 'app.message.followUp': 'ctrl+q', 'app.message.dequeue': 'alt+q',
+}));
+
 export function paneProfile(agent?: string): Profile {
   switch (agent) {
     case 'pi': case 'claude': case 'codex': return agent;
@@ -95,14 +103,15 @@ export function parseKeybindings(contents: string | null): Keybindings {
 }
 
 export function resolveEntry(item: Exclude<KeyEntry, { type: 'latch' }>, bindings: Keybindings,
-  held: ReadonlySet<Latch>): ResolvedKey {
+  held: ReadonlySet<Latch>, platform: HostPlatform): ResolvedKey {
   let input: string | undefined;
   if (item.type === 'action') {
     const actual = bindings.get(item.value);
     if (actual && typeof actual !== 'string' && actual.length === 0) {
       return { kind: 'disabled', reason: '호스트 키 설정에서 이 동작을 빈 목록으로 껐습니다.' };
     }
-    input = typeof actual === 'string' ? actual : actual?.[0] ?? piDefaults.get(item.value) ?? undefined;
+    const fallback = (platform === 'wsl' ? wslDefaults.get(item.value) : undefined) ?? piDefaults.get(item.value);
+    input = typeof actual === 'string' ? actual : actual?.[0] ?? fallback ?? undefined;
   } else {
     input = item.value;
   }
@@ -113,7 +122,7 @@ export function resolveEntry(item: Exclude<KeyEntry, { type: 'latch' }>, binding
     const mods = modifiers.filter(mod => mod !== 'super' && held.has(mod));
     const text = chord.key === 'space' ? ' ' : chord.key === 'plus' ? '+' : [...chord.key].length === 1 ? chord.key : undefined;
     if (!mods.length && text) return { kind: 'raw', value: text, caption: chordCaption(chord), repeats: false };
-    return resolveChord({ key: chord.key, mods }, true);
+    return resolveChord({ key: chord.key, mods });
   }
   return resolveChord(chord);
 }
@@ -124,27 +133,42 @@ export type BarStorage = Pick<Storage, 'getItem' | 'setItem'>;
 function validEntry(value: unknown, profile: Profile): value is KeyEntry {
   if (!value || typeof value !== 'object') return false;
   const obj = value as Record<string, unknown>;
-  return typeof obj.id === 'string' && typeof obj.label === 'string' && obj.label.trim().length > 0 &&
+  return typeof obj.id === 'string' && obj.id.trim().length > 0 && typeof obj.label === 'string' && obj.label.trim().length > 0 &&
     typeof obj.value === 'string' && (obj.type === 'key' && parseChord(obj.value) !== null ||
       obj.type === 'latch' && ['ctrl', 'alt', 'shift'].includes(obj.value) ||
       obj.type === 'action' && profile === 'pi' && /^[\w.-]+$/.test(obj.value));
 }
 
-export function loadEntries(storage: BarStorage | undefined, profile: Profile): KeyEntry[] {
+function recoverEntries(raw: string, profile: Profile): { entries: KeyEntry[]; damaged: boolean } {
   try {
-    const raw: unknown = JSON.parse(storage?.getItem(storageKey + profile) ?? 'null');
-    if (Array.isArray(raw) && raw.every(item => validEntry(item, profile)) &&
-      new Set(raw.map(item => item.id)).size === raw.length) return raw;
-  } catch {
-    // Unavailable storage and invalid preferences both use the defaults.
-  }
-  return defaultEntries(profile);
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      const ids = new Set<string>();
+      const entries = parsed.filter(item => validEntry(item, profile) && !ids.has(item.id) && ids.add(item.id)) as KeyEntry[];
+      const damaged = entries.length !== parsed.length;
+      return { entries: damaged && !entries.length ? defaultEntries(profile) : entries, damaged };
+    }
+  } catch { /* The original is retained and backed up before saving. */ }
+  return { entries: defaultEntries(profile), damaged: true };
+}
+
+export function loadEntries(storage: BarStorage | undefined, profile: Profile): ReturnType<typeof recoverEntries> {
+  try {
+    const raw = storage?.getItem(storageKey + profile);
+    if (raw != null) return recoverEntries(raw, profile);
+  } catch { /* Storage may be unavailable. */ }
+  return { entries: defaultEntries(profile), damaged: false };
 }
 
 export function saveEntries(storage: BarStorage | undefined, profile: Profile, items: KeyEntry[]): boolean {
   if (!storage) return false;
   try {
-    storage.setItem(storageKey + profile, JSON.stringify(items));
+    const key = storageKey + profile;
+    const raw = storage.getItem(key);
+    if (raw !== null && recoverEntries(raw, profile).damaged) {
+      storage.setItem(`beardr.keybar.v1.backup:${profile}`, raw);
+    }
+    storage.setItem(key, JSON.stringify(items));
     return true;
   } catch {
     return false;

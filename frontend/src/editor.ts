@@ -15,6 +15,13 @@ interface EditorOptions {
   refresh(path: string): Promise<string>;
 }
 
+function newKeyId(): string {
+  // getRandomValues is also available on ordinary HTTP origins.
+  const random = globalThis.crypto;
+  return `custom-${random.randomUUID?.() ?? Array.from(random.getRandomValues(new Uint8Array(16)),
+    byte => byte.toString(16).padStart(2, '0')).join('')}`;
+}
+
 export function createEditor(trigger: HTMLButtonElement) {
   const dialog = byId<HTMLDialogElement>('key-editor');
   const list = byId<HTMLOListElement>('editor-items');
@@ -124,7 +131,7 @@ export function createEditor(trigger: HTMLButtonElement) {
   form.addEventListener('submit', event => {
     event.preventDefault();
     clearError();
-    const id = `custom-${crypto.randomUUID()}`;
+    const id = newKeyId();
     let item: KeyEntry;
     const name = label.value.trim();
     if (kind.value === 'latch') {
