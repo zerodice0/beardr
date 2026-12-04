@@ -1,0 +1,227 @@
+# beardr 계획 (초안, 2026-12-04)
+
+beardr(bear + herdr)는 herdr의 최소 클라이언트다. 저장소 위치는 `~/workspace/development/beardr`다.
+
+## 목표
+
+herdr 패널을 원격에서 보고 입력하는 **최소 클라이언트**를 만든다. Ovis(herdr-web-ui)는 기능이 계속 붙으면서 쓰기 불편해졌으므로, 이 클라이언트는 터미널과 단축키 입력에만 집중한다.
+
+- 터미널 렌더러는 ghostty-web을 쓴다.
+- pi에 맞춰 최적화한다. Claude Code와 Codex도 쓸 수 있게 하지만 우선순위는 pi다.
+- Android 앱을 먼저 만들고, 같은 프런트엔드로 iOS 앱과 웹 브라우저를 지원한다.
+- 앱은 Tailscale 위에서 SSH 공개키로 호스트에 직접 연결하고, 설정은 호스트가 띄운 QR을 스캔해서 끝낸다.
+- 웹은 호스트의 최소 게이트웨이에 붙고, 설정은 페어링 코드 QR로 끝낸다.
+
+## 범위
+
+### 넣는 것
+
+- 호스트·워크스페이스·탭·pane 목록과 pane 선택
+- 선택한 pane 하나의 터미널 화면(`herdr terminal attach`)
+- 키 바: Esc, Tab, ^C, Ctrl/Alt/Shift 고정, 화살표, Enter. 에이전트별 프리셋과 사용자 편집(추가·삭제·순서·사용자 조합)
+- pi `keybindings.json` 반영
+- 한글 입력(Ovis에서 고친 경우를 모두 포함)
+- 앱: QR 페어링, 기기 안 SSH 키, 호스트 키 고정, 재연결
+- 웹: Tailscale serve 신원, 6자리 코드·QR 페어링, 기기 해지
+
+### 넣지 않는 것
+
+Ovis에 있는 아래 기능은 넣지 않는다. 필요해지면 사용자 승인을 받은 뒤 따로 계획한다.
+
+- 채팅 보기, 에이전트별 프롬프트 처리, 대기 메시지 큐
+- 파일 보기, diff, 검색
+- 푸시 알림, 사용량 표시, 음성 입력
+- 워크스페이스·워크트리 생성과 관리, 원격 PC 설치 마법사
+- 입력 줄(Input line) 모드, 테마 선택
+
+## 고정된 결정 (2026-12-04 사용자 결정)
+
+| 항목 | 결정 |
+|---|---|
+| 터미널 | ghostty-web을 포크해서 Ghostty v1.4.0 / libghostty-vt 1.0.x로 다시 빌드한다 |
+| 대상 | Android 먼저, 같은 코드로 iOS와 웹 |
+| 화면 | pane 목록 + `herdr terminal attach` (herdr TUI 전체를 띄우지 않는다) |
+| 앱 페어링 | herdr-terminal-android의 `herdr-mobile pair`와 `herdrpair:v1` 형식을 재사용한다 |
+| 웹 | 호스트에 최소 WebSocket 게이트웨이를 새로 작성한다. 인증과 흐름 제어는 Ovis 설계를 따른다 |
+| 게이트웨이 런타임 | Rust. 앱과 SSH·페어링 코드를 공유하고 실행 파일 하나로 배포한다 |
+| 호스트 도우미 | 이 저장소에 `herdr-mobile pair`와 같은 형식의 명령을 두고, 웹 페어링 코드·QR도 함께 맡긴다 |
+| 에이전트 | pi 우선. Claude Code와 Codex는 기본 동작을 보장한다 |
+| 이름 | beardr (bear + herdr) |
+| 키 바 | 호스트의 pi `keybindings.json`을 반영하고, 사용자가 키 바를 편집할 수 있게 한다 |
+
+## 배경 사실
+
+- Ghostty에는 3.x가 없다. 최신은 v1.4.0(2026-10-27)이고 libghostty-vt는 vt-1.0.2(2026-11-24)다.
+- ghostty-web 0.4.0(npm latest)은 Ghostty 2025-12-01 커밋(v1.2.3과 v1.3.0 사이)에 `patches/ghostty-wasm-api.patch` 하나를 얹어 빌드한다. 공식 wasm 배포는 없다.
+- ghostty-web의 한글 IME는 이슈 #119로 열려 있다. `lib/input-handler.ts`는 한 글자 keydown을 바로 보내고, `insertReplacementText`를 새 입력으로 보내며, `compositionend.data`를 그대로 쓴다.
+- `herdr terminal attach`는 원시 VT 바이트를 내보내므로 ghostty-web에 그대로 넣을 수 있다. herdr의 gen-1(`remote-client-bridge`)은 셀 프레임을 보내므로 쓰지 않는다.
+- `herdr terminal attach`는 한 클라이언트만 붙는다. 다른 클라이언트가 `--takeover`로 가져가면 독립 실행한 attach는 끝난다. herdr TUI는 연결을 유지한다(Ovis `docs/remote-pcs.md`, herdr 0.9.3 확인).
+- Windows 호스트의 herdr에는 `terminal attach`가 없다(herdrdev/herdr#4821). 지원 호스트는 Linux와 macOS다.
+- `herdr pane list`는 JSON으로 `pane_id`, `tab_id`, `terminal_id`, `label`, `agent_status`를 준다(herdr 0.9.5 확인).
+
+## 구조
+
+```
+                       ┌──────────── 공통 프런트엔드 (TypeScript) ────────────┐
+                       │ ghostty-web 포크 · 한글 입력부 · 키 바 · pane 목록     │
+                       │            Transport 인터페이스                        │
+                       └───────────────┬───────────────────────┬──────────────┘
+                                       │                       │
+              Tauri 2 앱 (Android/iOS) │                       │ 웹 브라우저
+              Rust: russh + 페어링     │                       │ WebSocket
+                                       │ SSH (Tailscale)       │ HTTPS (tailscale serve)
+                                       ▼                       ▼
+                       호스트: sshd ─▶ herdr CLI      호스트: 최소 게이트웨이 ─▶ herdr CLI
+```
+
+### Transport 인터페이스
+
+```ts
+interface Transport {
+  listPanes(): Promise<PaneInfo[]>;            // herdr pane list
+  attach(terminalId: string, cols: number, rows: number, opts: { takeover?: boolean }): Stream;
+  write(data: string): void;                    // 원시 바이트 (키 바·입력부 결과)
+  resize(cols: number, rows: number): void;
+  ack(offset: number): void;                    // 웹 흐름 제어용. 앱은 SSH 창 크기로 대신한다
+}
+```
+
+### 앱 경로 (Tauri 2)
+
+- Rust 코어에서 herdr-terminal-android의 `herdr-ssh`와 `herdr-pairing`을 가져온다(라이선스 MIT, `herdr-gen1`만 Apache-2.0이며 쓰지 않는다).
+- `herdr-ssh`에 PTY 채널(`request_pty`, `window_change`)을 추가한다. 목록은 exec 채널로 `herdr pane list`를, 화면은 PTY 채널로 `herdr terminal attach <terminal_id>`를 실행한다.
+- 개인키: Android는 Keystore 키로 암호화해 앱 저장소에, iOS는 Keychain에 둔다.
+- QR 스캔은 Tauri barcode-scanner 플러그인을 쓰고, URI 붙여넣기를 대체 경로로 둔다.
+- 호스트 키는 QR의 지문으로 고정하고, 맞지 않으면 공개키 인증 전에 끊는다. TOFU로 대체하지 않는다.
+- iOS는 백그라운드에서 연결이 끊기므로 앞으로 돌아올 때 다시 연결한다.
+
+### 웹 경로 (최소 게이트웨이)
+
+Ovis 설계에서 터미널에 필요한 부분만 가져온다.
+
+- 기본은 `127.0.0.1` 바인드. 밖에서는 `tailscale serve`를 거쳐 들어온다.
+- 인증
+  - `Tailscale-User-Login`이 PC 주인과 같으면 통과
+  - 그 밖의 기기는 10분 유효 6자리 코드(5회 틀리면 폐기)로 페어링, HttpOnly 쿠키 유지, 해지 가능
+  - QR에는 serve HTTPS 주소와 페어링 코드를 담는다
+- 터미널
+  - `herdr terminal attach`를 PTY로 실행하고, 같은 pane을 보는 브라우저는 attach 하나를 공유한다
+  - ACK 흐름 제어: 미확인 256 KiB에서 PTY 읽기 정지, 64 KiB 이하에서 재개, ACK가 2초 이상 멈춘 클라이언트는 4008로 종료, 재접속 때 최근 128 KiB 재전송
+  - 출력이 멈춘 동안에도 입력과 Ctrl+C는 전달한다
+- WebSocket 메시지는 `attach`, `detach`, `input`, `resize`, `pty-ack`, `take-over` / `snapshot`, `pty-data`, `pty-exit`, `input-ready`, `error`로 한정한다.
+- Rust로 작성한다. PTY 라이브러리(예: portable-pty)는 출력 읽기를 멈출 수 있어야 한다. Ovis가 Bun.Terminal 대신 node-pty를 쓴 이유도 출력 pause였다.
+
+### 한글 입력부
+
+Ovis의 `patches/@xterm%2Fxterm@5.5.0.patch`는 xterm 내부에 묶여 있으므로, 동작을 이벤트 순서 단위로 ghostty-web 포크의 입력부에 다시 구현한다(Ovis, xterm, xterm PR #6090 모두 MIT, 출처 고지).
+
+| 경우 | 출처 |
+|---|---|
+| 빠른 조합에서 커밋 유실 방지: 대기열과 오프셋 추적, DOM의 실제 텍스트 사용 | xterm #6089, Ovis #334 |
+| Gboard에서 조합 없는 Backspace 뒤 편집기 문맥 초기화 | xterm #3600, Ovis #334 |
+| macOS Safari의 composition 없는 `insertReplacementText` 조합 | Ovis #524, #1363 |
+| iPad 하드웨어 키보드의 한글 keydown을 편집기에 넘기기 | Ovis #938 |
+| iPhone 화면 키보드(keyCode 0) | Ovis #1327 |
+| iOS ⌫ 길게 누르기 반복(편집 영역에 공백 하나 유지, `pre-wrap`) | Ovis #1325 |
+| 조합 중인 글자를 셀 위에 표시(ghostty-web은 숨겨진 1px 영역에 맡김) | ghostty-web #97, #119 |
+| pane을 바꿀 때 조합 중인 글자가 새 pane으로 가지 않게 취소 | Ovis #524 |
+
+표시 쪽도 확인한다.
+
+- herdr의 글자 폭과 Ghostty 폭 표가 이모지, 결합 문자, 한글 자모에서 일치하는지(Ovis `src/lib/terminalWidths.ts` 참고)
+- 분해된 한글(NFD)이 한 음절로 보이는지(Ovis `src/lib/terminalGlyphs.ts` 참고)
+
+## pi 최적화
+
+근거: pi 1.8.0 `docs/keybindings.md`, `docs/terminal-setup.md`, Ovis `docs/terminal-input.md`.
+
+### 수식키 전달
+
+pi의 주요 단축키는 수식키가 붙은 Enter·Tab·화살표다(Shift+Enter 줄바꿈, Alt+Enter 후속 메시지, Shift+Tab 생각 수준, Alt+Up 대기 메시지 복원, Ctrl+Shift+Up/Down 메시지 이동). 이 키들은 Kitty 키보드 프로토콜이 있어야 Enter와 구별된다. herdr의 attach 경로는 Kitty 키보드 모드를 일부만 전달하므로, 클라이언트가 원시 바이트로 인코딩하면 pi가 받지 못할 수 있다.
+
+- Ovis처럼 수식키 조합은 herdr에 논리 키 이름으로 보낸다(`herdr pane send-keys <pane> shift+enter`와 같은 의미). herdr가 pane의 키보드 모드에 맞춰 인코딩한다.
+- 앱은 키마다 프로세스를 띄우지 않도록 SSH의 Unix 소켓 포워딩(`direct-streamlocal@openssh.com`)으로 herdr 소켓 API에 직접 연결하는 방법을 스파이크에서 확인한다. 게이트웨이는 호스트에서 소켓에 바로 연결한다.
+- 일반 글자와 IME 커밋, 붙여넣기는 attach 입력으로 그대로 보낸다.
+
+### 키 바 프리셋
+
+`herdr pane list`의 `agent` 값(`pi`, `claude`, `codex`)으로 pane마다 키 바 프로필을 바꾼다. 아래는 각 프로필의 초기값이며, 사용자가 편집할 수 있다.
+
+| 에이전트 | 키 바 (기본값 기준) |
+|---|---|
+| pi | Esc(중단), ^C, Shift+Tab(생각 수준), Shift+Enter(줄바꿈), Alt+Enter(후속 메시지), Ctrl+O(도구 출력), Ctrl+T(생각 블록), Ctrl+L(모델 선택), Ctrl+P(모델 순환), 화살표, PgUp/PgDn |
+| Claude Code, Codex | 스파이크에서 각 기본 단축키를 확인해 정한다 |
+| 셸과 기타 | Esc, Tab, ^C, Ctrl/Alt/Shift 고정, 화살표, Enter |
+
+### pi `keybindings.json` 반영
+
+- pi 프로필의 버튼은 키가 아니라 pi 동작 이름(예: `app.thinking.cycle`, `app.message.followUp`, `tui.input.newLine`)을 가리킨다.
+- 연결할 때 호스트의 `~/.pi/agent/keybindings.json`을 읽어 동작마다 실제 키를 정한다. 파일이 없거나 동작이 빠져 있으면 pi 기본값을 쓴다. 값이 목록이면 첫 키를 쓴다.
+- 빈 목록으로 꺼 둔 동작의 버튼은 비활성으로 표시하고 이유를 보여 준다.
+- pi 에이전트 디렉터리를 바꾼 호스트를 위해 호스트 프로필에 경로를 지정할 수 있게 한다. 파일을 다시 읽는 시점은 연결할 때와 사용자가 새로고침할 때다.
+- pi 키 문법(`ctrl+shift+x`, `super+k` 등)을 herdr 논리 키 이름으로 변환하는 표를 만들고, herdr가 받지 않는 키는 버튼에 표시한다.
+
+### 키 바 편집
+
+- 프로필(pi, Claude Code, Codex, 셸과 기타)마다 버튼을 추가·삭제하고 순서를 바꿀 수 있다.
+- 버튼 종류: 단일 키, 사용자 조합(예: Ctrl+W), Ctrl/Alt/Shift 고정 버튼, pi 프로필에서는 pi 동작 이름. 버튼 이름은 바꿀 수 있다.
+- 초기값으로 되돌리기를 둔다.
+- 편집 내용은 기기마다 저장한다(앱은 앱 저장소, 웹은 브라우저 저장소). 호스트에 저장해 기기 사이에 공유하는 기능은 넣지 않는다.
+- 길게 눌러 반복하는 키(화살표, ⌫, PgUp/PgDn)와 수식키 고정 동작은 Ovis `docs/terminal-input.md`의 규칙을 따른다.
+
+### 확인할 것
+
+- pi 전체 화면 모드는 마우스 보고를 켜고 화면 스크롤을 직접 처리한다. 터치 드래그를 휠 보고로 바꿔 보낼지, PgUp/PgDn 키로만 처리할지 스파이크에서 정한다.
+- IME 조합 글자의 표시 위치는 실제 커서 위치에 의존한다. pi는 기본적으로 자체 커서를 그리므로, attach 스트림의 커서 위치가 입력 위치와 맞는지 확인한다. 맞지 않으면 `PI_HARDWARE_CURSOR=1`(pi `docs/terminal-setup.md`)을 안내한다.
+- 인라인 이미지: herdr는 Kitty 그래픽 질의에 직접 OK로 답하지만 attach 스트림에는 그래픽을 넣지 않는다(herdr-terminal-android `docs/feasibility.ko.md`). 그래서 pi가 이미지를 보내도 표시되지 않는다. 이번 범위에서는 지원하지 않는다.
+
+## 단계와 완료 기준
+
+### 0. 스파이크 (데스크톱)
+
+- `herdr-ssh`에 PTY 채널을 붙인 Rust CLI가 격리 herdr 세션의 `herdr terminal attach` 출력을 받아 ghostty-web 데모 페이지에 그린다.
+- 창 크기 변경, Ctrl+C, 한글 출력이 반영된다.
+- 격리 세션의 pi에서 Shift+Enter, Alt+Enter, Shift+Tab이 각각 줄바꿈, 후속 메시지, 생각 수준 변경으로 동작한다(논리 키 경로).
+- SSH Unix 소켓 포워딩으로 herdr 소켓 API에 연결되는지 확인한다.
+- ghostty-web 포크를 Ghostty v1.4.0으로 올려 wasm을 빌드한다. Zig 버전과 패치 충돌 여부를 기록한다.
+
+### 1. 공통 프런트엔드
+
+- pane 목록, 터미널, 키 바가 Transport 가짜 구현으로 동작한다.
+- 키 바 편집(추가·삭제·순서·사용자 조합·되돌리기)이 저장되고 다시 열어도 유지된다.
+- 가짜 `keybindings.json`(키 변경, 빈 목록, 파일 없음)에 따라 pi 버튼이 보내는 키가 바뀐다.
+- 박스 문자, 트루컬러, 한글 폭, 이모지가 herdr 화면과 어긋나지 않는다.
+
+### 2. Android 앱
+
+- Tauri 2 Android 빌드에서 QR 스캔 → 호스트 승인 → `authorized_keys` 등록 → 지문 고정 연결이 된다.
+- 지문이 다르면 연결하지 않는다.
+- `--takeover` 선택과 "다른 클라이언트가 가져감" 안내가 동작한다.
+- 연결이 끊기면 다시 연결한다.
+
+### 3. 한글 입력부
+
+- Ovis의 재생 시험 3종(`terminal-safari-ime-regression.ts`, `terminal-ipad-ime-regression.ts`, `android-ime-regression.ts`)을 옮겨 통과한다.
+- Gboard와 삼성 키보드 실기기에서 `한글`, `갑사`(받침 이동), 조합 중 Backspace, `가나다 ` → Backspace 2번 → `한글` → Enter가 정확한 바이트로 도착한다.
+
+### 4. 웹 게이트웨이
+
+- `tailscale serve` 뒤에서 본인 기기는 코드 없이, 다른 기기는 코드·QR 페어링으로 들어온다. 직접 `/api/session`을 열면 401이다.
+- 흐름 제어 기준(256/64 KiB, 4008, 128 KiB 재전송)을 시험으로 확인한다.
+
+### 5. iOS 앱
+
+- Mac에서 Tauri 2 iOS 빌드, Keychain 보관, 백그라운드 복귀 재연결
+- iPhone 화면 키보드와 iPad 하드웨어 키보드 한글 입력
+
+## 위험
+
+- 한글 IME: 브라우저와 키보드 조합마다 이벤트 순서가 다르다. 가장 큰 위험이다.
+- Ghostty v1.4.0 재빌드: wasm 패치가 충돌하거나 Zig 버전이 바뀌었을 수 있다.
+- 모바일 WebView: canvas 렌더 성능, 화면 키보드가 화면을 가리는 문제
+- attach 독점: Ovis나 다른 클라이언트와 같은 pane을 놓고 서로 가져갈 수 있다.
+- attach 때 pane 크기가 휴대전화 크기로 바뀐다.
+
+## 남은 질문
+
+- 없음 (2026-12-04 기준)
