@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { FakeTransport } from '../src/fake-transport.ts';
 import { defaultEntries, loadEntries, parseKeybindings, resolveEntry, saveEntries, type KeyEntry } from '../src/keybar-model.ts';
-import { chordFromData, parseChord, physicalChord, resolveChord, type Latch } from '../src/keys.ts';
+import { chordFromData, parseChord, physicalChord, physicalOptionText, resolveChord, type Latch } from '../src/keys.ts';
 
 const thinking = { type: 'action', value: 'app.thinking.cycle', id: 'thinking', label: '생각 수준' } as const;
 const held = new Set<Latch>();
@@ -131,6 +131,45 @@ test('hardware chords use a physical letter for non-Latin and Option keys, but p
   for (const key of ['Unidentified', 'Process']) assert.equal(physicalChord({ ...event, key }, held), null);
   assert.equal(physicalChord({ ...event, key: 'ㅍ', code: 'KeyV' }, held), null);
   assert.equal(physicalChord({ ...event, getModifierState: () => true }, held), null);
+});
+
+const optionEvent = { key: 'å', code: 'KeyA', altKey: true, ctrlKey: false, metaKey: false, shiftKey: false,
+  getModifierState: () => false };
+
+test('macOS Option sends the layout character unchanged, even when Shift is held on the keyboard', () => {
+  for (const [key, code, shiftKey] of [
+    ['å', 'KeyA', false], ['@', 'KeyL', false], ['[', 'Digit5', false], ['Å', 'KeyA', true],
+  ] as const) {
+    const event = { ...optionEvent, key, code, shiftKey };
+    assert.equal(physicalOptionText(event, held, true), key);
+  }
+});
+
+test('macOS Option keeps named keys on the existing Alt chord path', () => {
+  for (const [key, kind, value] of [
+    ['Enter', 'logical', 'alt+enter'], ['Tab', 'logical', 'alt+tab'], ['ArrowUp', 'logical', 'alt+up'],
+    ['Backspace', 'logical', 'alt+backspace'], ['Home', 'raw', '\x1b[1;3H'],
+  ] as const) {
+    const event = { ...optionEvent, key, code: key };
+    assert.equal(physicalOptionText(event, held, true), null);
+    const result = resolveChord(physicalChord(event, held)!);
+    assert.equal(result.kind === kind && result.value, value);
+  }
+  assert.equal(physicalOptionText({ ...optionEvent, key: 'Dead' }, held, true), null);
+});
+
+test('the Option text exception leaves non-macOS Alt, held modifiers, and Ctrl or Meta chords unchanged', () => {
+  const alt = new Set<Latch>(['alt']);
+  const optionL = { ...optionEvent, key: '@', code: 'KeyL' };
+  const plainL = { ...optionL, key: 'l', altKey: false };
+  for (const [event, latches, macOS, mods] of [
+    [optionL, held, false, ['alt']], [optionL, alt, true, ['alt']], [plainL, alt, true, ['alt']],
+    [{ ...optionL, ctrlKey: true }, held, true, ['ctrl', 'alt']],
+    [{ ...optionL, metaKey: true }, held, true, ['alt', 'super']],
+  ] as const) {
+    assert.equal(physicalOptionText(event, latches, macOS), null);
+    assert.deepEqual(physicalChord(event, latches), { key: 'l', mods });
+  }
 });
 
 test('soft keyboard data uses only held modifiers and never treats a text run as a chord', () => {

@@ -4,7 +4,7 @@ import { byId, createEditor } from './editor.ts';
 import { bindKeyGesture } from './key-gesture.ts';
 import { loadEntries, paneProfile, parseKeybindings, profileNames, resolveEntry, saveEntries,
   type Keybindings, type KeyEntry, type Profile } from './keybar-model.ts';
-import { chordFromData, physicalChord, resolveChord, type Latch, type ResolvedKey } from './keys.ts';
+import { chordFromData, physicalChord, physicalOptionText, resolveChord, type Latch, type ResolvedKey } from './keys.ts';
 import type { NamedId, PaneInfo, Stream, StreamEnd, Transport } from './transport.ts';
 import './style.css';
 
@@ -71,6 +71,8 @@ function message(error: unknown): string {
 
 export async function start(transport: Transport) {
   const [ghostty, panes] = await Promise.all([Ghostty.load(wasmUrl), transport.listPanes(), document.fonts.ready]);
+  // Use the keyboard's platform, not the remote host's. An iPad can report MacIntel.
+  const isMacOS = navigator.platform.startsWith('Mac') && navigator.maxTouchPoints === 0;
   const memory = new Map<Profile, KeyEntry[]>();
   const paths = new Map<string, string>();
   let storage: Storage | undefined;
@@ -338,6 +340,12 @@ export async function start(transport: Transport) {
       });
       terminal.attachCustomKeyEventHandler(event => {
         if (session !== current || !ready || composing || event.isComposing || event.keyCode === 229) return false;
+        const text = physicalOptionText(event, held, isMacOS);
+        if (text !== null) {
+          // Ghostty would encode the Alt modifier instead of sending the typed text.
+          void send({ kind: 'raw', value: text }, current);
+          return true;
+        }
         const chord = physicalChord(event, held);
         if (!chord) return false;
         void send(resolveChord(chord), current);

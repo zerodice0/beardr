@@ -213,6 +213,28 @@ try {
       await key(desktop, 'Shift+Tab').waitFor();
       assert.equal(await desktop.locator('#profile').textContent(), profile);
     }
+    // Emulate macOS layout output while keeping the shell attached to a Linux host.
+    await desktop.addInitScript(() => {
+      Object.defineProperties(navigator, { platform: { value: 'MacIntel' }, maxTouchPoints: { value: 0 } });
+    });
+    await desktop.reload();
+    await ready(desktop);
+    await shell.click();
+    await ready(desktop);
+    const optionKey = (key: string, code: string) => desktop.locator('#terminal textarea').evaluate((input, event) =>
+      !input.dispatchEvent(new KeyboardEvent('keydown', { ...event, altKey: true, bubbles: true, cancelable: true })), { key, code });
+    for (const [key, code] of [['å', 'KeyA'], ['@', 'KeyL'], ['[', 'Digit5'], ['Enter', 'Enter'], ['ArrowUp', 'ArrowUp']]) {
+      assert.equal(await optionKey(key, code), true);
+    }
+    await key(desktop, 'Alt').click();
+    assert.equal(await optionKey('@', 'KeyL'), true);
+    const optionInputs = await desktop.evaluate(() => window.demoInputs.filter(input =>
+      // The attach fixture also generates terminal query replies, independent of key input.
+      input.kind !== 'raw' || !input.data.startsWith('\x1b[?')));
+    assert.deepEqual(optionInputs, [
+      { kind: 'raw', data: 'å' }, { kind: 'raw', data: '@' }, { kind: 'raw', data: '[' },
+      { kind: 'logical', keys: ['alt+enter'] }, { kind: 'logical', keys: ['alt+up'] }, { kind: 'logical', keys: ['alt+l'] },
+    ]);
     assert.deepEqual(errors, []);
     await desktop.close();
 
@@ -267,6 +289,6 @@ try {
     assert.deepEqual(await phone.evaluate(() => Object.keys(localStorage)
       .filter(key => /^beardr\.keybar\.v1\.backup:shell:\d+$/.test(key))
       .map(key => localStorage.getItem(key))), [damaged]);
-    console.log('Browser checks passed: navigation, bindings, soft/hardware input, repeat, storage and mobile reachability');
+    console.log('Browser checks passed: navigation, bindings, soft/hardware input, macOS Option, repeat, storage and mobile reachability');
   } finally { await browser.close(); }
 } finally { await server.close(); }

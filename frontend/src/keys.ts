@@ -74,13 +74,20 @@ export function chordFromData(data: string, held: ReadonlySet<Latch>): Chord | n
   return key === null ? null : { key, mods: modifiers.filter(mod => mod !== 'super' && held.has(mod)) };
 }
 
+export function physicalOptionText(event: Pick<KeyboardEvent, 'key' | 'altKey' | 'ctrlKey' | 'metaKey'>,
+  held: ReadonlySet<Latch>, isMacOS: boolean): string | null {
+  // Like Ovis, keep the layout's text for Option typing without key-bar modifiers.
+  if (!isMacOS || !event.altKey || event.ctrlKey || event.metaKey || held.size) return null;
+  return [...event.key].length === 1 && !/\p{C}/u.test(event.key) ? event.key : null;
+}
+
 export function physicalChord(event: Pick<KeyboardEvent, 'key' | 'code' | 'ctrlKey' | 'altKey' | 'shiftKey' | 'metaKey' | 'getModifierState'>,
   held: ReadonlySet<Latch>): Chord | null {
   if (['Process', 'Unidentified'].includes(event.key)) return null;
   const letter = /^Key([A-Z])$/.exec(event.code)?.[1]?.toLowerCase();
   const printable = [...event.key].length === 1;
-  // Preserve Latin layouts (e.g. Dvorak); use the physical letter for non-Latin
-  // layouts and Option-produced symbols, including Option dead keys on macOS.
+  // Preserve Latin layouts (e.g. Dvorak); use the physical letter when a
+  // shortcut reports a non-Latin letter, a symbol, or an Alt dead key.
   const key = letter && (printable && !/^[a-z]$/i.test(event.key) || event.altKey && event.key === 'Dead')
     ? letter : event.key.toLowerCase();
   if (held.size === 0 && (event.ctrlKey || event.metaKey) && !event.altKey &&
