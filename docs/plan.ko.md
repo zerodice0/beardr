@@ -48,6 +48,9 @@ Ovis에 있는 아래 기능은 넣지 않는다. 필요해지면 사용자 승�
 | 에이전트 | pi 우선. Claude Code와 Codex는 기본 동작을 보장한다 |
 | 이름 | beardr (bear + herdr) |
 | 키 바 | 호스트의 pi `keybindings.json`을 반영하고, 사용자가 키 바를 편집할 수 있게 한다 |
+| 인라인 이미지 (2026-12-05) | herdr gen-1 `remote-client-bridge`의 `SurfaceGraphicsScene`(`direct_graphics:false`)으로 이미지와 배치만 따로 받아 ghostty-web 화면 위에 그린다. 화면 글자는 계속 `terminal attach`로 받는다. herdr 0.9.5에서는 부작용이 있으므로 기본은 꺼 두고, 사용자가 부작용 경고를 본 뒤 직접 켜는 기능으로 둔다. 꺼 둔 동안은 `PI_IMAGE_PROTOCOL=none`을 안내한다 |
+| Kitty 이미지 저장소 한도 (2026-12-05) | ghostty-web 포크의 기본값은 화면마다 64MB이며 옵션으로 바꿀 수 있다. 브라우저 쪽 비트맵 메모리도 터미널마다 64MB(옵션)로 제한한다 |
+| Kitty 검토 지적 (2026-12-05) | `kitty-graphics` 검토의 P1·P2를 모두 고치고 빠진 시험을 채운다 |
 
 ## 배경 사실
 
@@ -88,7 +91,7 @@ interface Transport {
 
 ### 앱 경로 (Tauri 2)
 
-- Rust 코어에서 herdr-terminal-android의 `herdr-ssh`와 `herdr-pairing`을 가져온다(라이선스 MIT, `herdr-gen1`만 Apache-2.0이며 쓰지 않는다).
+- Rust 코어에서 herdr-terminal-android의 `herdr-ssh`와 `herdr-pairing`을 가져온다(라이선스 MIT). 인라인 이미지를 받기 위해 `herdr-gen1`(Apache-2.0)도 필요한 부분만 가져오고 고지를 남긴다.
 - `herdr-ssh`에 PTY 채널(`request_pty`, `window_change`)을 추가한다. 목록은 exec 채널로 `herdr pane list`를, 화면은 PTY 채널로 `herdr terminal attach <terminal_id>`를 실행한다.
 - 개인키: Android는 Keystore 키로 암호화해 앱 저장소에, iOS는 Keychain에 둔다.
 - QR 스캔은 Tauri barcode-scanner 플러그인을 쓰고, URI 붙여넣기를 대체 경로로 둔다.
@@ -173,7 +176,11 @@ pi의 주요 단축키는 수식키가 붙은 Enter·Tab·화살표다(Shift+Ent
 
 - pi 전체 화면 모드는 마우스 보고를 켜고 화면 스크롤을 직접 처리한다. 터치 드래그를 휠 보고로 바꿔 보낼지, PgUp/PgDn 키로만 처리할지 스파이크에서 정한다.
 - IME 조합 글자의 표시 위치는 실제 커서 위치에 의존한다. pi는 기본적으로 자체 커서를 그리므로, attach 스트림의 커서 위치가 입력 위치와 맞는지 확인한다. 맞지 않으면 `PI_HARDWARE_CURSOR=1`(pi `docs/terminal-setup.md`)을 안내한다.
-- 인라인 이미지: herdr는 Kitty 그래픽 질의에 직접 OK로 답하지만 attach 스트림에는 그래픽을 넣지 않는다(herdr-terminal-android `docs/feasibility.ko.md`). 그래서 pi가 이미지를 보내도 표시되지 않는다. 이번 범위에서는 지원하지 않는다.
+- 인라인 이미지: herdr는 Kitty 그래픽 질의에 직접 OK로 답하지만 attach 스트림에는 그래픽을 넣지 않는다(herdr-terminal-android `docs/feasibility.ko.md`, herdrdev/herdr#5408). 그래서 gen-1 연결을 하나 더 열어 `SurfaceGraphicsScene`만 받는다(2026-12-05 사용자 결정).
+  - 스파이크 결과(`spike/NOTES.ko.md`, herdr 0.9.5): 비활성 연결에는 그래픽이 오지 않는다. 활성화하면 `tab.focus` 없이도 공유 레이아웃 크기가 선언한 크기로 바뀌고, 배경 탭에 `tab.focus`를 부르면 API 포커스와 옆 pane의 PTY 크기도 바뀐다. attach의 크기와 연결은 유지된다. 작은 크기를 선언하면 pane 표시 영역이 잘려 이미지가 scene에서 빠진다.
+  - 그래서 이 기능은 기본으로 꺼 두고, 켜기 전에 위 부작용을 경고로 보여 준다. 켠 뒤에도 `tab.focus`는 사용자가 다시 확인한 경우에만 부른다.
+  - placement는 탭 surface 좌표이므로 `panes[].inner_rect` 원점을 빼서 attach 좌표로 바꾼다. scrollback은 서버가 이미 반영한다.
+  - 구현 때 정할 것: 켤 때 선언할 surface 크기(기존 레이아웃 크기를 그대로 선언하면 바뀌지 않는지), ghostty-web에 밖에서 받은 이미지와 배치를 그리는 API, 웹 게이트웨이의 그래픽 메시지.
 
 ## 단계와 완료 기준
 
@@ -184,6 +191,7 @@ pi의 주요 단축키는 수식키가 붙은 Enter·Tab·화살표다(Shift+Ent
 - 격리 세션의 pi에서 Shift+Enter, Alt+Enter, Shift+Tab이 각각 줄바꿈, 후속 메시지, 생각 수준 변경으로 동작한다(논리 키 경로).
 - SSH Unix 소켓 포워딩으로 herdr 소켓 API에 연결되는지 확인한다.
 - ghostty-web 포크를 Ghostty v1.4.0으로 올려 wasm을 빌드한다. Zig 버전과 패치 충돌 여부를 기록한다.
+- (2026-12-05 추가, 완료) 격리 세션에서 attach와 gen-1 그래픽 연결을 함께 열어 그래픽 수신, 좌표, 크기·포커스 부작용을 확인했다(`spike/NOTES.ko.md`). 부작용 때문에 이 기능은 사용자가 켜는 선택 기능으로 두기로 했다. 이미지를 켠 동안 공유 레이아웃과 다른 pane의 PTY 크기가 어떻게 바뀌는지는 구현 단계의 완료 기준에 넣는다.
 
 ### 1. 공통 프런트엔드
 
@@ -234,7 +242,7 @@ pi의 주요 단축키는 수식키가 붙은 Enter·Tab·화살표다(Shift+Ent
 공개 전 점검:
 
 - 커밋 기록에 비밀 값, 호스트 이름, tailnet 주소, 홈 경로가 없는지 확인하고 보안 검토를 받는다.
-- `THIRD_PARTY_NOTICES.md`: Ghostty(MIT), Wuffs(Apache-2.0), ghostty-web(MIT), Ovis(MIT), xterm PR #6090(MIT), herdr-terminal-android(MIT).
+- `THIRD_PARTY_NOTICES.md`: Ghostty(MIT), Wuffs(Apache-2.0), ghostty-web(MIT), Ovis(MIT), xterm PR #6090(MIT), herdr-terminal-android(MIT, `herdr-gen1`은 herdr에서 온 Apache-2.0).
 - 기기 검증 위치: Android 에뮬레이터는 개발 호스트(Linux), iOS 빌드는 Mac.
 
 ## 남은 질문
