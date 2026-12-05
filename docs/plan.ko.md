@@ -50,7 +50,7 @@ Ovis에 있는 아래 기능은 넣지 않는다. 필요해지면 사용자 승�
 | 에이전트 | pi 우선. Claude Code와 Codex는 기본 동작을 보장한다 |
 | 이름 | beardr (bear + herdr) |
 | 키 바 | 호스트의 pi `keybindings.json`을 반영하고, 사용자가 키 바를 편집할 수 있게 한다 |
-| 인라인 이미지 (2026-12-05) | herdr gen-1 `remote-client-bridge`의 `SurfaceGraphicsScene`(`direct_graphics:false`)으로 이미지와 배치만 따로 받아 ghostty-web 화면 위에 그린다. 화면 글자는 계속 `terminal attach`로 받는다. herdr 0.9.5에서는 부작용이 있으므로 기본은 꺼 두고, 사용자가 부작용 경고를 본 뒤 직접 켜는 기능으로 둔다. 꺼 둔 동안은 `PI_IMAGE_PROTOCOL=none`을 안내한다 |
+| 인라인 이미지 (2026-12-05) | herdr gen-1 `remote-client-bridge`의 `SurfaceGraphicsScene`(`direct_graphics:false`)으로 이미지와 배치만 따로 받아 ghostty-web 화면 위에 그린다. 화면 글자는 계속 `terminal attach`로 받는다. 실험 기능이며 로컬과 허용된 원격 pane에서 기본으로 켠다. 설정에는 herdr 0.9.5에서 확인한 부작용을 안내하고, 사용자가 끈 설정은 다시 열어도 유지한다. 꺼 둔 동안은 `PI_IMAGE_PROTOCOL=none`을 안내한다 |
 | Kitty 이미지 저장소 한도 (2026-12-05) | ghostty-web 포크의 기본값은 화면마다 64MB이며 옵션으로 바꿀 수 있다. 브라우저 쪽 비트맵 메모리도 터미널마다 64MB(옵션)로 제한한다. 한도는 항목마다 따로 걸리므로(주·대체 화면 저장소, APC 버퍼, 전송·디코딩 버퍼) wasm 메모리는 최악의 경우 300MB를 넘을 수 있고 다시 줄지 않는다. 2단계에서 모바일 WebView로 실측한다 |
 | Kitty 검토 지적 (2026-12-05) | `kitty-graphics` 검토의 P1·P2를 모두 고치고 빠진 시험을 채운다 |
 
@@ -199,7 +199,7 @@ pi의 주요 단축키는 수식키가 붙은 Enter·Tab·화살표다(Shift+Ent
 - IME 조합 글자의 표시 위치는 실제 커서 위치에 의존한다. pi는 기본적으로 자체 커서를 그리므로, attach 스트림의 커서 위치가 입력 위치와 맞는지 확인한다. 맞지 않으면 `PI_HARDWARE_CURSOR=1`(pi `docs/terminal-setup.md`)을 안내한다.
 - 인라인 이미지: herdr는 Kitty 그래픽 질의에 직접 OK로 답하지만 attach 스트림에는 그래픽을 넣지 않는다(herdr-terminal-android `docs/feasibility.ko.md`, herdrdev/herdr#5408). 그래서 gen-1 연결을 하나 더 열어 `SurfaceGraphicsScene`만 받는다(2026-12-05 사용자 결정).
   - 스파이크 결과(`spike/NOTES.ko.md`, herdr 0.9.5): 비활성 연결에는 그래픽이 오지 않는다. 활성화하면 `tab.focus` 없이도 공유 레이아웃 크기가 선언한 크기로 바뀌고, 배경 탭에 `tab.focus`를 부르면 API 포커스와 옆 pane의 PTY 크기도 바뀐다. attach의 크기와 연결은 유지된다. 작은 크기를 선언하면 pane 표시 영역이 잘려 이미지가 scene에서 빠진다.
-  - 그래서 이 기능은 기본으로 꺼 두고, 켜기 전에 위 부작용을 경고로 보여 준다. 켠 뒤에도 `tab.focus`는 사용자가 다시 확인한 경우에만 부른다.
+  - 로컬과 허용된 원격 pane에서 기본으로 이미지를 표시하되, 설정에서 위 부작용을 경고하고 사용자가 끌 수 있게 한다. 이미지 표시를 위해 자동으로 `tab.focus`를 부르지 않는다.
   - placement는 탭 surface 좌표이므로 `panes[].inner_rect` 원점을 빼서 attach 좌표로 바꾼다. scrollback은 서버가 이미 반영한다.
   - 구현 때 정할 것: 켤 때 선언할 surface 크기(기존 레이아웃 크기를 그대로 선언하면 바뀌지 않는지), ghostty-web에 밖에서 받은 이미지와 배치를 그리는 API, 웹 게이트웨이의 그래픽 메시지.
 
@@ -212,7 +212,7 @@ pi의 주요 단축키는 수식키가 붙은 Enter·Tab·화살표다(Shift+Ent
 - 격리 세션의 pi에서 Shift+Enter, Alt+Enter, Shift+Tab이 각각 줄바꿈, 후속 메시지, 생각 수준 변경으로 동작한다(논리 키 경로).
 - SSH Unix 소켓 포워딩으로 herdr 소켓 API에 연결되는지 확인한다.
 - ghostty-web 포크를 Ghostty v1.4.0으로 올려 wasm을 빌드한다. Zig 버전과 패치 충돌 여부를 기록한다.
-- (2026-12-05 추가, 완료) 격리 세션에서 attach와 gen-1 그래픽 연결을 함께 열어 그래픽 수신, 좌표, 크기·포커스 부작용을 확인했다(`spike/NOTES.ko.md`). 부작용 때문에 이 기능은 사용자가 켜는 선택 기능으로 두기로 했다. 이미지를 켠 동안 공유 레이아웃과 다른 pane의 PTY 크기가 어떻게 바뀌는지는 구현 단계의 완료 기준에 넣는다.
+- (2026-12-05 추가, 완료) 격리 세션에서 attach와 gen-1 그래픽 연결을 함께 열어 그래픽 수신, 좌표, 크기·포커스 부작용을 확인했다(`spike/NOTES.ko.md`). 이미지를 표시하는 동안 공유 레이아웃과 다른 pane의 PTY 크기가 어떻게 바뀌는지는 구현 단계의 완료 기준에 넣는다.
 
 ### 1. 공통 프런트엔드
 

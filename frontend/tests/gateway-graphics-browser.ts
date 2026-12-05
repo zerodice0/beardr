@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { connect as connectTls } from 'node:tls';
-import { readFile, writeFile } from 'node:fs/promises';
+import { once } from 'node:events';
+import { mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:net';
 import { join } from 'node:path';
+import { connect as connectTls } from 'node:tls';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as pause } from 'node:timers/promises';
 import { chromium, type Page } from 'playwright';
 import { withGateway } from './gateway-fixture.ts';
 import { closeSettings, openSettings } from './sidebar-browser.ts';
+import { graphicsPreference } from '../src/terminal-graphics.ts';
 import type { PaneInfo } from '../src/transport.ts';
 
 const evidence = fileURLToPath(new URL('../../spike/output/images/', import.meta.url));
@@ -75,12 +79,13 @@ async function noPong(origin: string, terminalId: string) {
 function colors(page: Page) {
   return page.locator('#terminal canvas').first().evaluate((el: HTMLCanvasElement) => {
     const { data } = el.getContext('2d')!.getImageData(0, 0, el.width, el.height);
-    const result = { red: 0, green: 0, greenBottom: -1, x: -1, y: -1, inkInRed: 0, inkInGreen: 0 };
+    const result = { red: 0, green: 0, blue: 0, greenBottom: -1, x: -1, y: -1, inkInRed: 0, inkInGreen: 0 };
     const bounds = Array.from({ length: 2 }, () => [Infinity, Infinity, -1, -1]);
     for (let i = 0; i < data.length; i += 4) {
       const [r, g, b] = [data[i], data[i + 1], data[i + 2]];
       const red = r > 245 && g < 10 && b < 10;
       const green = r < 10 && g > 245 && b < 10;
+      if (r < 10 && g < 10 && b > 245) result.blue++;
       if (!red && !green) continue;
       const x = (i / 4) % el.width, y = Math.floor(i / 4 / el.width);
       const box = bounds[red ? 0 : 1];
@@ -118,6 +123,8 @@ export async function testGatewayGraphics() {
         if (path === '/api/graphics') graphicsSockets++;
         if (path === '/api/ws') terminalSockets++;
       });
+      // Start with a saved opt-out so the layout probe has a stable baseline.
+      await page.addInitScript(key => localStorage.setItem(key, 'false'), graphicsPreference);
       await page.addInitScript(() => {
         let latest: WebSocket | undefined;
         let terminal: WebSocket | undefined;
@@ -296,7 +303,7 @@ while not os.path.exists(path + '.stop'):
       await until(async () => { const c = await colors(page); return c.red === 0 && c.green === 0; }, 'Image survived opt-out');
       assert.equal(await page.evaluate(() => localStorage.getItem('beardr.inline-images.v1')), 'false');
       await changeImages(true);
-      await until(async () => (await colors(page)).y === initial.y, 'Image did not return after opt-in');
+      await until(async () => (await colors(page)).y === initial.y, 'Image did not return after re-enabling graphics');
       const startSocket = async () => await page.evaluate(async terminalId => {
         const second = new WebSocket(new URL('/api/graphics', location.href.replace(/^http/, 'ws')));
         const result = await new Promise<number>((resolve, reject) => {
@@ -409,9 +416,226 @@ while not os.path.exists(path + '.stop'):
       assert.equal(await page.evaluate(() => localStorage.getItem('beardr.inline-images.v1')), 'false');
       await noPong(origin, target.terminalId);
       assert.deepEqual(errors, []);
-      console.log('images: opt-in, PNG layering, scroll, font/viewport resize, pinch, pane switch, opt-out', JSON.stringify({ before, during, after }));
+      console.log('images: toggle, PNG layering, scroll, font/viewport resize, pinch, pane switch, opt-out', JSON.stringify({ before, during, after }));
     } finally { await browser.close(); }
   });
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) await testGatewayGraphics();
+async function loopbackPort() {
+  const listener = createServer().listen(0, '127.0.0.1');
+  await once(listener, 'listening');
+  const address = listener.address();
+  assert.ok(address && typeof address !== 'string');
+  await new Promise<void>((resolve, reject) => listener.close(error => error ? reject(error) : resolve()));
+  return address.port;
+}
+
+async function testRemoteGraphics() {
+  const id = 'a'.repeat(32), host = `ssh:${id}`, label = 'Isolated SSH PC', session = 'remote';
+  const proof = join(evidence, 'remote');
+  let remote: (...args: string[]) => string;
+  let graphicsSocket: string, policy: string, remoteCwd: string;
+  const socketExists = (path: string) => stat(path).then(info => info.isSocket(), () => false);
+  await withGateway(proof, async ({ origin, root, herdr }) => {
+    const generation = async () => {
+      const state = join(root, 'gateway');
+      for (const entry of await readdir(state)) {
+        const dir = join(state, entry);
+        if (entry.startsWith('s') && await socketExists(join(dir, 'c'))) return dir;
+      }
+      throw new Error('Missing test SSH master control socket');
+    };
+    const mux = (dir: string, operation: 'cancel' | 'forward' | 'exit') => execFileSync(join(root, 'ssh'),
+      ['-S', join(dir, 'c'), '-O', operation, ...(operation !== 'exit' ? ['-L', `${join(dir, 'g')}:${graphicsSocket}`] : []),
+        '-oProxyCommand=false', '--', 'beardr.invalid'], { timeout: 3000, encoding: 'utf8' });
+    const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH || undefined,
+      args: ['--no-proxy-server', '--host-resolver-rules=MAP *.beardr.test.ts.net 127.0.0.1', ...(process.platform === 'linux'
+        ? ['--use-gl=angle', '--use-angle=gl-egl', '--ignore-gpu-blocklist', '--enable-gpu-rasterization'] : [])] });
+    try {
+      const page = await browser.newPage({ ignoreHTTPSErrors: true, viewport: { width: 1200, height: 800 } });
+      page.setDefaultTimeout(8000);
+      const base = `https://owner.${origin}`;
+      const ready = page.locator('#connection-indicator[data-ready="true"]');
+      const graphicsStatus = page.locator('#inline-images-status');
+      const choice = (label: string) => page.locator('.host').filter({ has: page.locator('.host-name').getByText(label, { exact: true }) }).locator('.pane-choice');
+      const choose = async (label: string) => {
+        if (await page.locator('#pane-menu').isVisible()) await page.locator('#pane-menu').click();
+        await choice(label).click({ timeout: 12_000 });
+        await ready.waitFor();
+      };
+      const checkbox = page.locator('#inline-images-enabled');
+      const changeImages = async (enabled: boolean) => {
+        await openSettings(page);
+        if (!await checkbox.isVisible()) await page.locator('#inline-images summary').click();
+        await checkbox.setChecked(enabled);
+        await closeSettings(page);
+      };
+      const assertRemoteInput = async (text: string) => {
+        const input = page.locator('#terminal textarea');
+        await input.focus();
+        await page.keyboard.insertText(text);
+        await input.press('Control+G');
+        await until(async () => await readFile(join(remoteCwd, 'input-line'), 'utf8').catch(() => '') === text,
+          'Remote terminal did not accept input without graphics');
+        await input.press('Control+U');
+      };
+      let graphicsClosed = 0, graphicsOpened = 0;
+      page.on('websocket', ws => {
+        if (new URL(ws.url()).pathname === '/api/graphics') {
+          graphicsOpened++;
+          ws.on('close', () => graphicsClosed++);
+        }
+      });
+      await page.goto(base);
+      await ready.waitFor();
+      let localPane: PaneInfo | undefined, remotePane: PaneInfo | undefined;
+      await until(async () => {
+        const panes = await page.evaluate(async () => (await fetch('/api/panes')).json() as Promise<PaneInfo[]>);
+        localPane = panes.find(pane => pane.host.id === 'local');
+        remotePane = panes.find(pane => pane.host.id === host);
+        return !!localPane && !!remotePane;
+      }, 'The remote machine did not appear');
+      assert.ok(localPane && remotePane);
+      assert.equal(await page.evaluate(key => localStorage.getItem(key), graphicsPreference), null);
+      const image = (data: string) => `printf '\\033[2J\\033[4;2H\\033_Ga=T,t=d,f=100,i=1,c=6,r=2,q=2;${data}\\033\\\\\\033[8;1H'`;
+      herdr('pane', 'run', localPane.paneId, image(red));
+      await until(async () => { const c = await colors(page); return c.red > 50 && c.green === 0; }, 'Local red PNG did not render');
+      await choose(label);
+      remote('pane', 'run', remotePane.paneId, image(green));
+      await until(async () => { const c = await colors(page); return c.green > 50 && c.red === 0; }, 'Remote green PNG did not replace the local PNG');
+      await page.screenshot({ path: join(proof, 'remote-green.png') });
+      const rejected = (hostId: string, terminalId: string) => page.evaluate(({ hostId, terminalId }) =>
+        new Promise<string>((resolve, reject) => {
+          const socket = new WebSocket(new URL('/api/graphics', location.href.replace(/^http/, 'ws')));
+          const timer = setTimeout(() => { socket.close(); reject(new Error('Graphics attach rejection timed out')); }, 3000);
+          let message = '';
+          socket.onopen = () => socket.send(JSON.stringify({ type: 'graphics-attach', hostId, terminalId,
+            geometry: { cols: 80, rows: 24, cellWidth: 9, cellHeight: 15 } }));
+          socket.onmessage = event => { message = typeof event.data === 'string' ? event.data : 'unexpected image'; };
+          socket.onclose = () => { clearTimeout(timer); resolve(message); };
+        }), { hostId, terminalId });
+      for (const [hostId, terminalId] of [[host, localPane.terminalId], [`ssh:${'b'.repeat(32)}`, remotePane.terminalId]]) {
+        assert.deepEqual(JSON.parse(await rejected(hostId, terminalId)), { type: 'graphics-unavailable' });
+        assert.ok((await colors(page)).green > 50, 'A rejected request displaced the remote viewer');
+      }
+      await choose('Isolated test PC');
+      await until(async () => { const c = await colors(page); return c.red > 50 && c.green === 0; }, 'Remote PNG leaked into the local pane');
+      await until(async () => graphicsClosed >= 4, 'Old graphics viewers did not close on host switch');
+
+      // Stop only the graphics forward, not the remote server's client socket:
+      // the native herdr terminal attach command also needs that socket.
+      const dir = await generation();
+      mux(dir, 'cancel');
+      await rm(join(dir, 'g'), { force: true });
+      try {
+        await choose(label);
+        await until(async () => !!(await graphicsStatus.textContent()), 'No graphics failure was shown');
+        await assertRemoteInput('TEXT_WITHOUT_GRAPHICS');
+        const c = await colors(page);
+        assert.equal(c.red + c.green, 0, 'An image persisted with the graphics socket missing');
+      } finally { mux(dir, 'forward'); }
+      await changeImages(false);
+      await changeImages(true);
+      await until(async () => (await colors(page)).green > 50, 'Remote image did not return after the socket recovered');
+
+      await changeImages(false);
+      const offSockets = graphicsOpened;
+      await page.reload();
+      await ready.waitFor();
+      await choose(label);
+      assert.equal(await checkbox.isChecked(), false);
+      assert.equal(await page.evaluate(key => localStorage.getItem(key), graphicsPreference), 'false');
+      remote('pane', 'run', remotePane.paneId, `printf '\\033[38;2;0;0;255mTEXT_WITH_GRAPHICS_OFF\\033[0m\\n'`);
+      await until(async () => (await colors(page)).blue > 20, 'Remote terminal text did not render with graphics off');
+      await assertRemoteInput('INPUT_WITH_GRAPHICS_OFF');
+      const off = await colors(page);
+      assert.equal(off.red + off.green, 0, 'An inline image rendered with the saved setting off');
+      assert.equal(graphicsOpened, offSockets, 'Saved opt-out opened a graphics socket after reload');
+      await page.screenshot({ path: join(proof, 'remote-saved-off.png') });
+      await changeImages(true);
+      await until(async () => (await colors(page)).green > 50, 'Remote image did not return after enabling graphics');
+
+      const beforeDrop = graphicsClosed;
+      mux(dir, 'exit');
+      await ready.waitFor({ state: 'detached' });
+      await until(async () => graphicsClosed > beforeDrop && (await colors(page)).green === 0,
+        'Viewer or image stayed present after SSH disconnected');
+      await choose(label); // Machine loss keeps the existing explicit reconnect behavior.
+      await until(async () => (await colors(page)).green > 50, 'Remote image did not return after SSH reconnected');
+
+      const before = graphicsClosed;
+      await writeFile(policy, '', { mode: 0o600 });
+      await ready.waitFor({ state: 'detached', timeout: 12_000 });
+      await until(async () => graphicsClosed > before && (await colors(page)).green === 0,
+        'Remote viewer or image survived machine revocation');
+      await choose('Isolated test PC');
+      await until(async () => { const c = await colors(page); return c.red > 50 && c.green === 0; }, 'Local image did not survive remote revocation');
+      await page.screenshot({ path: join(proof, 'local-after-revocation.png') });
+
+      await changeImages(false);
+      await page.addInitScript(() => Object.defineProperty(window, 'localStorage', {
+        get() { throw new DOMException('Storage blocked for this page', 'SecurityError'); },
+      }));
+      await page.reload();
+      await ready.waitFor();
+      await until(async () => (await colors(page)).red > 50, 'The default did not enable graphics with storage blocked');
+      await changeImages(false);
+      await until(async () => (await colors(page)).red === 0, 'Could not disable graphics for the page with storage blocked');
+      assert.equal(await checkbox.isChecked(), false);
+      console.log('remote images: default-on local/SSH PNGs, saved off with text/input after reload, blocked storage, host switches, graphics-only failure, SSH reconnect, allowlist revocation');
+    } finally { await browser.close(); }
+  }, async ({ root, env, start }) => {
+    assert.notEqual(process.getuid?.(), 0, 'Run the loopback SSH fixture without root');
+    const exe = (name: string) => execFileSync('/bin/sh', ['-c', `command -v ${name}`], { encoding: 'utf8' }).trim();
+    const sshd = exe('sshd'), ssh = exe('ssh');
+    const folder = join(root, 'config/herdr/sessions', session);
+    graphicsSocket = join(folder, 'herdr-client.sock');
+    remoteCwd = join(root, 'remote-work');
+    remote = (...args) => execFileSync('herdr', ['--session', session, ...args], { env, timeout: 3000, encoding: 'utf8' });
+    await mkdir(remoteCwd);
+    start('herdr-remote', 'herdr', ['--session', session, 'server']);
+    await until(() => socketExists(join(folder, 'herdr.sock')), 'Remote named session did not start');
+    remote('workspace', 'create', '--cwd', remoteCwd, '--label', 'Remote images');
+    await until(() => socketExists(graphicsSocket), 'Remote named session has no client socket');
+
+    // OpenSSH denies Unix-socket forwarding from an unprivileged daemon. Map
+    // this user to root inside a private Linux user/mount namespace only.
+    const username = 'root';
+    const privsep = join(root, 'sshd-empty'), shadow = join(root, 'shadow');
+    await mkdir(privsep, { mode: 0o755 });
+    // The namespace's test account is key-only; don't consult the host shadow file.
+    await writeFile(shadow, 'root:x:20400:0:99999:7:::\n', { mode: 0o600 });
+    const port = await loopbackPort();
+    const hostKey = join(root, 'hostkey'), clientKey = join(root, 'clientkey');
+    for (const key of [hostKey, clientKey]) execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', key]);
+    const authorizedKeys = join(root, 'authorized_keys'), knownHosts = join(root, 'known_hosts');
+    await writeFile(authorizedKeys, await readFile(`${clientKey}.pub`), { mode: 0o600 });
+    await writeFile(knownHosts, `[127.0.0.1]:${port} ${await readFile(`${hostKey}.pub`, 'utf8')}`, { mode: 0o600 });
+    const config = join(root, 'sshd_config'), clientConfig = join(root, 'ssh_config');
+    await writeFile(config, `ListenAddress 127.0.0.1\nPort ${port}\nHostKey ${hostKey}\nPidFile ${root}/sshd.pid\nAuthorizedKeysFile ${authorizedKeys}\nStrictModes no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nAllowUsers ${username}\nPermitRootLogin prohibit-password\nAllowTcpForwarding local\nAllowStreamLocalForwarding local\nPermitUserRC no\nPrintMotd no\nSetEnv ${['HOME', 'PATH', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'XDG_RUNTIME_DIR', 'HERDR_CONFIG_PATH'].map(key => `${key}=${env[key]}`).join(' ')}\n`);
+    await writeFile(clientConfig, `Host beardr-loopback\n HostName 127.0.0.1\n Port ${port}\n User ${username}\nHost *\n UserKnownHostsFile ${knownHosts}\n GlobalKnownHostsFile /dev/null\n StrictHostKeyChecking yes\n IdentityFile ${clientKey}\n IdentitiesOnly yes\n BatchMode yes\n ConnectTimeout 1\n`);
+    await writeFile(join(root, 'ssh'), `#!/bin/sh\nexec '${ssh}' -F '${clientConfig}' "$@"\n`, { mode: 0o700 });
+    start('sshd', 'unshare', ['--map-auto', '--map-root-user', '--mount', '/bin/sh', '-c',
+      'mount --bind "$1" /usr/share/empty.sshd && mount --bind "$2" /etc/shadow && ' +
+      'mount -t devpts -o newinstance,ptmxmode=0666,mode=0620,gid=5 devpts /dev/pts && ' +
+      'mount --bind /dev/pts/ptmx /dev/ptmx && exec "$3" -D -e -f "$4"',
+      'fixture-sshd', privsep, shadow, sshd, config]);
+    await until(async () => {
+      try { return execFileSync(ssh, ['-F', clientConfig, 'beardr-loopback', 'printf SSH_READY'], { timeout: 1200, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }) === 'SSH_READY'; }
+      catch { return false; }
+    }, 'Temporary SSH server did not accept the temporary key; see sshd.log');
+
+    const catalog = join(env.XDG_STATE_HOME!, 'herdr/client');
+    await mkdir(catalog, { recursive: true });
+    await writeFile(join(catalog, 'endpoints.json'), JSON.stringify({ version: 1, ssh: [{ id, label, target: 'beardr-loopback', session, enabled: true }] }));
+    env.HERDR_PLUGIN_CONFIG_DIR = join(root, 'plugin');
+    policy = join(env.HERDR_PLUGIN_CONFIG_DIR, 'env');
+    await mkdir(env.HERDR_PLUGIN_CONFIG_DIR, { mode: 0o700 });
+    await writeFile(policy, `BEARDR_ALLOWED_MACHINES=${id}\n`, { mode: 0o600 });
+  });
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  if (process.argv.includes('--remote')) await testRemoteGraphics();
+  else await testGatewayGraphics();
+}
