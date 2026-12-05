@@ -467,7 +467,12 @@ impl Herdr {
             self.rpc("workspace.list", json!({})),
             self.rpc("tab.list", json!({})),
             // Older servers can still provide the pane list without agent ordering metadata.
-            async { Ok(self.rpc("agent.list", json!({})).await.unwrap_or(Value::Null)) }
+            async {
+                Ok(self
+                    .rpc("agent.list", json!({}))
+                    .await
+                    .unwrap_or(Value::Null))
+            }
         )?;
         Ok(Value::Array(self.project_list(
             panes,
@@ -602,7 +607,10 @@ fn project_list(
         let mut item = named(&workspace_index, id);
         item["order"] = json!(order);
         let worktree = &workspace["worktree"];
-        if let Some(repo) = worktree["repo_name"].as_str().and_then(|repo| display_text(repo, SUMMARY_MAX)) {
+        if let Some(repo) = worktree["repo_name"]
+            .as_str()
+            .and_then(|repo| display_text(repo, SUMMARY_MAX))
+        {
             item["repoName"] = json!(repo);
         }
         if let (Some(repo_key), Some(is_linked)) = (
@@ -661,7 +669,7 @@ fn project_list(
                 item["agentName"] = json!(name);
                 // The local pane and agent queries can straddle a state change.
                 if info["agent_status"].as_str() == pane.agent_status.as_deref() {
-                    if let Some(seq) = info["state_change_seq"].as_u64().filter(|seq| *seq <= (1 << 53) - 1) {
+                    if let Some(seq) = info["state_change_seq"].as_u64().filter(|seq| *seq < (1 << 53)) {
                         item["stateChangeSeq"] = json!(seq);
                     }
                 }
@@ -869,7 +877,16 @@ mod tests {
             {"pane_id":"w2:p1","terminal_id":"t3","agent_status":"working","state_change_seq":71},
             {"pane_id":"w2:p2","terminal_id":"t4","agent_status":"unknown","state_change_seq":9007199254740992u64}
         ]);
-        let list = project_list(panes, &workspaces, &tabs, &agents, "local", "devbox", "linux").unwrap();
+        let list = project_list(
+            panes,
+            &workspaces,
+            &tabs,
+            &agents,
+            "local",
+            "devbox",
+            "linux",
+        )
+        .unwrap();
         assert_eq!(
             list[0],
             json!({"paneId":"w1:p1","terminalId":"t1","label":"Test runner",
@@ -886,7 +903,10 @@ mod tests {
         assert_eq!(list[2]["label"], "w2:p1");
         assert_eq!(list[2]["agentName"], "pi");
         assert!(list[2].get("stateChangeSeq").is_none());
-        assert_eq!(list[2]["workspace"], json!({"id":"w2","label":"w2","order":1}));
+        assert_eq!(
+            list[2]["workspace"],
+            json!({"id":"w2","label":"w2","order":1})
+        );
         assert_eq!(list[2]["tab"], json!({"id":"w2:t1","label":"w2:t1"}));
         assert_eq!(list[3]["agentName"], "Pi");
         assert!(list[3].get("stateChangeSeq").is_none());
@@ -910,7 +930,16 @@ mod tests {
             {"workspace_id":"second","label":"Also main","worktree":worktree(false)},
             {"workspace_id":"child","label":"Worktree","worktree":worktree(true)}
         ]);
-        let list = project_list(panes, &workspaces, &json!([]), &Value::Null, "machine", "Label", "linux").unwrap();
+        let list = project_list(
+            panes,
+            &workspaces,
+            &json!([]),
+            &Value::Null,
+            "machine",
+            "Label",
+            "linux",
+        )
+        .unwrap();
         let child = &list[0]["workspace"];
         let second = &list[1]["workspace"];
         assert_eq!(child["order"], 2);
