@@ -7,7 +7,8 @@ export type HostPlatform = 'linux' | 'macos' | 'wsl';
 export interface HostInfo extends NamedId { platform: HostPlatform }
 export interface HostStatus extends NamedId {
   platform: HostPlatform | null;
-  status: 'local' | 'connecting' | 'connected' | 'unavailable' | 'auth_required' | 'incompatible';
+  status: 'local' | 'local_unavailable' | 'connecting' | 'connected' | 'unavailable' | 'auth_required'
+    | 'host_key_error' | 'ssh_unsupported' | 'herdr_missing' | 'target_changed' | 'incompatible';
   stale: boolean;
   updatedAt: number | null;
 }

@@ -22,7 +22,7 @@ use nix::{
     unistd::geteuid,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
     signal::unix::{signal, SignalKind},
     sync::watch,
@@ -54,14 +54,21 @@ struct Config {
 }
 
 impl Config {
-    fn load() -> Result<Self> {
+    fn load(status_only: bool) -> Result<Self> {
         let home = absolute(env::var_os("HOME").context("missing HOME")?, "HOME")?;
         let root = match env::var_os("HERDR_PLUGIN_ROOT") {
             Some(value) => PathBuf::from(value),
             None => env::current_dir()?,
         };
         let settings_file = plugin::settings_path();
-        let values = plugin::settings(settings_file.as_deref())?;
+        let values = match plugin::settings(settings_file.as_deref()) {
+            Ok(values) => values,
+            Err(err) if status_only => {
+                eprintln!("Warning: ignoring invalid beardr env while locating the control socket: {err:#}");
+                Default::default()
+            }
+            Err(err) => return Err(err),
+        };
         let get = |key| env::var_os(key).or_else(|| values.get(key).cloned().map(Into::into));
         let path =
             |key, fallback: PathBuf| absolute(get(key).unwrap_or_else(|| fallback.into()), key);
@@ -363,13 +370,19 @@ async fn control(listener: UnixListener, app: Arc<App>, status: String) {
         tokio::spawn(async move {
             let _ = timeout(Duration::from_secs(2), async {
                 let mut command = String::new();
-                use tokio::io::AsyncReadExt;
                 BufReader::new(&mut socket)
                     .take(32)
                     .read_line(&mut command)
                     .await?;
                 let response = match command.as_str() {
-                    "status\n" => status,
+                    "status\n" => {
+                        let machines = app.machines.status();
+                        if machines.is_empty() {
+                            status
+                        } else {
+                            format!("{status}\n{}", machines.trim_end())
+                        }
+                    }
                     "stop\n" => "stopping".into(),
                     "code\n" => app.auth.lock().unwrap().issue(Instant::now()),
                     _ => "invalid".into(),
@@ -399,6 +412,7 @@ async fn run(config: Config) -> Result<()> {
         status.push_str(&warning);
     }
     private_directory(&config.state)?;
+    machines::reap_orphans(&config.state, "ssh".as_ref()).await?;
     let device_dir = config
         .devices
         .parent()
@@ -433,6 +447,7 @@ async fn run(config: Config) -> Result<()> {
         identity_limit: Default::default(),
         self_cache: Default::default(),
         herdr: config.herdr,
+        local_list_failed: Default::default(),
         machines,
         home: config.home,
         pi_dir: config.pi_dir,
@@ -473,7 +488,19 @@ async fn ask(config: &Config, command: &str) -> Result<String> {
         );
         stream.write_all(format!("{command}\n").as_bytes()).await?;
         let mut response = String::new();
-        BufReader::new(stream).read_line(&mut response).await?;
+        if command == "status" {
+            const STATUS_LIMIT: u64 = 8 * 1024 * 1024;
+            stream
+                .take(STATUS_LIMIT + 1)
+                .read_to_string(&mut response)
+                .await?;
+            ensure!(
+                (response.len() as u64) <= STATUS_LIMIT,
+                "gateway status too large"
+            );
+        } else {
+            BufReader::new(stream).read_line(&mut response).await?;
+        }
         Ok(response.trim_end().to_owned())
     })
     .await
@@ -499,7 +526,7 @@ async fn main() -> Result<()> {
     if command == "phone-open" {
         return plugin::phone_open();
     }
-    let config = Config::load()?;
+    let config = Config::load(command == "status")?;
     match command.as_str() {
         "run" => run(config).await,
         "start" => plugin::start(&config).await,
@@ -516,7 +543,9 @@ async fn main() -> Result<()> {
             let status = ask(&config, "status").await?;
             ensure!(plugin::is_running(&status), "gateway not running");
             plugin::report_running(&status, "beardr gateway running").await;
-            machines::report_profiles(&config.herdr.binary, &config.machines).await;
+            if let Some((_, machines)) = status.split_once('\n') {
+                println!("{machines}");
+            }
             Ok(())
         }
         "phone-setup" => plugin::phone_setup(&config).await,

@@ -83,8 +83,17 @@ function message(error: unknown): string {
 }
 
 export async function start(transport: Transport, options: { demo?: boolean; onConnectionError?: () => Promise<void> } = {}) {
+  async function readPanes() {
+    try { return await transport.listPanes(); }
+    catch (error) {
+      if (error instanceof GatewayError && error.code === 'herdr_unavailable') return [];
+      throw error;
+    }
+  }
+  const paneRequest = readPanes();
   const [ghostty, initialPanes, initialHosts] = await Promise.all([
-    Ghostty.load(wasmUrl), transport.listPanes(), transport.listHosts?.().catch(() => undefined), document.fonts.ready,
+    Ghostty.load(wasmUrl), paneRequest,
+    paneRequest.then(() => transport.listHosts?.()).catch(() => undefined), document.fonts.ready,
   ]);
   let panes = initialPanes;
   let hosts = initialHosts;
@@ -541,8 +550,10 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
   }
 
   const hostState: Record<HostStatus['status'], string> = {
-    local: '', connecting: '연결 중', connected: '연결됨', unavailable: '연결 불가',
-    auth_required: 'SSH 인증 필요', incompatible: '호환되지 않음',
+    local: '', local_unavailable: '로컬 herdr에 연결할 수 없음', connecting: '연결 중', connected: '연결됨', unavailable: '연결 불가',
+    auth_required: 'SSH 인증 필요', host_key_error: 'SSH 호스트 키 확인 필요',
+    ssh_unsupported: 'OpenSSH 8.7 이상 필요', herdr_missing: '원격 herdr를 찾을 수 없음',
+    target_changed: 'SSH 대상 변경 확인 필요', incompatible: '호환되지 않음',
   };
   let treeVersion = '';
   function renderPanes() {
@@ -594,19 +605,29 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
     if (focused) paneButtons.get(focused)?.focus({ preventScroll: true });
   }
   let refreshing = false;
+  let refreshTimer: number | undefined;
+  function scheduleRefresh() {
+    const hasRemote = hosts?.some(host => host.id !== 'local');
+    if (hasRemote && refreshTimer === undefined) {
+      refreshTimer = window.setInterval(() => { void refreshPanes(); }, 5000);
+    } else if (!hasRemote && refreshTimer !== undefined) {
+      window.clearInterval(refreshTimer);
+      refreshTimer = undefined;
+    }
+  }
   async function refreshPanes() {
     if (!transport.listHosts || refreshing || hidden) return;
     refreshing = true;
     try {
-      const [paneReply, hostReply] = await Promise.allSettled([transport.listPanes(), transport.listHosts()]);
-      if (paneReply.status === 'fulfilled') panes = paneReply.value;
-      if (hostReply.status === 'fulfilled') hosts = hostReply.value;
+      panes = await readPanes().catch(() => panes);
+      hosts = await transport.listHosts().catch(() => hosts);
       renderPanes();
+      scheduleRefresh();
     } finally { refreshing = false; }
   }
   renderPanes();
   if (transport.listHosts) {
-    window.setInterval(() => { void refreshPanes(); }, 5000);
+    scheduleRefresh();
     document.addEventListener('visibilitychange', () => { void refreshPanes(); });
   }
   edit.addEventListener('click', () => {

@@ -11,6 +11,11 @@ const errorText: Record<string, string> = {
   unknown_host: '이 머신은 더 이상 공유되지 않습니다.',
   machine_unavailable: '저장 머신에 연결할 수 없습니다.',
   machine_auth_required: '호스트에서 저장 머신의 SSH 인증을 확인하세요.',
+  machine_host_key_error: '호스트에서 저장 머신의 SSH 호스트 키를 확인하세요.',
+  machine_ssh_unsupported: '게이트웨이에 OpenSSH 8.7 이상이 필요합니다.',
+  machine_herdr_missing: '저장 머신에서 herdr 실행 파일을 찾을 수 없습니다.',
+  machine_target_changed: '저장 머신의 SSH 대상이 바뀌었습니다. 게이트웨이 관리자에게 확인하세요.',
+  machine_session_refused: 'SSH 서버가 새 세션을 거부했습니다. 세션 한도를 확인하세요.',
   machine_incompatible: '저장 머신의 herdr 버전 또는 설정이 호환되지 않습니다.',
   remote_keybindings_unsupported: '저장 머신의 키 설정 파일은 읽을 수 없습니다.',
   unauthenticated: '이 기기를 다시 페어링하세요.',
@@ -80,6 +85,11 @@ function endReason(reason: unknown, exitCode?: unknown): StreamEnd | undefined {
     case 'unknown_host':
     case 'machine_unavailable':
     case 'machine_auth_required':
+    case 'machine_host_key_error':
+    case 'machine_ssh_unsupported':
+    case 'machine_herdr_missing':
+    case 'machine_target_changed':
+    case 'machine_session_refused':
     case 'machine_incompatible': return { kind: 'error', error: new GatewayError(reason) };
     case 'takeover': return { kind: 'takeover' };
     case 'flow-control': return { kind: 'flow-control', code: 4008 };

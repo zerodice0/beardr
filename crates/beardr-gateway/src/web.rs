@@ -4,7 +4,10 @@ use std::{
     net::{IpAddr, Ipv4Addr},
     path::{Component, PathBuf},
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -37,6 +40,7 @@ pub struct App {
     pub identity_limit: IdentityLimit,
     pub self_cache: SelfCache,
     pub herdr: Herdr,
+    pub local_list_failed: AtomicBool,
     pub machines: Arc<Machines>,
     pub home: PathBuf,
     pub pi_dir: PathBuf,
@@ -397,6 +401,8 @@ async fn panes(State(app): State<Shared>, headers: HeaderMap) -> Response {
         return err.response();
     }
     let local = app.herdr.list().await;
+    app.local_list_failed
+        .store(!matches!(local, Ok(Value::Array(_))), Ordering::Relaxed);
     let remote = app.machines.panes();
     match local {
         Ok(Value::Array(mut panes)) => {
@@ -412,9 +418,15 @@ async fn hosts(State(app): State<Shared>, headers: HeaderMap) -> Response {
     if let Err(err) = app.access(&headers).await {
         return err.response();
     }
+    let status =
+        if app.local_list_failed.load(Ordering::Relaxed) || app.herdr.check_socket().is_err() {
+            "local_unavailable"
+        } else {
+            "local"
+        };
     let mut hosts = vec![
         json!({"id":"local", "label":app.herdr.label, "platform":Herdr::local_platform(),
-        "status":"local", "updatedAt":null, "stale":false}),
+        "status":status, "updatedAt":null, "stale":false}),
     ];
     hosts.extend(app.machines.hosts());
     Json(hosts).into_response()

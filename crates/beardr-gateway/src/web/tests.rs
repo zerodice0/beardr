@@ -66,6 +66,7 @@ fn app(dir: &Path, socket: PathBuf) -> Arc<App> {
             remote: None,
         },
         machines: Arc::default(),
+        local_list_failed: Default::default(),
         home: dir.into(),
         pi_dir: dir.into(),
         dist: dir.into(),
@@ -999,6 +1000,9 @@ async fn saved_machine_policy_routing_errors_generations_and_device_revocation()
     const BAD_AUTH: &str = "44444444444444444444444444444444";
     const BAD_VERSION: &str = "55555555555555555555555555555555";
     const SECOND: &str = "66666666666666666666666666666666";
+    const BAD_KEY: &str = "77777777777777777777777777777777";
+    const OLD_SSH: &str = "88888888888888888888888888888888";
+    const NO_HERDR: &str = "99999999999999999999999999999999";
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("machine");
     std::fs::create_dir(&state).unwrap();
@@ -1009,7 +1013,10 @@ async fn saved_machine_policy_routing_errors_generations_and_device_revocation()
         profile(DISABLED, "not-enabled", false),
         profile(BAD_AUTH, "authentication", true),
         profile(BAD_VERSION, "incompatible", true),
-        profile(SECOND, "secondary", true),
+        profile(SECOND, "ssh://test@secondary:2222", true),
+        profile(BAD_KEY, "bad-key", true),
+        profile(OLD_SSH, "old-client", true),
+        profile(NO_HERDR, "missing", true),
     ]);
     let executable = |name, source: &str| -> OsString {
         let path = dir.path().join(name);
@@ -1017,11 +1024,16 @@ async fn saved_machine_policy_routing_errors_generations_and_device_revocation()
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         path.into_os_string()
     };
+    let catalog_file = dir.path().join("catalog.json");
+    std::fs::write(&catalog_file, catalog.to_string()).unwrap();
+    let catalog_failure = dir.path().join("catalog-failure");
     let herdr = executable(
         "herdr-test",
-        &format!(
-            "#!/bin/sh\n[ \"$*\" = 'machine list --json' ] || exit 1\nprintf '%s\\n' '{catalog}'\n"
-        ),
+        r#"#!/bin/sh
+[ "$*" = 'machine list --json' ] || exit 1
+[ ! -e "${0%/*}/catalog-failure" ] || exit 1
+cat "${0%/*}/catalog.json"
+"#,
     );
     let ssh = executable(
         "ssh-test",
@@ -1034,12 +1046,15 @@ case " $* " in
             if [ "$arg" = -S ]; then next=yes; elif [ "${next:-}" = yes ]; then control=$arg; next=no; fi
         done
         case "$*" in
-            *StrictHostKeyChecking=yes*UpdateHostKeys=no*ForwardAgent=no*ForwardX11=no*) ;;
+            *StrictHostKeyChecking=yes*UpdateHostKeys=no*ForwardAgent=no*ForwardX11=no*Tunnel=no*StreamLocalBindMask=0177*RemoteCommand=none*) ;;
             *) exit 40;;
         esac
+        printf '%s\n' "$target" >> "${0%/*}/master-attempts"
         case "$target" in
             authentication) echo 'test-private: Permission denied (publickey).' >&2; exit 255;;
-            operational|secondary|incompatible) ;; *) exit 41;;
+            bad-key) echo 'WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!' >&2; exit 255;;
+            old-client) echo 'Bad configuration option: forkafterauthentication' >&2; exit 255;;
+            operational|ssh://test@secondary:2222|incompatible|missing) ;; *) exit 41;;
         esac
         printf '%s %s\n' "$target" "$$" > "$control.start"
         exec sleep 60
@@ -1051,18 +1066,29 @@ case " $* " in
             last=$arg
         done
         case "$last" in
-            *'status server --json')
-                [ "$last" = "uname -sr && exec herdr --session 'machine-test' status server --json" ] || exit 43
+            *'status server --json'*)
+                case "$last" in "/bin/sh -c "*" beardr 'machine-test'") ;; *) exit 43;; esac
                 version=0.9.5
-                case "$(cat "$control.start")" in incompatible*) version=0.9.4;; esac
-                printf 'Linux test\n{"running":true,"compatible":true,"session":"machine-test","socket":"/dummy/herdr.sock","version":"%s","protocol":22}\n' "$version"
+                case "$(cat "$control.start")" in incompatible*) version=0.9.4;; missing*) exit 127;; esac
+                printf '/test bin/herdr\nLinux test\n{"running":true,"compatible":true,"session":"machine-test","socket":"/dummy/herdr.sock","version":"%s","protocol":22}\n' "$version"
                 ;;
             beardr.invalid) case " $* " in *' -O forward '*) exit 0;; *) exit 44;; esac;;
-            "exec herdr --session 'machine-test' terminal attach 'term_abcd'"*)
+            "/bin/sh -c "*" beardr '/test bin/herdr' --session 'machine-test' terminal attach 'term_abcd'"*)
+                printf '%s\n' "$$" >> "$control.attempts"
+                if [ -e "$control.external-busy" ] || [ -e "$control.local-busy" ]; then
+                    rm -f "$control.local-busy"
+                    echo 'terminal already has an attached client'
+                    exit 1
+                fi
+                if [ -e "$control.refused" ]; then
+                    echo 'Master refused session request: Session open refused by peer' >&2
+                    exit 255
+                fi
                 printf '%s' "$$" > "$control.attach"
                 stty raw -echo
                 printf 'STARTUP_DIAGNOSTIC\033[?2026hATTACHED'
-                exec cat
+                trap 'sleep 0.2; exit 0' TERM
+                while IFS= read -r line; do :; done
                 ;;
             *) exit 45;;
         esac
@@ -1073,9 +1099,12 @@ esac
     let settings = dir.path().join("env");
     std::fs::write(
         &settings,
-        format!("{ALLOW}={GOOD},{DISABLED},{BAD_AUTH},{BAD_VERSION},{SECOND}\n"),
+        format!("{ALLOW}={GOOD},{DISABLED},{BAD_AUTH},{BAD_VERSION},{SECOND},{BAD_KEY},{OLD_SSH},{NO_HERDR}\n"),
     )
     .unwrap();
+    std::fs::set_permissions(&settings, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let snapshot_failure = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fail_snapshot = snapshot_failure.clone();
     let app = app(dir.path(), dir.path().join("local-herdr-not-running.sock"));
     let local = fake_local(&app.local.0).await;
     let router = router(app.clone());
@@ -1114,6 +1143,10 @@ esac
                 let mux = UnixListener::bind(path.join("c")).unwrap();
                 let api = UnixListener::bind(path.join("a")).unwrap();
                 let calls = fake_calls.clone();
+                let fail_snapshot = fail_snapshot.clone();
+                let primary = std::fs::read_to_string(path.join("c.start"))
+                    .unwrap()
+                    .starts_with("operational ");
                 servers.spawn(async move {
                     let _mux = mux;
                     let pane = json!({"pane_id":"p1","terminal_id":"term_abcd","workspace_id":"w1","tab_id":"t1","title":"Test pane"});
@@ -1124,6 +1157,10 @@ esac
                         let req: Value = serde_json::from_str(&line).unwrap();
                         let method = req["method"].as_str().unwrap();
                         calls.lock().unwrap().push(method.to_owned());
+                        if method == "session.snapshot" && primary && fail_snapshot.swap(false, Ordering::Relaxed) {
+                            drop(socket);
+                            continue;
+                        }
                         let result = match method {
                             "ping" => json!({"version":"0.9.5","protocol":22}),
                             "session.snapshot" => json!({"snapshot":{"version":"0.9.5","protocol":22,
@@ -1174,9 +1211,12 @@ esac
         (DISABLED, "unknown_host"),
         (BAD_AUTH, "machine_auth_required"),
         (BAD_VERSION, "machine_incompatible"),
+        (BAD_KEY, "machine_host_key_error"),
+        (OLD_SSH, "machine_ssh_unsupported"),
+        (NO_HERDR, "machine_herdr_missing"),
     ] {
-        if matches!(id, BAD_AUTH | BAD_VERSION) {
-            timeout(Duration::from_secs(5), async {
+        if !matches!(id, OTHER | DISABLED) {
+            timeout(Duration::from_secs(10), async {
                 while !app
                     .machines
                     .route(&host(id))
@@ -1232,6 +1272,22 @@ esac
         .await
         .unwrap();
     assert_eq!(bindings.status(), StatusCode::FORBIDDEN);
+    for (flag, diagnosis) in [
+        ("external-busy", "attach_busy"),
+        ("refused", "machine_session_refused"),
+    ] {
+        std::fs::write(control.with_extension(flag), "").unwrap();
+        let mut denied = connect(ws_request(addr, ORIGIN)).await;
+        write(&mut denied, open("attach", host(GOOD), "term_abcd")).await;
+        loop {
+            let message = non_output(&mut denied).await;
+            if message["type"] == "error" {
+                assert_eq!(message["code"], diagnosis);
+                break;
+            }
+        }
+        std::fs::remove_file(control.with_extension(flag)).unwrap();
+    }
     let mut other = connect(ws_request(addr, ORIGIN)).await;
     write(&mut other, open("attach", host(SECOND), "term_abcd")).await;
     assert_eq!(
@@ -1278,6 +1334,89 @@ esac
             .count(),
         1
     );
+    tokio::time::sleep(Duration::from_millis(1050)).await;
+    write(
+        &mut writer,
+        json!({"type":"input","id":3,"data":"after expiry"}),
+    )
+    .await;
+    assert_eq!(
+        read(&mut writer).await,
+        json!({"type":"input-accepted","id":3})
+    );
+    assert_eq!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|method| method.as_str() == "pane.get")
+            .count(),
+        2
+    );
+    let attempts = || {
+        std::fs::read_to_string(control.with_extension("attempts"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    let before = attempts();
+    std::fs::write(control.with_extension("local-busy"), "").unwrap();
+    write(&mut writer, json!({"type":"detach"})).await;
+    assert_eq!(non_output(&mut writer).await["reason"], "normal");
+    // Reconnect while the previous fake SSH process is still handling SIGTERM.
+    let mut writer = connect(ws_request(addr, ORIGIN)).await;
+    write(&mut writer, open("attach", host(GOOD), "term_abcd")).await;
+    assert_eq!(
+        read(&mut writer).await,
+        json!({"type":"snapshot","data":"","offset":0,"role":"writer"})
+    );
+    ready(&mut writer).await;
+    assert_eq!(attempts(), before + 2);
+    snapshot_failure.store(true, Ordering::Relaxed);
+    timeout(Duration::from_secs(7), async {
+        while app.machines.route(&host(GOOD)).is_ok() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let response = router
+        .clone()
+        .oneshot(req("GET", "/api/hosts", OWNER).body(body()).unwrap())
+        .await
+        .unwrap();
+    let hosts: Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(hosts[0]["status"], "local_unavailable");
+    let stale = hosts
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == host(GOOD))
+        .unwrap();
+    assert_eq!(stale["stale"], true);
+    assert_eq!(stale["status"], "unavailable");
+    assert_eq!(get_panes().await.as_array().unwrap().len(), 2);
+    let mut denied = connect(ws_request(addr, ORIGIN)).await;
+    write(&mut denied, open("attach", host(GOOD), "term_abcd")).await;
+    assert_eq!(
+        read(&mut denied).await,
+        json!({"type":"error","code":"machine_unavailable"})
+    );
+    write(
+        &mut writer,
+        json!({"type":"input","id":4,"data":"existing writer works while stale"}),
+    )
+    .await;
+    assert_eq!(
+        non_output(&mut writer).await,
+        json!({"type":"input-accepted","id":4})
+    );
+    assert_eq!(wait_machine(GOOD, "").await, control);
     let mut replacement = connect(ws_request(addr, ORIGIN)).await;
     write(&mut replacement, open("take-over", host(GOOD), "term_abcd")).await;
     ready(&mut replacement).await;
@@ -1358,13 +1497,65 @@ esac
     let mut owner = connect(ws_request(addr, ORIGIN)).await;
     write(&mut owner, open("attach", host(GOOD), "term_abcd")).await;
     ready(&mut owner).await;
-    std::fs::write(settings, format!("{ALLOW}=\n")).unwrap();
-    assert_eq!(non_output(&mut owner).await["code"], "unknown_host");
+    let attempt_log = std::fs::read_to_string(dir.path().join("master-attempts")).unwrap();
+    for error in ["authentication", "bad-key", "old-client"] {
+        assert_eq!(
+            attempt_log.lines().filter(|value| *value == error).count(),
+            1
+        );
+    }
+    std::fs::write(&catalog_failure, "").unwrap();
+    // Revoke SECOND even while the catalog is unavailable. GOOD survives one
+    // failed catalog read, then closes on the next consecutive failure.
+    std::fs::write(&settings, format!("{ALLOW}={GOOD}\n")).unwrap();
     assert_eq!(non_output(&mut other).await["code"], "unknown_host");
-    assert!(app
-        .machines
-        .route(&host(GOOD))
-        .is_err_and(|e| e.code() == "unknown_host"));
+    timeout(Duration::from_secs(3), async {
+        while !app
+            .machines
+            .status()
+            .contains("retaining previous profiles")
+        {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(wait_machine(GOOD, "").await, control);
+    assert_eq!(non_output(&mut owner).await["code"], "unknown_host");
+    assert!(app.machines.status().contains("remote connections closed"));
+    std::fs::remove_file(catalog_failure).unwrap();
+    let mut changed = catalog.clone();
+    changed[0]["target"] = json!("different-target");
+    std::fs::write(&catalog_file, changed.to_string()).unwrap();
+    timeout(Duration::from_secs(8), async {
+        while !app.machines.status().contains("target_changed") {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        app.machines.route(&host(GOOD)).err(),
+        Some(MachineError::TargetChanged)
+    );
+    let attempt_log = std::fs::read_to_string(dir.path().join("master-attempts")).unwrap();
+    assert!(!attempt_log.contains("different-target"));
+    std::fs::write(&settings, format!("{ALLOW}={GOOD},malformed\n")).unwrap();
+    timeout(Duration::from_secs(8), async {
+        while !app
+            .machines
+            .status()
+            .contains("expected comma-separated herdr profile IDs")
+        {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        app.machines.route(&host(GOOD)).err(),
+        Some(MachineError::Unknown)
+    );
     app.stop.send_replace(true);
     manager.await.unwrap();
     assert!(!control.exists());

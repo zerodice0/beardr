@@ -11,8 +11,8 @@ use anyhow::{bail, ensure, Context, Result};
 use tokio::{
     io::AsyncReadExt,
     process::{Child, Command},
-    sync::{watch, Mutex as AsyncMutex},
-    time::{timeout, Instant},
+    sync::{watch, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore},
+    time::{sleep, timeout, Instant},
 };
 
 use crate::{
@@ -29,6 +29,10 @@ const PAUSE_MAX: Duration = Duration::from_secs(10);
 const STALL: Duration = Duration::from_secs(2);
 const IDLE: Duration = Duration::from_secs(30);
 const READY_MAX: Duration = Duration::from_secs(6);
+const SESSION_LIMIT: usize = 32;
+const REATTACH_WINDOW: Duration = Duration::from_millis(1200);
+const REATTACH_DELAY: Duration = Duration::from_millis(80);
+const REATTACH_ATTEMPTS: usize = 4;
 const SCROLL_TTL: Duration = Duration::from_secs(1);
 const FRAME: &[u8] = b"\x1b[?2026h";
 
@@ -70,6 +74,7 @@ struct Output {
     pane_missing: bool,
     detached: bool,
     exit: Option<End>,
+    finished_at: Option<Instant>,
     startup_suffix: Vec<u8>,
 }
 
@@ -87,6 +92,7 @@ impl Output {
             pane_missing: false,
             detached: false,
             exit: None,
+            finished_at: None,
             startup_suffix: Vec::new(),
         }
     }
@@ -101,6 +107,12 @@ impl Output {
         if self.clients.is_empty() {
             self.last_empty = Instant::now();
         }
+    }
+
+    fn reattach_until(&self) -> Option<Instant> {
+        self.finished_at
+            .filter(|_| self.detached && self.exit == Some(End::Normal))
+            .map(|finished| finished + REATTACH_WINDOW)
     }
 
     fn trim(&mut self) {
@@ -275,8 +287,14 @@ struct InputState {
     prefix: bool,
 }
 
+struct TerminalPty {
+    pty: Arc<Pty>,
+    cols: u16,
+    rows: u16,
+}
+
 pub struct Session {
-    pty: Pty,
+    pty: Mutex<TerminalPty>,
     terminal: String,
     herdr: Herdr,
     out: Mutex<Output>,
@@ -301,8 +319,67 @@ impl Session {
             .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
-    async fn run(self: Arc<Self>, mut child: Child, stop: watch::Receiver<bool>) {
-        let mut stop = stop;
+    fn resize(&self, cols: u16, rows: u16) {
+        let mut pty = self.pty.lock().unwrap();
+        pty.cols = cols;
+        pty.rows = rows;
+        let _ = pty.pty.resize(cols, rows);
+    }
+
+    async fn run(
+        self: Arc<Self>,
+        mut child: Child,
+        mut stop: watch::Receiver<bool>,
+        slot: OwnedSemaphorePermit,
+        retry_until: Option<Instant>,
+    ) {
+        let mut pty = self.pty.lock().unwrap().pty.clone();
+        let mut retries = 0;
+        let reason = loop {
+            let reason = self.run_attempt(&pty, child, &mut stop).await;
+            let can_retry = || {
+                retry_until.is_some_and(|until| Instant::now() < until)
+                    && !*stop.borrow()
+                    && !self.out.lock().unwrap().detached
+                    && self.remote_error().is_none()
+            };
+            if reason != End::Busy || retries >= REATTACH_ATTEMPTS || !can_retry() {
+                break reason;
+            }
+            retries += 1;
+            sleep(REATTACH_DELAY).await;
+            if !can_retry() {
+                break reason;
+            }
+            let command = self
+                .herdr
+                .remote
+                .as_ref()
+                .unwrap()
+                .attach(&self.terminal, false);
+            let mut current = self.pty.lock().unwrap();
+            let Ok((next, next_child)) =
+                command.and_then(|cmd| Ok(Pty::spawn(cmd, current.cols, current.rows)?))
+            else {
+                break End::Error;
+            };
+            pty = Arc::new(next);
+            current.pty = pty.clone();
+            child = next_child;
+        };
+        let mut out = self.out.lock().unwrap();
+        drop(slot);
+        out.exit = Some(reason);
+        out.finished_at = Some(Instant::now());
+        self.changed();
+    }
+
+    async fn run_attempt(
+        &self,
+        pty: &Pty,
+        mut child: Child,
+        stop: &mut watch::Receiver<bool>,
+    ) -> End {
         let diagnostic = child.stderr.take().map(|pipe| {
             tokio::spawn(async move {
                 let mut buf = Vec::new();
@@ -349,7 +426,7 @@ impl Session {
                 _ = stop.changed() => {},
                 _ = tick.tick() => {},
                 _ = changed.changed() => {},
-                result = self.pty.read(&mut bytes[..budget]), if budget > 0 => match result {
+                result = pty.read(&mut bytes[..budget]), if budget > 0 => match result {
                     Ok(0) => break None,
                     Ok(count) => {
                         let mut out = self.out.lock().unwrap();
@@ -374,7 +451,14 @@ impl Session {
             }
         };
         if forced.is_some() {
-            let _ = child.start_kill();
+            if remote_attach && forced == Some(End::Normal) {
+                if let Some(pid) = child.id() {
+                    // Let the SSH client unwind its multiplexed session.
+                    unsafe { nix::libc::kill(pid as i32, nix::libc::SIGTERM) };
+                }
+            } else {
+                let _ = child.start_kill();
+            }
         }
         let code = match timeout(Duration::from_secs(2), child.wait()).await {
             Ok(Ok(status)) => status.code(),
@@ -395,12 +479,22 @@ impl Session {
             Vec::new()
         };
         let diagnostic = String::from_utf8_lossy(&diagnostic);
-        let mut out = self.out.lock().unwrap();
-        let reason = forced.unwrap_or_else(|| {
+        let out = self.out.lock().unwrap();
+        forced.unwrap_or_else(|| {
             if let Some(error) = self.remote_error() {
                 End::Machine(error)
+            } else if remote_attach && code == Some(127) {
+                End::Machine(MachineError::HerdrMissing)
             } else if remote_attach && code == Some(255) {
-                End::Machine(MachineError::Unavailable)
+                let reason = if diagnostic.contains("Session open refused by peer")
+                    || diagnostic.contains("administratively prohibited")
+                    || diagnostic.contains("session request failed")
+                {
+                    MachineError::SessionRefused
+                } else {
+                    MachineError::Unavailable
+                };
+                End::Machine(reason)
             } else if diagnostic.contains("terminal attach taken over")
                 || (remote_attach
                     && code == Some(1)
@@ -426,9 +520,7 @@ impl Session {
             } else {
                 End::Exited(code)
             }
-        });
-        out.exit = Some(reason);
-        self.changed();
+        })
     }
 }
 
@@ -436,6 +528,7 @@ type SessionKey = (String, String, Option<PathBuf>);
 
 pub struct Terminals {
     sessions: AsyncMutex<HashMap<SessionKey, Arc<Session>>>,
+    slots: Arc<Semaphore>,
     stop: watch::Receiver<bool>,
 }
 
@@ -443,6 +536,7 @@ impl Terminals {
     pub fn new(stop: watch::Receiver<bool>) -> Self {
         Self {
             sessions: AsyncMutex::new(HashMap::new()),
+            slots: Arc::new(Semaphore::new(SESSION_LIMIT)),
             stop,
         }
     }
@@ -479,71 +573,123 @@ impl Terminals {
                 .as_ref()
                 .map(|remote| remote.generation().into()),
         );
-        let existing = self
-            .sessions
-            .lock()
-            .await
-            .get(&key)
-            .filter(|session| session.out.lock().unwrap().exit.is_none())
-            .cloned();
-        if let Some(session) = existing {
-            return Self::join(session, cols, rows, takeover).await;
-        }
-        let pane = herdr
-            .pane_for_terminal(terminal)
-            .await?
-            .ok_or(PaneNotFound)?;
-        let mut sessions = self.sessions.lock().await;
-        ensure!(!*self.stop.borrow(), "gateway shutting down");
-        sessions.retain(|_, session| session.out.lock().unwrap().exit.is_none());
-        if let Some(session) = sessions.get(&key).cloned() {
+        loop {
+            ensure!(!*self.stop.borrow(), "gateway shutting down");
+            let mut sessions = self.sessions.lock().await;
+            sessions.retain(|_, session| {
+                let out = session.out.lock().unwrap();
+                out.exit.is_none()
+                    || out
+                        .reattach_until()
+                        .is_some_and(|until| Instant::now() < until)
+            });
+            let previous = sessions.get(&key).cloned();
+            if let Some(session) = &previous {
+                let (running, detached) = {
+                    let out = session.out.lock().unwrap();
+                    (out.exit.is_none(), out.detached)
+                };
+                if running {
+                    drop(sessions);
+                    if detached {
+                        let mut updates = session.signal.subscribe();
+                        timeout(crate::TERMINAL_SHUTDOWN, async {
+                            while session.out.lock().unwrap().exit.is_none() {
+                                if updates.changed().await.is_err() {
+                                    break;
+                                }
+                            }
+                        })
+                        .await
+                        .context("previous remote attach did not exit")?;
+                    } else if let Some(joined) =
+                        Self::join(session.clone(), cols, rows, takeover).await?
+                    {
+                        return Ok(joined);
+                    }
+                    continue;
+                }
+            }
+            // Reserve capacity before a pane.list RPC. An abandoned request drops
+            // its permit, and existing sessions can be joined even at capacity.
+            let slot = self
+                .slots
+                .clone()
+                .try_acquire_owned()
+                .context("too many attached panes")?;
             drop(sessions);
-            return Self::join(session, cols, rows, takeover).await;
+            let pane = herdr
+                .pane_for_terminal(terminal)
+                .await?
+                .ok_or(PaneNotFound)?;
+            let mut sessions = self.sessions.lock().await;
+            ensure!(!*self.stop.borrow(), "gateway shutting down");
+            if sessions.get(&key).is_some_and(|current| {
+                previous
+                    .as_ref()
+                    .is_none_or(|previous| !Arc::ptr_eq(previous, current))
+            }) {
+                continue;
+            }
+            let retry_until = if takeover {
+                None
+            } else {
+                previous
+                    .as_ref()
+                    .and_then(|session| session.out.lock().unwrap().reattach_until())
+            };
+            let command = if let Some(remote) = &herdr.remote {
+                if let Some(error) = remote.error() {
+                    return Err(error.into());
+                }
+                remote.attach(&pane.terminal_id, takeover)?
+            } else {
+                let mut command = Command::new(&herdr.binary);
+                command
+                    .args(["terminal", "attach", &pane.terminal_id])
+                    .env("HERDR_SOCKET_PATH", &herdr.socket)
+                    .env_remove("HERDR_SESSION");
+                if takeover {
+                    command.arg("--takeover");
+                }
+                command
+            };
+            let (pty, child) = Pty::spawn(command, cols, rows)?;
+            let (signal, updates) = watch::channel(0);
+            let mut out = Output::new();
+            let (id, end, replay) = out.join(false);
+            let session = Arc::new(Session {
+                pty: Mutex::new(TerminalPty {
+                    pty: Arc::new(pty),
+                    cols,
+                    rows,
+                }),
+                terminal: terminal.into(),
+                herdr: herdr.clone(),
+                out: Mutex::new(out),
+                signal,
+                serial_input: AsyncMutex::new(InputState {
+                    pane: pane.pane_id,
+                    last_writer: None,
+                    bottom_checked: None,
+                    prefix: false,
+                }),
+            });
+            sessions.insert(key, session.clone());
+            tokio::spawn(
+                session
+                    .clone()
+                    .run(child, self.stop.clone(), slot, retry_until),
+            );
+            return Ok(Subscription {
+                session,
+                id,
+                end,
+                replay,
+                writer_on_join: true,
+                updates,
+            });
         }
-        ensure!(sessions.len() < 32, "too many attached panes");
-        let command = if let Some(remote) = &herdr.remote {
-            if let Some(error) = remote.error() {
-                return Err(error.into());
-            }
-            remote.attach(&pane.terminal_id, takeover)?
-        } else {
-            let mut command = Command::new(&herdr.binary);
-            command
-                .args(["terminal", "attach", &pane.terminal_id])
-                .env("HERDR_SOCKET_PATH", &herdr.socket)
-                .env_remove("HERDR_SESSION");
-            if takeover {
-                command.arg("--takeover");
-            }
-            command
-        };
-        let (pty, child) = Pty::spawn(command, cols, rows)?;
-        let (signal, updates) = watch::channel(0);
-        let mut out = Output::new();
-        let (id, end, replay) = out.join(false);
-        let session = Arc::new(Session {
-            pty,
-            terminal: terminal.into(),
-            herdr: herdr.clone(),
-            out: Mutex::new(out),
-            signal,
-            serial_input: AsyncMutex::new(InputState {
-                pane: pane.pane_id,
-                last_writer: None,
-                bottom_checked: None,
-                prefix: false,
-            }),
-        });
-        sessions.insert(key, session.clone());
-        tokio::spawn(session.clone().run(child, self.stop.clone()));
-        Ok(Subscription {
-            session,
-            id,
-            end,
-            replay,
-            writer_on_join: true,
-            updates,
-        })
     }
 
     async fn join(
@@ -551,32 +697,32 @@ impl Terminals {
         cols: u16,
         rows: u16,
         takeover: bool,
-    ) -> Result<Subscription> {
+    ) -> Result<Option<Subscription>> {
         let mut state = session.serial_input.lock().await;
         let mut out = session.out.lock().unwrap();
         if let Some(error) = session.remote_error() {
             return Err(error.into());
         }
-        ensure!(
-            !out.pane_missing && !out.detached && out.exit.is_none(),
-            "attach ended; reconnect"
-        );
+        if out.detached || out.exit.is_some() {
+            return Ok(None);
+        }
+        ensure!(!out.pane_missing, "attach ended; reconnect");
         ensure!(out.clients.len() < 16, "too many viewers");
         let (id, end, replay) = out.join(takeover);
         if out.writer == Some(id) {
             state.bottom_checked = None;
-            let _ = session.pty.resize(cols, rows);
+            session.resize(cols, rows);
         }
         session.changed();
         let updates = session.signal.subscribe();
-        Ok(Subscription {
+        Ok(Some(Subscription {
             session: session.clone(),
             id,
             end,
             replay,
             writer_on_join: out.writer == Some(id),
             updates,
-        })
+        }))
     }
 }
 
@@ -840,7 +986,7 @@ impl Subscription {
             && out.exit.is_none()
             && self.session.remote_error().is_none()
         {
-            let _ = self.session.pty.resize(cols, rows);
+            self.session.resize(cols, rows);
         }
     }
 
@@ -925,7 +1071,7 @@ impl Subscription {
             state.last_writer = Some(self.id);
             state.bottom_checked = None;
         }
-        let pty = &self.session.pty;
+        let pty = self.session.pty.lock().unwrap().pty.clone();
         let send = timeout(Duration::from_secs(3), async {
             match input {
                 Input::Raw(raw) if raw.is_empty() => Ok(()),

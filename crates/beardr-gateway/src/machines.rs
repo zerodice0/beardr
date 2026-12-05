@@ -1,7 +1,8 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
-    os::unix::fs::{FileTypeExt, PermissionsExt},
+    fs, io,
+    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
     sync::{Arc, Mutex},
@@ -26,12 +27,19 @@ const REFRESH: Duration = Duration::from_secs(5);
 const COMMAND_LIMIT: Duration = Duration::from_secs(6);
 const PROTOCOL: u64 = 22;
 const HOST_PREFIX: &str = "ssh:";
+const GENERATION_PREFIX: &str = "s";
+const FAILURE_LIMIT: u8 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MachineError {
     Unknown,
     Unavailable,
     Authentication,
+    HostKey,
+    SshVersion,
+    HerdrMissing,
+    TargetChanged,
+    SessionRefused,
     Incompatible,
 }
 
@@ -41,6 +49,11 @@ impl MachineError {
             Self::Unknown => "unknown_host",
             Self::Unavailable => "machine_unavailable",
             Self::Authentication => "machine_auth_required",
+            Self::HostKey => "machine_host_key_error",
+            Self::SshVersion => "machine_ssh_unsupported",
+            Self::HerdrMissing => "machine_herdr_missing",
+            Self::TargetChanged => "machine_target_changed",
+            Self::SessionRefused => "machine_session_refused",
             Self::Incompatible => "machine_incompatible",
         }
     }
@@ -107,12 +120,13 @@ struct Profile {
 }
 
 fn safe_target(target: &str) -> bool {
-    // Saved SSH aliases and user@host (including IPv6) are sufficient. In
-    // particular, prevent percent expansion in user-configured ProxyCommand.
-    !target.is_empty()
-        && !target.starts_with('-')
+    // Permit the ssh:// scheme, but not path components or percent expansion
+    // in user-configured ProxyCommand.
+    let authority = target.strip_prefix("ssh://").unwrap_or(target);
+    !authority.is_empty()
+        && !authority.starts_with('-')
         && target.len() <= 255
-        && target
+        && authority
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-@:[]".contains(&b))
 }
@@ -193,34 +207,11 @@ async fn catalog(binary: &OsStr) -> MachineResult<Vec<Profile>> {
     serde_json::from_slice(&output.stdout).map_err(|_| MachineError::Unavailable)
 }
 
-pub async fn report_profiles(binary: &OsStr, policy: &Policy) {
-    let Ok(rows) = catalog(binary).await else {
-        println!("Could not read saved herdr machines.");
-        return;
-    };
-    if rows.is_empty() {
-        return;
-    }
-    println!(
-        "Saved herdr machines (set {ALLOW} in the beardr env file to share enabled profiles):"
-    );
-    let allowed = policy.read().unwrap_or_default();
-    for profile in rows.iter().filter(|row| profile_id(&row.id)) {
-        let state = if !profile.enabled {
-            "disabled"
-        } else if allowed.contains(&profile.id) {
-            "allowed"
-        } else {
-            "not shared"
-        };
-        println!("  {}  {:?}  ({state})", profile.id, profile.label);
-    }
-}
-
 pub struct Remote {
     ssh: OsString,
     control: PathBuf,
     session: String,
+    binary: String,
     pub platform: &'static str,
     pub retired: watch::Receiver<Option<MachineError>>,
 }
@@ -255,9 +246,10 @@ impl Remote {
         // not from the browser. Both use a restricted shell-safe alphabet.
         cmd.args(["-tt", "-e", "none", "--", "beardr.invalid"])
             .arg(format!(
-                "exec herdr --session '{}' terminal attach '{}'{}",
-                self.session,
-                terminal,
+                "/bin/sh -c 'exec \"$@\"' beardr {} --session {} terminal attach {}{}",
+                shell_quote(&self.binary),
+                shell_quote(&self.session),
+                shell_quote(terminal),
                 if takeover { " --takeover" } else { "" }
             ));
         Ok(cmd)
@@ -283,9 +275,70 @@ fn mux(binary: &OsStr, control: &Path) -> Command {
     cmd
 }
 
+// Called under the gateway's state lock, before starting any new master.
+pub async fn reap_orphans(state: &Path, ssh: &OsStr) -> Result<()> {
+    for item in fs::read_dir(state)? {
+        let item = item?;
+        let name = item.file_name();
+        let Some(suffix) = name
+            .as_encoded_bytes()
+            .strip_prefix(GENERATION_PREFIX.as_bytes())
+        else {
+            continue;
+        };
+        if suffix.len() != 6 || !suffix.iter().all(u8::is_ascii_alphanumeric) {
+            continue;
+        }
+        let dir = item.path();
+        let metadata = fs::symlink_metadata(&dir)?;
+        if !metadata.is_dir()
+            || metadata.uid() != nix::unistd::geteuid().as_raw()
+            || metadata.mode() & 0o777 != 0o700
+        {
+            continue;
+        }
+        let control = dir.join("c");
+        match fs::symlink_metadata(&control) {
+            Ok(meta) if meta.file_type().is_socket() && meta.uid() == metadata.uid() => {
+                let mut exit = mux(ssh, &control);
+                exit.args(["-O", "exit", "--", "beardr.invalid"]);
+                if !command(exit, 8192)
+                    .await
+                    .is_ok_and(|reply| reply.status.success())
+                {
+                    // A dead master can leave its socket behind (e.g. SIGKILL).
+                    // Do not unlink a live control socket if the exit request failed.
+                    let check = timeout(
+                        Duration::from_millis(500),
+                        tokio::net::UnixStream::connect(&control),
+                    )
+                    .await;
+                    ensure!(
+                        matches!(check, Ok(Err(err)) if matches!(err.kind(),
+                        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound)),
+                        "could not close an orphaned gateway SSH master"
+                    );
+                }
+            }
+            Ok(_) => continue,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        fs::remove_dir_all(dir)?;
+    }
+    Ok(())
+}
+
 fn classify_stderr(stderr: &[u8]) -> MachineError {
     let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
-    if text.contains("permission denied (")
+    if text.contains("host key verification failed")
+        || text.contains("remote host identification has changed")
+        || text.contains("no matching host key type found")
+    {
+        MachineError::HostKey
+    } else if text.contains("bad configuration option: forkafterauthentication") {
+        MachineError::SshVersion
+    } else if text.contains("permission denied (")
         || text.contains("agent refused operation")
         || text.contains("too many authentication failures")
         || text.contains("authentication failed")
@@ -303,16 +356,37 @@ struct Master {
 
 impl Master {
     fn spawn(ssh: &OsStr, target: &str, control: &Path) -> MachineResult<Self> {
-        let mut child = Command::new(ssh)
+        let mut cmd = Command::new(ssh);
+        #[cfg(target_os = "linux")]
+        {
+            let parent = unsafe { nix::libc::getpid() };
+            // Also check for death between fork and installing the signal.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if nix::libc::prctl(nix::libc::PR_SET_PDEATHSIG, nix::libc::SIGTERM) == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if nix::libc::getppid() != parent {
+                        return Err(io::Error::from_raw_os_error(nix::libc::ESRCH));
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let mut child = cmd
             .env("LC_ALL", "C")
             .args([
                 "-oBatchMode=yes",
                 "-oStrictHostKeyChecking=yes",
                 "-oUpdateHostKeys=no",
+                "-oVerifyHostKeyDNS=no",
                 "-oAddKeysToAgent=no",
                 "-oForwardAgent=no",
                 "-oForwardX11=no",
                 "-oClearAllForwardings=yes",
+                "-oTunnel=no",
+                "-oStreamLocalBindMask=0177",
+                "-oRemoteCommand=none",
                 "-oPermitLocalCommand=no",
                 "-oControlPersist=no",
                 "-oForkAfterAuthentication=no",
@@ -367,35 +441,75 @@ impl Drop for Master {
     }
 }
 
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+// The login shell parses only the /bin/sh invocation and quoted arguments.
+// Include the fixed installation locations used by herdr's own SSH discovery.
+const DISCOVER: &str = r#"
+usable() { case "$1" in /*) [ -f "$1" ] && [ -x "$1" ]; ;; *) return 1;; esac; }
+binary=$(command -v herdr)
+if ! usable "$binary"; then
+    home=${HOME:-}
+    user=${USER:-}
+    version=0.9.5
+    binary=
+    for candidate in \
+        "${home:+$home/.local/bin/herdr}" \
+        "${home:+$home/.linuxbrew/bin/herdr}" \
+        /opt/homebrew/bin/herdr /usr/local/bin/herdr /usr/bin/herdr \
+        /home/linuxbrew/.linuxbrew/bin/herdr \
+        "${home:+$home/.local/share/mise/installs/herdr/$version/bin/herdr}" \
+        "${home:+$home/.local/share/mise/installs/herdr/$version/herdr}" \
+        "${home:+$home/.local/share/mise/installs/github-ogulcancelik-herdr/$version/herdr}" \
+        "${home:+$home/.nix-profile/bin/herdr}" \
+        "${user:+/etc/profiles/per-user/$user/bin/herdr}" \
+        /nix/var/nix/profiles/default/bin/herdr /run/current-system/sw/bin/herdr
+    do
+        if usable "$candidate"; then binary=$candidate; break; fi
+    done
+    [ -n "$binary" ] || exit 127
+fi
+printf '%s\n' "$binary" && uname -sr && exec "$binary" --session "$1" status server --json
+"#;
+
 async fn discover(
     profile: &Profile,
     ssh: &OsStr,
     control: &Path,
     socket: &Path,
-) -> MachineResult<&'static str> {
+) -> MachineResult<(&'static str, String)> {
     while !std::fs::symlink_metadata(control).is_ok_and(|meta| meta.file_type().is_socket()) {
         sleep(Duration::from_millis(50)).await;
     }
     let mut info = mux(ssh, control);
     info.args(["-T", "--", "beardr.invalid"]).arg(format!(
-        "uname -sr && exec herdr --session '{}' status server --json",
-        profile.session
+        "/bin/sh -c {} beardr {}",
+        shell_quote(DISCOVER),
+        shell_quote(&profile.session)
     ));
     let output = command(info, 65536).await?;
     if !output.status.success() {
-        return Err(if matches!(output.status.code(), Some(126 | 127)) {
-            MachineError::Incompatible
-        } else {
-            classify_stderr(&output.stderr)
+        return Err(match output.status.code() {
+            Some(127) => MachineError::HerdrMissing,
+            Some(126) => MachineError::Incompatible,
+            _ => classify_stderr(&output.stderr),
         });
     }
-    let split = output
-        .stdout
-        .iter()
-        .position(|b| *b == b'\n')
+    let mut lines = output.stdout.splitn(3, |b| *b == b'\n');
+    let binary = lines
+        .next()
+        .and_then(|line| std::str::from_utf8(line).ok())
+        .filter(|line| {
+            line.starts_with('/')
+                && line.len() <= 4096
+                && !line.chars().any(|c| c.is_control() || c == '\\')
+        })
         .ok_or(MachineError::Incompatible)?;
-    let (os, status) = output.stdout.split_at(split);
-    let os = String::from_utf8_lossy(os).to_ascii_lowercase();
+    let os = String::from_utf8_lossy(lines.next().ok_or(MachineError::Incompatible)?)
+        .to_ascii_lowercase();
+    let status = lines.next().ok_or(MachineError::Incompatible)?;
     let platform = if os.starts_with("darwin ") {
         "macos"
     } else if os.starts_with("linux ") && os.contains("microsoft") {
@@ -432,7 +546,7 @@ async fn discover(
     if !output.status.success() {
         return Err(MachineError::Unavailable);
     }
-    Ok(platform)
+    Ok((platform, binary.into()))
 }
 
 pub fn supported(reply: &Value) -> bool {
@@ -447,6 +561,7 @@ struct Cache {
     herdr: Option<Herdr>,
     retire: Option<watch::Sender<Option<MachineError>>>,
     platform: Option<&'static str>,
+    stale: bool,
 }
 
 struct Entry {
@@ -468,12 +583,39 @@ impl Entry {
             retire.send_replace(Some(error));
         }
         cache.herdr = None;
+        cache.stale = cache.last_list.is_some();
         cache.state = Some(error);
     }
 }
 
 #[derive(Default)]
-pub struct Machines(Mutex<BTreeMap<String, Arc<Entry>>>);
+struct Registry {
+    entries: BTreeMap<String, Arc<Entry>>,
+    targets: BTreeMap<String, String>,
+    allowed: BTreeSet<String>,
+    known: Vec<Profile>,
+    policy_error: Option<String>,
+    catalog_failures: u8,
+}
+
+#[derive(Default)]
+pub struct Machines(Mutex<Registry>);
+
+impl Cache {
+    fn status(&self) -> &'static str {
+        match self.state {
+            Some(MachineError::Authentication) => "auth_required",
+            Some(MachineError::HostKey) => "host_key_error",
+            Some(MachineError::SshVersion) => "ssh_unsupported",
+            Some(MachineError::HerdrMissing) => "herdr_missing",
+            Some(MachineError::TargetChanged) => "target_changed",
+            Some(MachineError::Incompatible) => "incompatible",
+            Some(_) => "unavailable",
+            None if self.herdr.is_some() => "connected",
+            None => "connecting",
+        }
+    }
+}
 
 impl Machines {
     pub fn route(&self, host: &str) -> MachineResult<Herdr> {
@@ -482,27 +624,67 @@ impl Machines {
             .filter(|id| profile_id(id))
             .ok_or(MachineError::Unknown)?;
         let entries = self.0.lock().unwrap();
-        let entry = entries.get(id).ok_or(MachineError::Unknown)?;
+        let entry = entries.entries.get(id).ok_or(MachineError::Unknown)?;
         let cache = entry.cache.lock().unwrap();
+        if cache.stale {
+            return Err(cache.state.unwrap_or(MachineError::Unavailable));
+        }
         cache
             .herdr
             .clone()
             .ok_or(cache.state.unwrap_or(MachineError::Unavailable))
     }
 
-    pub fn hosts(&self) -> Vec<Value> {
-        self.0.lock().unwrap().values().map(|entry| {
-            let state = entry.cache.lock().unwrap();
-            let status = match state.state {
-                Some(MachineError::Authentication) => "auth_required",
-                Some(MachineError::Incompatible) => "incompatible",
-                Some(_) => "unavailable",
-                None if state.herdr.is_some() => "connected",
-                None => "connecting",
+    pub fn status(&self) -> String {
+        use std::fmt::Write;
+
+        let registry = self.0.lock().unwrap();
+        let mut output = String::new();
+        if let Some(error) = &registry.policy_error {
+            let _ = writeln!(output, "Machine policy error: {error}");
+        }
+        if registry.catalog_failures > 0 {
+            let effect = if registry.catalog_failures < FAILURE_LIMIT {
+                "retaining previous profiles"
+            } else {
+                "remote connections closed"
             };
+            let _ = writeln!(
+                output,
+                "Saved herdr machine catalog unavailable ({effect})."
+            );
+        }
+        for row in registry.known.iter().filter(|row| profile_id(&row.id)) {
+            let state = if !row.enabled {
+                "disabled".into()
+            } else if let Some(entry) = registry.entries.get(&row.id) {
+                let cache = entry.cache.lock().unwrap();
+                format!(
+                    "allowed; {}{}",
+                    cache.status(),
+                    if cache.stale { "; stale" } else { "" }
+                )
+            } else if registry.allowed.contains(&row.id) {
+                "allowed; unavailable".into()
+            } else {
+                "not shared".into()
+            };
+            let _ = writeln!(output, "  {}  {:?}  ({state})", row.id, row.label);
+        }
+        for id in &registry.allowed {
+            if !registry.known.iter().any(|row| &row.id == id) {
+                let _ = writeln!(output, "  {id}  (allowed; not found in catalog)");
+            }
+        }
+        output
+    }
+
+    pub fn hosts(&self) -> Vec<Value> {
+        self.0.lock().unwrap().entries.values().map(|entry| {
+            let state = entry.cache.lock().unwrap();
             json!({"id":format!("{HOST_PREFIX}{}", entry.profile.id), "label":*entry.label.lock().unwrap(),
-                "platform":state.platform, "status":status, "updatedAt":state.last_list,
-                "stale":state.last_list.is_some() && state.herdr.is_none()})
+                "platform":state.platform, "status":state.status(), "updatedAt":state.last_list,
+                "stale":state.stale})
         }).collect()
     }
 
@@ -510,6 +692,7 @@ impl Machines {
         self.0
             .lock()
             .unwrap()
+            .entries
             .values()
             .flat_map(|entry| {
                 let label = entry.label.lock().unwrap().clone();
@@ -530,8 +713,8 @@ impl Machines {
         {
             desired.insert(profile.id.clone(), profile);
         }
-        let mut entries = self.0.lock().unwrap();
-        entries.retain(|id, entry| {
+        let mut registry = self.0.lock().unwrap();
+        registry.entries.retain(|id, entry| {
             let same = desired.get(id).is_some_and(|profile| {
                 profile.target == entry.profile.target && profile.session == entry.profile.session
             });
@@ -544,7 +727,12 @@ impl Machines {
         });
         desired
             .into_values()
-            .map(|profile| {
+            .filter_map(|profile| {
+                let target = registry
+                    .targets
+                    .entry(profile.id.clone())
+                    .or_insert_with(|| profile.target.clone());
+                let changed = *target != profile.target;
                 let (stop, _) = watch::channel(false);
                 let entry = Arc::new(Entry {
                     label: Mutex::new(profile.label.clone()),
@@ -552,8 +740,15 @@ impl Machines {
                     cache: Mutex::default(),
                     stop,
                 });
-                entries.insert(entry.profile.id.clone(), entry.clone());
-                entry
+                registry
+                    .entries
+                    .insert(entry.profile.id.clone(), entry.clone());
+                if changed {
+                    entry.disconnected(MachineError::TargetChanged);
+                    None
+                } else {
+                    Some(entry)
+                }
             })
             .collect()
     }
@@ -575,17 +770,38 @@ impl Machines {
                 _ = async { let _ = stop.wait_for(|stopped| *stopped).await; } => break,
                 _ = workers.join_next(), if !workers.is_empty() => {},
                 _ = tick.tick() => {
-                    let allowed = policy.read().unwrap_or_default();
-                    // Revoke removed IDs before waiting on the catalog command.
-                    self.0.lock().unwrap().retain(|id, entry| {
-                        let keep = allowed.contains(id);
-                        if !keep { entry.stop(); }
-                        keep
-                    });
-                    let rows = if allowed.is_empty() { Vec::new() } else {
-                        tokio::select! {
-                            _ = stop.wait_for(|stopped| *stopped) => break,
-                            rows = catalog(&herdr) => rows.unwrap_or_default(),
+                    let (allowed, policy_error) = match policy.read() {
+                        Ok(ids) => (ids, None),
+                        Err(err) => (BTreeSet::new(), Some(format!("{err:#}"))),
+                    };
+                    {
+                        let mut registry = self.0.lock().unwrap();
+                        registry.allowed.clone_from(&allowed);
+                        registry.policy_error = policy_error;
+                        // Revoke removed IDs before waiting on the catalog command.
+                        registry.entries.retain(|id, entry| {
+                            let keep = allowed.contains(id);
+                            if !keep { entry.stop(); }
+                            keep
+                        });
+                    }
+                    let result = tokio::select! {
+                        _ = stop.wait_for(|stopped| *stopped) => break,
+                        rows = catalog(&herdr) => rows,
+                    };
+                    let rows = {
+                        let mut registry = self.0.lock().unwrap();
+                        match result {
+                            Ok(rows) => {
+                                registry.catalog_failures = 0;
+                                registry.known.clone_from(&rows);
+                                rows
+                            }
+                            Err(_) => {
+                                registry.catalog_failures = registry.catalog_failures.saturating_add(1);
+                                if registry.catalog_failures < FAILURE_LIMIT { continue; }
+                                Vec::new()
+                            }
                         }
                     };
                     for entry in self.reconcile(rows, &allowed) {
@@ -610,6 +826,15 @@ async fn worker(entry: Arc<Entry>, state: PathBuf, ssh: OsString, permits: Arc<S
         let mut was_ready = false;
         let error = generation(&entry, &state, &ssh, &permits, &mut stop, &mut was_ready).await;
         entry.disconnected(error);
+        // Authentication and host-key errors require an operator, not repeated
+        // attempts that can trip upstream lockouts. Old clients cannot recover
+        // without an upgrade. Replacing the entry or restarting enables a retry.
+        if matches!(
+            error,
+            MachineError::Authentication | MachineError::HostKey | MachineError::SshVersion
+        ) {
+            return;
+        }
         if was_ready {
             retry = 0;
         }
@@ -637,7 +862,8 @@ async fn generation(
         permit = permits.acquire() => permit.unwrap(),
     };
     let Ok(dir) = tempfile::Builder::new()
-        .prefix("s")
+        .prefix(GENERATION_PREFIX)
+        .rand_bytes(6)
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in(state)
     else {
@@ -653,7 +879,7 @@ async fn generation(
         Err(error) => return error,
     };
     let outcome: MachineResult<()> = async {
-        let platform = tokio::select! {
+        let (platform, binary) = tokio::select! {
             biased;
             _ = async { let _ = stop.wait_for(|s| *s).await; } => return Err(MachineError::Unknown),
             _ = master.child.wait() => return Err(master.failure().await),
@@ -670,6 +896,7 @@ async fn generation(
                 ssh: ssh.into(),
                 control,
                 session: entry.profile.session.clone(),
+                binary,
                 platform,
                 retired,
             })),
@@ -685,31 +912,44 @@ async fn generation(
         }
         let mut current_permit = Some(permit);
         let host = format!("{HOST_PREFIX}{}", entry.profile.id);
+        let mut failures = 0u8;
         loop {
             let panes = tokio::select! {
                 biased;
                 _ = stop.wait_for(|s| *s) => return Err(MachineError::Unknown),
                 _ = master.child.wait() => return Err(MachineError::Unavailable),
-                result = herdr.remote_list(&host) => result?,
+                result = herdr.remote_list(&host) => result,
             };
             {
                 let mut cache = entry.cache.lock().unwrap();
                 if *stop.borrow() {
                     return Err(MachineError::Unknown);
                 }
-                cache.state = None;
-                cache.last_list = Some(
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs(),
-                );
-                cache.panes = panes;
-                cache.platform = Some(platform);
-                cache.herdr = Some(herdr.clone());
-                cache.retire = Some(retire.clone());
+                match panes {
+                    Ok(panes) => {
+                        failures = 0;
+                        cache.state = None;
+                        cache.stale = false;
+                        cache.last_list = Some(
+                            SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs(),
+                        );
+                        cache.panes = panes;
+                        cache.platform = Some(platform);
+                        cache.herdr = Some(herdr.clone());
+                        cache.retire = Some(retire.clone());
+                        *was_ready = true;
+                    }
+                    Err(error) if *was_ready && failures == 0 => {
+                        failures += 1;
+                        cache.stale = true;
+                        cache.state = Some(error);
+                    }
+                    Err(error) => return Err(error),
+                }
             }
-            *was_ready = true;
             drop(current_permit.take());
             current_permit = Some(tokio::select! {
                 biased;
@@ -761,5 +1001,89 @@ mod tests {
         assert!(machines.reconcile(Vec::new(), &allowed).is_empty());
         assert!(*entry.stop.borrow());
         assert!(machines.hosts().is_empty());
+    }
+
+    #[test]
+    fn targets_allow_ssh_uris_but_not_percent_or_shell_syntax() {
+        for target in [
+            "host",
+            "user@host:22",
+            "ssh://user@host:2222",
+            "ssh://[::1]:22",
+        ] {
+            assert!(safe_target(target), "{target}");
+        }
+        for target in [
+            "",
+            "-oProxyCommand=x",
+            "ssh://",
+            "ssh://host/path",
+            "host%h",
+            "a;b",
+            "a b",
+            "$(x)",
+        ] {
+            assert!(!safe_target(target), "{target}");
+        }
+        assert!(safe_session("machine-1") && !safe_session("../x") && !safe_session("a b"));
+    }
+
+    #[test]
+    fn remote_commands_work_under_fish_zsh_and_bash_login_shells() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join(".linuxbrew/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let herdr = bin.join("herdr");
+        std::fs::write(&herdr, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+        std::fs::set_permissions(&herdr, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let command = format!(
+            "/bin/sh -c {} beardr {}",
+            shell_quote(DISCOVER),
+            shell_quote("s1")
+        );
+        let attach = format!(
+            "/bin/sh -c 'exec \"$@\"' beardr {} --session s1 terminal attach term_ab",
+            shell_quote(&herdr.to_string_lossy())
+        );
+        let mut tested = 0;
+        for shell in [
+            "/bin/bash",
+            "/usr/bin/bash",
+            "/usr/bin/zsh",
+            "/usr/bin/fish",
+        ] {
+            if !Path::new(shell).exists() {
+                continue;
+            }
+            tested += 1;
+            let run = |text: &str| {
+                std::process::Command::new(shell)
+                    .args(["-c", text])
+                    .env_clear()
+                    .env("HOME", home.path())
+                    .env("PATH", "/usr/bin:/bin")
+                    .output()
+                    .unwrap()
+            };
+            let found = run(&command);
+            let text = String::from_utf8_lossy(&found.stdout);
+            assert!(
+                found.status.success(),
+                "{shell}: {}",
+                String::from_utf8_lossy(&found.stderr)
+            );
+            assert!(
+                text.starts_with(&format!("{}\n", herdr.display())),
+                "{shell}: {text}"
+            );
+            let attached = run(&attach);
+            assert!(attached.status.success(), "{shell}");
+            assert!(
+                String::from_utf8_lossy(&attached.stdout).contains("terminal"),
+                "{shell}"
+            );
+        }
+        assert!(tested >= 1);
     }
 }

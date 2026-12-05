@@ -1,9 +1,12 @@
 use std::{
     collections::HashMap,
     env, fs,
-    io::{self, IsTerminal, Write},
-    os::unix::process::CommandExt,
-    path::PathBuf,
+    io::{self, IsTerminal, Read, Write},
+    os::unix::{
+        fs::{MetadataExt, OpenOptionsExt},
+        process::CommandExt,
+    },
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
 };
@@ -31,15 +34,49 @@ pub fn settings_path() -> Option<PathBuf> {
         .map(|dir| dir.join("env"))
 }
 
-pub fn settings(path: Option<&std::path::Path>) -> Result<HashMap<String, String>> {
+pub fn settings(path: Option<&Path>) -> Result<HashMap<String, String>> {
     let Some(path) = path else {
         return Ok(HashMap::new());
     };
-    let contents = match fs::read_to_string(path) {
-        Ok(contents) => contents,
+    ensure!(path.is_absolute(), "beardr env path must be absolute");
+    let parent = path.parent().context("missing beardr config directory")?;
+    let name = path.file_name().context("missing beardr env file name")?;
+    let uid = nix::unistd::geteuid().as_raw();
+    let dir = match fs::symlink_metadata(parent) {
+        Ok(dir) => dir,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(HashMap::new()),
-        Err(err) => return Err(err).context("read beardr env file"),
+        Err(err) => return Err(err).context("inspect beardr config directory"),
     };
+    ensure!(
+        dir.is_dir() && dir.uid() == uid && dir.mode() & 0o022 == 0,
+        "beardr config directory must be owned by the gateway user and not writable by others"
+    );
+    let parent = parent
+        .canonicalize()
+        .context("resolve beardr config directory")?;
+    crate::protected_ancestor(&parent).context("untrusted beardr config path")?;
+    let checked = fs::metadata(&parent).context("verify beardr config directory")?;
+    ensure!(
+        checked.dev() == dir.dev() && checked.ino() == dir.ino(),
+        "beardr config directory changed while opening it"
+    );
+    let mut file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(parent.join(name))
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(err) => return Err(err).context("open beardr env file (symlinks are not allowed)"),
+    };
+    let metadata = file.metadata().context("inspect beardr env file")?;
+    ensure!(
+        metadata.is_file() && metadata.uid() == uid && metadata.mode() & 0o777 == 0o600,
+        "beardr env must be a regular file owned by the gateway user with mode 0600"
+    );
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)
+        .context("read beardr env file")?;
     let mut values = HashMap::new();
     for (i, line) in contents.lines().enumerate() {
         let line = line.trim();
@@ -82,6 +119,7 @@ pub fn frontend_build() -> Result<()> {
 }
 
 fn running_status(status: &str) -> Option<(&str, Option<&str>)> {
+    let status = status.lines().next()?;
     if status == "running" {
         return Some(("-", None));
     }
