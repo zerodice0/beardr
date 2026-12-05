@@ -6,6 +6,8 @@ import { loadEntries, paneProfile, parseKeybindings, profileNames, resolveEntry,
   type Keybindings, type KeyEntry, type Profile } from './keybar-model.ts';
 import { chordFromData, physicalChord, physicalOptionText, resolveChord, type Latch, type ResolvedKey } from './keys.ts';
 import { bindTerminalPaste } from './terminal-paste.ts';
+import { bindTerminalPinch } from './terminal-pinch.ts';
+import { clampFontSize, loadTerminalPreferences, MAX_FONT_SIZE, MIN_FONT_SIZE, saveTerminalPreferences } from './terminal-preferences.ts';
 import type { NamedId, PaneInfo, Stream, StreamEnd, Transport } from './transport.ts';
 import { GatewayError } from './web-transport.ts';
 import './style.css';
@@ -27,10 +29,16 @@ const nextKeys = byId<HTMLButtonElement>('next-keys');
 const notice = byId('key-notice');
 const storageNotice = byId('storage-notice');
 const edit = byId<HTMLButtonElement>('edit-keybar');
+const keybarToggle = byId<HTMLButtonElement>('toggle-keybar');
+const fontPanel = byId('terminal-font');
+const fontSmaller = byId<HTMLButtonElement>('font-smaller');
+const fontLarger = byId<HTMLButtonElement>('font-larger');
+const fontSize = byId<HTMLOutputElement>('font-size');
 const openEditor = createEditor(edit);
 const narrow = window.matchMedia('(max-width: 1023px)');
 
 function updateOverflow() {
+  if (strip.hidden) return;
   const { paddingLeft, paddingRight } = getComputedStyle(strip);
   const available = strip.clientWidth - parseFloat(paddingLeft) - parseFloat(paddingRight);
   prevKeys.hidden = nextKeys.hidden = bar.scrollWidth <= available;
@@ -81,8 +89,9 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
   const paths = new Map<string, string>();
   let storage: Storage | undefined;
   try { storage = localStorage; } catch { /* Storage may be blocked by the browser. */ }
+  const preferences = loadTerminalPreferences(storage);
   let session: { pane: PaneInfo; terminal: Terminal; events: AbortController; stream?: Stream; cancelPaste?: () => void;
-    observer?: ResizeObserver; finished?: boolean } | undefined;
+    observer?: ResizeObserver; fitToContainer?: () => void; finished?: boolean } | undefined;
   let hidden = document.visibilityState === 'hidden';
   let visibilityCycle = Number(hidden);
   let shownAt = -Infinity;
@@ -108,6 +117,51 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
   let refreshButtons: (() => void)[] = [];
   const paneButtons = new Map<PaneInfo, HTMLButtonElement>();
   const pathKey = (hostId: string) => `beardr.pi.path.v1:${hostId}`;
+
+  function showFontSize() {
+    fontSize.value = `${preferences.fontSize} px`;
+    fontSmaller.setAttribute('aria-disabled', String(preferences.fontSize === MIN_FONT_SIZE));
+    fontLarger.setAttribute('aria-disabled', String(preferences.fontSize === MAX_FONT_SIZE));
+  }
+
+  function changeFontSize(size?: number) {
+    if (size !== undefined && size !== preferences.fontSize) {
+      preferences.fontSize = size;
+      showFontSize();
+      saveTerminalPreferences(storage, preferences);
+    }
+    session?.fitToContainer?.();
+  }
+
+  function showKeybar() {
+    const collapsed = preferences.keybarCollapsed;
+    const label = collapsed ? '키 바 펼치기' : '키 바 접기';
+    strip.hidden = collapsed;
+    keybarToggle.setAttribute('aria-expanded', String(!collapsed));
+    keybarToggle.setAttribute('aria-label', label);
+    keybarToggle.title = label;
+    updateOverflow();
+  }
+
+  showFontSize();
+  showKeybar();
+  fontPanel.hidden = keybarToggle.hidden = false;
+  fontSmaller.addEventListener('click', () => changeFontSize(clampFontSize(preferences.fontSize - 1)));
+  fontLarger.addEventListener('click', () => changeFontSize(clampFontSize(preferences.fontSize + 1)));
+  keybarToggle.addEventListener('mousedown', event => {
+    // A tap must not dismiss the open screen keyboard. Tab can still focus the toggle.
+    if (container.contains(document.activeElement)) event.preventDefault();
+  });
+  keybarToggle.addEventListener('click', () => {
+    preferences.keybarCollapsed = !preferences.keybarCollapsed;
+    if (preferences.keybarCollapsed) {
+      cancelGestures.forEach(cancel => cancel());
+      held.clear();
+      refreshButtons.forEach(refresh => refresh());
+    }
+    showKeybar();
+    saveTerminalPreferences(storage, preferences);
+  });
 
   function readPath(hostId: string): string {
     try { return paths.get(hostId) ?? storage?.getItem(pathKey(hostId)) ?? ''; }
@@ -357,7 +411,7 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
     bindingError = undefined;
     bindingPending = profile === 'pi';
     edit.disabled = true;
-    const terminal = new Terminal({ ghostty, fontSize: 15, cursorBlink: false,
+    const terminal = new Terminal({ ghostty, fontSize: preferences.fontSize, cursorBlink: false,
       fontFamily: 'ui-monospace, "DejaVu Sans Mono", monospace, "Noto Sans CJK KR", "Noto Color Emoji"',
       theme: { background: '#101a21', foreground: '#eff5ed', cursor: '#91ddcb' },
     });
@@ -369,7 +423,18 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
       terminal.open(container);
       const input = container.querySelector('textarea');
       input?.setAttribute('aria-label', `${pane.label} 터미널 입력`);
-      fit.fit();
+      const canvas = container.querySelector('canvas');
+      const pinching = canvas ? bindTerminalPinch(container, canvas, () => preferences.fontSize,
+        size => { if (session === current) changeFontSize(size); }, current.events.signal) : () => false;
+      current.fitToContainer = () => {
+        if (pinching()) return;
+        if (terminal.options.fontSize !== preferences.fontSize) terminal.options.fontSize = preferences.fontSize;
+        // FitAddon's fit() throttles rapid changes; its measurement plus Terminal's
+        // same-grid guard lets the final gesture and viewport size win immediately.
+        const size = fit.proposeDimensions();
+        if (size) terminal.resize(size.cols, size.rows);
+      };
+      current.fitToContainer();
       const stream = current.stream = transport.attach(pane.host.id, pane.terminalId, terminal.cols, terminal.rows, { takeover });
       let pasting = false;
       current.cancelPaste = bindTerminalPaste(container, {
@@ -419,7 +484,7 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
         void send(resolveChord(chord), current);
         return true;
       });
-      current.observer = new ResizeObserver(() => fit.fit());
+      current.observer = new ResizeObserver(current.fitToContainer);
       current.observer.observe(container);
       renderBar();
       void stream.inputReady.then(allowed => {

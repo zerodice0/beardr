@@ -81,7 +81,7 @@ button:not(:disabled):hover { border-color: rgba(255, 255, 255, .24); }
 
 /* Workbench: top bar, then the terminal filling everything above the key bar. */
 .workbench { display: grid; position: relative; isolation: isolate; grid-template: auto minmax(0, 1fr) / minmax(0, 1fr); min-height: 0; min-width: 0; }
-.topbar { grid-row: 1; grid-column: -2; display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; align-items: center; column-gap: 4px; min-height: 48px; padding: max(2px, env(safe-area-inset-top)) max(2px, env(safe-area-inset-right)) 2px max(2px, env(safe-area-inset-left)); border-bottom: 1px solid var(--seam); }
+.topbar { grid-row: 1; grid-column: -2; display: grid; grid-template-columns: auto minmax(0, 1fr) minmax(0, auto) auto auto; align-items: center; column-gap: 4px; min-height: 48px; padding: max(2px, env(safe-area-inset-top)) max(2px, env(safe-area-inset-right)) 2px max(2px, env(safe-area-inset-left)); border-bottom: 1px solid var(--seam); }
 .pane-heading { grid-row: 1; grid-column: 2; min-width: 0; padding-left: 4px; }
 #pane-title { font-size: var(--text-title); font-weight: 600; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pane-meta { display: flex; gap: 6px; min-width: 0; color: var(--faint); font: var(--text-caption)/1.35 var(--mono); white-space: nowrap; }
@@ -103,11 +103,16 @@ button:not(:disabled):hover { border-color: rgba(255, 255, 255, .24); }
 /* The drawer and its scrim share the terminal's grid cell, so the top bar and its toggle stay reachable. */
 #pane-panel.open { display: flex; grid-row: 2; grid-column: 1; justify-self: start; width: min(320px, 86vw); z-index: 2; border-right: 1px solid var(--seam-strong); box-shadow: 16px 0 40px rgba(0, 0, 0, .45); padding-bottom: env(safe-area-inset-bottom); }
 .workbench:has(#pane-panel.open)::after { content: ''; grid-row: 2; grid-column: 1; z-index: 1; background: rgba(5, 10, 13, .55); }
-.panel-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 16px 16px 12px max(16px, env(safe-area-inset-left)); }
-#panes-title { padding: 4px 16px 4px max(16px, env(safe-area-inset-left)); color: var(--faint); font-size: var(--text-caption); font-weight: 600; }
-#pane-list { padding: 0 8px 12px max(8px, env(safe-area-inset-left)); }
-.panel-foot { margin-top: auto; padding: 8px; border-top: 1px solid var(--seam); }
-.panel-foot:not(:has(button:not([hidden]))) { display: none; }
+.panel-head { flex: none; display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 16px 16px 12px max(16px, env(safe-area-inset-left)); }
+#panes-title { flex: none; padding: 4px 16px 4px max(16px, env(safe-area-inset-left)); color: var(--faint); font-size: var(--text-caption); font-weight: 600; }
+#pane-list { overflow-y: auto; padding: 0 8px 12px max(8px, env(safe-area-inset-left)); }
+.panel-foot { flex: none; margin-top: auto; padding: 8px; border-top: 1px solid var(--seam); }
+.panel-foot:not(:has(> :not([hidden]))) { display: none; }
+.terminal-font { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px; padding: 0 4px 0 12px; color: var(--dim); font-size: var(--text-meta); }
+.font-stepper { display: flex; align-items: center; gap: 4px; }
+.font-stepper button { font: 18px var(--mono); }
+.font-stepper button[aria-disabled='true'] { color: var(--faint); opacity: .5; cursor: default; }
+#font-size { min-width: 5ch; text-align: center; white-space: nowrap; color: var(--glyph); font: var(--text-meta) var(--mono); font-variant-numeric: tabular-nums; }
 #manage-devices { width: 100%; text-align: left; border-color: transparent; background: transparent; color: var(--dim); font-size: var(--text-meta); }
 #manage-devices:hover { color: var(--glyph); background: var(--key); }
 /* Machine → workspace → tab → pane. A machine is a section; deeper levels indent quietly. */
@@ -129,8 +134,9 @@ button:not(:disabled):hover { border-color: rgba(255, 255, 255, .24); }
 /* Terminal and key bar */
 .workbench > main { grid-row: 2; grid-column: -2; min-width: 0; min-height: 0; display: grid; grid-template-rows: minmax(0, 1fr) auto; }
 .terminal-stage { min-height: 0; min-width: 0; padding: 6px 4px 2px max(8px, env(safe-area-inset-left)); overflow: hidden; background: var(--screen); }
-#terminal { height: 100%; width: 100%; position: relative; overflow: hidden; }
+#terminal { height: 100%; width: 100%; position: relative; overflow: hidden; touch-action: pan-x pan-y; }
 .key-deck { min-width: 0; border-top: 1px solid var(--seam); background: var(--bezel); padding-bottom: env(safe-area-inset-bottom); }
+.key-deck:has(.key-strip[hidden]):not(:has(.key-notice:not([hidden]))) { border: 0; background: var(--screen); }
 .key-notice { padding: 6px 12px 0; overflow-wrap: anywhere; color: var(--amber); font-size: var(--text-meta); }
 .key-strip { display: flex; align-items: center; gap: 2px; padding: 4px max(4px, env(safe-area-inset-right)) 4px max(4px, env(safe-area-inset-left)); }
 .scroll-keys { flex: 0 0 var(--touch); min-height: var(--touch); padding: 0; border-color: transparent; background: transparent; color: var(--dim); font: 20px var(--mono); }
@@ -149,6 +155,8 @@ button:not(:disabled):hover { border-color: rgba(255, 255, 255, .24); }
 .keycap[aria-disabled='true'] small { color: var(--faint); font-family: inherit; }
 #edit-keybar { grid-row: 1; grid-column: 4; }
 #edit-keybar:disabled { opacity: .45; }
+#toggle-keybar { grid-row: 1; grid-column: 5; -webkit-tap-highlight-color: transparent; }
+#toggle-keybar[aria-expanded='false'] svg { transform: rotate(180deg); }
 
 /* Key bar editor */
 #key-editor { max-width: min(640px, calc(100vw - 16px)); width: 100%; }
