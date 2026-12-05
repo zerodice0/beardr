@@ -75,6 +75,21 @@ async function copyText(text: string) {
     return true;
   } catch {
     const previous = document.activeElement;
+    if (previous instanceof HTMLElement && (previous.isContentEditable || previous.matches('textarea, input'))) {
+      // Keep the focused terminal editor (and its virtual keyboard) in place
+      // when the browser supports supplying clipboard data on the copy event.
+      let copied = false;
+      const onCopy = (event: ClipboardEvent) => {
+        if (!event.clipboardData) return;
+        event.clipboardData.setData('text/plain', text);
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        copied = true;
+      };
+      document.addEventListener('copy', onCopy, true);
+      try { if (document.execCommand('copy') && copied) return true; } catch { /* Try the textarea. */ }
+      finally { document.removeEventListener('copy', onCopy, true); }
+    }
     const input = document.createElement('textarea');
     input.className = 'visually-hidden';
     input.readOnly = true;
@@ -195,6 +210,9 @@ export function createTerminalSelection(terminal: Terminal, canvas: HTMLCanvasEl
     button.style.left = `${position.x}px`;
     button.style.top = `${position.y}px`;
   }
+  // Suppress pointer focus, not activation: the native button is still in
+  // the tab order and supports keyboard and assistive-technology clicks.
+  button.addEventListener('mousedown', event => event.preventDefault(), { signal });
   button.addEventListener('click', async () => {
     const text = snapshot;
     if (!text) return;

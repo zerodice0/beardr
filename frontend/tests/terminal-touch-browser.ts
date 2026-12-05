@@ -263,6 +263,25 @@ export async function checkMobileSelection(browser: Browser, origin: string) {
     await copy.tap();
     assert.equal(await clipboard(), 'hello world', 'Retain the printed space at a soft-wrap boundary');
 
+    const editor = page.locator('#terminal textarea');
+    await editor.focus();
+    await editor.evaluate(el => {
+      el.dataset.copyBlur = 'false';
+      el.addEventListener('blur', () => { el.dataset.copyBlur = 'true'; }, { once: true });
+    });
+    for (const fallback of [false, true]) {
+      if (fallback) await page.evaluate(() => {
+        Object.defineProperty(navigator.clipboard, 'writeText', { value: async () => { throw new Error('Denied'); } });
+      });
+      await hold(fallback ? 2 : 8, fallback ? 6 : 5);
+      await touch('touchEnd', []);
+      await copy.tap();
+      await page.waitForFunction(text => navigator.clipboard.readText().then(value => value === text), fallback ? '둘째' : '한글');
+      assert.equal(await editor.evaluate(el => document.activeElement === el && el.dataset.copyBlur === 'false'), true,
+        'Tapping copy does not blur an already focused terminal editor');
+    }
+    await editor.evaluate(el => el.blur());
+
     await write(page, `\x1b[7;1H${linkText(oscUrl, 'Open docs')}`);
     await hold(1, 7);
     await touch('touchEnd', []);
