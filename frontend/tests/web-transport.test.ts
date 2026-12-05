@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
-import { sanitizePaste } from '../src/terminal-paste.ts';
+import { fitsPaste, sanitizePaste } from '../src/terminal-paste.ts';
 import { GatewayError, webSocketStream } from '../src/web-transport.ts';
 
 class TestSocket extends EventTarget {
@@ -23,7 +23,7 @@ function attach(type: 'attach' | 'take-over' = 'attach') {
   return { socket, stream };
 }
 
-const snapshot = { type: 'snapshot', data: btoa('abc'), offset: 3 };
+const snapshot = { type: 'snapshot', data: btoa('abc'), offset: 3, role: 'writer' };
 const ready = { type: 'input-ready' };
 
 test('attachment waits for input-ready; raw and logical input share a host-confirmed FIFO', async () => {
@@ -78,7 +78,7 @@ test('takeover rejects outstanding input; reconnect has its own replay offset an
   second.stream.ack(4);
   assert.equal(second.socket.sent.length, 1);
   const reader = second.stream.output[Symbol.asyncIterator]();
-  assert.deepEqual((await reader.next()).value, { data: Uint8Array.of(97, 98, 99), offset: 3 });
+  assert.deepEqual((await reader.next()).value, { data: Uint8Array.of(97, 98, 99), offset: 3, snapshotRole: 'writer' });
   second.stream.ack(3);
   second.stream.ack(3);
   assert.deepEqual(second.socket.sent.slice(1), [{ type: 'pty-ack', offset: 3 }]);
@@ -106,8 +106,31 @@ test('PTY exit code, attach busy and invalid offsets are distinguished', async (
   assert.equal((await invalid.stream.ended).kind, 'error');
 });
 
-test('paste strips escape and C0/C1 controls and folds line breaks outside bracketed mode', () => {
+test('paste strips escape and C0/C1 controls and converts line breaks to returns outside bracketed mode', () => {
   const text = '가\x1b[201~나\r\n\t다\u009b\x03\x7f🙂';
   assert.equal(sanitizePaste(text, true), '가[201~나\r\n\t다🙂');
-  assert.equal(sanitizePaste(text, false), '가[201~나  다🙂');
+  assert.equal(sanitizePaste(text, false), '가[201~나\r 다🙂');
+});
+
+
+test('paste limit counts UTF-8 bytes and oversized input does not close or block the socket', async () => {
+  assert.equal(fitsPaste('a'.repeat(32768)), true);
+  assert.equal(fitsPaste('a'.repeat(32769)), false);
+  assert.equal(fitsPaste('🙂'.repeat(8192)), true);
+  assert.equal(fitsPaste('🙂'.repeat(8193)), false);
+  const { socket, stream } = attach();
+  socket.open();
+  socket.receive({ ...snapshot, role: 'observer' });
+  const reader = stream.output[Symbol.asyncIterator]();
+  assert.equal((await reader.next()).value?.snapshotRole, 'observer');
+  socket.receive(ready);
+  await assert.rejects(stream.write('\r'.repeat(150000)), { code: 'input_too_large' });
+  assert.equal(socket.sent.some(frame => frame.type === 'input'), false);
+  const ok = stream.write('한');
+  await setImmediate();
+  const frame = socket.sent.at(-1);
+  assert.equal(frame?.data, '한');
+  socket.receive({ type: 'input-accepted', id: frame?.id });
+  await ok;
+  stream.close();
 });

@@ -43,10 +43,10 @@ export async function withGateway<T>(evidence: string, run: (fixture: {
     const url = new URL(req.url ?? '/', 'http://localhost');
     res.setHeader('Content-Type', 'application/json');
     if (url.pathname === '/localapi/v0/status') {
-      res.end(JSON.stringify({ BackendState: 'Running', Self: { UserID: 1, DNSName: 'beardr.test.ts.net.' } }));
+      res.end(JSON.stringify({ BackendState: 'Running', Self: { ID: 'local-self', TailscaleIPs: ['100.64.0.3'], UserID: 1, DNSName: 'beardr.test.ts.net.' } }));
     } else if (url.pathname === '/localapi/v0/whois') {
       const id = url.searchParams.get('addr') === '100.64.0.1:0' ? 1 : 2;
-      res.end(JSON.stringify({ Node: { User: id }, UserProfile: { ID: id } }));
+      res.end(JSON.stringify({ Node: { StableID: `node-${id}`, User: id }, UserProfile: { ID: id } }));
     } else { res.writeHead(404); res.end(); }
   });
   let proxy: ReturnType<typeof https> | undefined;
@@ -68,11 +68,11 @@ export async function withGateway<T>(evidence: string, run: (fixture: {
     await writeFile(join(root, 'beardr-flood'), `#!/usr/bin/env python3
 import os, sys, time
 cols, rows = os.get_terminal_size()
-for i in range(190):
+for i in range(300):
     sys.stdout.write('\\x1b[H' + '\\n'.join(chr(65 + (i + r) % 26) * (cols - 2) for r in range(rows - 1)))
     sys.stdout.flush()
-    time.sleep(0.03)
-print('\\r\\nFLOOD_DONE')
+    time.sleep(0.025)
+print('\\r\\n19048375')
 `, { mode: 0o700 });
     await writeFile(env.HERDR_CONFIG_PATH!, `onboarding = false\n[terminal]\ndefault_shell = ${JSON.stringify(join(config, 'shell'))}\nshell_mode = "non_login"\n`);
     local.listen(localSocket);

@@ -1,12 +1,20 @@
-/** Keep tabs and line breaks only inside bracketed paste; strip other C0/C1 controls. */
+// A paste is sent intact or not at all, so its bracketed delimiters never span input requests.
+const pasteLimit = 32 * 1024;
+const utf8 = new TextEncoder();
+
+export function fitsPaste(text: string): boolean {
+  return text.length <= pasteLimit && utf8.encode(text).byteLength <= pasteLimit;
+}
+
+/** Keep tabs inside bracketed paste; outside it, convert line breaks to terminal returns. */
 export function sanitizePaste(text: string, bracketed: boolean): string {
   const plain = text.replace(/\p{Cc}/gu, char => '\t\n\r'.includes(char) ? char : '');
-  return bracketed ? plain : plain.replace(/\r\n|[\t\n\r]/g, ' ');
+  return bracketed ? plain : plain.replace(/\r\n|\n/g, '\r').replace(/\t/g, ' ');
 }
 
 /** Intercept both clipboard paths before Ghostty's input handler wraps or emits the text. */
 export function bindTerminalPaste(container: HTMLElement, terminal: { hasBracketedPaste(): boolean; paste(text: string): void },
-  ready: () => boolean, signal: AbortSignal) {
+  ready: () => boolean, onLimit: () => void, signal: AbortSignal) {
   let previous: { text: string; source: 'paste' | 'beforeinput'; at: number } | undefined;
   function paste(event: Event, text: string, source: 'paste' | 'beforeinput') {
     event.preventDefault();
@@ -20,7 +28,8 @@ export function bindTerminalPaste(container: HTMLElement, terminal: { hasBracket
     }
     previous = { text, source, at: now };
     const plain = sanitizePaste(text, terminal.hasBracketedPaste());
-    if (plain) terminal.paste(plain);
+    if (!fitsPaste(plain)) onLimit();
+    else if (plain) terminal.paste(plain);
   }
   container.addEventListener('paste', event => {
     paste(event, event.clipboardData?.getData('text/plain') ?? '', 'paste');

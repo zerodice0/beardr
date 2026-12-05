@@ -4,12 +4,12 @@
 
 ## 시작과 인증
 
-1. herdr 플러그인 `io.github.zerodice0.beardr`를 빌드하면 `target/release/beardr-gateway` 및 `frontend/dist`가 생성된다. herdr가 시작할 때 `beardr-gateway start`를 실행한다. 이미 해당 게이트웨이가 동작한다면 아무것도 바꾸지 않는다. `start`, `stop`, `status`는 플러그인 동작이나 같은 이름의 CLI 명령으로도 실행할 수 있다. `run`은 포그라운드에서 실행한다.
-2. 플러그인의 **Phone setup** pane은 HTTPS 주소를 표시한다. 설정이 없으면 해당 포트에 새 꼬리망 전용 Serve 설정을 추가할지 명시적으로 확인한다. 배포 호스트에 Tailscale HTTPS가 활성화되어 있고 현재 계정에 Serve 변경 권한이 있어야 한다. 변경 직전에 설정을 덮어쓰지 않도록 기존 설정에서 받은 ETag를 `If-Match`로 제시한다. 포트 충돌, Funnel, 동시 변경이 있으면 설정을 바꾸지 않는다. 이미 같은 주소와 소켓을 쓰면 다시 설정하지 않는다. 게이트웨이를 중지해도 Serve 설정은 남는다.
+1. herdr 플러그인 `io.github.zerodice0.beardr`를 빌드하면 `target/release/beardr-gateway` 및 `frontend/dist`가 생성된다. herdr가 시작할 때 `beardr-gateway start`를 실행한다. 이미 해당 게이트웨이가 동작한다면 그대로 둔다. `start`와 `status`는 실행 중인 바이너리의 SHA-256이 현재 바이너리와 다르거나 실행 중인 구버전이 지문을 제공하지 않으면 `stop` 후 `start`하라고 안내한다. `start`, `stop`, `status`는 플러그인 동작이나 같은 이름의 CLI 명령으로도 실행할 수 있다. `run`은 포그라운드에서 실행한다. `stop`은 attach 하위 프로세스의 종료 시간(최대 3초)을 고려해 제어 소켓이 사라지기를 최대 4초 기다린다.
+2. 플러그인의 **Phone setup** 동작은 herdr가 제공한 절대 경로 `HERDR_BIN_PATH`로 pane을 열고, 이 pane에서 HTTPS 주소를 표시한다. 설정이 없으면 해당 포트에 새 꼬리망 전용 Serve 설정을 추가할지 명시적으로 확인한다. 배포 호스트에 Tailscale HTTPS가 활성화되어 있고 현재 계정에 Serve 변경 권한이 있어야 한다. 변경 직전에 설정을 덮어쓰지 않도록 기존 설정에서 받은 ETag를 `If-Match`로 제시한다. 포트 충돌, Funnel, 동시 변경이 있으면 설정을 바꾸지 않는다. 이미 같은 주소와 소켓을 쓰면 다시 설정하지 않는다. 게이트웨이를 중지해도 Serve 설정은 남는다.
 3. 실행 중인 게이트웨이는 `unix:/…/http.sock`을 제공한다. Tailscale 1.104.7의 `tailscale serve --help`가 이 대상 형식을 지원한다. 게이트웨이는 네트워크 포트에서 수신하지 않는다. Unix 소켓 디렉터리는 `0700`, 소켓은 `0600`이고 게이트웨이는 커널이 보고한 접속자의 UID가 tailscaled UID와 일치하는지 확인한다. 기본값이며 권장하는 구성은 root 권한의 `tailscaled`다. Tailscale Serve가 설정한 HTTPS 및 전달 주소를 확인하고 Funnel은 거부한다. `Tailscale-User-*` 헤더는 신원 확인에 쓰지 않는다.
-4. 게이트웨이는 LocalAPI `whois`로 원격 노드와 사용자 ID를 확인하고 로컬 노드 소유자와 비교한다. 양쪽 노드에 Tailscale 태그가 없으며 같은 사용자가 소유하면 코드와 쿠키가 필요 없다. 그 밖의 식별 가능한 꼬리망 노드는 코드와 쿠키가 필요하다. 신원을 확인하지 못하면 거부한다.
+4. 게이트웨이는 LocalAPI `whois`로 원격 노드와 사용자 ID를 확인하고 로컬 노드 소유자와 비교한다. 양쪽 노드에 태그가 없고, 원격 피어의 `PrimaryRoutes`가 비어 있으며, 같은 사용자가 소유한 별도의 노드일 때만 코드 없이 주인으로 인증한다. `Self`와 StableID 또는 IP가 같은 피어(로컬 브라우저 포함)는 자동 인증하지 않는다. 그 밖의 식별 가능한 꼬리망 노드는 코드와 쿠키가 필요하다. 신원을 확인하지 못하면 거부한다. 인증 여부에 관계없이 신원 조회 한 번은 LocalAPI `whois`와 `status`를 각각 최대 한 번 호출한다. 게이트웨이 전체에서 신원 조회를 최대 8개 동시에 처리하고, 토큰 버킷(최대 32건, 초당 16건 보충)으로 조회를 제한한다.
 5. **Phone setup**은 10분간 유효한 6자리 코드를 발급한다. QR은 `https://<host>/#pair=012345` 형식이다. 코드가 HTTP 요청이나 Referer에 실리지 않도록 URL 조각에 넣는다. 프런트엔드는 조각을 읽은 뒤 주소 표시줄에서 제거하고, `/api/session`이 401인 경우에만 코드를 제시한다. 코드를 다시 발급하면 이전 코드가 폐기되고, 한 번 사용하거나 5회 틀리면 코드가 폐기된다.
-6. 코드가 틀릴 때마다 해당 IP의 재시도 대기 시간이 1초부터 지수적으로 늘고 60초에서 멈춘다. 모든 IP에서 최근 10분 동안 50회 실패하면 잠시 모든 페어링 시도를 제한한다. Ovis의 6자리 코드 표기(선행 0, 표시용 구분자 허용) 및 쿠키 속성(`HttpOnly`, `SameSite=Strict`, 수명 31,536,000초)을 따른다. 여기서는 HTTPS가 필수이므로 `Secure`, `Path=/`, `__Host-` 접두어를 항상 쓴다. 쿠키 토큰 원문은 디스크에 저장하지 않는다. 기기를 해지하면 이후의 인증이 거부되며 열린 WebSocket도 종료된다.
+6. 코드가 틀릴 때마다 해당 IP의 재시도 대기 시간이 1초부터 지수적으로 늘고 60초에서 멈춘다. 모든 IP에서 최근 10분 동안 50회 실패하면 잠시 모든 페어링 시도를 제한한다. Ovis의 6자리 코드 표기(선행 0, 표시용 구분자 허용) 및 쿠키 속성(`HttpOnly`, `SameSite=Strict`, 수명 31,536,000초)을 따른다. 여기서는 HTTPS가 필수이므로 `Secure`, `Path=/`, `__Host-` 접두어를 항상 쓴다. 쿠키 토큰 원문은 디스크에 저장하지 않는다. 쿠키는 페어링 당시의 노드 StableID와 사용자 ID에 묶인다. 두 값이 같으면 IP가 바뀌어도 유효하다. 이 정보가 없는 이전 버전의 기기 기록으로는 인증할 수 없으므로 다시 페어링해야 한다. 기기를 해지하면 이후의 인증이 거부되며 열린 WebSocket도 종료된다.
 7. 변경 요청과 WebSocket 업그레이드는 Serve가 전달한 HTTPS 주소와 정확히 일치하는 `Origin`이 필요하다. 보안 헤더에는 `script-src 'self' 'wasm-unsafe-eval'`, `object-src 'none'`, `frame-ancestors 'none'`이 포함된다.
 
 설정은 `$(herdr plugin config-dir io.github.zerodice0.beardr)/env`에 `KEY=value`로 작성한다. 셸 문법이나 변수 치환은 실행하지 않는다. 환경 변수가 파일보다 우선한다.
@@ -19,16 +19,22 @@
 | `BEARDR_HTTPS_PORT` | `443`. 기존 Serve 설정이 있다면 다른 비어 있는 HTTPS 포트를 쓴다. |
 | `BEARDR_TAILSCALED_SOCKET` | Linux/WSL: `/run/tailscale/tailscaled.sock`, macOS: `/var/run/tailscaled.socket`. Unix LocalAPI를 제공하는 독립 `tailscaled`가 필요하다. |
 | `BEARDR_TAILSCALED_UID` | `0`. 요청을 보낼 수 있는 Unix 소켓 피어의 UID. root 또는 게이트웨이 실행 계정이 아닌 데몬은 기본 소켓 권한으로 접속할 수 없다. 동일 UID 구성은 동일 사용자 프로세스를 신뢰한다. |
-| `BEARDR_HERDR_SOCKET` | 현재 herdr 플러그인이 넘긴 `HERDR_SOCKET_PATH`. 플러그인 외부에서 실행하면 대상 서버의 소켓을 지정한다. |
-| `BEARDR_HERDR_BIN` | `herdr`. `terminal attach`에 쓸 실행 파일. |
+| `BEARDR_HERDR_SOCKET` | 현재 herdr 플러그인이 넘긴 `HERDR_SOCKET_PATH`. 둘 중 하나는 대상 서버 소켓의 절대 경로를 제공해야 한다. `/tmp/herdr.sock`으로 대체하지 않는다. 심볼릭 링크를 거부하고 실제 Unix 소켓의 소유자와 RPC 연결 상대의 UID가 현재 계정인지 확인한다. |
+| `BEARDR_HERDR_BIN` | `HERDR_BIN_PATH`, 없으면 `herdr`. `terminal attach`에 쓸 실행 파일이다. |
 | `BEARDR_HOST_LABEL` | `This PC`. pane 목록에 들어갈 호스트 표시 이름. |
-| `BEARDR_STATE_DIR` | 소켓 경로 길이를 제한하려고 플러그인 상태 경로를 바탕으로 `/tmp`에 짧은 경로를 만든다. herdr 플러그인에서는 기기 목록을 별도의 플러그인 상태 디렉터리에 보관한다. 이 값을 지정하면 소켓과 기기 목록을 모두 지정한 절대 경로에 둔다. |
+| `BEARDR_STATE_DIR` | 설정하면 소켓과 기기 목록을 지정한 절대 경로에 모두 둔다. 디렉터리와 부모 경로는 아래의 소유권·권한 조건을 충족해야 한다. |
 | `BEARDR_DIST_DIR` | 플러그인 루트의 `frontend/dist`. |
 | `PI_CODING_AGENT_DIR` | `$HOME/.pi/agent`. |
 
+### 저장 위치와 수명
+
+- 플러그인의 상태 경로(직접 실행할 때는 herdr 소켓 경로)를 해시한 짧은 이름으로 `http.sock`, `ctl.sock`과 잠금 파일을 담을 디렉터리를 구분한다. Linux에서는 로그인 세션이 관리하는 `XDG_RUNTIME_DIR`을, macOS에서는 별도 `XDG_RUNTIME_DIR`을 가정하지 않고 사용자별 `TMPDIR`를 우선 쓴다. 경로가 절대 경로이고 현재 계정 소유이며 그룹과 다른 사용자에게 권한이 없어야 한다. 실제 Unix 소켓 주소 길이도 검사한다. 충족하지 않으면 홈 디렉터리 아래의 `.beardr-<해시>`를 쓴다. 경로가 너무 길면 더 짧은 사설 경로를 `BEARDR_STATE_DIR`로 지정할 수 있다.
+- 게이트웨이는 상태 디렉터리를 현재 계정 소유의 `0700`으로 만들고 공유 쓰기 가능한 부모 바로 밑에는 만들지 않는다. Linux에서 기존처럼 `/tmp`에 두면 배포판의 `systemd-tmpfiles` 나이 기반 정리 대상이 될 수 있고, 만들기 전에는 다른 사용자가 예측 가능한 이름을 선점할 수 있다. `XDG_RUNTIME_DIR`도 영구 저장소가 아니며 로그아웃·재부팅이나 로컬 정책에 따라 사라질 수 있다. macOS의 `TMPDIR`도 임시 경로다. 정리된 소켓은 다음 시작 때 다시 만들지만 기기 목록은 기본적으로 플러그인의 `beardr-private` 또는 홈 아래에 둔다. `BEARDR_STATE_DIR`을 임시 경로에 명시하면 기기 기록도 함께 사라질 수 있다.
+- 플러그인이 시작한 게이트웨이는 독립 프로세스다. herdr가 종료되면 attach는 끝나고 pane 조회는 실패하지만 게이트웨이와 Serve 설정은 남는다. 게이트웨이는 자신을 시작한 herdr 소켓 하나만 사용한다. herdr의 여러 named session이 플러그인 상태 경로를 공유하면 첫 게이트웨이만 실행되고 이후 `start`는 그 게이트웨이를 유지한다. 여러 세션을 동시에 노출하려면 각 게이트웨이에 다른 `BEARDR_STATE_DIR`, `BEARDR_HERDR_SOCKET`, 그리고 충돌하지 않는 Serve HTTPS 포트를 지정한다.
+
 ## HTTP API
 
-별도로 표시하지 않은 응답 본문은 JSON이다. 인증이 필요한 API를 인증 없이 쓰면 401과 `{"error":{"code":"unauthenticated"}}`를 돌려준다. API 응답은 캐시하지 않는다. 정적 파일에는 페어링 화면도 포함되므로 Tailscale Serve로 접근한 기기에는 쿠키 없이 제공한다.
+별도로 표시하지 않은 응답 본문은 JSON이다. 인증이 필요한 API를 인증 없이 쓰면 401과 `{"error":{"code":"unauthenticated"}}`를 돌려준다. 신원 조회 한도를 넘으면 LocalAPI를 호출하지 않고 429 `identity_rate_limited`와 `Retry-After: 1`을 반환한다. API 응답은 캐시하지 않는다. 정적 파일에는 페어링 화면도 포함되므로 Tailscale Serve로 접근한 기기에는 쿠키 없이 제공한다.
 
 | 메서드·경로 | 요청과 성공 응답 |
 | --- | --- |
@@ -37,7 +43,7 @@
 | `GET /api/devices` | 주인 전용. `{"devices":[{"id":"…","label":"Phone","createdAt":1750000000}]}`. `createdAt`은 Unix 초. |
 | `DELETE /api/devices/{id}` | 주인 전용. 성공 204, 없는 기기 404. |
 | `GET /api/panes` | `PaneInfo[]`. 예: `[{"paneId":"p1","terminalId":"term-1","label":"Shell","host":{"id":"local","label":"This PC","platform":"linux"},"workspace":{"id":"w1","label":"Work"},"tab":{"id":"t1","label":"Shell"}}]`. `agent`는 있을 때만 포함한다. |
-| `GET /api/keybindings?hostId=local[&path=…]` | `{"text":"{}"}` 또는 파일이 없으면 `{"text":null}`. 기본값은 pi 에이전트 디렉터리의 `keybindings.json`. 절대 경로 및 `~/` 경로도 이 디렉터리 아래에서만 허용한다. 상대 경로는 디렉터리를 기준으로 해석한다. `keybindings.json` 이름만 허용하고 상위 경로 이동과 심볼릭 링크를 거부한다. |
+| `GET /api/keybindings?hostId=local[&path=…]` | `{"text":"{}"}` 또는 파일이 없으면 `{"text":null}`. 기본값은 pi 에이전트 디렉터리의 `keybindings.json`. 절대 경로 및 `~/` 경로도 이 디렉터리 아래에서만 허용한다. 상대 경로는 디렉터리를 기준으로 해석한다. `keybindings.json` 이름만 허용한다. pi 에이전트 디렉터리 자체는 현재 사용자 소유의 심볼릭 링크여도 되지만, 상위 경로 이동과 그 아래의 심볼릭 링크는 거부한다. |
 | `GET /api/ws` | 인증 및 Origin 검사를 통과하면 WebSocket으로 업그레이드한다. 한 연결은 한 번의 attach를 맡는다. |
 
 ## WebSocket
@@ -48,7 +54,7 @@
 | --- | --- | --- |
 | 브라우저 → 게이트웨이 | `{"type":"attach","hostId":"local","terminalId":"term-1","cols":80,"rows":24}` | attach를 열거나 공유한다. 처음 들어온 브라우저가 입력권을 얻는다. 다른 브라우저는 관찰자다. |
 | 브라우저 → 게이트웨이 | `{"type":"take-over","hostId":"local","terminalId":"term-1","cols":80,"rows":24}` | 첫 메시지로만 보낸다. 게이트웨이 내부의 입력 연결을 바꾸거나, 다른 herdr 클라이언트가 독점 중이면 `terminal attach --takeover`로 가져온다. |
-| 게이트웨이 → 브라우저 | `{"type":"snapshot","offset":4,"data":"dGVzdA=="}` | 이전 출력의 마지막 최대 128 KiB를 한 번 보낸다. 이전 출력이 없으면 `offset:0`, `data:""`다. |
+| 게이트웨이 → 브라우저 | `{"type":"snapshot","role":"writer","offset":4,"data":"dGVzdA=="}` | 이전 출력의 마지막 최대 128 KiB와 접속 시 역할(`writer` 또는 `observer`)을 한 번 보낸다. 이전 출력이 없으면 `offset:0`, `data:""`다. `writer`도 `input-ready` 전에는 입력할 수 없다. |
 | 게이트웨이 → 브라우저 | `{"type":"pty-data","offset":6,"data":"DQo="}` | 새 출력. `offset`은 이 연결의 재전송분을 포함한 누적 원본 바이트 수다. |
 | 브라우저 → 게이트웨이 | `{"type":"pty-ack","offset":6}` | 렌더러가 처리한 마지막 누적 오프셋. 이전/중복 ACK는 무시하고, 미래 오프셋은 오류로 처리한다. |
 | 게이트웨이 → 브라우저 | `{"type":"input-ready"}` | attach의 첫 화면을 확인하고 입력권을 얻으면 보낸다. 입력권을 가진 브라우저가 닫히면 가장 먼저 접속한 관찰자가 입력권을 얻는다. |
@@ -62,12 +68,15 @@
 
 브라우저는 `input`과 `send-keys`를 단일 FIFO에 넣고, 응답을 받기 전에는 다음 입력을 보내지 않는다. `id`는 32비트 부호 없는 정수다. 서버는 PTY 기록 완료와 `pane.send_keys` 응답을 순차로 기다린다. **herdr 0.9.5의 attach CLI는 원시 입력이 pane까지 도착했는지 확인해 주지 않는다.** 먼저 PTY에 쓴 원시 입력을 논리 키가 pane에서 앞지를 수 있으므로, 현재 보장 범위는 게이트웨이에서 두 전송을 시작하는 순서다. pane에서까지 순서를 보장하려면 herdr에서 입력 확인 또는 동일한 입력 채널을 지원해야 한다. 입력 연결이 끊기면 Transport는 진행 중인 Promise와 큐를 거부한다. 실패한 입력은 자동으로 다시 보내지 않는다.
 
+브라우저는 직렬화한 입력 메시지가 256 KiB를 넘으면 전송하지 않고 더 작은 단위로 나누라고 알린다. 붙여넣기는 정리한 본문의 UTF-8 크기가 32 KiB를 넘으면 전체를 거부한다. bracketed paste를 여러 메시지로 쪼개면 중간 조각이 일반 입력으로 처리될 수 있기 때문이다. 제어 문자는 줄바꿈과 탭을 제외하고 제거한다. bracketed paste가 꺼져 있으면 Ghostty와 같이 LF·CRLF를 CR로 바꾸고 탭을 공백으로 바꾼다. 32 KiB 한도는 PTY에 오래 걸리는 쓰기를 줄이기 위한 것이지 쓰기 완료나 pane 도착을 보장하지 않는다. 서버에서 각 PTY 쓰기와 논리 키 호출에는 계속 3초 한도를 적용한다. 실패하면 해당 입력에 `input_failed`를 반환한다.
+
 ## 흐름 제어 및 종료
 
 - 브라우저는 고정 버전의 ghostty-web `Terminal.write()`가 WASM에서 바이트를 동기적으로 파싱하고 반환한 뒤 ACK를 보낸다. 탭이 숨겨지면 멈출 수 있는 `requestAnimationFrame` 기반 콜백은 기다리지 않는다. 처리하지 않은 출력의 ACK는 보내지 않는다. 브라우저나 운영체제가 페이지 자체를 멈추면 ACK도 멈출 수 있다.
-- 한 구독의 미확인 출력이 256 KiB에 차면 PTY 읽기를 중단한다. 남은 모든 구독의 미확인 출력이 64 KiB 이하가 되면 읽기를 재개한다. 중단 상태에서 64 KiB를 넘은 구독의 ACK가 2초 동안 전진하지 않으면 해당 구독만 4008로 종료한다. 출력 중단과 입력 경로는 독립적이다.
-- 마지막 연결이 떠난 뒤에도 최대 30초 동안 attach를 유지한다. 이 사이 다시 연결하면 마지막 최대 128 KiB를 재전송한다. 프런트엔드는 새 터미널에 재전송분을 적용하고, 연결별 오프셋으로 ACK를 보낸다. 이전 연결의 입력은 다시 보내지 않는다. 재전송분은 터미널 스냅샷이 아니라 바이트열의 끝부분이므로 임의의 ANSI 상태를 완전히 복원할 수 없다.
-- Close 코드 `1000`은 `normal` 또는 `pty-exit`, `4008`은 `flow-control`, `4009`는 `takeover`, `1011`은 `error`(`attach_busy` 포함)다. 전송 버퍼까지 막힌 경우에는 종료 프레임이 전달되지 않을 수 있다. `takeover`라면 “다른 클라이언트가 가져감”을 표시한다. `attach_busy`인 경우 사용자가 명시적으로 `take-over`할지 결정한다.
+- 한 구독의 미확인 출력이 256 KiB에 차면 PTY 읽기를 중단한다. 남은 모든 구독의 미확인 출력이 64 KiB 이하가 되면 읽기를 재개한다. 중단 상태에서 64 KiB를 넘은 구독의 ACK가 2초 동안 전진하지 않거나 그 구독이 읽기를 10초 동안 계속 막으면 해당 구독만 4008로 종료한다. ACK가 조금씩 전진해도 10초 한도는 초기화하지 않는다. 출력 중단과 입력 경로는 독립적이다.
+- 마지막 연결이 떠난 뒤에도 최대 30초 동안 attach를 유지한다. 이 사이 다시 연결하면 마지막 최대 128 KiB를 재전송한다. 프런트엔드는 새 터미널에 재전송분을 적용하고, 연결별 오프셋으로 ACK를 보낸다. 이전 연결의 입력은 다시 보내지 않는다. 유효한 UTF-8 문자 중간에서 재전송을 시작하지 않는다. 끝에 있는 미완성 문자의 바이트는 후속 출력으로 넘긴다. 이 재전송분은 바이트열의 끝부분이지 터미널 상태의 스냅샷은 아니다. 자르기 전에 시작된 OSC·DCS·CSI 시퀀스나 모드를 재현하려면 앞부분부터 파싱한 상태가 필요하므로 ANSI 경계나 화면 전체의 복원은 보장하지 않는다.
+- Close 코드 `1000`은 `normal` 또는 `pty-exit`, `4008`은 `flow-control`, `4009`는 `takeover`, `1011`은 `error`(`attach_busy` 포함)다. 전송 버퍼까지 막힌 경우에는 종료 프레임이 전달되지 않을 수 있다. `takeover`라면 “다른 클라이언트가 가져감”을 표시한다. `attach_busy`인 경우 사용자가 명시적으로 `take-over`할지 결정한다. 숨긴 상태에서 4008로 끊겼다면 탭이 보일 때 그 숨김 회차에 한 번만 자동 attach한다. 탭이 돌아온 뒤 5초 안에 늦게 도착한 종료 통지도 포함한다. 자동 복구는 다른 작성자의 입력권을 가져오지 않는다.
+- `terminal attach`의 입력 준비 판정(첫 동기화 렌더링 프레임)과 외부 클라이언트의 busy/takeover 진단은 herdr 0.9.x 출력에 의존한다. 격리한 0.9.5에서 시험한다. herdr 버전을 바꾸면 이 계약을 다시 확인해야 한다.
 
 | Transport 항목 | 대응 |
 | --- | --- |

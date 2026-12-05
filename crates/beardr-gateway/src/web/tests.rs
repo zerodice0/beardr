@@ -22,12 +22,18 @@ const GUEST: &str = "100.64.0.2";
 async fn fake_local(path: &Path) -> JoinHandle<()> {
     let listener = UnixListener::bind(path).unwrap();
     let routes = Router::new()
-        .route("/localapi/v0/status", get(|| async { Json(json!({"BackendState":"Running", "Self":{"UserID":1,"DNSName":"pc.tail.ts.net."}})) }))
+        .route("/localapi/v0/status", get(|| async { Json(json!({"BackendState":"Running", "Self":{"ID":"self","TailscaleIPs":["100.64.0.6","fd7a:115c:a1e0::7"],"UserID":1,"DNSName":"pc.tail.ts.net."}})) }))
         .route("/localapi/v0/whois", get(|Query(query): Query<std::collections::HashMap<String, String>>| async move {
             let response = match query.get("addr").map(String::as_str) {
-                Some("100.64.0.1:0") => json!({"Node":{"User":1}, "UserProfile":{"ID":1}}),
-                Some("100.64.0.2:0") => json!({"Node":{"User":2}, "UserProfile":{"ID":2}}),
-                Some("100.64.0.3:0") => json!({"Node":{"User":1,"Tags":["tag:device"]}, "UserProfile":{"ID":1}}),
+                Some("100.64.0.1:0") => json!({"Node":{"StableID":"owner","User":1}, "UserProfile":{"ID":1}}),
+                Some("100.64.0.2:0") => json!({"Node":{"StableID":"guest","User":2}, "UserProfile":{"ID":2}}),
+                Some("100.64.0.3:0") => json!({"Node":{"StableID":"tagged","User":1,"Tags":["tag:device"]}, "UserProfile":{"ID":1}}),
+                Some("100.64.0.5:0") => json!({"Node":{"StableID":"self","User":1}, "UserProfile":{"ID":1}}),
+                Some("100.64.0.6:0" | "[fd7a:115c:a1e0::7]:0") => json!({"Node":{"StableID":"self-ip","User":1}, "UserProfile":{"ID":1}}),
+                Some("100.64.0.7:0") => json!({"Node":{"StableID":"router","User":1,"PrimaryRoutes":["192.0.2.0/24"]}, "UserProfile":{"ID":1}}),
+                Some("100.64.0.8:0") => json!({"Node":{"StableID":"second-guest","User":2}, "UserProfile":{"ID":2}}),
+                Some("100.64.0.9:0") => json!({"Node":{"StableID":"guest","User":3}, "UserProfile":{"ID":3}}),
+                Some("100.64.0.10:0") => json!({"Node":{"StableID":"guest","User":2}, "UserProfile":{"ID":2}}),
                 _ => return StatusCode::NOT_FOUND.into_response(),
             };
             Json(response).into_response()
@@ -40,6 +46,7 @@ fn app(dir: &Path, socket: PathBuf) -> Arc<App> {
     Arc::new(App {
         auth: Mutex::new(Auth::load(dir.join("devices.json")).unwrap()),
         local: LocalApi(dir.join("local.sock")),
+        identity_limit: Default::default(),
         herdr: Herdr {
             socket,
             binary: "herdr".into(),
@@ -83,7 +90,15 @@ async fn owner_whois_pair_cookie_revoke_and_origin() {
         .to_str()
         .unwrap()
         .contains("'wasm-unsafe-eval'"));
-    for ip in [GUEST, "100.64.0.3", "100.64.0.4"] {
+    for ip in [
+        GUEST,
+        "100.64.0.3",
+        "100.64.0.4",
+        "100.64.0.5",
+        "100.64.0.6",
+        "100.64.0.7",
+        "fd7a:115c:a1e0::7",
+    ] {
         let response = router
             .clone()
             .oneshot(
@@ -142,6 +157,23 @@ async fn owner_whois_pair_cookie_revoke_and_origin() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    for (ip, expected) in [
+        ("100.64.0.8", StatusCode::UNAUTHORIZED),
+        ("100.64.0.9", StatusCode::UNAUTHORIZED),
+        ("100.64.0.10", StatusCode::OK),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                req("GET", "/api/session", ip)
+                    .header("cookie", cookie)
+                    .body(body())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
     let id = app.auth.lock().unwrap().devices()[0].id.clone();
     let path = format!("/api/devices/{id}");
     for (ip, origin, expected) in [
@@ -255,17 +287,57 @@ async fn isolated_herdr_gateway_roundtrip() {
     let web = tokio::spawn(axum::serve(listener, router(app.clone())).into_future());
     let open =
         |kind| json!({"type":kind,"hostId":"local","terminalId":terminal,"cols":80,"rows":24});
+    // Hold the real herdr terminal outside the gateway, then test both herdr's
+    // busy diagnostic and the command-line --takeover path.
+    let (external_pty, mut external) =
+        crate::pty::Pty::spawn(&app.herdr, terminal, 80, 24, false).unwrap();
+    timeout(Duration::from_secs(5), async {
+        let mut received = Vec::new();
+        let mut buffer = [0; 4096];
+        loop {
+            let count = external_pty.read(&mut buffer).await.unwrap();
+            assert_ne!(count, 0);
+            received.extend_from_slice(&buffer[..count]);
+            if received.windows(8).any(|part| part == b"\x1b[?2026h") {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let (mut busy, _) = tokio_tungstenite::connect_async(ws_request(addr, ORIGIN))
+        .await
+        .unwrap();
+    write(&mut busy, open("attach")).await;
+    loop {
+        let message = read(&mut busy).await;
+        if message["type"] == "error" {
+            assert_eq!(message["code"], "attach_busy");
+            break;
+        }
+        assert!(matches!(
+            message["type"].as_str(),
+            Some("snapshot" | "pty-data")
+        ));
+    }
+    let close = busy.next().await.unwrap().unwrap();
+    assert!(matches!(close, WsMessage::Close(Some(frame)) if u16::from(frame.code) == 1011));
     let (mut first, _) = tokio_tungstenite::connect_async(ws_request(addr, ORIGIN))
         .await
         .unwrap();
-    write(&mut first, open("attach")).await;
+    write(&mut first, open("take-over")).await;
     ready(&mut first).await;
+    timeout(Duration::from_secs(3), external.wait())
+        .await
+        .expect("real herdr client was not displaced")
+        .unwrap();
     let (mut observer, _) = tokio_tungstenite::connect_async(ws_request(addr, ORIGIN))
         .await
         .unwrap();
     write(&mut observer, open("attach")).await;
     let replay = read(&mut observer).await;
     assert_eq!(replay["type"], "snapshot");
+    assert_eq!(replay["role"], "observer");
     assert_ne!(replay["offset"], 0);
     write(
         &mut observer,
@@ -277,11 +349,16 @@ async fn isolated_herdr_gateway_roundtrip() {
         json!({"type":"input","id":1,"data":"printf '%s%s\\n' 'beardr-' 'roundtrip'"}),
     )
     .await;
-    loop {
+    let mut echoed = Vec::new();
+    let mut accepted = false;
+    while !accepted || !echoed.windows(11).any(|part| part == b"'roundtrip'") {
         let msg = read(&mut first).await;
-        if msg["type"] == "input-accepted" {
+        if msg["type"] == "pty-data" {
+            echoed.extend(STANDARD.decode(msg["data"].as_str().unwrap()).unwrap());
+            write(&mut first, json!({"type":"pty-ack","offset":msg["offset"]})).await;
+        } else if msg["type"] == "input-accepted" {
             assert_eq!(msg["id"], 1);
-            break;
+            accepted = true;
         }
     }
     write(
@@ -400,4 +477,33 @@ async fn full_output_window_still_accepts_ctrl_c_and_closes_with_4008() {
     web.abort();
     local.abort();
     api.await.unwrap();
+}
+
+#[tokio::test]
+async fn rejects_overload_before_opening_localapi_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(dir.path(), dir.path().join("missing.sock"));
+    let listener = UnixListener::bind(&app.local.0).unwrap();
+    let now = Instant::now();
+    let permits: Vec<_> = (0..IDENTITY_CONCURRENT)
+        .map(|_| app.identity_limit.admit(now).unwrap())
+        .collect();
+    let response = router(app.clone())
+        .oneshot(req("GET", "/api/session", OWNER).body(body()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+    assert!(timeout(Duration::from_millis(30), listener.accept())
+        .await
+        .is_err());
+    drop(permits);
+    for _ in IDENTITY_CONCURRENT..IDENTITY_BURST as usize {
+        assert!(app.identity_limit.admit(now).is_some());
+    }
+    assert!(app.identity_limit.admit(now).is_none());
+    assert!(app
+        .identity_limit
+        .admit(now + Duration::from_millis(65))
+        .is_some());
 }

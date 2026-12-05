@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
+use crate::host::NodeIdentity;
+
 pub const TTL: Duration = Duration::from_secs(600);
 pub const COOKIE_AGE: u64 = 31_536_000;
 pub const COOKIE_NAME: &str = "__Host-beardr_device";
@@ -30,6 +32,8 @@ struct Stored {
     label: String,
     created_at: u64,
     hash: [u8; 32],
+    #[serde(default)]
+    node: Option<NodeIdentity>,
 }
 
 impl Stored {
@@ -41,7 +45,7 @@ impl Stored {
         }
     }
     fn active(&self) -> bool {
-        unix_time().saturating_sub(self.created_at) < COOKIE_AGE
+        self.node.is_some() && unix_time().saturating_sub(self.created_at) < COOKIE_AGE
     }
 }
 
@@ -125,6 +129,7 @@ impl Auth {
     pub fn pair(
         &mut self,
         ip: IpAddr,
+        node: NodeIdentity,
         value: &str,
         label: &str,
         now: Instant,
@@ -208,6 +213,7 @@ impl Auth {
             },
             created_at: unix_time(),
             hash: digest(&token),
+            node: Some(node),
         });
         self.save(&devices).map_err(|_| PairError::Storage)?;
         self.devices = devices;
@@ -216,14 +222,18 @@ impl Auth {
         Ok(token)
     }
 
-    pub fn check(&self, token: &str) -> Option<String> {
+    pub fn check(&self, token: &str, node: &NodeIdentity) -> Option<String> {
         if token.len() != 64 {
             return None;
         }
         let hash = digest(token);
         self.devices
             .iter()
-            .find(|entry| bool::from(entry.hash.ct_eq(&hash)) && entry.active())
+            .find(|entry| {
+                bool::from(entry.hash.ct_eq(&hash))
+                    && entry.active()
+                    && entry.node.as_ref() == Some(node)
+            })
             .map(|entry| entry.id.clone())
     }
 
@@ -267,10 +277,14 @@ mod tests {
         let file = dir.path().join("devices.json");
         let mut auth = Auth::load(file.clone()).unwrap();
         let ip = "100.64.0.10".parse().unwrap();
+        let node = NodeIdentity {
+            stable_id: "same-node".into(),
+            user: 42,
+        };
         let t = Instant::now();
         let expired = auth.issue(t);
         assert!(matches!(
-            auth.pair(ip, &expired, "", t + TTL),
+            auth.pair(ip, node.clone(), &expired, "", t + TTL),
             Err(PairError::Invalid {
                 attempts_remaining: 0
             })
@@ -278,29 +292,31 @@ mod tests {
         let code = auth.issue(t + TTL);
         assert_eq!(code.len(), 6);
         assert!(matches!(
-            auth.pair(ip, &code, "", t + TTL),
+            auth.pair(ip, node.clone(), &code, "", t + TTL),
             Err(PairError::RateLimited(1))
         ));
         for i in 1..=5 {
             assert!(matches!(
-                auth.pair(ip, "wrong", "", t + TTL + Duration::from_secs(i * 60)),
+                auth.pair(ip, node.clone(), "wrong", "", t + TTL + Duration::from_secs(i * 60)),
                 Err(PairError::Invalid { attempts_remaining }) if u64::from(attempts_remaining) == 5 - i
             ));
         }
         let now = t + TTL + Duration::from_secs(360);
         assert!(matches!(
-            auth.pair(ip, &code, "", now),
+            auth.pair(ip, node.clone(), &code, "", now),
             Err(PairError::Invalid {
                 attempts_remaining: 0
             })
         ));
         let now = now + Duration::from_secs(60);
         let code = auth.issue(now);
-        let token = auth.pair(ip, &code, " Test device ", now).unwrap();
+        let token = auth
+            .pair(ip, node.clone(), &code, " Test device ", now)
+            .unwrap();
         let mut reloaded = Auth::load(file.clone()).unwrap();
-        let id = reloaded.check(&token).unwrap();
+        let id = reloaded.check(&token, &node).unwrap();
         assert_eq!(reloaded.devices()[0].label, "Test device");
         assert!(reloaded.revoke(&id).unwrap());
-        assert_eq!(Auth::load(file).unwrap().check(&token), None);
+        assert_eq!(Auth::load(file).unwrap().check(&token, &node), None);
     }
 }

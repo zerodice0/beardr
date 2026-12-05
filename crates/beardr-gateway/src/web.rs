@@ -21,17 +21,21 @@ use axum::{
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::{sync::watch, time::timeout};
+use tokio::{
+    sync::{watch, Semaphore, SemaphorePermit},
+    time::timeout,
+};
 
 use crate::{
     auth::{Auth, PairError, COOKIE_AGE, COOKIE_NAME},
-    host::{self, Herdr, LocalApi},
+    host::{self, Herdr, LocalApi, NodeIdentity},
     terminal::{Chunk, End, Input, Subscription, Terminals},
 };
 
 pub struct App {
     pub auth: Mutex<Auth>,
     pub local: LocalApi,
+    pub identity_limit: IdentityLimit,
     pub herdr: Herdr,
     pub home: PathBuf,
     pub pi_dir: PathBuf,
@@ -49,10 +53,74 @@ enum Access {
     Device(String),
 }
 
+const IDENTITY_BURST: f64 = 32.0;
+const IDENTITY_PER_SECOND: f64 = 16.0;
+const IDENTITY_CONCURRENT: usize = 8;
+
+pub struct IdentityLimit {
+    concurrent: Semaphore,
+    budget: Mutex<(Instant, f64)>,
+}
+
+impl Default for IdentityLimit {
+    fn default() -> Self {
+        Self {
+            concurrent: Semaphore::new(IDENTITY_CONCURRENT),
+            budget: Mutex::new((Instant::now(), IDENTITY_BURST)),
+        }
+    }
+}
+
+impl IdentityLimit {
+    fn admit(&self, now: Instant) -> Option<SemaphorePermit<'_>> {
+        let permit = self.concurrent.try_acquire().ok()?;
+        let mut budget = self.budget.lock().unwrap();
+        let elapsed = now.saturating_duration_since(budget.0);
+        budget.0 = budget.0.max(now);
+        budget.1 = (budget.1 + elapsed.as_secs_f64() * IDENTITY_PER_SECOND).min(IDENTITY_BURST);
+        if budget.1 < 1.0 {
+            return None;
+        }
+        budget.1 -= 1.0;
+        Some(permit)
+    }
+}
+
+enum IdentityError {
+    Unknown,
+    Busy,
+}
+
+impl IdentityError {
+    fn response(self) -> Response {
+        match self {
+            Self::Unknown => unauth(),
+            Self::Busy => {
+                let mut response = error(StatusCode::TOO_MANY_REQUESTS, "identity_rate_limited");
+                response
+                    .headers_mut()
+                    .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+                response
+            }
+        }
+    }
+}
+
 impl App {
-    async fn identify(&self, headers: &HeaderMap) -> Option<(IpAddr, Option<Access>)> {
-        let address = ingress(headers)?;
-        let owner = self.local.owner(address).await.ok()?;
+    async fn identify(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<(IpAddr, NodeIdentity, Option<Access>), IdentityError> {
+        let address = ingress(headers).ok_or(IdentityError::Unknown)?;
+        let _permit = self
+            .identity_limit
+            .admit(Instant::now())
+            .ok_or(IdentityError::Busy)?;
+        let (node, owner) = self
+            .local
+            .identify(address)
+            .await
+            .map_err(|_| IdentityError::Unknown)?;
         let token = headers
             .get_all(header::COOKIE)
             .iter()
@@ -63,11 +131,22 @@ impl App {
         let access = if owner {
             Some(Access::Owner)
         } else if let Some(token) = token {
-            self.auth.lock().unwrap().check(token).map(Access::Device)
+            self.auth
+                .lock()
+                .unwrap()
+                .check(token, &node)
+                .map(Access::Device)
         } else {
             None
         };
-        Some((address, access))
+        Ok((address, node, access))
+    }
+
+    async fn access(&self, headers: &HeaderMap) -> Result<Access, IdentityError> {
+        self.identify(headers)
+            .await?
+            .2
+            .ok_or(IdentityError::Unknown)
     }
 
     fn active(&self, access: &Access) -> bool {
@@ -170,10 +249,10 @@ async fn headers(req: axum::extract::Request, next: Next) -> Response {
 }
 
 async fn session(State(app): State<Shared>, headers: HeaderMap) -> Response {
-    match app.identify(&headers).await.and_then(|(_, access)| access) {
-        Some(Access::Owner) => Json(json!({"role":"owner"})).into_response(),
-        Some(Access::Device(id)) => Json(json!({"role":"device", "deviceId":id})).into_response(),
-        None => unauth(),
+    match app.access(&headers).await {
+        Ok(Access::Owner) => Json(json!({"role":"owner"})).into_response(),
+        Ok(Access::Device(id)) => Json(json!({"role":"device", "deviceId":id})).into_response(),
+        Err(err) => err.response(),
     }
 }
 
@@ -188,14 +267,15 @@ async fn pair(State(app): State<Shared>, headers: HeaderMap, Json(input): Json<P
     if !same_origin(&headers) {
         return forbidden();
     }
-    let Some((ip, _)) = app.identify(&headers).await else {
-        return unauth();
+    let (ip, node, _) = match app.identify(&headers).await {
+        Ok(identity) => identity,
+        Err(err) => return err.response(),
     };
     let result = app
         .auth
         .lock()
         .unwrap()
-        .pair(ip, &input.code, &input.label, Instant::now());
+        .pair(ip, node, &input.code, &input.label, Instant::now());
     match result {
         Ok(token) => (StatusCode::NO_CONTENT, [(header::SET_COOKIE, format!("{COOKIE_NAME}={token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age={COOKIE_AGE}"))]).into_response(),
         Err(PairError::Invalid { attempts_remaining }) => (
@@ -212,12 +292,12 @@ async fn pair(State(app): State<Shared>, headers: HeaderMap, Json(input): Json<P
 }
 
 async fn devices(State(app): State<Shared>, headers: HeaderMap) -> Response {
-    match app.identify(&headers).await.and_then(|(_, access)| access) {
-        Some(Access::Owner) => {
+    match app.access(&headers).await {
+        Ok(Access::Owner) => {
             Json(json!({"devices": app.auth.lock().unwrap().devices()})).into_response()
         }
-        Some(Access::Device(_)) => error(StatusCode::FORBIDDEN, "owner_required"),
-        None => unauth(),
+        Ok(Access::Device(_)) => error(StatusCode::FORBIDDEN, "owner_required"),
+        Err(err) => err.response(),
     }
 }
 
@@ -225,8 +305,8 @@ async fn revoke(State(app): State<Shared>, headers: HeaderMap, Path(id): Path<St
     if !same_origin(&headers) {
         return forbidden();
     }
-    match app.identify(&headers).await.and_then(|(_, access)| access) {
-        Some(Access::Owner) => match app.auth.lock().unwrap().revoke(&id) {
+    match app.access(&headers).await {
+        Ok(Access::Owner) => match app.auth.lock().unwrap().revoke(&id) {
             Ok(true) => {
                 app.revocations
                     .send_modify(|version| *version = version.wrapping_add(1));
@@ -235,18 +315,14 @@ async fn revoke(State(app): State<Shared>, headers: HeaderMap, Path(id): Path<St
             Ok(false) => error(StatusCode::NOT_FOUND, "device_not_found"),
             Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "pairing_unavailable"),
         },
-        Some(Access::Device(_)) => error(StatusCode::FORBIDDEN, "owner_required"),
-        None => unauth(),
+        Ok(Access::Device(_)) => error(StatusCode::FORBIDDEN, "owner_required"),
+        Err(err) => err.response(),
     }
 }
 
 async fn panes(State(app): State<Shared>, headers: HeaderMap) -> Response {
-    if !app
-        .identify(&headers)
-        .await
-        .is_some_and(|(_, access)| access.is_some())
-    {
-        return unauth();
+    if let Err(err) = app.access(&headers).await {
+        return err.response();
     }
     match app.herdr.list().await {
         Ok(value) => Json(value).into_response(),
@@ -266,12 +342,8 @@ async fn bindings(
     headers: HeaderMap,
     Query(query): Query<Bindings>,
 ) -> Response {
-    if !app
-        .identify(&headers)
-        .await
-        .is_some_and(|(_, access)| access.is_some())
-    {
-        return unauth();
+    if let Err(err) = app.access(&headers).await {
+        return err.response();
     }
     if query.host_id != "local" {
         return error(StatusCode::NOT_FOUND, "unknown_host");
@@ -344,8 +416,9 @@ async fn upgrade(State(app): State<Shared>, headers: HeaderMap, ws: WebSocketUpg
     if !same_origin(&headers) {
         return forbidden();
     }
-    let Some((_, Some(access))) = app.identify(&headers).await else {
-        return unauth();
+    let access = match app.access(&headers).await {
+        Ok(access) => access,
+        Err(err) => return err.response(),
     };
     ws.max_message_size(256 * 1024)
         .max_frame_size(256 * 1024)
@@ -522,7 +595,8 @@ async fn socket(ws: &mut WebSocket, app: &App, access: &Access) -> Result<End, E
         .attach(&app.herdr, &terminal_id, cols, rows, takeover)
         .await
         .map_err(|_| End::Error)?;
-    output(ws, "snapshot", &sub.replay).await?;
+    send(ws, json!({"type":"snapshot", "offset":sub.replay.offset, "data":STANDARD.encode(&sub.replay.bytes),
+        "role":if sub.writer_on_join { "writer" } else { "observer" }})).await?;
     let mut updates = sub.updates.clone();
     let mut ready = false;
     let mut revoke = app.revocations.subscribe();

@@ -8,7 +8,7 @@ mod web;
 use std::{
     env,
     fs::{self, DirBuilder},
-    io,
+    io::{self, Read},
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -36,6 +36,8 @@ use crate::{
 };
 
 const PLUGIN: &str = "io.github.zerodice0.beardr";
+const TERMINAL_SHUTDOWN: Duration = Duration::from_secs(3);
+const STOP_WAIT: Duration = TERMINAL_SHUTDOWN.saturating_add(Duration::from_secs(1));
 
 struct Config {
     state: PathBuf,
@@ -60,26 +62,44 @@ impl Config {
         let get = |key| env::var_os(key).or_else(|| values.get(key).cloned().map(Into::into));
         let path =
             |key, fallback: PathBuf| absolute(get(key).unwrap_or_else(|| fallback.into()), key);
-        let uid = geteuid().as_raw();
-        // Keep the runtime directory short enough for Unix sockets, even for long checkout paths.
-        let state = if let Some(state) = get("BEARDR_STATE_DIR") {
-            absolute(state, "BEARDR_STATE_DIR")?
+        let plugin_dir = env::var_os("HERDR_PLUGIN_STATE_DIR")
+            .or_else(|| env::var_os("HERDR_PLUGIN_CONFIG_DIR"));
+        let herdr_path = get("BEARDR_HERDR_SOCKET").or_else(|| env::var_os("HERDR_SOCKET_PATH"));
+        let key = plugin_dir
+            .clone()
+            .or_else(|| herdr_path.clone())
+            .unwrap_or_else(|| root.clone().into());
+        let hash = <sha2::Sha256 as sha2::Digest>::digest(key.as_encoded_bytes());
+        let name = format!(".beardr-{}", hex::encode(&hash[..6]));
+        let persistent = secure_child(&home.join(&name))?;
+        let (state, devices_dir) = if let Some(state) = get("BEARDR_STATE_DIR") {
+            let state = secure_child(&absolute(state, "BEARDR_STATE_DIR")?)?;
+            (state.clone(), state)
         } else {
-            let id = env::var_os("HERDR_PLUGIN_STATE_DIR")
-                .or_else(|| env::var_os("HERDR_SOCKET_PATH"))
-                .unwrap_or_else(|| root.clone().into());
-            let hash = <sha2::Sha256 as sha2::Digest>::digest(id.as_encoded_bytes());
-            PathBuf::from(format!("/tmp/beardr-{uid}-{}", hex::encode(&hash[..6])))
+            let runtime = if cfg!(target_os = "macos") {
+                "TMPDIR"
+            } else {
+                "XDG_RUNTIME_DIR"
+            };
+            let state = env::var_os(runtime)
+                .map(PathBuf::from)
+                .filter(|dir| socket_runtime(dir, &name).is_ok())
+                .and_then(|dir| secure_child(&dir.join(&name)).ok())
+                .unwrap_or_else(|| persistent.clone());
+            let devices_dir = if let Some(path) = plugin_dir {
+                let dir = absolute(path, "herdr plugin state directory")?;
+                // herdr's state directory may not yet exist on first start.
+                protected_ancestor(&dir)?;
+                fs::create_dir_all(&dir)?;
+                secure_child(&dir.join("beardr-private"))?
+            } else {
+                persistent
+            };
+            (state, devices_dir)
         };
-        let devices_dir = if get("BEARDR_STATE_DIR").is_some() {
-            state.clone()
-        } else if let Some(path) =
-            env::var_os("HERDR_PLUGIN_STATE_DIR").or_else(|| env::var_os("HERDR_PLUGIN_CONFIG_DIR"))
-        {
-            absolute(path, "herdr plugin state directory")?.join("beardr-private")
-        } else {
-            state.clone()
-        };
+        std::os::unix::net::SocketAddr::from_pathname(state.join("http.sock")).context(
+            "gateway socket path is too long; set BEARDR_STATE_DIR to a shorter protected path",
+        )?;
         let devices = devices_dir.join("devices.json");
         let default_local = if cfg!(target_os = "macos") {
             "/var/run/tailscaled.socket"
@@ -103,9 +123,8 @@ impl Config {
             None => 443,
         };
         ensure!(port != 0, "BEARDR_HTTPS_PORT must not be zero");
-        let herdr_path = get("BEARDR_HERDR_SOCKET")
-            .or_else(|| env::var_os("HERDR_SOCKET_PATH"))
-            .unwrap_or_else(|| "/tmp/herdr.sock".into());
+        let herdr_path =
+            herdr_path.context("set BEARDR_HERDR_SOCKET or run from a herdr plugin")?;
         let herdr = Herdr {
             socket: absolute(herdr_path, "herdr socket")?,
             binary: get("BEARDR_HERDR_BIN")
@@ -142,6 +161,77 @@ fn absolute(value: std::ffi::OsString, name: &str) -> Result<PathBuf> {
     let value = PathBuf::from(value);
     ensure!(value.is_absolute(), "{name} must be absolute");
     Ok(value)
+}
+
+// Reject any replaceable path component. A sticky shared ancestor protects an
+// already-existing entry owned by this user or root, but is never a valid parent
+// for a new, predictable service socket directory.
+fn protected_ancestor(path: &Path) -> Result<()> {
+    let uid = geteuid().as_raw();
+    let existing = path
+        .ancestors()
+        .find(|ancestor| ancestor.exists())
+        .context("missing absolute state parent")?;
+    let resolved = existing.canonicalize()?;
+    let mut child = None;
+    for parent in resolved.ancestors() {
+        let stat = fs::metadata(parent)?;
+        ensure!(
+            stat.is_dir() && (stat.uid() == 0 || stat.uid() == uid),
+            "untrusted gateway state ancestor"
+        );
+        ensure!(
+            stat.mode() & 0o022 == 0 || (stat.mode() & 0o1000 != 0 && child.is_some()),
+            "gateway state parent is writable by other users"
+        );
+        child = Some(stat.uid());
+    }
+    Ok(())
+}
+
+fn secure_child(path: &Path) -> Result<PathBuf> {
+    let parent = path
+        .parent()
+        .context("missing gateway state parent")?
+        .canonicalize()?;
+    protected_ancestor(&parent)?;
+    Ok(parent.join(path.file_name().context("missing gateway state name")?))
+}
+
+fn socket_runtime(dir: &Path, name: &str) -> Result<()> {
+    ensure!(dir.is_absolute(), "runtime directory must be absolute");
+    let stat = fs::metadata(dir)?;
+    ensure!(
+        stat.uid() == geteuid().as_raw() && stat.mode() & 0o077 == 0,
+        "runtime directory must be private to the current user"
+    );
+    let state = secure_child(&dir.join(name))?;
+    std::os::unix::net::SocketAddr::from_pathname(state.join("http.sock"))?;
+    Ok(())
+}
+
+fn executable_fingerprint() -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let path = if cfg!(target_os = "linux") {
+        PathBuf::from("/proc/self/exe")
+    } else {
+        env::current_exe()?
+    };
+    let mut file = fs::File::open(path)?;
+    let mut buffer = [0; 65536];
+    let mut digest = Sha256::new();
+    loop {
+        let size = file.read(&mut buffer)?;
+        if size == 0 {
+            break;
+        }
+        digest.update(&buffer[..size]);
+    }
+    Ok(hex::encode(digest.finalize()))
+}
+
+async fn fingerprint() -> Result<String> {
+    tokio::task::spawn_blocking(executable_fingerprint).await?
 }
 
 fn private_directory(path: &Path) -> Result<()> {
@@ -199,7 +289,7 @@ impl axum::serve::Listener for TrustedListener {
     }
 }
 
-async fn control(listener: UnixListener, app: Arc<App>) {
+async fn control(listener: UnixListener, app: Arc<App>, status: String) {
     loop {
         let Ok((mut socket, _)) = listener.accept().await else {
             break;
@@ -211,6 +301,7 @@ async fn control(listener: UnixListener, app: Arc<App>) {
             continue;
         }
         let app = app.clone();
+        let status = status.clone();
         tokio::spawn(async move {
             let _ = timeout(Duration::from_secs(2), async {
                 let mut command = String::new();
@@ -220,7 +311,7 @@ async fn control(listener: UnixListener, app: Arc<App>) {
                     .read_line(&mut command)
                     .await?;
                 let response = match command.as_str() {
-                    "status\n" => "running".into(),
+                    "status\n" => status,
                     "stop\n" => "stopping".into(),
                     "code\n" => app.auth.lock().unwrap().issue(Instant::now()),
                     _ => "invalid".into(),
@@ -237,6 +328,8 @@ async fn control(listener: UnixListener, app: Arc<App>) {
 }
 
 async fn run(config: Config) -> Result<()> {
+    config.herdr.check_socket()?;
+    let status = format!("running {}", fingerprint().await?);
     private_directory(&config.state)?;
     let lock = fs::OpenOptions::new()
         .write(true)
@@ -252,9 +345,6 @@ async fn run(config: Config) -> Result<()> {
         .devices
         .parent()
         .context("missing device storage directory")?;
-    if let Some(parent) = device_dir.parent() {
-        fs::create_dir_all(parent)?;
-    }
     private_directory(device_dir)?;
     let auth = Auth::load(config.devices)?;
     let listener = TrustedListener {
@@ -267,6 +357,7 @@ async fn run(config: Config) -> Result<()> {
     let app = Arc::new(App {
         auth: Mutex::new(auth),
         local: config.local,
+        identity_limit: Default::default(),
         herdr: config.herdr,
         home: config.home,
         pi_dir: config.pi_dir,
@@ -275,7 +366,7 @@ async fn run(config: Config) -> Result<()> {
         stop,
         revocations,
     });
-    let ctl_task = tokio::spawn(control(ctl, app.clone()));
+    let ctl_task = tokio::spawn(control(ctl, app.clone(), status));
     let mut sigterm = signal(SignalKind::terminate())?;
     let request_stop = app.stop.clone();
     let router = web::router(app.clone());
@@ -313,11 +404,24 @@ async fn ask(config: &Config, command: &str) -> Result<String> {
     .context("gateway control timeout")?
 }
 
+async fn wait_stopped(socket: &Path, limit: Duration) -> Result<()> {
+    timeout(limit, async {
+        while socket.exists() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .context("gateway did not stop in time")
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let command = env::args().nth(1).unwrap_or_else(|| "run".into());
     if command == "frontend-build" {
         return plugin::frontend_build();
+    }
+    if command == "phone-open" {
+        return plugin::phone_open();
     }
     let config = Config::load()?;
     match command.as_str() {
@@ -328,24 +432,59 @@ async fn main() -> Result<()> {
                 ask(&config, "stop").await? == "stopping",
                 "could not stop gateway"
             );
-            for _ in 0..40 {
-                if !config.control().exists() {
-                    println!("beardr gateway stopped");
-                    return Ok(());
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            bail!("gateway did not stop in time")
+            wait_stopped(&config.control(), STOP_WAIT).await?;
+            println!("beardr gateway stopped");
+            Ok(())
         }
         "status" => {
-            ensure!(
-                ask(&config, "status").await? == "running",
-                "gateway not running"
-            );
-            println!("beardr gateway running");
-            Ok(())
+            let status = ask(&config, "status").await?;
+            ensure!(plugin::is_running(&status), "gateway not running");
+            plugin::report_running(&status, "beardr gateway running").await
         }
         "phone-setup" => plugin::phone_setup(&config).await,
         _ => bail!("usage: beardr-gateway [run|start|stop|status|phone-setup]"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_socket_out_of_shared_writable_parents() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let safe = dir.path().join("safe");
+        let shared = dir.path().join("shared");
+        private_directory(&safe).unwrap();
+        fs::create_dir(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
+        assert!(secure_child(&shared.join("beardr")).is_err());
+        assert!(socket_runtime(&shared, "beardr").is_err());
+        assert_eq!(
+            secure_child(&safe.join("beardr")).unwrap(),
+            safe.canonicalize().unwrap().join("beardr")
+        );
+        socket_runtime(&safe, "beardr").unwrap();
+        let alias = dir.path().join("alias");
+        symlink(&safe, &alias).unwrap();
+        assert_eq!(
+            secure_child(&alias.join("beardr")).unwrap(),
+            safe.canonicalize().unwrap().join("beardr")
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_waits_past_the_old_two_second_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("ctl.sock");
+        fs::write(&socket, "test").unwrap();
+        let remove = async {
+            tokio::time::sleep(Duration::from_millis(2100)).await;
+            fs::remove_file(&socket).unwrap();
+        };
+        tokio::join!(remove, async {
+            wait_stopped(&socket, STOP_WAIT).await.unwrap()
+        });
     }
 }

@@ -82,6 +82,17 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
   try { storage = localStorage; } catch { /* Storage may be blocked by the browser. */ }
   let session: { pane: PaneInfo; terminal: Terminal; events: AbortController; stream?: Stream;
     observer?: ResizeObserver; finished?: boolean } | undefined;
+  let hidden = document.visibilityState === 'hidden';
+  let visibilityCycle = Number(hidden);
+  let shownAt = -Infinity;
+  let retriedCycle = 0;
+  document.addEventListener('visibilitychange', () => {
+    const nextHidden = document.visibilityState === 'hidden';
+    if (nextHidden === hidden) return;
+    hidden = nextHidden;
+    if (hidden) visibilityCycle++;
+    else shownAt = performance.now();
+  });
   const damagedProfiles = new Set<Profile>();
   const overflowObserver = new ResizeObserver(updateOverflow);
   overflowObserver.observe(strip);
@@ -271,7 +282,19 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
         setStatus('다른 클라이언트가 연결을 가져갔습니다.');
         enableConnectionAction('다시 가져오기', current, true);
         break;
-      case 'flow-control': setStatus(`출력 확인 지연으로 연결이 끊겼습니다. (${reason.code})`); break;
+      case 'flow-control': {
+        setStatus(`출력 확인 지연으로 연결이 끊겼습니다. (${reason.code})`);
+        // A frozen tab may not receive its close until it becomes visible again.
+        if (retriedCycle === visibilityCycle || (!hidden && performance.now() - shownAt > 5000)) break;
+        retriedCycle = visibilityCycle;
+        const reconnect = () => {
+          if (!hidden && session === current) selectPane(current.pane);
+        };
+        if (hidden) document.addEventListener('visibilitychange', reconnect, { signal: current.events.signal });
+        else reconnect();
+        if (session !== current) return;
+        break;
+      }
       case 'pty-exit': setStatus(reason.exitCode === undefined ? '터미널 종료' : `터미널 종료 (${reason.exitCode})`); break;
       case 'error':
         if (reason.error instanceof GatewayError && reason.error.code === 'attach_busy') {
@@ -289,18 +312,16 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
 
   async function consume(current: NonNullable<typeof session>, stream: Stream) {
     try {
-      let firstChunk = true;
       for await (const chunk of stream.output) {
         if (session !== current) return;
         // @zerodice0/ghostty-web 0.4.0-beardr.1 parses bytes in WASM synchronously in write().
         // Its optional callback waits for animation frames, which pause in hidden tabs.
         if (chunk.data.byteLength) current.terminal.write(chunk.data);
         stream.ack(chunk.offset);
-        if (firstChunk && !ready && !current.finished && !options.demo) {
+        if (chunk.snapshotRole === 'observer' && !ready && !current.finished && !options.demo) {
           setStatus('보기 중 · 입력권 대기');
           enableConnectionAction('연결 가져오기', current, true);
         }
-        firstChunk = false;
       }
     } catch (error) {
       endSession(current, { kind: 'error', error });
@@ -348,7 +369,8 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
       input?.setAttribute('aria-label', `${pane.label} 터미널 입력`);
       fit.fit();
       const stream = current.stream = transport.attach(pane.host.id, pane.terminalId, terminal.cols, terminal.rows, { takeover });
-      bindTerminalPaste(container, terminal, () => session === current && ready, current.events.signal);
+      bindTerminalPaste(container, terminal, () => session === current && ready,
+        () => showNotice('붙여넣을 텍스트가 32 KiB를 넘어 보내지 않았습니다. 나눠서 붙여넣으세요.'), current.events.signal);
       const updateSize = ({ cols, rows }: { cols: number; rows: number }) => {
         dimensions.textContent = `${cols}×${rows}`;
         if (!current.finished) stream.resize(cols, rows);

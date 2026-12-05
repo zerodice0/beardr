@@ -5,7 +5,7 @@ import { chromium, type Page } from 'playwright';
 import { withGateway } from './gateway-fixture.ts';
 
 const evidence = fileURLToPath(new URL('../../spike/output/web-gateway/', import.meta.url));
-type Frame = { type: string; id?: number; offset?: number; data?: string; keys?: string[]; cols?: number; rows?: number };
+type Frame = { type: string; id?: number; offset?: number; data?: string; keys?: string[]; cols?: number; rows?: number; role?: string };
 const ready = (page: Page) => page.getByText('연결됨', { exact: true }).waitFor();
 const observe = (page: Page) => {
   const sent: Frame[] = [], received: Frame[] = [];
@@ -49,6 +49,7 @@ await withGateway(evidence, async ({ origin, issueCode }) => {
     assert.equal((await (await ownerSession).json()).role, 'owner');
     assert.equal((await (await panes).json()).length, 1);
     await ready(owner);
+    assert.equal(frames.received.find(frame => frame.type === 'snapshot')?.role, 'writer');
     await until(() => frames.output().includes('BEARDR_READY$'), 'Disposable shell prompt missing');
     assert.equal(await owner.locator('.pane-choice').count(), 1);
     console.log('owner: unaided authentication, pane list, attachment and shell prompt');
@@ -100,7 +101,12 @@ await withGateway(evidence, async ({ origin, issueCode }) => {
       await until(() => frames.sent.slice(clear).some(frame => (frame.type === 'input' && frame.data === '\x15') ||
         (frame.type === 'send-keys' && frame.keys?.[0] === 'ctrl+u')), 'Line clear was not sent');
     }
-    console.log('paste: clipboard and beforeinput strip C0/C1 and preserve only Ghostty wrapper');
+    const beforeLargePaste = frames.sent.filter(frame => frame.type === 'input').length;
+    await paste(owner, '🙂'.repeat(70_000));
+    await owner.getByText('붙여넣을 텍스트가 32 KiB를 넘어 보내지 않았습니다. 나눠서 붙여넣으세요.').waitFor();
+    assert.equal(frames.sent.filter(frame => frame.type === 'input').length, beforeLargePaste);
+    await ready(owner);
+    console.log('paste: clipboard and beforeinput strip controls; oversized paste is rejected without disconnect');
 
     const mobile = await browser.newPage({ ignoreHTTPSErrors: true, viewport: { width: 390, height: 844 },
       isMobile: true, hasTouch: true });
@@ -126,7 +132,7 @@ await withGateway(evidence, async ({ origin, issueCode }) => {
     await mobile.getByRole('button', { name: 'pane 목록' }).click();
     assert.equal(await mobile.locator('.pane-choice').first().isVisible(), true);
     await mobile.getByRole('button', { name: 'pane 목록' }).click();
-    assert.ok(deviceFrames.received.some(frame => frame.type === 'snapshot' && (frame.offset ?? 0) > 0));
+    assert.ok(deviceFrames.received.some(frame => frame.type === 'snapshot' && frame.role === 'observer' && (frame.offset ?? 0) > 0));
     await mobile.getByRole('button', { name: '연결 가져오기' }).click();
     await ready(mobile);
     await owner.getByText('다른 클라이언트가 연결을 가져갔습니다.').waitFor();
@@ -150,7 +156,7 @@ await withGateway(evidence, async ({ origin, issueCode }) => {
       document.dispatchEvent(new Event('visibilitychange'));
     });
     await command('beardr-flood');
-    await until(() => frames.output(beforeFlood).includes('LOOD_DONE'), 'Hidden tab stalled before the flood completed', 12000).catch(error => {
+    await until(() => frames.output(beforeFlood).includes('19048375'), 'Hidden tab stalled before the flood completed', 12000).catch(error => {
       console.error(JSON.stringify(frames.output(beforeFlood).slice(-1400)), frames.received.slice(-2).map(frame => frame.type));
       throw error;
     });
@@ -167,6 +173,29 @@ await withGateway(evidence, async ({ origin, issueCode }) => {
       document.dispatchEvent(new Event('visibilitychange'));
     });
     console.log('hidden: suspended rAF, >256 KiB drained, ACK reached final offset, still connected after >2s');
+
+    const attachBefore = frames.sent.filter(frame => frame.type === 'attach').length;
+    await owner.evaluate(() => {
+      const send = WebSocket.prototype.send;
+      WebSocket.prototype.send = function (data) {
+        if (document.hidden && typeof data === 'string' && JSON.parse(data).type === 'pty-ack') return;
+        return send.call(this, data);
+      };
+      Object.defineProperty(document, 'visibilityState', { get: () => 'hidden', configurable: true });
+      Object.defineProperty(document, 'hidden', { get: () => true, configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await command('beardr-flood');
+    await owner.getByText('출력 확인 지연으로 연결이 끊겼습니다. (4008)').waitFor({ timeout: 14000 });
+    assert.equal(frames.sent.filter(frame => frame.type === 'attach').length, attachBefore);
+    await owner.evaluate(() => {
+      Reflect.deleteProperty(document, 'hidden');
+      Reflect.deleteProperty(document, 'visibilityState');
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await ready(owner);
+    assert.equal(frames.sent.filter(frame => frame.type === 'attach').length, attachBefore + 1);
+    console.log('hidden 4008: losing ACKs disconnects; returning to visible automatically attaches exactly once');
 
     await mobile.getByRole('button', { name: '다시 가져오기' }).click();
     await ready(mobile);

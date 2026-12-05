@@ -1,7 +1,9 @@
-import { orderedInput, type PaneInfo, type Stream, type StreamEnd, type Transport } from './transport.ts';
+import { orderedInput, type OutputChunk, type PaneInfo, type Stream, type StreamEnd, type Transport } from './transport.ts';
 
 const errorText: Record<string, string> = {
   attach_busy: '다른 클라이언트가 이 pane에 연결되어 있습니다.',
+  input_too_large: '입력이 너무 큽니다. 더 작은 단위로 나눠 보내세요.',
+  identity_rate_limited: '게이트웨이에 요청이 몰렸습니다. 잠시 뒤 다시 시도하세요.',
   input_failed: '호스트에서 입력을 처리하지 못했습니다.',
   input_not_ready: '호스트가 아직 입력을 받을 수 없습니다.',
   unauthenticated: '이 기기를 다시 페어링하세요.',
@@ -54,7 +56,7 @@ export class WebSocketTransport implements Transport {
 }
 
 type Attach = { type: 'attach' | 'take-over'; hostId: string; terminalId: string; cols: number; rows: number };
-type Chunk = { data: Uint8Array; offset: number };
+
 type Input = { type: 'input'; data: string } | { type: 'send-keys'; keys: string[] };
 type PendingInput = { id: number; resolve: () => void; reject: (error: unknown) => void };
 
@@ -74,10 +76,10 @@ function endReason(reason: unknown, exitCode?: unknown): StreamEnd | undefined {
 
 /** Each socket owns its output offsets and pending inputs; reconnect creates a fresh stream. */
 export function webSocketStream(socket: WebSocket, attach: Attach): Stream {
-  let controller!: ReadableStreamDefaultController<Chunk>;
+  let controller!: ReadableStreamDefaultController<OutputChunk>;
   let reportReady!: (value: boolean) => void;
   let reportEnd!: (reason: StreamEnd) => void;
-  const output = new ReadableStream<Chunk>({ start: value => { controller = value; } });
+  const output = new ReadableStream<OutputChunk>({ start: value => { controller = value; } });
   const inputReady = new Promise<boolean>(resolve => { reportReady = resolve; });
   const ended = new Promise<StreamEnd>(resolve => { reportEnd = resolve; });
   let closed = false;
@@ -128,7 +130,9 @@ export function webSocketStream(socket: WebSocket, attach: Attach): Stream {
           if (!Number.isSafeInteger(msg.offset) || msg.offset !== receivedOffset + data.byteLength) throw invalid();
           seenSnapshot = true;
           receivedOffset = msg.offset;
-          controller.enqueue({ data, offset: receivedOffset });
+          const chunk: OutputChunk = { data, offset: receivedOffset };
+          if (msg.type === 'snapshot' && (msg.role === 'writer' || msg.role === 'observer')) chunk.snapshotRole = msg.role;
+          controller.enqueue(chunk);
           break;
         }
         case 'input-ready':
@@ -165,10 +169,17 @@ export function webSocketStream(socket: WebSocket, attach: Attach): Stream {
   });
 
   const enqueue = orderedInput(() => ready && !closed && socket.readyState === WebSocket.OPEN);
+  const encoder = new TextEncoder();
   const input = (data: Input) => enqueue(() => new Promise<void>((resolve, reject) => {
     const id = nextId = (nextId + 1) >>> 0;
+    const frame = JSON.stringify({ ...data, id });
+    // Count the JSON envelope, escapes and UTF-8, not UTF-16 code units.
+    if (encoder.encode(frame).byteLength > 256 * 1024) {
+      reject(new GatewayError('input_too_large'));
+      return;
+    }
     pending = { id, resolve, reject };
-    try { send({ ...data, id }); } catch (error) { fail(error); }
+    try { socket.send(frame); } catch (error) { fail(error); }
   }));
 
   return {

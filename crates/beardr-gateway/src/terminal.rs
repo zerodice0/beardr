@@ -19,6 +19,7 @@ const HIGH: usize = 256 * 1024;
 const LOW: usize = 64 * 1024;
 const REPLAY: usize = 128 * 1024;
 const CHUNK: usize = 8 * 1024;
+const PAUSE_MAX: Duration = Duration::from_secs(10);
 const STALL: Duration = Duration::from_secs(2);
 const IDLE: Duration = Duration::from_secs(30);
 const READY_MAX: Duration = Duration::from_secs(6);
@@ -43,6 +44,7 @@ struct Client {
     ack: u64,
     sent: u64,
     last_progress: Instant,
+    blocking_since: Option<Instant>,
     end: watch::Sender<Option<End>>,
 }
 
@@ -106,15 +108,13 @@ impl Output {
         }
         self.next_id += 1;
         let id = self.next_id;
-        let base = self.end_offset.saturating_sub(REPLAY as u64);
         let start = self.end_offset - self.tail.len() as u64;
+        let from = self.end_offset.saturating_sub(REPLAY as u64) - start;
+        let (from, to) = self.replay_bounds(from as usize);
+        let base = start + from as u64;
         let snapshot = Chunk {
-            offset: self.end_offset - base,
-            bytes: self
-                .tail
-                .range((base - start) as usize..)
-                .copied()
-                .collect(),
+            offset: (to - from) as u64,
+            bytes: self.tail.range(from..to).copied().collect(),
         };
         let (end, receiver) = watch::channel(None);
         self.clients.insert(
@@ -122,8 +122,9 @@ impl Output {
             Client {
                 base,
                 ack: base,
-                sent: self.end_offset,
+                sent: start + to as u64,
                 last_progress: Instant::now(),
+                blocking_since: None,
                 end,
             },
         );
@@ -132,6 +133,38 @@ impl Output {
         }
         self.trim();
         (id, receiver, snapshot)
+    }
+
+    fn replay_bounds(&self, from: usize) -> (usize, usize) {
+        let mut to = self.tail.len();
+        if let Some((trailing, lead)) = self
+            .tail
+            .iter()
+            .rev()
+            .take(4)
+            .enumerate()
+            .find(|(_, byte)| !continuation(**byte))
+        {
+            let width = match lead {
+                0xc2..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf4 => 4,
+                _ => 1,
+            };
+            if width > trailing + 1 {
+                // Leave the incomplete code point unsent; normal output reads it next.
+                to -= trailing + 1;
+            }
+        }
+        let mut from = from.min(to);
+        // A UTF-8 continuation can occupy at most three bytes at the replay boundary.
+        for _ in 0..3 {
+            if from >= to || !continuation(self.tail[from]) {
+                break;
+            }
+            from += 1;
+        }
+        (from, to)
     }
 
     fn publish(&mut self, data: &[u8], now: Instant) {
@@ -190,12 +223,17 @@ impl Output {
         if self.paused {
             let stalled: Vec<_> = self
                 .clients
-                .iter()
-                .filter(|(_, client)| {
-                    self.end_offset - client.ack > LOW as u64
-                        && now.duration_since(client.last_progress) >= STALL
+                .iter_mut()
+                .filter_map(|(&id, client)| {
+                    if self.end_offset - client.ack <= LOW as u64 {
+                        client.blocking_since = None;
+                        return None;
+                    }
+                    let since = *client.blocking_since.get_or_insert(now);
+                    (now.duration_since(client.last_progress) >= STALL
+                        || now.duration_since(since) >= PAUSE_MAX)
+                        .then_some(id)
                 })
-                .map(|(&id, _)| id)
                 .collect();
             for id in stalled {
                 self.remove(id, End::Flow);
@@ -210,6 +248,10 @@ impl Output {
             CHUNK.min(HIGH - max(self))
         }
     }
+}
+
+fn continuation(byte: u8) -> bool {
+    byte & 0xc0 == 0x80
 }
 
 pub struct Session {
@@ -329,7 +371,7 @@ impl Terminals {
     }
 
     pub async fn wait_for_exit(&self) {
-        let _ = timeout(Duration::from_secs(3), async {
+        let _ = timeout(crate::TERMINAL_SHUTDOWN, async {
             let sessions = self.sessions.lock().await;
             for session in sessions.values() {
                 let mut updates = session.signal.subscribe();
@@ -373,6 +415,7 @@ impl Terminals {
                 id,
                 end,
                 replay,
+                writer_on_join: out.writer == Some(id),
                 updates,
             });
         }
@@ -403,6 +446,7 @@ impl Terminals {
             id,
             end,
             replay,
+            writer_on_join: true,
             updates,
         })
     }
@@ -418,6 +462,7 @@ pub struct Subscription {
     id: u64,
     end: watch::Receiver<Option<End>>,
     pub replay: Chunk,
+    pub writer_on_join: bool,
     pub updates: watch::Receiver<u64>,
 }
 
@@ -551,6 +596,52 @@ mod tests {
         assert_eq!(out.budget(now), 0);
         assert!(out.ack(first, (HIGH - LOW) as u64, now));
         assert_eq!(out.budget(now), CHUNK);
+    }
+
+    #[test]
+    fn replay_preserves_utf8_edges_and_defers_incomplete_tail() {
+        let now = Instant::now();
+        let mut out = Output::new();
+        let mut data = "🙂".as_bytes().to_vec();
+        data.resize(REPLAY, b'a');
+        data.extend_from_slice(&"한".as_bytes()[..2]);
+        out.publish(&data, now);
+        let (id, _, replay) = out.join(false);
+        assert_eq!(replay.bytes, vec![b'a'; REPLAY - 4]);
+        assert_eq!(replay.offset, (REPLAY - 4) as u64);
+        assert_eq!(out.clients[&id].base, 4);
+        assert_eq!(out.clients[&id].sent, REPLAY as u64);
+        assert!(!out.ack(id, replay.offset + 1, now));
+        assert!(out.ack(id, replay.offset, now));
+        out.publish(&"한".as_bytes()[2..], now);
+        let (_, _, next_replay) = out.join(false);
+        assert!(std::str::from_utf8(&next_replay.bytes)
+            .unwrap()
+            .ends_with('한'));
+    }
+
+    #[test]
+    fn advancing_acks_do_not_extend_ten_second_pause() {
+        let mut out = Output::new();
+        let (slow, slow_end, _) = out.join(false);
+        let (fast, fast_end, _) = out.join(false);
+        let now = Instant::now();
+        out.publish(&vec![0; HIGH], now);
+        for client in out.clients.values_mut() {
+            client.sent = HIGH as u64;
+        }
+        assert!(out.ack(fast, HIGH as u64, now));
+        assert_eq!(out.budget(now), 0);
+        for seconds in 1..10 {
+            let t = now + Duration::from_secs(seconds);
+            assert!(out.ack(slow, seconds, t));
+            assert_eq!(out.budget(t), 0);
+        }
+        assert_eq!(out.budget(now + PAUSE_MAX - Duration::from_millis(1)), 0);
+        assert_eq!(out.budget(now + PAUSE_MAX), CHUNK);
+        assert_eq!(*slow_end.borrow(), Some(End::Flow));
+        assert_eq!(*fast_end.borrow(), None);
+        assert_eq!(out.writer, Some(fast));
     }
 
     #[test]

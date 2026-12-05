@@ -4,7 +4,7 @@ use std::{
     fs::File,
     io::{self, Read},
     net::IpAddr,
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{FileTypeExt, MetadataExt},
     path::{Component, Path, PathBuf},
     time::Duration,
 };
@@ -38,9 +38,18 @@ pub struct LocalApi(pub PathBuf);
 #[serde(rename_all = "PascalCase")]
 struct Node {
     #[serde(default)]
-    tags: Vec<String>,
+    tags: Option<Vec<String>>,
     #[serde(default)]
+    primary_routes: Option<Vec<String>>,
+    #[serde(rename = "StableID")]
+    stable_id: String,
     user: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
+pub struct NodeIdentity {
+    pub stable_id: String,
+    pub user: u64,
 }
 
 #[derive(Deserialize)]
@@ -70,7 +79,11 @@ pub struct SelfNode {
     #[serde(rename = "UserID", default)]
     user: u64,
     #[serde(rename = "Tags", default)]
-    tags: Vec<String>,
+    tags: Option<Vec<String>>,
+    #[serde(rename = "ID", default)]
+    stable_id: String,
+    #[serde(rename = "TailscaleIPs", default)]
+    ips: Option<Vec<IpAddr>>,
     #[serde(rename = "DNSName")]
     pub dns_name: String,
 }
@@ -85,10 +98,17 @@ impl LocalApi {
             let stream = UnixStream::connect(&self.0).await?;
             let (mut client, conn) =
                 hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
-            let driver = tokio::spawn(conn);
+            struct AbortDriver(tokio::task::JoinHandle<Result<(), hyper::Error>>);
+            impl Drop for AbortDriver {
+                fn drop(&mut self) {
+                    self.0.abort();
+                }
+            }
+            let _driver = AbortDriver(tokio::spawn(conn));
             let mut request = Request::builder()
                 .uri(path)
-                .header("host", "local-tailscaled.sock");
+                .header("host", "local-tailscaled.sock")
+                .header("connection", "close");
             let body = if let Some((body, etag)) = update {
                 request = request
                     .method("POST")
@@ -98,18 +118,13 @@ impl LocalApi {
             } else {
                 Bytes::new()
             };
-            let response = client.send_request(request.body(Full::new(body))?).await;
-            let result = async {
-                let (parts, body) = response?.into_parts();
-                let body = Limited::new(body, 8 * 1024 * 1024)
-                    .collect()
-                    .await
-                    .map_err(|err| anyhow::anyhow!(err))?;
-                Ok((parts.status, parts.headers, body.to_bytes()))
-            }
-            .await;
-            driver.abort();
-            result
+            let response = client.send_request(request.body(Full::new(body))?).await?;
+            let (parts, body) = response.into_parts();
+            let body = Limited::new(body, 8 * 1024 * 1024)
+                .collect()
+                .await
+                .map_err(|err| anyhow::anyhow!(err))?;
+            Ok((parts.status, parts.headers, body.to_bytes()))
         })
         .await
         .context("tailscaled LocalAPI timeout")?
@@ -122,7 +137,7 @@ impl LocalApi {
     }
 
     /// The address must have been overwritten by Serve on a separately authenticated Unix peer.
-    pub async fn owner(&self, ip: IpAddr) -> Result<bool> {
+    pub async fn identify(&self, ip: IpAddr) -> Result<(NodeIdentity, bool)> {
         let addr = std::net::SocketAddr::new(ip, 0);
         let (status, _, body) = self
             .call(&format!("/localapi/v0/whois?addr={addr}"), None)
@@ -135,11 +150,27 @@ impl LocalApi {
             status.backend_state == "Running",
             "Tailscale is not running"
         );
-        Ok(peer.node.tags.is_empty()
-            && local.tags.is_empty()
-            && local.user != 0
+        ensure!(
+            !peer.node.stable_id.is_empty() && peer.node.user != 0,
+            "missing Tailscale peer identity"
+        );
+        let owner = peer.node.tags.as_ref().is_none_or(Vec::is_empty)
+            && peer.node.primary_routes.as_ref().is_none_or(Vec::is_empty)
+            && local.tags.as_ref().is_none_or(Vec::is_empty)
+            && !local.stable_id.is_empty()
+            && peer.node.stable_id != local.stable_id
+            && local
+                .ips
+                .is_some_and(|ips| !ips.is_empty() && !ips.contains(&ip))
             && peer.node.user == local.user
-            && peer.profile.is_some_and(|profile| profile.id == local.user))
+            && peer.profile.is_some_and(|profile| profile.id == local.user);
+        Ok((
+            NodeIdentity {
+                stable_id: peer.node.stable_id,
+                user: peer.node.user,
+            },
+            owner,
+        ))
     }
 }
 
@@ -162,11 +193,25 @@ pub struct Pane {
 }
 
 impl Herdr {
+    pub fn check_socket(&self) -> Result<()> {
+        let stat = std::fs::symlink_metadata(&self.socket).context("stat herdr socket")?;
+        ensure!(
+            stat.file_type().is_socket() && stat.uid() == nix::unistd::geteuid().as_raw(),
+            "herdr socket must be owned by the current user"
+        );
+        Ok(())
+    }
+
     pub async fn rpc(&self, method: &str, params: Value) -> Result<Value> {
         timeout(API_TIMEOUT, async {
+            self.check_socket()?;
             let mut sock = UnixStream::connect(&self.socket)
                 .await
                 .context("connect to herdr")?;
+            ensure!(
+                sock.peer_cred()?.uid() == nix::unistd::geteuid().as_raw(),
+                "untrusted herdr peer"
+            );
             let mut request =
                 serde_json::to_vec(&json!({"id":"beardr", "method":method, "params":params}))?;
             request.push(b'\n');
@@ -283,8 +328,31 @@ pub fn keybindings(
     if *name != "keybindings.json" {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
+    // Only the configured agent root may be a symlink; user input never selects it.
+    let root = match std::fs::symlink_metadata(root) {
+        Ok(meta) if meta.is_symlink() => {
+            let uid = nix::unistd::geteuid().as_raw();
+            if meta.uid() != uid
+                || root
+                    .parent()
+                    .is_none_or(|parent| crate::protected_ancestor(parent).is_err())
+            {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            let target = root.canonicalize()?;
+            if std::fs::metadata(&target)?.uid() != uid
+                || crate::protected_ancestor(&target).is_err()
+            {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            target
+        }
+        Ok(_) => root.to_path_buf(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
     let opened = (|| {
-        let mut handle = open(root, dir_flags, Mode::empty())?;
+        let mut handle = open(&root, dir_flags, Mode::empty())?;
         for dir in dirs {
             handle = openat(&handle, *dir, dir_flags, Mode::empty())?;
         }
@@ -311,6 +379,52 @@ pub fn keybindings(
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn user_owned_agent_alias_does_not_allow_links_under_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let target = home.join("relocated");
+        let alias = home.join("agent");
+        std::fs::create_dir(&target).unwrap();
+        symlink(&target, &alias).unwrap();
+        std::fs::write(target.join("keybindings.json"), "{}").unwrap();
+        assert_eq!(
+            keybindings(&alias, home, Some("~/agent/keybindings.json"))
+                .unwrap()
+                .as_deref(),
+            Some("{}")
+        );
+        std::fs::create_dir(target.join("sub")).unwrap();
+        symlink(
+            target.join("keybindings.json"),
+            target.join("sub/keybindings.json"),
+        )
+        .unwrap();
+        assert_eq!(
+            keybindings(&alias, home, Some("sub/keybindings.json"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn herdr_socket_must_exist_and_not_be_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("socket");
+        let mut herdr = Herdr {
+            socket: socket.clone(),
+            binary: "unused".into(),
+            label: "Test".into(),
+        };
+        assert!(herdr.check_socket().is_err());
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        herdr.check_socket().unwrap();
+        herdr.socket = dir.path().join("link");
+        symlink(&socket, &herdr.socket).unwrap();
+        assert!(herdr.check_socket().is_err());
+    }
 
     #[test]
     fn keybindings_blocks_escape_and_handles_missing() {

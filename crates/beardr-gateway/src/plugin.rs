@@ -12,16 +12,17 @@ use anyhow::{bail, ensure, Context, Result};
 use qrcode::{render::unicode, QrCode};
 use serde_json::{json, Value};
 
-use crate::{ask, private_directory, Config, PLUGIN};
+use crate::{ask, fingerprint, private_directory, Config, PLUGIN};
 
 pub fn settings() -> Result<HashMap<String, String>> {
     let dir = env::var_os("HERDR_PLUGIN_CONFIG_DIR")
         .map(PathBuf::from)
         .or_else(|| {
-            let output = Command::new("herdr")
-                .args(["plugin", "config-dir", PLUGIN])
-                .output()
-                .ok()?;
+            let output =
+                Command::new(env::var_os("HERDR_BIN_PATH").unwrap_or_else(|| "herdr".into()))
+                    .args(["plugin", "config-dir", PLUGIN])
+                    .output()
+                    .ok()?;
             if !output.status.success() {
                 return None;
             }
@@ -76,14 +77,59 @@ pub fn frontend_build() -> Result<()> {
     Ok(())
 }
 
-pub async fn start(config: &Config) -> Result<()> {
-    if ask(config, "status")
-        .await
-        .is_ok_and(|status| status == "running")
-    {
-        println!("beardr gateway already running");
-        return Ok(());
+pub fn is_running(status: &str) -> bool {
+    status == "running"
+        || status.strip_prefix("running ").is_some_and(|hash| {
+            hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+}
+
+fn current(status: &str, fingerprint: &str) -> bool {
+    status.strip_prefix("running ") == Some(fingerprint)
+}
+
+pub async fn report_running(status: &str, message: &str) -> Result<()> {
+    if current(status, &fingerprint().await?) {
+        println!("{message}");
+    } else {
+        println!("{message} with a different build; run stop, then start to load this build");
     }
+    Ok(())
+}
+
+pub fn phone_open() -> Result<()> {
+    let binary = phone_binary(env::var_os("HERDR_BIN_PATH"))?;
+    let err = Command::new(binary)
+        .args([
+            "plugin",
+            "pane",
+            "open",
+            "--plugin",
+            PLUGIN,
+            "--entrypoint",
+            "phone",
+            "--placement",
+            "zoomed",
+            "--focus",
+        ])
+        .exec();
+    Err(err).context("open Phone setup pane with herdr")
+}
+
+fn phone_binary(path: Option<std::ffi::OsString>) -> Result<PathBuf> {
+    crate::absolute(
+        path.context("herdr did not provide HERDR_BIN_PATH")?,
+        "HERDR_BIN_PATH",
+    )
+}
+
+pub async fn start(config: &Config) -> Result<()> {
+    if let Ok(status) = ask(config, "status").await {
+        if is_running(&status) {
+            return report_running(&status, "beardr gateway already running").await;
+        }
+    }
+    config.herdr.check_socket()?;
     private_directory(&config.state)?;
     let log = fs::OpenOptions::new()
         .append(true)
@@ -104,21 +150,18 @@ pub async fn start(config: &Config) -> Result<()> {
     }
     let mut child = command.spawn()?;
     for _ in 0..50 {
-        if ask(config, "status")
-            .await
-            .is_ok_and(|status| status == "running")
-        {
-            println!("beardr gateway started");
-            return Ok(());
+        if let Ok(status) = ask(config, "status").await {
+            if is_running(&status) {
+                return report_running(&status, "beardr gateway started").await;
+            }
         }
         if child.try_wait()?.is_some() {
             // A concurrent startup may still be binding the control socket.
             tokio::time::sleep(Duration::from_millis(100)).await;
-            if ask(config, "status")
-                .await
-                .is_ok_and(|status| status == "running")
-            {
-                return Ok(());
+            if let Ok(status) = ask(config, "status").await {
+                if is_running(&status) {
+                    return report_running(&status, "beardr gateway already running").await;
+                }
             }
             break;
         }
@@ -284,6 +327,24 @@ async fn setup(config: &Config) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identifies_an_older_build_and_never_resolves_phone_action_on_path() {
+        let hash = "ab".repeat(32);
+        let status = format!("running {hash}");
+        assert!(is_running(&status));
+        assert!(is_running("running"));
+        assert!(!is_running("running malformed"));
+        assert!(current(&status, &hash));
+        assert!(!current(&status, &"ff".repeat(32)));
+        assert!(!current("running", &hash));
+        assert!(phone_binary(None).is_err());
+        assert!(phone_binary(Some("herdr".into())).is_err());
+        assert_eq!(
+            phone_binary(Some("/custom/herdr".into())).unwrap(),
+            PathBuf::from("/custom/herdr")
+        );
+    }
 
     #[test]
     fn serve_preserves_other_routes_and_refuses_port_collisions() {

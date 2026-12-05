@@ -1,6 +1,7 @@
 id = "io.github.zerodice0.beardr"
 name = "beardr"
 version = "0.1.0"
+# Direct-attach readiness and busy/takeover diagnostics depend on herdr 0.9.x output (tested with 0.9.5).
 min_herdr_version = "0.9.5"
 description = "View and control herdr panes from your browser over Tailscale Serve"
 platforms = ["linux", "macos"]
@@ -42,4 +43,4 @@ command = ["./target/release/beardr-gateway", "phone-setup"]
 id = "phone"
 title = "Phone setup"
 contexts = ["workspace"]
-command = ["herdr", "plugin", "pane", "open", "--plugin", "io.github.zerodice0.beardr", "--entrypoint", "phone", "--placement", "zoomed", "--focus"]
+command = ["./target/release/beardr-gateway", "phone-open"]

@@ -24,10 +24,17 @@ export type StreamEnd =
   | { kind: 'pty-exit'; exitCode?: number }
   | { kind: 'error'; error: unknown };
 
+export interface OutputChunk {
+  data: Uint8Array;
+  offset: number;
+  /** Initial assignment only; a writer must still wait for inputReady. */
+  snapshotRole?: 'writer' | 'observer';
+}
+
 /** All operations address this exact attachment, never a replacement. */
 export interface Stream {
   /** Ordered output with cumulative byte offsets. Ends after the final chunk; use ended for the reason. */
-  readonly output: AsyncIterable<{ data: Uint8Array; offset: number }>;
+  readonly output: AsyncIterable<OutputChunk>;
   /** Resolves true on the first input-ready event, or false if the stream ends first. */
   readonly inputReady: Promise<boolean>;
   /** Resolves at disconnect (possibly before the consumer finishes rendering buffered output). */
