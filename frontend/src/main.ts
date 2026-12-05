@@ -266,22 +266,30 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     detach();
     connectionAction.hidden = true;
   }
-  function hideTab() {
+  function hideTab(immediate = false) {
     hidden = true;
     clearTimeout(reconnectTimer);
-    if (options.demo || hideDeadline !== undefined) return;
-    hideDeadline = Date.now() + 5000;
-    hideTimer = setTimeout(suspendAttach, 5000);
+    if (options.demo || (!immediate && hideDeadline !== undefined)) return;
     const terminal = session?.terminal;
-    if (terminal?.isComposing) {
+    const composing = terminal?.isComposing;
+    if (composing) {
       // This is a blur on the same pane, not a pane switch. Commit while its stream is open.
       terminal.commitComposition();
       terminal.blur();
     }
+    if (immediate) {
+      clearTimeout(hideTimer);
+      // Let an idle input queue submit the final syllable before closing.
+      if (composing) queueMicrotask(suspendAttach);
+      else suspendAttach();
+    } else {
+      hideDeadline = Date.now() + 5000;
+      hideTimer = setTimeout(suspendAttach, 5000);
+    }
   }
   function showTab() {
     clearTimeout(hideTimer);
-    // Pages in the back-forward cache cannot run their timer until restored.
+    // A background freeze can defer the timer until after the visibility event.
     if (hideDeadline !== undefined && Date.now() >= hideDeadline) suspendAttach();
     hideDeadline = undefined;
     hidden = false;
@@ -295,7 +303,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     }
   }
   document.addEventListener('visibilitychange', () => { if (document.hidden) hideTab(); else showTab(); });
-  window.addEventListener('pagehide', hideTab);
+  window.addEventListener('pagehide', () => hideTab(true));
   window.addEventListener('pageshow', () => { if (!document.hidden) showTab(); });
   window.addEventListener('online', reconnectNow);
   const reconnecting = '다시 연결하는 중…';
@@ -600,6 +608,11 @@ export async function start(transport: Transport, options: { demo?: boolean; che
 
   function endSession(current: NonNullable<typeof session>, reason: StreamEnd) {
     if (session !== current || current.finished) return;
+    if (hidden && hideDeadline !== undefined && Date.now() >= hideDeadline && isTransientEnd(reason)) {
+      // On thaw, a transport error may run before the expired timer or visibility event.
+      suspendAttach();
+      return;
+    }
     current.finished = true;
     syncGraphics();
     ready = false;

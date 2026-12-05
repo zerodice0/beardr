@@ -110,9 +110,16 @@ export async function visibilityLifecycle(page: Page, pane: PaneInfo, probe: Awa
   await matchSize(mobileSize, 2500);
   const counts = () => ({ terminal: { ...sockets.terminal }, graphics: { ...sockets.graphics } });
   const start = counts();
-  await show(page, true, true);
+  await status.evaluate(node => {
+    new MutationObserver(records => {
+      if (records.some(record => [...record.addedNodes].some(added => added.textContent === '다시 연결하는 중…'))) {
+        node.dataset.reconnectingSeen = 'true';
+      }
+    }).observe(node, { childList: true });
+  });
+  await show(page, true);
   await pause(250);
-  await show(page, false, true);
+  await show(page, false);
   await pause(4950);
   assert.deepEqual(counts(), start, 'Returning within five seconds must preserve both sockets');
   assert.equal(await probe.read(), mobileSize);
@@ -142,6 +149,26 @@ export async function visibilityLifecycle(page: Page, pane: PaneInfo, probe: Awa
   assert.equal(sockets.sent.findLast(frame => frame.type === 'attach')?.terminalId, pane.terminalId);
   assert.equal(await page.locator('#key-notice').isVisible(), false);
   assert.equal(await page.locator('#connection-action').isVisible(), false);
+
+  // pagehide may follow visibilitychange, but it must not inherit its timer.
+  const beforePagehide = counts();
+  await show(page, true);
+  await show(page, true, true);
+  await until(async () => sockets.terminal.closed === beforePagehide.terminal.closed + 1 &&
+    sockets.graphics.closed === beforePagehide.graphics.closed + 1 ? true : undefined,
+  'pagehide did not release both sockets immediately', 2000);
+  await matchSize(probe.initial, 2000);
+  assert.equal(await status.textContent(), '연결됨');
+  // Restore document visibility, but let pageshow itself initiate the attach.
+  await page.evaluate(() => Reflect.deleteProperty(document, 'hidden'));
+  await show(page, false, true);
+  await ready.waitFor();
+  await waitForGraphics();
+  await matchSize(mobileSize, 2000);
+  assert.equal(sockets.terminal.opened, beforePagehide.terminal.opened + 1);
+  assert.equal(sockets.graphics.opened, beforePagehide.graphics.opened + 1);
+  assert.equal(sockets.sent.findLast(frame => frame.type === 'attach')?.terminalId, pane.terminalId);
+  assert.equal(await status.getAttribute('data-reconnecting-seen'), null, 'Intentional resume must not flash a reconnect message');
 
   const role = await page.evaluate(({ hostId, terminalId }) => new Promise<Subscriber['role']>((resolve, reject) => {
     const socket = new WebSocket(new URL('/api/ws', location.href.replace(/^http/, 'ws')));
