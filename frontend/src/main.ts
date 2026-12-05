@@ -8,6 +8,7 @@ import { chordFromData, physicalChord, physicalOptionText, resolveChord, type La
 import { bindTerminalPaste } from './terminal-paste.ts';
 import { bindTerminalPinch } from './terminal-pinch.ts';
 import { clampFontSize, loadTerminalPreferences, MAX_FONT_SIZE, MIN_FONT_SIZE, saveTerminalPreferences } from './terminal-preferences.ts';
+import { bindTerminalViewport } from './terminal-viewport.ts';
 import type { HostStatus, NamedId, PaneInfo, Stream, StreamEnd, Transport } from './transport.ts';
 import { GatewayError } from './web-transport.ts';
 import './style.css';
@@ -96,6 +97,7 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
   const preferences = loadTerminalPreferences(storage);
   let session: { pane: PaneInfo; terminal: Terminal; events: AbortController; stream?: Stream; cancelPaste?: () => void;
     observer?: ResizeObserver; fitToContainer?: () => void; finished?: boolean } | undefined;
+  const viewportSettling = bindTerminalViewport(byId('workbench'), () => session?.fitToContainer?.());
   let hidden = document.visibilityState === 'hidden';
   let visibilityCycle = Number(hidden);
   let shownAt = -Infinity;
@@ -435,15 +437,16 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
       const canvas = container.querySelector('canvas');
       const pinching = canvas ? bindTerminalPinch(container, canvas, () => preferences.fontSize,
         size => { if (session === current) changeFontSize(size); }, current.events.signal) : () => false;
-      current.fitToContainer = () => {
-        if (pinching()) return;
+      const fitTerminal = () => {
         if (terminal.options.fontSize !== preferences.fontSize) terminal.options.fontSize = preferences.fontSize;
-        // FitAddon's fit() throttles rapid changes; its measurement plus Terminal's
-        // same-grid guard lets the final gesture and viewport size win immediately.
+        // Measure once at the final size; Terminal ignores an unchanged grid.
         const size = fit.proposeDimensions();
         if (size) terminal.resize(size.cols, size.rows);
       };
-      current.fitToContainer();
+      current.fitToContainer = () => {
+        if (!pinching() && !viewportSettling()) fitTerminal();
+      };
+      fitTerminal();
       const stream = current.stream = transport.attach(pane.host.id, pane.terminalId, terminal.cols, terminal.rows, { takeover });
       let pasting = false;
       current.cancelPaste = bindTerminalPaste(container, {

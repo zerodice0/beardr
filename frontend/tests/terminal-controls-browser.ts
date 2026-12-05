@@ -36,7 +36,7 @@ async function checkPinch(page: Page, grid: () => Promise<number[]>) {
     assert.deepEqual(await grid(), initialGrid);
     assert.equal(await page.evaluate(() => window.terminalResizes.length), start);
     await touch('touchEnd', []);
-    await settle(page);
+    await page.waitForFunction(from => window.terminalResizes.length > from, start);
     const finalGrid = await grid();
     assert.ok(finalGrid[0] < initialGrid[0] && finalGrid[1] < initialGrid[1]);
     assert.deepEqual(await page.evaluate(from => window.terminalResizes.slice(from), start), [finalGrid]);
