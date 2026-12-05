@@ -147,6 +147,7 @@ export function connectTerminalGraphics(terminal: Terminal, terminalId: string, 
     rememberBitmapFailure() { /* The renderer caches bitmap failures by generation. */ },
   };
   Object.defineProperty(buffer, 'graphics', { configurable: true, value: source });
+  const viewerId = crypto.randomUUID();
   const url = new URL('/api/graphics', location.href);
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
   let ws: WebSocket | undefined;
@@ -216,7 +217,7 @@ export function connectTerminalGraphics(terminal: Terminal, terminalId: string, 
       if (ws !== socket) return;
       const next = geometry();
       sentGeometry = JSON.stringify(next);
-      socket.send(JSON.stringify({ type: 'graphics-attach', terminalId, geometry: next }));
+      socket.send(JSON.stringify({ type: 'graphics-attach', terminalId, viewerId, geometry: next }));
     });
     socket.addEventListener('close', event => reconnect(socket, event.code === 4001));
     socket.addEventListener('message', async ({ data }: MessageEvent<unknown>) => {
@@ -269,7 +270,7 @@ export function connectTerminalGraphics(terminal: Terminal, terminalId: string, 
         }
         delay = 250;
         const requested = geometry();
-        status(!scene.visible ? '이 그래픽 연결의 탭에는 선택한 pane이 없습니다. herdr에서 탭을 바꿨다면 설정을 껐다 켜세요.' :
+        status(!scene.visible ? '선택한 pane이 이 연결을 열 때 herdr에서 표시하던 탭에 없어 이미지를 볼 수 없습니다.' :
           missing.length || [...visible].some(id => rejected.has(id)) ? '메모리 한도 또는 이미지 형식 때문에 일부 이미지를 표시할 수 없습니다.' :
           scene.cols < requested.cols || scene.rows < requested.rows ? 'herdr의 pane 표시 영역을 벗어난 이미지는 잘릴 수 있습니다.' : '');
         socket.send('{"type":"graphics-ack"}');

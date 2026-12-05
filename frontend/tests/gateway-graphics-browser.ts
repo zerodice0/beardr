@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { connect as connectTls } from 'node:tls';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,6 +19,56 @@ async function until(check: () => Promise<boolean>, message: string) {
     await pause(100);
   }
   assert.fail(message);
+}
+
+async function noPong(origin: string, terminalId: string) {
+  const host = `owner.${origin}`;
+  const socket = connectTls({ host: '127.0.0.1', port: Number(origin.split(':')[1]), servername: host.split(':')[0], rejectUnauthorized: false });
+  const send = (text: object) => {
+    const data = Buffer.from(JSON.stringify(text));
+    const mask = randomBytes(4);
+    const header = data.length < 126 ? Buffer.from([0x81, 0x80 | data.length]) : Buffer.from([0x81, 0xfe, data.length >> 8, data.length & 255]);
+    socket.write(Buffer.concat([header, mask, data.map((byte, index) => byte ^ mask[index % 4])]));
+  };
+  let ping = 0, acks = 0, ended = '', didAttach = false;
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      deadline = setTimeout(() => reject(new Error('Graphics socket stayed open without pong')), 19_000);
+      socket.once('error', reject);
+      socket.once('end', resolve);
+      socket.once('secureConnect', () => socket.write(`GET /api/graphics HTTP/1.1\r\nHost: ${host}\r\nOrigin: https://${host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${randomBytes(16).toString('base64')}\r\n\r\n`));
+      let pending = Buffer.alloc(0);
+      socket.on('data', bytes => {
+        pending = Buffer.concat([pending, bytes]);
+        if (!didAttach) {
+          const end = pending.indexOf('\r\n\r\n');
+          if (end < 0) return;
+          const headers = pending.toString('ascii', 0, end);
+          if (!headers.startsWith('HTTP/1.1 101')) return reject(new Error(headers));
+          pending = pending.subarray(end + 4);
+          didAttach = true;
+          send({ type: 'graphics-attach', terminalId, geometry: { cols: 20, rows: 15, cellWidth: 10, cellHeight: 17 } });
+        }
+        while (pending.length >= 2) {
+          const opcode = pending[0] & 15, marker = pending[1] & 127;
+          const header = marker < 126 ? 2 : marker === 126 ? 4 : 10;
+          if (pending.length < header) return;
+          const size = header === 2 ? marker : header === 4 ? pending.readUInt16BE(2) : Number(pending.readBigUInt64BE(2));
+          if (pending.length < header + size) return;
+          const data = pending.subarray(header, header + size);
+          pending = pending.subarray(header + size);
+          if (opcode === 2) { send({ type: 'graphics-ack' }); acks++; }
+          if (opcode === 9) ping = Date.now(); // Deliberately omit pong while still acknowledging scenes.
+          if (opcode === 1) ended = data.toString();
+          if (opcode === 8) return resolve();
+        }
+      });
+    });
+    assert.ok(acks > 0, 'The test must acknowledge at least one scene');
+    assert.ok(ping && Date.now() - ping >= 4500 && Date.now() - ping < 8000, 'Expected the pong deadline, not the ACK timeout');
+    assert.ok(ended.includes('unavailable'), ended);
+  } finally { clearTimeout(deadline); socket.destroy(); }
 }
 
 function colors(page: Page) {
@@ -61,6 +113,43 @@ export async function testGatewayGraphics() {
       page.on('pageerror', error => errors.push(error.message));
       let graphicsSockets = 0;
       page.on('websocket', ws => { if (new URL(ws.url()).pathname === '/api/graphics') graphicsSockets++; });
+      await page.addInitScript(() => {
+        let latest: WebSocket | undefined;
+        let lastPlacement: { id: string; z: number } | undefined;
+        Object.defineProperty(window, 'closeGraphicsForTest', { value: () => latest?.close() });
+        Object.defineProperty(window, 'graphicsSceneForTest', { value: (phase: 'vacant' | 'more' | 'last') => {
+          const id = lastPlacement?.id;
+          if (!id) throw new Error('No live placement to forget');
+          const vacant = phase === 'vacant';
+          const json = new TextEncoder().encode(JSON.stringify({ visible: true, cols: 1000, rows: 600, cellWidth: 10, cellHeight: 17,
+            assets: [], retained: [], omitted: vacant ? [] : [id], more: phase === 'more',
+            placements: vacant ? [] : [{ id, col: 0, row: 0, cols: 1, rows: 1,
+              sourceX: 0, sourceY: 0, sourceWidth: 1, sourceHeight: 1, offsetX: 0, offsetY: 0, z: 0 }] }));
+          const data = new ArrayBuffer(4 + json.length);
+          new DataView(data).setUint32(0, json.length, true);
+          new Uint8Array(data, 4).set(json);
+          // This synthetic frame has no corresponding server ACK window.
+          const ws = latest!;
+          const send = ws.send;
+          ws.send = () => {};
+          try { ws.dispatchEvent(new MessageEvent('message', { data })); } finally { ws.send = send; }
+        } });
+        window.WebSocket = new Proxy(window.WebSocket, {
+          construct(target, args: ConstructorParameters<typeof WebSocket>) {
+            const socket = new target(...args);
+            if (new URL(socket.url).pathname === '/api/graphics') {
+              latest = socket;
+              socket.addEventListener('message', event => {
+                if (!event.isTrusted || !(event.data instanceof ArrayBuffer)) return;
+                const size = new DataView(event.data).getUint32(0, true);
+                const scene = JSON.parse(new TextDecoder().decode(new Uint8Array(event.data, 4, size)));
+                lastPlacement = scene.placements.find((p: { z: number }) => p.z >= 0) ?? lastPlacement;
+              });
+            }
+            return socket;
+          },
+        });
+      });
       const pending = page.waitForResponse('**/api/panes');
       await page.goto(`https://owner.${origin}/`);
       const panes = await (await pending).json() as PaneInfo[];
@@ -131,6 +220,41 @@ while not os.path.exists(path + '.stop'):
       assert.ok(during.otherTab.signals > before.otherTab.signals);
       assert.ok(during.sibling.xpixel > 0 && during.otherTab.ypixel > 0);
       assert.equal(await page.evaluate(() => localStorage.getItem('beardr.inline-images.v1')), 'false');
+      await checkbox.check();
+      const readyForHeight = async (height: number) => {
+        const oldGrid = await page.locator('#dimensions').textContent();
+        await page.setViewportSize({ width: 390, height });
+        const layout = () => JSON.parse(herdr('pane', 'layout', '--pane', target.paneId)).result.layout.area;
+        await until(async () => {
+          const grid = await page.locator('#dimensions').textContent();
+          const rows = Number(grid?.split('×')[1]);
+          return grid !== oldGrid && rows > 40 && layout().height >= rows && layout().height <= rows + 4;
+        }, `Graphics surface did not settle for ${height}px`);
+        await pause(200);
+      };
+      await readyForHeight(1400);
+      const keyboardStart = await measure('keyboard start');
+      const keyboardSteps: (typeof keyboardStart)[] = [];
+      for (const height of [1100, 1400, 1100, 1400]) {
+        await readyForHeight(height);
+        keyboardSteps.push(await measure(`keyboard ${height}px`));
+      }
+      const keyboardEnd = keyboardSteps.at(-1)!;
+      const socketsBeforeRetry = graphicsSockets;
+      await page.evaluate(() => (window as unknown as { closeGraphicsForTest(): void }).closeGraphicsForTest());
+      await until(async () => graphicsSockets === socketsBeforeRetry + 1 && (await page.locator('#inline-images-status').textContent()) === '',
+        'Graphics did not reconnect to the expanded surface');
+      await pause(200);
+      const afterRetry = await measure('keyboard reconnect');
+      for (const [previous, current] of [keyboardStart, ...keyboardSteps].slice(0, -1).map((step, index) => [step, keyboardSteps[index]])) {
+        assert.equal(current.otherTab.signals - previous.otherTab.signals, 1, 'Keyboard resize should change the other tab only once');
+        assert.equal(current.sibling.signals - previous.sibling.signals, 1, 'Keyboard resize should change the sibling only once');
+      }
+      assert.deepEqual(afterRetry.otherTab, keyboardEnd.otherTab, 'Retry reset the other tab PTY');
+      assert.deepEqual(afterRetry.sibling, keyboardEnd.sibling, 'Retry reset the sibling PTY');
+      await page.setViewportSize({ width: 1080, height: 720 });
+      if (!await checkbox.isVisible()) await page.locator('#pane-toggle').click();
+      await checkbox.uncheck();
       for (const [name] of probes) await writeFile(join(root, `${name}.stop`), '');
       await pause(150);
       await checkbox.check();
@@ -173,6 +297,18 @@ while not os.path.exists(path + '.stop'):
       await checkbox.uncheck();
       await checkbox.check();
       await until(async () => (await colors(page)).green > 50, 'Viewer could not reclaim the graphics slot');
+      const socketsBeforeRecovery = graphicsSockets;
+      type ScenePhase = 'vacant' | 'more' | 'last';
+      const syntheticScene = (phase: ScenePhase) => page.evaluate(phase =>
+        (window as unknown as { graphicsSceneForTest(phase: ScenePhase): void }).graphicsSceneForTest(phase), phase);
+      await syntheticScene('vacant');
+      await syntheticScene('more');
+      await until(async () => (await colors(page)).green === 0, 'The test image did not leave the cache');
+      await pause(350);
+      assert.equal(graphicsSockets, socketsBeforeRecovery, 'A partial scene caused premature recovery');
+      await syntheticScene('last');
+      await until(async () => graphicsSockets === socketsBeforeRecovery + 1 && (await colors(page)).green > 50,
+        'A forgotten visible asset did not recover on a new graphics connection');
       await rpc('pane.scroll', { pane_id: target.paneId, offset_from_bottom: 3 });
       await until(async () => {
         const next = await colors(page);
@@ -230,6 +366,7 @@ while not os.path.exists(path + '.stop'):
       await checkbox.uncheck();
       await until(async () => { const c = await colors(page); return c.red === 0 && c.green === 0; }, 'Image survived opt-out');
       assert.equal(await page.evaluate(() => localStorage.getItem('beardr.inline-images.v1')), 'false');
+      await noPong(origin, target.terminalId);
       assert.deepEqual(errors, []);
       console.log('images: opt-in, PNG layering, scroll, font/viewport resize, pinch, pane switch, opt-out', JSON.stringify({ before, during, after }));
     } finally { await browser.close(); }

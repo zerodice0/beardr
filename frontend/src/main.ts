@@ -115,6 +115,7 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
   function syncGraphics() {
     if (options.demo) return;
     const current = session;
+    if (graphicsCheckbox.checked && current?.stopGraphics) return;
     current?.stopGraphics?.();
     if (current) { current.stopGraphics = undefined; current.refreshGraphics = undefined; }
     if (!graphicsCheckbox.checked) {

@@ -21,7 +21,7 @@ use tokio::{
 #[derive(Default)]
 pub(crate) struct GraphicsSlot {
     newest: watch::Sender<u64>,
-    active: Mutex<()>,
+    active: Mutex<Option<PreviousSurface>>,
 }
 
 impl GraphicsSlot {
@@ -33,6 +33,77 @@ impl GraphicsSlot {
             lease = *next;
         });
         (lease, rx)
+    }
+}
+
+struct PreviousSurface {
+    viewer: String,
+    pane: String,
+    baseline: Geometry,
+    size: Geometry,
+    browser: Geometry,
+}
+
+struct Viewport {
+    baseline: Geometry,
+    size: Geometry,
+    browser: Geometry,
+    pane: Option<Geometry>,
+    shrink: (bool, bool),
+}
+
+impl Viewport {
+    fn observe(&mut self, scene: &graphics::Scene<'_>) {
+        let pane = scene.pane_geometry();
+        if scene.grid == self.size.grid()
+            && pane.cell_width == self.size.cell_width
+            && pane.cell_height == self.size.cell_height
+            && pane.cols > 0
+            && pane.rows > 0
+        {
+            self.pane = Some(pane);
+        }
+    }
+
+    fn request(&mut self, browser: Geometry) {
+        self.shrink.0 = if browser.cols == self.browser.cols {
+            self.shrink.0
+        } else {
+            browser.cols < self.browser.cols
+        };
+        self.shrink.1 = if browser.rows == self.browser.rows {
+            self.shrink.1
+        } else {
+            browser.rows < self.browser.rows
+        };
+        self.browser = browser;
+    }
+
+    async fn apply(
+        &mut self,
+        writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+        previous: &mut Option<PreviousSurface>,
+    ) -> Result<()> {
+        if let Some(pane) = self.pane {
+            let next = Geometry {
+                cell_width: self.browser.cell_width,
+                cell_height: self.browser.cell_height,
+                ..self.size
+            }
+            .shrink(self.baseline, pane, self.browser, self.shrink)
+            .fit(pane.cols, pane.rows, self.browser);
+            self.shrink = (false, false);
+            if next != self.size {
+                timeout(IO_LIMIT, graphics::resize(writer, next)).await??;
+                self.size = next;
+                self.pane = None;
+            }
+            if let Some(previous) = previous {
+                previous.size = self.size;
+                previous.browser = self.browser;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -103,6 +174,7 @@ enum Client {
     #[serde(rename = "graphics-attach")]
     Attach {
         terminal_id: String,
+        viewer_id: Option<String>,
         geometry: Geometry,
     },
     #[serde(rename = "graphics-resize")]
@@ -112,12 +184,13 @@ enum Client {
 }
 
 async fn run(ws: &mut WebSocket, app: &super::App) -> Result<Option<u16>> {
-    let (terminal_id, browser) = match timeout(IO_LIMIT, ws.recv()).await? {
+    let (terminal_id, viewer, browser) = match timeout(IO_LIMIT, ws.recv()).await? {
         Some(Ok(Message::Text(text))) => match serde_json::from_str::<Client>(&text)? {
             Client::Attach {
                 terminal_id,
+                viewer_id,
                 geometry,
-            } => (terminal_id, geometry.validate()?),
+            } => (terminal_id, viewer_id, geometry.validate()?),
             _ => bail!("expected graphics attach"),
         },
         _ => return Ok(None),
@@ -125,6 +198,8 @@ async fn run(ws: &mut WebSocket, app: &super::App) -> Result<Option<u16>> {
     if terminal_id.is_empty() || terminal_id.len() > 128 {
         bail!("invalid graphics terminal");
     }
+    let viewer = viewer
+        .filter(|id| id.len() == 36 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'));
     let pane = timeout(IO_LIMIT, app.herdr.pane_for_terminal(&terminal_id))
         .await??
         .context("missing pane")?;
@@ -134,8 +209,8 @@ async fn run(ws: &mut WebSocket, app: &super::App) -> Result<Option<u16>> {
         biased;
         _ = superseded => Ok(Some(REPLACED)),
         result = async {
-            let _slot = app.graphics.active.lock().await;
-            serve(ws, &app.herdr, &pane.pane_id, browser).await
+            let mut slot = app.graphics.active.lock().await;
+            serve(ws, &app.herdr, &pane.pane_id, viewer, browser, &mut slot).await
         } => result.map(|()| None),
     }
 }
@@ -144,15 +219,49 @@ async fn serve(
     ws: &mut WebSocket,
     herdr: &crate::host::Herdr,
     pane: &str,
-    mut browser: Geometry,
+    viewer: Option<String>,
+    browser: Geometry,
+    previous: &mut Option<PreviousSurface>,
 ) -> Result<()> {
-    let baseline = timeout(IO_LIMIT, graphics::baseline(herdr, pane, browser)).await??;
-    let mut size = baseline;
+    let layout = timeout(IO_LIMIT, graphics::baseline(herdr, pane, browser)).await??;
+    // The client keeps its viewer ID only across automatic retries. Reuse a
+    // surface only for the same pane, and not over a changed native layout.
+    let saved = previous.take().filter(|saved| {
+        viewer.as_ref() == Some(&saved.viewer)
+            && pane == saved.pane
+            && (layout.grid() == saved.baseline.grid() || layout.grid() == saved.size.grid())
+    });
+    let (baseline, size, old_browser) = saved.map_or((layout, layout, browser), |saved| {
+        (
+            saved.baseline,
+            Geometry {
+                cell_width: browser.cell_width,
+                cell_height: browser.cell_height,
+                ..saved.size
+            },
+            saved.browser,
+        )
+    });
+    let mut viewport = Viewport {
+        baseline,
+        size,
+        browser: old_browser,
+        pane: None,
+        shrink: (false, false),
+    };
+    viewport.request(browser);
+    *previous = viewer.map(|viewer| PreviousSurface {
+        viewer,
+        pane: pane.to_owned(),
+        baseline,
+        size,
+        browser: old_browser,
+    });
     let (mut reader, mut writer) = timeout(IO_LIMIT, graphics::connect(herdr, size))
         .await??
         .into_split();
     let mut bytes = Vec::new();
-    let mut previous = Vec::new();
+    let mut last_packet = Vec::new();
     let mut heartbeat = interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
     let mut pong_deadline = None;
     let mut nonce = 0u8;
@@ -165,6 +274,9 @@ async fn serve(
                 let deadline = pong_deadline;
                 tokio::select! {
                     _ = heartbeat.tick() => {
+                        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                            bail!("graphics pong timed out");
+                        }
                         nonce = nonce.wrapping_add(1);
                         timeout(IO_LIMIT, ws.send(Message::Ping(vec![nonce].into()))).await??;
                         pong_deadline = Some(Instant::now() + PONG_TIMEOUT);
@@ -175,17 +287,8 @@ async fn serve(
                         match msg {
                             Message::Text(text) => match serde_json::from_str::<Client>(&text)? {
                                 Client::Resize { geometry } => {
-                                    let next = geometry.validate()?;
-                                    if next != browser {
-                                        // Start from the original shared area so a smaller browser
-                                        // can give the extra rows/cols back.
-                                        let reset = Geometry { cols: baseline.cols, rows: baseline.rows, ..next };
-                                        if size != reset {
-                                            timeout(IO_LIMIT, graphics::resize(&mut writer, reset)).await??;
-                                            size = reset;
-                                        }
-                                        browser = next;
-                                    }
+                                    viewport.request(geometry.validate()?);
+                                    viewport.apply(&mut writer, previous).await?;
                                 }
                                 _ => bail!("unexpected graphics message"),
                             },
@@ -203,36 +306,20 @@ async fn serve(
         let Some(scene) = graphics::scene(&bytes, pane)? else {
             continue;
         };
-        let observed = scene.pane_geometry();
-        if scene.grid == (size.cols, size.rows)
-            && (observed.cell_width, observed.cell_height) == (size.cell_width, size.cell_height)
-        {
-            let next = size.fit(observed.cols, observed.rows, browser);
-            if next != size {
-                timeout(IO_LIMIT, graphics::resize(&mut writer, next)).await??;
-                size = next;
-            }
-        }
-        for payload in scene.encode(&mut previous)? {
+        viewport.observe(&scene);
+        let mut resize = None;
+        for payload in scene.encode(&mut last_packet)? {
             timeout(IO_LIMIT, ws.send(Message::Binary(payload.into()))).await??;
-            // One outstanding frame bounds WebSocket buffering. A resize arriving
-            // before the ACK is applied afterward, never between parts of a frame.
+            // Keep the scene together even if a resize arrives between chunks.
             let Some(next) = timeout(IO_LIMIT, ack(ws, &mut pong_deadline, nonce)).await?? else {
                 return Ok(());
             };
-            if let Some(geometry) = next.filter(|next| *next != browser) {
-                browser = geometry;
-                let reset = Geometry {
-                    cols: baseline.cols,
-                    rows: baseline.rows,
-                    ..browser
-                };
-                if reset != size {
-                    timeout(IO_LIMIT, graphics::resize(&mut writer, reset)).await??;
-                    size = reset;
-                }
-            }
+            resize = next.or(resize);
         }
+        if let Some(geometry) = resize {
+            viewport.request(geometry);
+        }
+        viewport.apply(&mut writer, previous).await?;
     }
 }
 

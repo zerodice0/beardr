@@ -44,6 +44,24 @@ impl Geometry {
         Ok(self)
     }
 
+    pub fn grid(self) -> (u32, u32) {
+        (self.cols, self.rows)
+    }
+
+    pub fn shrink(self, baseline: Self, visible: Self, browser: Self, axes: (bool, bool)) -> Self {
+        fn shrink(surface: u32, floor: u32, visible: u32, needed: u32, enabled: bool) -> u32 {
+            if !enabled || visible <= needed {
+                return surface;
+            }
+            (surface * needed).div_ceil(visible).clamp(floor, surface)
+        }
+        Self {
+            cols: shrink(self.cols, baseline.cols, visible.cols, browser.cols, axes.0),
+            rows: shrink(self.rows, baseline.rows, visible.rows, browser.rows, axes.1),
+            ..self
+        }
+    }
+
     pub fn fit(self, visible_cols: u32, visible_rows: u32, browser: Self) -> Self {
         fn grow(surface: u32, visible: u32, needed: u32, limit: u32) -> u32 {
             if visible == 0 || visible >= needed {
@@ -530,6 +548,39 @@ pub fn scene<'a>(payload: &'a [u8], pane: &str) -> Result<Option<Scene<'a>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn geometry(cols: u32, rows: u32) -> Geometry {
+        Geometry {
+            cols,
+            rows,
+            cell_width: 10,
+            cell_height: 17,
+        }
+    }
+
+    #[test]
+    fn fit_only_expands_the_axes_that_need_room_and_caps_the_surface() {
+        let surface = geometry(120, 40);
+        assert_eq!(surface.fit(58, 38, geometry(58, 38)), surface);
+        assert_eq!(surface.fit(58, 38, geometry(80, 60)), geometry(166, 64));
+        assert_eq!(surface.fit(0, 38, geometry(80, 38)), surface);
+        assert_eq!(surface.fit(2, 2, geometry(500, 300)), geometry(1000, 600));
+    }
+
+    #[test]
+    fn shrink_uses_the_current_split_and_never_goes_below_baseline() {
+        let surface = geometry(160, 78);
+        let baseline = geometry(120, 40);
+        let pane = geometry(78, 76);
+        assert_eq!(
+            surface.shrink(baseline, pane, geometry(40, 58), (false, true)),
+            geometry(160, 60)
+        );
+        assert_eq!(
+            surface.shrink(baseline, pane, geometry(40, 35), (true, true)),
+            baseline
+        );
+    }
 
     fn key(pane: u8) -> [u8; 10] {
         // Terminal image, Pane target, one-byte pane ID; image 7, 1×1 RGBA.
