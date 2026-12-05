@@ -733,7 +733,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
       });
       if (canvas && selection) bindTerminalTouch(container, canvas, current.events.signal, terminalLinkHit(terminal, canvas), selection, {
         hit: point => session === current && ready && !pinching() && (current.scroll?.atBottom() ?? true) &&
-          keyboardTargetHit(terminal, canvas, point, profile === 'pi'),
+          keyboardTargetHit(terminal, canvas, point, paneProfile(current.pane.agent) === 'pi'),
         open: () => focusTerminalKeyboard(terminal, input),
       });
       syncGraphics();

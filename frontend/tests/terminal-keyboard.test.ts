@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { cursorHit, piEditorRowHit } from '../src/terminal-keyboard.ts';
+import { cursorHit, piEditorRows } from '../src/terminal-keyboard.ts';
 
 const grid = { cols: 20, rows: 16, rect: { left: 20, top: 40, width: 200, height: 240 } };
 const cursor = { x: 3, y: 7, visible: true };
@@ -26,11 +26,10 @@ test('hidden, out-of-grid, clipped and unlaid-out cursors are not keyboard targe
 
 test('pi includes only the caret row and the rows inside nearby editor borders', () => {
   const line = (n: number) => ({ 5: '───── ↑ 2 more ─────', 9: '━'.repeat(grid.cols) })[n as 5 | 9];
-  const hit = (n: number) => piEditorRowHit(n, 7, grid.cols, grid.rows, line);
-  assert.deepEqual(Array.from({ length: grid.rows }, (_, row) => row).filter(hit), [6, 7, 8]);
+  assert.deepEqual(piEditorRows(7, grid.cols, grid.rows, line), { top: 5, bottom: 9 });
   const distant = (n: number) => n === 3 || n === 10 ? '─'.repeat(grid.cols) : undefined;
-  assert.equal(piEditorRowHit(8, 7, grid.cols, grid.rows, distant), false);
+  assert.equal(piEditorRows(7, grid.cols, grid.rows, distant), undefined);
   const partial = (n: number) => n === 5 ? '─'.repeat(grid.cols - 1) : line(n);
-  assert.equal(piEditorRowHit(6, 7, grid.cols, grid.rows, partial), false);
-  assert.equal(piEditorRowHit(7, 7, grid.cols, grid.rows, () => undefined), true);
+  assert.equal(piEditorRows(7, grid.cols, grid.rows, partial), undefined);
+  assert.equal(piEditorRows(7, grid.cols, grid.rows, () => undefined), undefined);
 });

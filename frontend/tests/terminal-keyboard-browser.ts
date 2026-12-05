@@ -9,6 +9,7 @@ declare global {
       ready: (allowed: boolean) => void; write: (data: string) => void; end: () => void; historyOffset: number;
       inputs: DemoInput[]; scrolls: TerminalScroll[];
     };
+    keyboardFixtureAgent?: 'pi';
     openedTerminalLinks: unknown[][];
     allowTerminalPopup: boolean;
   }
@@ -26,9 +27,11 @@ async function setupFixture(page: Page, agent?: 'pi') {
   await page.route('**/src/bootstrap.ts', route => route.fulfill({ contentType: 'application/javascript', body: `
       import { FakeTransport } from '/src/fake-transport.ts';
       import { start, showStartupError } from '/src/main.ts';
+      window.keyboardFixtureAgent = ${JSON.stringify(agent) ?? 'undefined'};
       class KeyboardTransport extends FakeTransport {
         async listPanes() {
-          return (await super.listPanes()).map(pane => ({ ...pane, agent: ${JSON.stringify(agent) ?? 'undefined'} }));
+          return (await super.listPanes()).map(pane => ({ ...pane, agent: window.keyboardFixtureAgent,
+            label: window.keyboardFixtureAgent ? 'Fixture pi' : 'Fixture shell' }));
         }
         attach() {
           let controller, offset = 0;
@@ -318,7 +321,32 @@ export async function checkPiKeyboardOpen(browser: Browser, origin: string) {
     assert.equal(await tap(20, 5), true, 'The entire hidden-caret row is input');
     assert.equal(await tap(22, 6), true, 'A second tap can renew focus after Android Back');
     assert.equal(await input.getAttribute('data-focus-events'), ' focus blur focus');
-    console.log('pi editor: hidden caret row, enclosed rows, output exclusion, link priority, observer and focus renewal');
+    await input.blur();
+    await page.evaluate(() => new Promise<void>(done => {
+      window.keyboardFixture.write('\x1b[2J\x1b[5;8H\x1b[?25l');
+      requestAnimationFrame(() => requestAnimationFrame(() => done()));
+    }));
+    assert.equal(await tap(8, 5), false, 'A hidden caret with no editor borders is not a target');
+    await page.evaluate(() => new Promise<void>(done => {
+      window.keyboardFixture.write('\x1b[?25h');
+      requestAnimationFrame(() => requestAnimationFrame(() => done()));
+    }));
+    assert.equal(await tap(20, 5), false, 'A visible cursor without borders does not activate the full row');
+    assert.equal(await tap(8, 5), true, 'A visible cursor without borders is a point target');
+    await input.blur();
+    await editor();
+    await page.clock.install();
+    const setAgent = async (agent: 'pi' | undefined) => {
+      await page.evaluate(value => { window.keyboardFixtureAgent = value; }, agent);
+      await page.clock.fastForward(10_000);
+      await page.locator('#pane-title').getByText(agent ? 'Fixture pi' : 'Fixture shell').waitFor();
+    };
+    await setAgent(undefined);
+    assert.equal(await tap(20, 6), false, 'A pi exit updates hit testing without a new attach');
+    await setAgent('pi');
+    assert.equal(await tap(20, 6), true, 'A pi launch updates hit testing without a new attach');
+    assert.equal(await input.getAttribute('data-focus-events') !== null, true, 'The original editor is still attached');
+    console.log('pi editor: live profile, paired borders, visible cursor fallback, output exclusion, link priority and focus renewal');
   } finally { await page.close(); }
 }
 
