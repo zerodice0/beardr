@@ -94,7 +94,7 @@ await withGateway(evidence, async ({ origin, issueCode }) => {
       await until(() => frames.sent.slice(first).some(frame => frame.type === 'input' && frame.data === text), 'Raw input missing');
       const raw = frames.sent.slice(first).find(frame => frame.type === 'input' && frame.data === text);
       await until(() => frames.received.some(frame => frame.type === 'input-accepted' && frame.id === raw?.id), 'Raw input not accepted');
-      // Keep the shell command tests separate from the immediate-input ordering regression below.
+      // Keep the shell command tests separate from the immediate-input smoke test below.
       const lastWord = text.match(/([A-Za-z0-9_]+)'?$/)?.[1];
       await until(() => lastWord && frames.output().includes(lastWord), 'Raw input not echoed by pane');
       await enter.click();
@@ -104,6 +104,7 @@ await withGateway(evidence, async ({ origin, issueCode }) => {
     await until(() => frames.output().includes('GW_OUTPUT'), 'Terminal command output missing');
     console.log('input: raw terminal input and key-bar logical Enter round trip');
 
+    // A real end-to-end smoke test; the fake herdr test checks RPC routing and order deterministically.
     const captureAt = frames.received.length;
     await command('beardr-order');
     await until(() => frames.output(captureAt).includes('ORDER_CAPTURE_READY'), 'Raw pane fixture not ready');
@@ -124,7 +125,7 @@ await withGateway(evidence, async ({ origin, issueCode }) => {
     assert.ok(frames.output(captureAt).includes('ORDER_CAPTURE_OK'), frames.output(captureAt).match(/ORDER_CAPTURE_MISMATCH[^\r\n]*/)?.[0]);
     const ordered = frames.sent.slice(orderAt).filter(frame => frame.type === 'input' || frame.type === 'send-keys');
     assert.equal(ordered.filter(frame => frame.type === 'send-keys' && frame.keys?.[0] === 'shift+enter').length, 80);
-    console.log('input order: pane verified 80 raw text + logical Shift+Enter pairs, with no delay between submissions');
+    console.log('input order smoke: pane received 80 raw text + logical Shift+Enter pairs in order');
 
     const resizeAt = frames.sent.length;
     const sizeOutput = frames.received.length;

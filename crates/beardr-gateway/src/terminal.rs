@@ -13,7 +13,10 @@ use tokio::{
     time::{timeout, Instant},
 };
 
-use crate::{host::Herdr, pty::Pty};
+use crate::{
+    host::{pane_not_found, Herdr},
+    pty::Pty,
+};
 
 const HIGH: usize = 256 * 1024;
 const LOW: usize = 64 * 1024;
@@ -31,6 +34,7 @@ pub enum End {
     Flow,
     Exited(Option<i32>),
     Busy,
+    PaneNotFound,
     Error,
 }
 
@@ -57,6 +61,7 @@ struct Output {
     ready: bool,
     paused: bool,
     last_empty: Instant,
+    pane_missing: bool,
     exit: Option<End>,
     startup_suffix: Vec<u8>,
 }
@@ -72,6 +77,7 @@ impl Output {
             ready: false,
             paused: false,
             last_empty: Instant::now(),
+            pane_missing: false,
             exit: None,
             startup_suffix: Vec::new(),
         }
@@ -254,14 +260,19 @@ fn continuation(byte: u8) -> bool {
     byte & 0xc0 == 0x80
 }
 
+struct InputState {
+    pane: String,
+    // Mirrors the attach CLI's raw Ctrl+B prefix between browser frames.
+    prefix: bool,
+}
+
 pub struct Session {
     pty: Pty,
-    pane: String,
+    terminal: String,
     herdr: Herdr,
     out: Mutex<Output>,
     signal: watch::Sender<u64>,
-    // Also tracks the attach CLI's raw Ctrl+B prefix between browser frames.
-    serial_input: AsyncMutex<bool>,
+    serial_input: AsyncMutex<InputState>,
 }
 
 impl Session {
@@ -289,6 +300,9 @@ impl Session {
             }
             let (budget, idle, ready) = {
                 let mut out = self.out.lock().unwrap();
+                if out.pane_missing {
+                    break Some(End::PaneNotFound);
+                }
                 let now = Instant::now();
                 let count = out.clients.len();
                 let budget = out.budget(now);
@@ -403,7 +417,10 @@ impl Terminals {
             drop(sessions);
             let _ordered = session.serial_input.lock().await;
             let mut out = session.out.lock().unwrap();
-            ensure!(out.exit.is_none(), "attach ended; reconnect");
+            ensure!(
+                !out.pane_missing && out.exit.is_none(),
+                "attach ended; reconnect"
+            );
             ensure!(out.clients.len() < 16, "too many viewers");
             let (id, end, replay) = out.join(takeover);
             if out.writer == Some(id) {
@@ -422,10 +439,8 @@ impl Terminals {
         }
         ensure!(sessions.len() < 32, "too many attached panes");
         let pane = herdr
-            .panes()
+            .pane_for_terminal(terminal)
             .await?
-            .into_iter()
-            .find(|pane| pane.terminal_id == terminal)
             .context("unknown terminal")?;
         ensure!(!*self.stop.borrow(), "gateway shutting down");
         let (pty, child) = Pty::spawn(herdr, terminal, cols, rows, takeover)?;
@@ -434,11 +449,14 @@ impl Terminals {
         let (id, end, replay) = out.join(false);
         let session = Arc::new(Session {
             pty,
-            pane: pane.pane_id,
+            terminal: terminal.into(),
             herdr: herdr.clone(),
             out: Mutex::new(out),
             signal,
-            serial_input: AsyncMutex::new(false),
+            serial_input: AsyncMutex::new(InputState {
+                pane,
+                prefix: false,
+            }),
         });
         sessions.insert(terminal.into(), session.clone());
         tokio::spawn(session.clone().run(child, self.stop.clone()));
@@ -457,6 +475,35 @@ pub enum Input {
     Raw(String),
     Keys(Vec<String>),
 }
+
+enum PaneInput<'a> {
+    Text(&'a str, bool),
+    Keys(&'a [String]),
+}
+
+impl PaneInput<'_> {
+    async fn submit(&self, herdr: &Herdr, pane: &str, terminal: &str) -> Result<bool> {
+        if !herdr.prepare_input(pane, terminal).await? {
+            return Ok(false);
+        }
+        match self {
+            Self::Text(text, paste) => herdr.text(pane, text, *paste).await?,
+            Self::Keys(keys) => herdr.keys(pane, keys).await?,
+        }
+        Ok(true)
+    }
+}
+
+#[derive(Debug)]
+pub struct PaneNotFound;
+
+impl std::fmt::Display for PaneNotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("attached terminal's pane no longer exists")
+    }
+}
+
+impl std::error::Error for PaneNotFound {}
 
 const PASTE_BEGIN: &str = "\x1b[200~";
 const PASTE_END: &str = "\x1b[201~";
@@ -497,26 +544,143 @@ fn attach_input(raw: &str) -> bool {
             return false;
         };
         let csi = &tail[..=end];
-        (csi.starts_with('<') && csi.ends_with(['M', 'm'])) || plain_page_event(csi)
+        matches!(csi, "I" | "O")
+            || (csi.starts_with('<') && csi.ends_with(['M', 'm']))
+            || plain_page_event(csi)
     })
 }
 
-// The raw prefix is mostly relevant to direct WebSocket clients: the browser
-// normally sends physical Ctrl+B as a logical key. Keep attach's next raw
-// event with the prefix instead of bypassing the CLI state machine.
-fn attach_prefix(raw: &str, pending: bool) -> Option<bool> {
-    match raw {
-        "\x1b[98;5u" | "\x1b[98;5:1u" | "\x1b[27;5;98~" => Some(!pending),
-        "\x1b[98;5:2u" | "\x1b[98;5:3u" => Some(pending),
-        raw if raw.contains('\x02') => {
-            let state = raw
-                .bytes()
-                .fold(pending, |prefix, byte| byte == 0x02 && !prefix);
-            Some(state)
+// Decode the subset of Kitty CSI-u and xterm modifyOtherKeys that herdr
+// recognizes as Ctrl+B. The upper two Kitty modifier bits are lock state.
+fn prefix_press(csi: &str) -> Option<bool> {
+    let (key, modifiers, press) = if let Some(body) = csi.strip_suffix('u') {
+        let mut fields = body.split(';');
+        let mut key = fields.next()?.split(':');
+        let code = key.next()?.parse::<u32>().ok().and_then(char::from_u32)?;
+        let shifted = key
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .and_then(char::from_u32);
+        if shifted.is_some_and(|shifted| shifted != code) {
+            return None;
         }
-        _ if pending => Some(false),
-        _ => None,
+        let base = key.next().and_then(|s| s.parse::<u32>().ok());
+        let modifier = fields.next()?;
+        let (modifiers, kind) = modifier.split_once(':').unwrap_or((modifier, "1"));
+        let text = fields.next();
+        if fields.next().is_some()
+            || text.is_some_and(|text| {
+                !text.split(':').all(|s| {
+                    s.parse()
+                        .ok()
+                        .and_then(char::from_u32)
+                        .is_some_and(|c| !c.is_control())
+                })
+            })
+        {
+            return None;
+        }
+        let press = match kind {
+            "1" => true,
+            "2" | "3" => false,
+            _ => return None,
+        };
+        // herdr maps Ctrl on non-Latin layouts to the declared physical key
+        // when no shifted alternate or associated text changes the meaning.
+        let code = if text.is_none() && base == Some(u32::from('b')) && non_latin_layout(code) {
+            'b'
+        } else {
+            code
+        };
+        (u32::from(code), modifiers, press)
+    } else {
+        let (modifiers, key) = csi
+            .strip_prefix("27;")?
+            .strip_suffix('~')?
+            .split_once(';')?;
+        (key.parse().ok()?, modifiers, true)
+    };
+    (key == u32::from('b') && modifiers.parse::<u8>().ok()?.checked_sub(1)? & 0x3f == 4)
+        .then_some(press)
+}
+
+fn non_latin_layout(ch: char) -> bool {
+    // Match herdr's script ranges for physical-key Ctrl mapping.
+    matches!(u32::from(ch),
+        0x0370..=0x03ff | 0x0400..=0x052f | 0x0530..=0x058f | 0x0590..=0x05ff
+        | 0x0600..=0x06ff | 0x0700..=0x07ff | 0x08a0..=0x08ff | 0x0900..=0x0dff
+        | 0x0e00..=0x0eff | 0x0f00..=0x0fff | 0x1000..=0x10ff | 0x1100..=0x11ff
+        | 0x1200..=0x18ff | 0x1c80..=0x1c8f | 0x1c90..=0x1cbf | 0x1f00..=0x1fff
+        | 0x2de0..=0x2dff | 0x3040..=0x30ff | 0x3100..=0x318f | 0x3400..=0x4dbf
+        | 0x4e00..=0x9fff | 0xa640..=0xa69f | 0xab70..=0xabbf | 0xac00..=0xd7af)
+}
+
+// Direct clients can batch events. Track their order just as the attach CLI
+// reads them; a pending prefix belongs to the next raw event, not a socket RPC.
+fn attach_prefix(mut raw: &str, mut pending: bool) -> Option<bool> {
+    let mut route = pending;
+    while let Some(ch) = raw.chars().next() {
+        raw = &raw[ch.len_utf8()..];
+        let press = match ch {
+            '\x02' => Some(true),
+            '\x1b' => {
+                if let Some(csi) = raw.strip_prefix('[') {
+                    let len = csi
+                        .bytes()
+                        .take_while(|b| (0x20..=0x3f).contains(b))
+                        .count();
+                    if let Some(final_byte) = csi
+                        .as_bytes()
+                        .get(len)
+                        .filter(|b| (0x40..=0x7e).contains(*b))
+                    {
+                        let (event, rest) = csi.split_at(len + 1);
+                        raw = rest;
+                        if *final_byte == b'M' && len == 0 {
+                            // X10 has three bytes after the CSI final.
+                            for _ in 0..3 {
+                                if let Some(ch) = raw.chars().next() {
+                                    raw = &raw[ch.len_utf8()..];
+                                }
+                            }
+                        }
+                        prefix_press(event)
+                    } else {
+                        None
+                    }
+                } else if let Some(tail) = raw
+                    .strip_prefix(']')
+                    .or_else(|| raw.strip_prefix(['P', '_', '^']))
+                {
+                    // Do not interpret escape bytes inside terminal reply payloads.
+                    let terminator = [
+                        tail.find('\x07').map(|i| i + 1),
+                        tail.find("\x1b\\").map(|i| i + 2),
+                    ];
+                    raw = terminator
+                        .into_iter()
+                        .flatten()
+                        .min()
+                        .map_or("", |i| &tail[i..]);
+                    None
+                } else {
+                    // ESC + Ctrl+B is Alt+Ctrl+B, not attach's prefix.
+                    if let Some(tail) = raw.strip_prefix('\x02') {
+                        raw = tail;
+                    }
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(press) = press {
+            route = true;
+            pending ^= press;
+        } else {
+            pending = false;
+        }
     }
+    route.then_some(pending)
 }
 
 pub struct Subscription {
@@ -531,7 +695,7 @@ pub struct Subscription {
 impl Subscription {
     pub fn ready(&self) -> bool {
         let out = self.session.out.lock().unwrap();
-        out.ready && out.writer == Some(self.id) && out.exit.is_none()
+        out.ready && out.writer == Some(self.id) && !out.pane_missing && out.exit.is_none()
     }
 
     pub fn stopped(&self) -> Option<End> {
@@ -540,7 +704,7 @@ impl Subscription {
 
     pub fn resize(&self, cols: u16, rows: u16) {
         let out = self.session.out.lock().unwrap();
-        if out.writer == Some(self.id) && out.ready && out.exit.is_none() {
+        if out.writer == Some(self.id) && out.ready && !out.pane_missing && out.exit.is_none() {
             let _ = self.session.pty.resize(cols, rows);
         }
     }
@@ -550,6 +714,9 @@ impl Subscription {
             return Err(reason);
         }
         let mut out = self.session.out.lock().unwrap();
+        if out.pane_missing {
+            return Err(End::PaneNotFound);
+        }
         let head = out.end_offset;
         let tail = head - out.tail.len() as u64;
         let Some(client) = out.clients.get_mut(&self.id) else {
@@ -587,44 +754,67 @@ impl Subscription {
         ok
     }
 
+    async fn pane_input(&self, state: &mut InputState, input: PaneInput<'_>) -> Result<()> {
+        let Session {
+            herdr, terminal, ..
+        } = &*self.session;
+        match input.submit(herdr, &state.pane, terminal).await {
+            Ok(true) => return Ok(()),
+            Ok(false) => {} // The old ID now refers to a different terminal.
+            Err(error) if pane_not_found(&error) => {}
+            Err(error) => return Err(error),
+        }
+        // An explicit rejection means this input did not enter the herdr queue.
+        // Never retry timeouts, disconnections, or other ambiguous failures.
+        if let Some(pane) = herdr.pane_for_terminal(terminal).await? {
+            state.pane = pane;
+            match input.submit(herdr, &state.pane, terminal).await {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(error) if pane_not_found(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.session.out.lock().unwrap().pane_missing = true;
+        self.session.changed();
+        Err(PaneNotFound.into())
+    }
+
     pub async fn input(&self, input: Input) -> Result<()> {
-        let mut prefix = self.session.serial_input.lock().await;
+        let mut state = self.session.serial_input.lock().await;
         if !self.ready() {
             bail!("not the ready input owner");
         }
-        let Session {
-            herdr, pane, pty, ..
-        } = &*self.session;
+        let pty = &self.session.pty;
         timeout(Duration::from_secs(3), async {
             match input {
-                Input::Raw(raw) if raw.is_empty() => {}
+                Input::Raw(raw) if raw.is_empty() => Ok(()),
                 Input::Raw(raw) => {
                     if let Some(body) = paste_body(&raw)? {
-                        if *prefix {
-                            // Forward the complete paste after the raw CLI prefix, just as
-                            // attach would do without a separate socket input path.
+                        if state.prefix {
+                            // Keep the complete paste with the raw CLI prefix.
                             pty.write(format!("{PASTE_BEGIN}{body}{PASTE_END}").as_bytes())
                                 .await?;
-                            *prefix = false;
+                            state.prefix = false;
+                            Ok(())
                         } else {
-                            herdr.reset_scroll(pane).await?;
-                            herdr.text(pane, &body, true).await?;
+                            self.pane_input(&mut state, PaneInput::Text(&body, true))
+                                .await
                         }
-                    } else if let Some(pending) = attach_prefix(&raw, *prefix) {
+                    } else if let Some(pending) = attach_prefix(&raw, state.prefix) {
                         pty.write(raw.as_bytes()).await?;
-                        *prefix = pending;
+                        state.prefix = pending;
+                        Ok(())
                     } else if attach_input(&raw) {
                         pty.write(raw.as_bytes()).await?;
+                        Ok(())
                     } else {
-                        // Unlike attach input, pane.send_text does not return the viewport
-                        // to the bottom. Do it before writing so typing remains visible.
-                        herdr.reset_scroll(pane).await?;
-                        herdr.text(pane, &raw, false).await?;
+                        self.pane_input(&mut state, PaneInput::Text(&raw, false))
+                            .await
                     }
                 }
-                Input::Keys(keys) => herdr.keys(pane, keys).await?,
+                Input::Keys(keys) => self.pane_input(&mut state, PaneInput::Keys(&keys)).await,
             }
-            Ok(())
         })
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "terminal input timed out"))?
@@ -652,6 +842,8 @@ mod tests {
             "\x1b[5;1:3~",
             "\x1b[<64;3;2M",
             "\x1b[M`#!",
+            "\x1b[I",
+            "\x1b[O",
         ] {
             assert!(attach_input(input), "{input:?}");
         }
@@ -660,18 +852,52 @@ mod tests {
             "\x1b[5;3~",
             "\x1b[1;5H",
             "\x1bOF",
-            "\x1b[I",
             "\x1b[13;2u",
             "한글🙂\x03",
         ] {
             assert!(!attach_input(input), "{input:?}");
         }
-        assert_eq!(attach_prefix("\x02", false), Some(true));
+    }
+
+    #[test]
+    fn ctrl_b_prefix_tracks_parsed_press_repeat_and_release() {
+        for press in [
+            "\x02",
+            "\x1b[98;5u",
+            "\x1b[98;69u",
+            "\x1b[98::98;133:1u",
+            "\x1b[1080::98;197:1u",
+            "\x1b[27;69;98~",
+        ] {
+            assert_eq!(attach_prefix(press, false), Some(true), "{press:?}");
+            assert_eq!(attach_prefix(press, true), Some(false), "{press:?}");
+        }
+        for event in ["\x1b[98;69:2u", "\x1b[98;133:3u"] {
+            assert_eq!(attach_prefix(event, true), Some(true));
+            assert_eq!(attach_prefix(event, false), Some(false));
+        }
+        for non_prefix in [
+            "q",
+            "\x1b\x02",
+            "\x1b[98;71u",
+            "\x1b[98:66;69u",
+            "\x1b[98;69:4u",
+            "\x1b[1080::98;69;1040u",
+            "\x1b]10;\x1b[98;69u\x07",
+        ] {
+            assert_eq!(
+                attach_prefix(non_prefix, true),
+                Some(false),
+                "{non_prefix:?}"
+            );
+            assert_eq!(attach_prefix(non_prefix, false), None, "{non_prefix:?}");
+        }
         assert_eq!(attach_prefix("\x02\x02", false), Some(false));
-        assert_eq!(attach_prefix("\x1b[98;5u", false), Some(true));
-        assert_eq!(attach_prefix("\x1b[98;5:3u", true), Some(true));
-        assert_eq!(attach_prefix("q", true), Some(false));
-        assert_eq!(attach_prefix("q", false), None);
+        assert_eq!(
+            attach_prefix("한\x1b[98;69u\x1b[98;69:3u", false),
+            Some(true)
+        );
+        assert_eq!(attach_prefix("\x1b[98;69u한", false), Some(false));
     }
 
     #[test]

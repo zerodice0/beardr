@@ -413,46 +413,230 @@ async fn isolated_herdr_gateway_roundtrip() {
     local.abort();
 }
 
+async fn rpc_expect(
+    listener: &UnixListener,
+    method: &str,
+    params: Value,
+) -> tokio::net::UnixStream {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let (mut conn, _) = timeout(Duration::from_secs(6), listener.accept())
+        .await
+        .expect("missing fake herdr RPC")
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(&mut conn)
+        .read_line(&mut line)
+        .await
+        .unwrap();
+    let request: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(
+        request,
+        json!({"id":"beardr","method":method,"params":params})
+    );
+    conn
+}
+
+async fn rpc_reply(mut conn: tokio::net::UnixStream, mut reply: Value) {
+    use tokio::io::AsyncWriteExt;
+    reply["id"] = json!("beardr");
+    conn.write_all(format!("{reply}\n").as_bytes())
+        .await
+        .unwrap();
+}
+
+fn pane_list(pane: &str, workspace: &str) -> Value {
+    json!({"result":{"panes":[{"pane_id":pane,"terminal_id":"t1","workspace_id":workspace,"tab_id":"tab1"}]}})
+}
+
+fn pane_get_result(offset: u64) -> Value {
+    json!({"result":{"pane":{"terminal_id":"t1","scroll":{"offset_from_bottom":offset}}}})
+}
+
 async fn fake_herdr_input(listener: UnixListener, path: PathBuf, inputs: &[(&str, bool)]) {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-    async fn request(listener: &UnixListener) -> (tokio::net::UnixStream, Value) {
-        let (mut conn, _) = listener.accept().await.unwrap();
-        let mut request = String::new();
-        BufReader::new(&mut conn)
-            .read_line(&mut request)
-            .await
-            .unwrap();
-        (conn, serde_json::from_str(&request).unwrap())
-    }
-
-    let (mut conn, list) = request(&listener).await;
-    assert_eq!(list["method"], "pane.list");
-    conn.write_all(b"{\"id\":\"beardr\",\"result\":{\"panes\":[{\"pane_id\":\"p1\",\"terminal_id\":\"t1\",\"workspace_id\":\"w1\",\"tab_id\":\"tab1\"}]}}\n").await.unwrap();
+    let list = rpc_expect(&listener, "pane.list", json!({})).await;
+    rpc_reply(list, pane_list("p1", "w1")).await;
     for &(text, accept) in inputs {
-        let (mut conn, scroll) = request(&listener).await;
-        assert_eq!(scroll["method"], "pane.scroll");
-        assert_eq!(
-            scroll["params"],
-            json!({"pane_id":"p1","offset_from_bottom":0})
-        );
-        conn.write_all(b"{\"id\":\"beardr\",\"result\":{}}\n")
-            .await
-            .unwrap();
-        let (mut conn, input) = request(&listener).await;
-        assert_eq!(input["method"], "pane.send_text");
-        assert_eq!(input["params"], json!({"pane_id":"p1","text":text}));
-        if accept {
+        let get = rpc_expect(&listener, "pane.get", json!({"pane_id":"p1"})).await;
+        rpc_reply(get, pane_get_result(0)).await;
+        let input = rpc_expect(
+            &listener,
+            "pane.send_text",
+            json!({"pane_id":"p1","text":text}),
+        )
+        .await;
+        let result = if accept {
             tokio::fs::write(&path, text).await.unwrap();
-            conn.write_all(b"{\"id\":\"beardr\",\"result\":{}}\n")
-                .await
-                .unwrap();
+            json!({"result":{}})
         } else {
-            conn.write_all(b"{\"id\":\"beardr\",\"error\":{\"code\":\"pane_send_failed\"}}\n")
-                .await
-                .unwrap();
+            json!({"error":{"code":"pane_send_failed"}})
+        };
+        rpc_reply(input, result).await;
+    }
+}
+
+#[tokio::test]
+async fn input_rpc_order_pty_exceptions_and_pane_move() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("herdr.sock");
+    let mut app = app(dir.path(), socket.clone());
+    let script = dir.path().join("attach");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nstty raw -echo\nprintf '\\033[?2026h'\nexec cat\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    Arc::get_mut(&mut app).unwrap().herdr.binary = script.into();
+    let local = fake_local(&app.local.0).await;
+    let fake = UnixListener::bind(socket).unwrap();
+    let api = tokio::spawn(async move {
+        let empty = json!({"result":{}});
+        let missing = json!({"error":{"code":"pane_not_found"}});
+        for (method, params, reply) in [
+            ("pane.list", json!({}), pane_list("p1", "w1")),
+            ("pane.get", json!({"pane_id":"p1"}), pane_get_result(0)),
+            (
+                "pane.send_text",
+                json!({"pane_id":"p1","text":"한"}),
+                empty.clone(),
+            ),
+            ("pane.get", json!({"pane_id":"p1"}), pane_get_result(12)),
+            (
+                "pane.scroll",
+                json!({"pane_id":"p1","offset_from_bottom":0}),
+                empty.clone(),
+            ),
+            (
+                "pane.send_keys",
+                json!({"pane_id":"p1","keys":["enter"]}),
+                empty.clone(),
+            ),
+            ("pane.get", json!({"pane_id":"p1"}), pane_get_result(7)),
+            (
+                "pane.scroll",
+                json!({"pane_id":"p1","offset_from_bottom":0}),
+                empty.clone(),
+            ),
+            (
+                "pane.send_input",
+                json!({"pane_id":"p1","text":"붙여넣기\n"}),
+                empty.clone(),
+            ),
+            ("pane.get", json!({"pane_id":"p1"}), pane_get_result(0)),
+            (
+                "pane.send_keys",
+                json!({"pane_id":"p1","keys":["ctrl+c"]}),
+                missing.clone(),
+            ),
+            ("pane.list", json!({}), pane_list("p2", "w2")),
+            ("pane.get", json!({"pane_id":"p2"}), pane_get_result(0)),
+            (
+                "pane.send_keys",
+                json!({"pane_id":"p2","keys":["ctrl+c"]}),
+                empty.clone(),
+            ),
+            ("pane.get", json!({"pane_id":"p2"}), pane_get_result(0)),
+            ("pane.send_text", json!({"pane_id":"p2","text":"z"}), empty),
+            ("pane.get", json!({"pane_id":"p2"}), missing),
+            ("pane.list", json!({}), json!({"result":{"panes":[]}})),
+        ] {
+            rpc_reply(rpc_expect(&fake, method, params).await, reply).await;
+        }
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let web = tokio::spawn(axum::serve(listener, router(app.clone())).into_future());
+    let (mut browser, _) = tokio_tungstenite::connect_async(ws_request(addr, ORIGIN))
+        .await
+        .unwrap();
+    write(
+        &mut browser,
+        json!({"type":"attach","hostId":"local","terminalId":"t1","cols":80,"rows":24}),
+    )
+    .await;
+    let mut input_ready = false;
+    let mut started = Vec::new();
+    while !input_ready || started.len() < b"\x1b[?2026h".len() {
+        let msg = read(&mut browser).await;
+        match msg["type"].as_str() {
+            Some("snapshot" | "pty-data") => {
+                started.extend(STANDARD.decode(msg["data"].as_str().unwrap()).unwrap());
+                write(
+                    &mut browser,
+                    json!({"type":"pty-ack","offset":msg["offset"]}),
+                )
+                .await;
+            }
+            Some("input-ready") => input_ready = true,
+            _ => panic!("unexpected startup message: {msg}"),
         }
     }
+    assert_eq!(started, b"\x1b[?2026h");
+
+    async fn accept_output(browser: &mut Browser, id: u32, pty: &str) {
+        let mut output = Vec::new();
+        let mut accepted = false;
+        while !accepted || output.len() < pty.len() {
+            let msg = read(browser).await;
+            if msg["type"] == "pty-data" {
+                output.extend(STANDARD.decode(msg["data"].as_str().unwrap()).unwrap());
+                write(browser, json!({"type":"pty-ack","offset":msg["offset"]})).await;
+            } else {
+                assert_eq!(msg, json!({"type":"input-accepted","id":id}));
+                assert!(!accepted);
+                accepted = true;
+            }
+        }
+        assert_eq!(output, pty.as_bytes());
+    }
+
+    let raw = |id, text| json!({"type":"input","id":id,"data":text});
+    let keys = |id, key| json!({"type":"send-keys","id":id,"keys":[key]});
+    // Match the browser FIFO: each input is released by the previous ACK.
+    write(&mut browser, raw(1, "한")).await;
+    accept_output(&mut browser, 1, "").await;
+    write(&mut browser, keys(2, "enter")).await;
+    accept_output(&mut browser, 2, "").await;
+    let prefix = "\x1b[98;69u";
+    let paste = "\x1b[200~문자\x1b[201~";
+    for (id, input, pty) in [
+        (3, "\x1b[200~붙\x03여넣기\n\x1b[201~", ""),
+        (4, prefix, prefix),
+        (5, paste, paste),
+        (6, "\x1b[I", "\x1b[I"),
+        (7, "\x1b[O", "\x1b[O"),
+    ] {
+        write(&mut browser, raw(id, input)).await;
+        accept_output(&mut browser, id, pty).await;
+    }
+    write(&mut browser, keys(8, "ctrl+c")).await;
+    accept_output(&mut browser, 8, "").await;
+    write(&mut browser, raw(9, "z")).await;
+    accept_output(&mut browser, 9, "").await;
+    write(&mut browser, json!({"type":"input","id":10,"data":"lost"})).await;
+    assert_eq!(
+        read(&mut browser).await,
+        json!({"type":"error","id":10,"code":"pane_not_found"})
+    );
+    assert_eq!(
+        read(&mut browser).await,
+        json!({"type":"error","code":"pane_not_found"})
+    );
+    let close = timeout(Duration::from_secs(2), browser.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(close, WsMessage::Close(Some(frame)) if u16::from(frame.code) == 1011 && frame.reason == "pane_not_found")
+    );
+    app.stop.send_replace(true);
+    app.terminals.wait_for_exit().await;
+    web.abort();
+    local.abort();
+    api.await.unwrap();
 }
 
 #[tokio::test]
