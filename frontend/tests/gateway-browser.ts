@@ -772,7 +772,7 @@ const shellLinks = [
   { label: 'see', prefix: 'see ', url: `https://wrap.test/${'x'.repeat(90)}/complete` },
   { label: 'remote:', prefix: 'remote:      ', url: `https://remote.test/${'y'.repeat(75)}/complete` },
 ];
-await withGateway(join(evidence, 'wrapped-url'), async ({ origin }) => {
+await withGateway(join(evidence, 'wrapped-url'), async ({ origin, herdr, root }) => {
   const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH || undefined,
     args: ['--no-proxy-server', '--host-resolver-rules=MAP *.beardr.test.ts.net 127.0.0.1', ...(process.platform === 'linux'
       ? ['--use-gl=angle', '--use-angle=gl-egl', '--ignore-gpu-blocklist', '--enable-gpu-rasterization'] : [])] });
@@ -836,9 +836,47 @@ await withGateway(join(evidence, 'wrapped-url'), async ({ origin }) => {
       assert.equal(await input.evaluate(el => document.activeElement === el), false);
     }
     console.log('links: key-bar Enter ran both prefixed shell URLs; all redrawn rows open, but trailing prose does not');
+
+    const [{ paneId }] = await page.evaluate(async () => (await fetch('/api/panes')).json());
+    herdr('pane', 'report-agent', paneId, '--source', 'cursor-fixture', '--agent', 'pi', '--state', 'idle');
+    await page.reload();
+    await ready(page);
+    assert.equal(await page.locator('#profile').textContent(), 'pi');
+    const markerAt = frames.received.length;
+    herdr('pane', 'run', paneId, 'beardr-cursor-editor');
+    for (const [marker, x, y] of [['MAIN_EDITOR', 8, 5], ['ALT_EDITOR', 13, 8]] as const) {
+      await until(() => {
+        const text = frames.output(markerAt);
+        return text.indexOf(`\x1b[${y};${x}H\x1b[?25l`, text.indexOf(marker)) >= 0 && text.includes(marker);
+      }, `herdr attach did not forward the hidden ${marker} caret`);
+      await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+      await input.blur();
+      for (const row of [2, y - 1, y + 2]) {
+        await tapCell(20, row);
+        assert.equal(await input.evaluate(el => document.activeElement === el), false, `${marker}: output and borders are not the editor`);
+      }
+      for (const row of [y, y + 1]) {
+        await tapCell(20, row);
+        assert.equal(await input.evaluate(el => document.activeElement === el), true, `${marker}: the whole enclosed row is input`);
+        await input.blur();
+      }
+      if (marker === 'MAIN_EDITOR') await writeFile(join(root, 'cursor-editor-alt'), '');
+    }
+    console.log('pi editor: isolated herdr attach preserved the hidden caret and both editor rows on the main and alternate screens');
   } finally { await browser.close(); }
 }, async ({ root }) => {
   const lines = shellLinks.map(({ prefix, url }) => `'${prefix}${url} for details.'`).join(' ');
   await writeFile(join(root, 'beardr-wrap-url'), `#!/bin/sh\nprintf '%s\\n' ${lines}\n`, { mode: 0o700 });
+  await writeFile(join(root, 'beardr-cursor-editor'), `#!/usr/bin/env python3
+import os, time
+from pathlib import Path
+flag = Path(os.environ['HOME']) / 'cursor-editor-alt'
+border = '─' * os.get_terminal_size().columns
+write = lambda text: os.write(1, text.encode())
+write('\\x1b[2J\\x1b[2;1Hpi output\\x1b[4;1H' + border + '\\x1b[5;1HMAIN_EDITOR\\x1b[6;1Hsecond row\\x1b[7;1H' + border + '\\x1b[2A\\x1b[8G\\x1b[?25l')
+while not flag.exists(): time.sleep(0.05)
+write('\\x1b[?1049h\\x1b[2J\\x1b[2;1Hpi output\\x1b[7;1H' + border + '\\x1b[8;1HALT_EDITOR\\x1b[9;1Hsecond row\\x1b[10;1H' + border + '\\x1b[8;13H\\x1b[?25l')
+time.sleep(15)
+`, { mode: 0o700 });
 });
 await testGatewayGraphics();

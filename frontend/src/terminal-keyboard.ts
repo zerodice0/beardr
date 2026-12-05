@@ -23,10 +23,38 @@ export function cursorHit(point: TerminalPoint, cursor: Cursor, grid: Grid, visi
     Math.abs(point.clientY - y) <= height / 2 + Math.min(5, height / 3) && visibleAt(x, y);
 }
 
-export function visibleCursorHit(terminal: Terminal, canvas: HTMLCanvasElement, point: TerminalPoint) {
-  // The renderer draws the VT cursor only at the live viewport, with blinking off here.
-  if (terminal.getViewportY() !== 0) return false;
-  const cursor = terminal.wasmTerm?.getCursor();
-  return !!cursor && cursorHit(point, cursor, { cols: terminal.cols, rows: terminal.rows, rect: canvas.getBoundingClientRect() },
-    (x, y) => document.elementFromPoint(x, y) === canvas && document.elementFromPoint(point.clientX, point.clientY) === canvas);
+function editorBorder(line: string | undefined, cols: number, arrow: '↑' | '↓') {
+  return !!line && line.length === cols &&
+    (/^[─━═]+$/u.test(line) || new RegExp(`^─+ ${arrow} \\d+ more ─*$`, 'u').test(line));
+}
+
+export function piEditorRowHit(row: number, cursorRow: number, cols: number, rows: number,
+  lineAt: (row: number) => string | undefined) {
+  if (row < 0 || row >= rows || cursorRow < 0 || cursorRow >= rows) return false;
+  if (row === cursorRow) return true;
+  // pi's editor shows at most 30% of the terminal height (at least five rows).
+  // Require both separators before treating neighbouring rows as part of it.
+  const maxLines = Math.max(5, Math.floor(rows * 0.3));
+  if (Math.abs(row - cursorRow) >= maxLines) return false;
+  let top = cursorRow - 1;
+  let bottom = cursorRow + 1;
+  while (top >= 0 && cursorRow - top <= maxLines && !editorBorder(lineAt(top), cols, '↑')) top--;
+  while (bottom < rows && bottom - cursorRow <= maxLines && !editorBorder(lineAt(bottom), cols, '↓')) bottom++;
+  return top >= 0 && bottom < rows && bottom - top <= maxLines + 1 && top < row && row < bottom;
+}
+
+export function keyboardTargetHit(terminal: Terminal, canvas: HTMLCanvasElement, point: TerminalPoint, pi: boolean) {
+  if (terminal.getViewportY() !== 0 || document.elementFromPoint(point.clientX, point.clientY) !== canvas) return false;
+  const { wasmTerm, cols, rows } = terminal;
+  const cursor = wasmTerm?.getCursor();
+  if (!wasmTerm || !cursor) return false;
+  const rect = canvas.getBoundingClientRect();
+  const visibleAt = (x: number, y: number) => document.elementFromPoint(x, y) === canvas;
+  if (!pi) return cursorHit(point, cursor, { cols, rows, rect }, visibleAt);
+  if (!rect.width || !rect.height || cursor.x < 0 || cursor.x >= cols) return false;
+  // pi still moves the VT cursor to the editor caret when it hides the cursor.
+  const row = Math.floor((point.clientY - rect.top) * rows / rect.height);
+  const caretY = rect.top + (cursor.y + 0.5) * rect.height / rows;
+  return visibleAt(point.clientX, caretY) && piEditorRowHit(row, cursor.y, cols, rows,
+    y => wasmTerm.getLine(y)?.map(cell => String.fromCodePoint(cell.codepoint || 32)).join(''));
 }

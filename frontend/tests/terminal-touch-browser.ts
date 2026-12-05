@@ -24,6 +24,9 @@ async function setupFixture(page: Page, origin: string, writable = true) {
       import { FakeTransport } from '/src/fake-transport.ts';
       import { start, showStartupError } from '/src/main.ts';
       class TouchTransport extends FakeTransport {
+        async listPanes() {
+          return (await super.listPanes()).map(pane => ({ ...pane, agent: undefined }));
+        }
         attach() {
           let controller, offset = 0;
           const fixture = window.touchFixture = {

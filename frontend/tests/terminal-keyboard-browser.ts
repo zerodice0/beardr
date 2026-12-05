@@ -14,7 +14,7 @@ declare global {
   }
 }
 
-async function setupFixture(page: Page) {
+async function setupFixture(page: Page, agent?: 'pi') {
   await page.addInitScript(() => {
     window.openedTerminalLinks = [];
     const open = window.open.bind(window);
@@ -27,6 +27,9 @@ async function setupFixture(page: Page) {
       import { FakeTransport } from '/src/fake-transport.ts';
       import { start, showStartupError } from '/src/main.ts';
       class KeyboardTransport extends FakeTransport {
+        async listPanes() {
+          return (await super.listPanes()).map(pane => ({ ...pane, agent: ${JSON.stringify(agent) ?? 'undefined'} }));
+        }
         attach() {
           let controller, offset = 0;
           const inputs = [], scrolls = [];
@@ -265,6 +268,51 @@ export async function checkKeyboardOpen(browser: Browser, origin: string) {
     await cdp.detach();
     await page.close();
   }
+}
+
+export async function checkPiKeyboardOpen(browser: Browser, origin: string) {
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  try {
+    await setupFixture(page, 'pi');
+    await page.goto(origin);
+    await page.locator('#terminal canvas').waitFor();
+    const input = page.locator('#terminal textarea');
+    const focused = () => input.evaluate(el => document.activeElement === el);
+    const tap = async (col: number, row: number) => {
+      const { x, y } = await cellPosition(page, col, row);
+      await page.touchscreen.tap(x, y);
+      return focused();
+    };
+    const editor = async () => {
+      const cols = Number((await page.locator('#dimensions').textContent())?.split('×')[0]);
+      const border = '─'.repeat(cols);
+      await page.evaluate(text => new Promise<void>(done => {
+        window.keyboardFixture.write(text);
+        requestAnimationFrame(() => requestAnimationFrame(() => done()));
+      }), `\x1b[2J\x1b[2;1Hpi output\x1b[4;1H${border}\x1b[5;1Hpi input\x1b[6;1H${linkText(oscUrl, 'Docs')}\x1b[7;1H${border}\x1b[5;8H\x1b[?25l`);
+    };
+    await editor();
+    await page.evaluate(() => window.keyboardFixture.ready(false));
+    assert.equal(await tap(20, 5), false, 'pi observer cannot open a keyboard');
+    await page.reload();
+    await page.locator('#terminal canvas').waitFor();
+    await page.evaluate(() => window.keyboardFixture.ready(true));
+    await page.locator('#connection-indicator[data-ready=true]').waitFor();
+    await editor();
+    for (const row of [2, 4, 7, 8]) assert.equal(await tap(20, row), false, `pi row ${row} is not input`);
+    assert.equal(await tap(2, 6), false, 'A link inside the editor takes priority');
+    assert.deepEqual(await openedLinks(page), [openArgs(oscUrl)]);
+    assert.equal(await tap(20, 6), true, 'The entire enclosed second row is input');
+    await input.blur();
+    await input.evaluate(el => {
+      el.dataset.focusEvents = '';
+      for (const type of ['blur', 'focus']) el.addEventListener(type, () => { el.dataset.focusEvents += ` ${type}`; });
+    });
+    assert.equal(await tap(20, 5), true, 'The entire hidden-caret row is input');
+    assert.equal(await tap(22, 6), true, 'A second tap can renew focus after Android Back');
+    assert.equal(await input.getAttribute('data-focus-events'), ' focus blur focus');
+    console.log('pi editor: hidden caret row, enclosed rows, output exclusion, link priority, observer and focus renewal');
+  } finally { await page.close(); }
 }
 
 export async function checkDesktopLinks(browser: Browser, origin: string) {
