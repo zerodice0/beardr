@@ -1,6 +1,7 @@
 import { FitAddon, Ghostty, Terminal } from '@zerodice0/ghostty-web';
 import wasmUrl from '@zerodice0/ghostty-web/ghostty-vt.wasm?url';
 import { byId, createEditor } from './editor.ts';
+import { bindImageAttachment } from './image-attachment.ts';
 import { bindKeyGesture } from './key-gesture.ts';
 import { loadEntries, paneProfile, parseKeybindings, profileNames, resolveEntry, saveEntries,
   type Keybindings, type KeyEntry, type Profile } from './keybar-model.ts';
@@ -103,6 +104,8 @@ function message(error: unknown): string {
 }
 
 export async function start(transport: Transport, options: { demo?: boolean; onConnectionError?: () => Promise<void> } = {}) {
+  const imageAttachment = bindImageAttachment(byId<HTMLButtonElement>('attach-image'),
+    byId<HTMLInputElement>('image-picker'), byId('image-status'));
   async function readPanes() {
     try { return await transport.listPanes(); }
     catch (error) {
@@ -327,6 +330,7 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
     held.clear();
     current?.observer?.disconnect();
     current?.events.abort();
+    imageAttachment.setTarget();
     current?.stream?.close();
     current?.terminal.dispose();
     container.replaceChildren();
@@ -365,6 +369,7 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
     current.finished = true;
     ready = false;
     current.cancelPaste?.();
+    imageAttachment.setTarget(current.stream, current.pane.host.id !== 'local');
     held.clear();
     edit.disabled = true;
     enableConnectionAction('다시 연결', current);
@@ -476,6 +481,7 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
       };
       fitTerminal();
       const stream = current.stream = transport.attach(pane.host.id, pane.terminalId, terminal.cols, terminal.rows, { takeover });
+      imageAttachment.setTarget(stream, pane.host.id !== 'local');
       let pasting = false;
       current.cancelPaste = bindTerminalPaste(container, {
         hasBracketedPaste: () => terminal.hasBracketedPaste(),
@@ -485,7 +491,8 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
           try { terminal.paste(data); } finally { pasting = false; }
         },
       }, pasteDialog, () => session === current && ready,
-        () => showNotice('붙여넣을 텍스트가 32 KiB를 넘어 보내지 않았습니다. 나눠서 붙여넣으세요.'), current.events.signal);
+        () => showNotice('붙여넣을 텍스트가 32 KiB를 넘어 보내지 않았습니다. 나눠서 붙여넣으세요.'),
+        file => { void imageAttachment.upload(file, stream); }, current.events.signal);
       const updateSize = ({ cols, rows }: { cols: number; rows: number }) => {
         dimensions.textContent = `${cols}×${rows}`;
         if (!current.finished) stream.resize(cols, rows);
@@ -530,6 +537,7 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
       void stream.inputReady.then(allowed => {
         if (!allowed || session !== current || current.finished) return;
         ready = true;
+        imageAttachment.setTarget(stream, pane.host.id !== 'local', true);
         edit.disabled = false;
         setStatus(options.demo ? '재생 중' : '연결됨', true);
         connectionAction.hidden = true;

@@ -56,7 +56,15 @@
 | `GET /api/hosts` | 로컬과 허용된 저장 머신의 `[{"id":"…","label":"…","platform":"linux","status":"connected","updatedAt":1750000000,"stale":false}]`. `status`는 로컬의 `local`(로컬 herdr 목록 조회가 실패하면 `local_unavailable`) 또는 원격의 `connecting`, `connected`, `unavailable`, `auth_required`, `host_key_error`, `ssh_unsupported`, `herdr_missing`, `target_changed`, `incompatible`이다. `platform`은 확인 전, `updatedAt`은 원격 목록을 읽기 전 `null`이다. `updatedAt`은 마지막 조회 성공 시각(Unix 초)이다. |
 | `GET /api/panes` | `PaneInfo[]`. 예: `[{"paneId":"p1","terminalId":"term-1","label":"Shell","host":{"id":"local","label":"This PC","platform":"linux"},"workspace":{"id":"w1","label":"Work"},"tab":{"id":"t1","label":"Shell"}}]`. `agent`는 있을 때만 포함한다. 원격 ID는 `ssh:<profile-id>`이며 원격 pane은 마지막 성공 목록을 사용한다. `stale: true`인 머신의 pane은 새로 attach할 수 없다. |
 | `GET /api/keybindings?hostId=local[&path=…]` | `{"text":"{}"}` 또는 파일이 없으면 `{"text":null}`. 기본값은 pi 에이전트 디렉터리의 `keybindings.json`. 절대 경로 및 `~/` 경로도 이 디렉터리 아래에서만 허용한다. 상대 경로는 디렉터리를 기준으로 해석한다. 원격은 경로를 지정하지 않으면 `{"text":null}`을 반환하고 경로를 지정하면 403 `remote_keybindings_unsupported`를 반환한다. 로컬은 `keybindings.json` 이름만 허용한다. pi 에이전트 디렉터리 자체는 현재 사용자 소유의 심볼릭 링크여도 되지만, 상위 경로 이동과 그 아래의 심볼릭 링크는 거부한다. |
+| `POST /api/pane/image?hostId=local&terminalId=…` | `Content-Type: application/octet-stream`, 본문은 원본 이미지 바이트(최대 32 MiB), `X-Beardr-Image-Token`은 현재 로컬 입력권의 토큰이다. 성공하면 `{"path":"/…/.beardr/paste-20260101-000000-….png","usedFallback":false}`를 반환한다. |
 | `GET /api/ws` | 인증 및 Origin 검사를 통과하면 WebSocket으로 업그레이드한다. 한 연결은 한 번의 attach를 맡는다. |
+
+### 이미지 첨부
+
+- 주인 또는 페어링된 기기가 같은 `Origin`에서 요청해야 한다. 토큰은 `input-ready`를 받은 로컬 연결에만 주며, 그 연결이 현재 입력권을 잃으면 무효다. 브라우저가 보낸 경로나 파일 이름은 받지 않는다. 게이트웨이가 `pane.list`와 `pane.get`으로 연결한 터미널을 확인하고 herdr의 `cwd`를 읽는다. 저장 머신은 422 `remote_image_unsupported`로 거부한다.
+- PNG·JPEG·GIF·WebP를 매직 바이트로 구분한다. 이미지를 디코딩하거나 변환하지 않는다. Ovis와 같은 32 MiB 상한을 원본 바이트에 적용한다. 게이트웨이당 한 건을 처리하며 본문 읽기는 30초로 제한한다. 상한을 넘으면 413 `image_too_large`, 매직 바이트 또는 Content-Type이 다르면 415 `invalid_image_format`, 동시에 다른 첨부를 처리 중이면 429 `image_upload_busy`, 본문 읽기 제한을 넘으면 408 `image_upload_timeout`을 반환한다.
+- 작업 폴더 바로 아래 `.beardr/`에 UTC 시각과 난수로 이름을 생성한다. 작업 폴더를 알 수 없거나 터미널에 입력할 수 있는 절대 경로가 아니면 게이트웨이 상태 디렉터리 아래 `.beardr/`를 쓰고 `usedFallback: true`를 반환한다. 알려진 작업 폴더가 안전하지 않으면 다른 곳에 쓰지 않고 실패한다. 경로의 심볼릭 링크와 신뢰할 수 없는 상위 디렉터리를 거부한다. `.beardr/`는 실행 계정 소유의 `0700`이어야 하고, 이미지와 새 `.gitignore`(`*`)는 기존 파일을 덮어쓰지 않고 `0600`으로 만든다. 저장소의 `.gitignore`는 수정하지 않으며 이미지 바이트를 로그에 남기지 않는다.
+- 저장한 뒤 기존 입력과 같은 직렬화 구간에서 `pane.send_text`로 `@<절대 경로> `를 보낸다. Enter는 보내지 않는다. 409 `input_not_ready`, 404 `pane_not_found`, 500 `image_storage_failed`, 502 `image_input_failed`로 실패할 수 있다. 저장 뒤 입력하지 못한 경우나 연결이 끊긴 경우 파일이 남을 수 있으며 자동 재시도하거나 삭제하지 않는다. 성공은 herdr 입력 큐에 경로가 들어갔다는 뜻이며 에이전트가 읽었다는 뜻은 아니다.
 
 ## WebSocket
 
@@ -69,7 +77,7 @@
 | 게이트웨이 → 브라우저 | `{"type":"snapshot","role":"writer","offset":4,"data":"dGVzdA=="}` | 이전 출력의 마지막 최대 128 KiB와 접속 시 역할(`writer` 또는 `observer`)을 한 번 보낸다. 이전 출력이 없으면 `offset:0`, `data:""`다. `writer`도 `input-ready` 전에는 입력할 수 없다. |
 | 게이트웨이 → 브라우저 | `{"type":"pty-data","offset":6,"data":"DQo="}` | 새 출력. `offset`은 이 연결의 재전송분을 포함한 누적 원본 바이트 수다. |
 | 브라우저 → 게이트웨이 | `{"type":"pty-ack","offset":6}` | 렌더러가 처리한 마지막 누적 오프셋. 이전/중복 ACK는 무시하고, 미래 오프셋은 오류로 처리한다. |
-| 게이트웨이 → 브라우저 | `{"type":"input-ready"}` | attach의 첫 화면을 확인하고 입력권을 얻으면 보낸다. 입력권을 가진 브라우저가 닫히면 가장 먼저 접속한 관찰자가 입력권을 얻는다. |
+| 게이트웨이 → 브라우저 | `{"type":"input-ready"}` | attach의 첫 화면을 확인하고 입력권을 얻으면 보낸다. 로컬 연결에만 이미지 업로드에 쓰는 `imageToken` 필드(32자리 소문자 16진수)를 추가한다. 입력권을 가진 브라우저가 닫히면 가장 먼저 접속한 관찰자가 입력권을 얻는다. |
 | 브라우저 → 게이트웨이 | `{"type":"input","id":1,"data":"한글"}` | UTF-8 원시 입력은 herdr `pane.send_text`, 붙여넣기는 `pane.send_input`으로 보낸다. attach에서 해석해야 하는 입력만 PTY에 쓴다. `data`는 Base64가 아니다. |
 | 브라우저 → 게이트웨이 | `{"type":"send-keys","id":2,"keys":["shift+enter"]}` | pane ID로 herdr의 `pane.send_keys`를 호출한다. |
 | 게이트웨이 → 브라우저 | `{"type":"input-accepted","id":2}` | herdr 소켓의 입력 큐 수락 응답을 받았거나, attach 예외에서 PTY 로컬 쓰기가 끝났다. 빈 입력은 아무 작업 없이 성공한다. 어느 경로에서도 pane의 프로그램이 읽거나 처리했음을 보장하지 않는다. |
@@ -78,7 +86,7 @@
 | 게이트웨이 → 브라우저 | `{"type":"pty-exit","reason":"pty-exit","exitCode":0}` | 종료 이유(`normal`, `takeover`, `flow-control`, `pty-exit`). `exitCode`는 확인할 수 있을 때만 보낸다. |
 | 게이트웨이 → 브라우저 | `{"type":"error","id":2,"code":"pane_send_failed"}` | herdr가 입력 큐 수락을 거부했다(예: 큐가 가득 찼거나 닫힘). 연결한 pane을 복구하지 못하면 `pane_not_found`를 보낸다. 그 밖의 입력 실패는 `input_failed`다. `id`가 없는 `attach_busy`, `pane_not_found`, `error`는 스트림 종료를 뜻한다. 머신 오류는 `unknown_host`(미허용·비활성·삭제), `machine_unavailable`(연결 불가), `machine_auth_required`(SSH 인증 실패), `machine_host_key_error`(호스트 키 불일치·미등록, 관리자 조치 필요), `machine_ssh_unsupported`(로컬 OpenSSH 8.7 미만), `machine_herdr_missing`(원격에서 herdr 실행 파일을 찾지 못함), `machine_target_changed`(같은 ID의 SSH 대상이 바뀜), `machine_session_refused`(원격 sshd의 세션 수 제한 등으로 새 세션 거부), `machine_incompatible`(지원하지 않는 herdr 버전 또는 설정)으로 알린다. |
 
-브라우저는 `input`과 `send-keys`를 같은 FIFO에 넣고, 해당 `id`의 `input-accepted` 또는 `error`를 기다린 뒤에만 다음 입력을 보낸다. `id`는 32비트 부호 없는 정수다. 일반 입력 오류는 해당 Promise만 거부한다. `pane_not_found`는 스트림도 종료하므로 뒤의 입력을 처리하지 않는다. 연결이 끊기면 진행 중인 입력과 대기 중인 입력을 모두 거부한다. 이미 일부를 받았는지 알 수 없는 경우가 있으므로 실패한 입력을 자동으로 다시 보내지 않는다.
+브라우저는 `input`, `send-keys`, 이미지 첨부를 같은 FIFO에 넣는다. WebSocket 입력은 해당 `id`의 `input-accepted` 또는 `error`를, 이미지 첨부는 HTTP 응답을 기다린 뒤에만 다음 입력을 보낸다. `id`는 32비트 부호 없는 정수다. 일반 입력 오류는 해당 Promise만 거부한다. `pane_not_found`는 스트림도 종료하므로 뒤의 입력을 처리하지 않는다. 연결이 끊기면 진행 중인 입력과 대기 중인 입력을 모두 거부한다. 이미 일부를 받았는지 알 수 없는 경우가 있으므로 실패한 입력을 자동으로 다시 보내지 않는다.
 
 게이트웨이는 입력권과 준비 상태를 확인한 뒤 입력을 한 번에 하나씩 처리한다. herdr 0.9.5에서 `pane.send_text`, `pane.send_input`, `pane.send_keys`는 같은 pane 입력 큐에 기록하므로, 성공한 소켓 입력끼리는 큐 순서가 보장된다. 로컬의 일반 원시 입력, 붙여넣기, 논리 키는 전송 직전 `pane.get`으로 하단 기준 스크롤 위치를 읽고, 0이 아닐 때만 `pane.scroll(0)`을 호출한다. herdr 0.9.5의 `pane.scroll_changed` 구독도 100ms 주기로 내부에서 `pane.get`을 호출한다. 입력마다 소켓 왕복이 하나 더 들지만, 구독 알림이 늦거나 pane이 이동해 이전 ID로 구독이 남는 문제를 피한다. 조회·스크롤·입력이 하나의 원자적 연산은 아니므로, 조회 직후 다른 클라이언트가 스크롤하면 그 변화까지 반영하지는 못한다.
 
@@ -105,5 +113,6 @@ pane이 다른 workspace로 옮겨져 herdr가 `pane_not_found`로 요청을 거
 | `attach()` / `Stream.output` | WebSocket의 첫 `attach` 또는 `take-over`; `snapshot` 뒤 `pty-data`; 데이터는 Base64에서 `Uint8Array`로 변환 |
 | `Stream.inputReady` | `input-ready`에서 `true`, 그 전에 스트림이 끝나면 `false` |
 | `Stream.write` / `Stream.sendKeys` | `input` / `send-keys`; 각 Promise는 일치하는 `input-accepted`로 완료, `error`나 종료 시 거부 |
+| `Stream.attachImage` | 로컬 웹 연결의 `POST /api/pane/image`; Promise는 성공 응답을 받으면 완료하고 오류나 연결 종료 시 거부 |
 | `Stream.resize` / `Stream.ack` / `Stream.close` | `resize` / `pty-ack` / `detach` |
 | `Stream.ended` | `pty-exit.reason` 및 Close 코드에서 `StreamEnd` 값으로 변환 |

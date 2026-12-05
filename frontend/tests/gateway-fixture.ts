@@ -20,7 +20,7 @@ async function waitForSocket(path: string, process: ChildProcess) {
 }
 
 export async function withGateway<T>(evidence: string, run: (fixture: {
-  origin: string; issueCode(): Promise<string>;
+  origin: string; paneCwd: string; issueCode(): Promise<string>;
 }) => Promise<T>) {
   if (process.getuid === undefined) throw new Error('The gateway fixture requires Unix sockets');
   const repo = fileURLToPath(new URL('../../', import.meta.url));
@@ -64,7 +64,12 @@ export async function withGateway<T>(evidence: string, run: (fixture: {
 
   try {
     await mkdir(config, { recursive: true });
-    await writeFile(join(config, 'shell'), '#!/bin/sh\nexport PS1="BEARDR_READY$ "\nexec /bin/bash --noprofile --norc -i\n', { mode: 0o700 });
+    await writeFile(join(config, 'shell'), '#!/bin/sh\nexec /bin/bash --noprofile --rcfile "$HOME/config/herdr/bashrc" -i\n', { mode: 0o700 });
+    // Read the editor buffer without submitting it or depending on terminal wrapping.
+    await writeFile(join(config, 'bashrc'), `PS1='BEARDR_READY$ '
+record_line() { printf '%s' "$READLINE_LINE" > "$HOME/input-line.tmp"; mv "$HOME/input-line.tmp" "$HOME/input-line"; }
+bind -x '"\\C-g":record_line'
+`);
     await writeFile(join(root, 'beardr-order'), `#!/usr/bin/env python3
 import os, sys, termios, tty
 fd = sys.stdin.fileno()
@@ -149,7 +154,7 @@ print('\\r\\n19048375')
         socket.write('code\n');
       });
     }
-    const result = await run({ origin: `beardr.test.ts.net:${address.port}`, issueCode });
+    const result = await run({ origin: `beardr.test.ts.net:${address.port}`, paneCwd: root, issueCode });
     // The attach outlives its last viewer, so this exercises shutdown with a live PTY.
     const exited = once(gateway, 'exit');
     const stopped = execFileSync(gatewayBin, ['stop'], { env, cwd: repo, timeout: 6000, encoding: 'utf8' });

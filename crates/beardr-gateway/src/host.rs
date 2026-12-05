@@ -437,18 +437,22 @@ impl Herdr {
         }).collect())
     }
 
+    pub async fn input_pane(&self, pane: &str, terminal: &str) -> Result<Option<Value>> {
+        let mut reply = self.rpc("pane.get", json!({"pane_id":pane})).await?;
+        let info = reply["pane"].take();
+        Ok((info["terminal_id"]
+            .as_str()
+            .context("missing terminal ID")?
+            == terminal)
+            .then_some(info))
+    }
+
     // A fresh read avoids stale scroll events after PTY input or pane moves.
     // The ID can also be stale: verify that it still names our terminal.
     pub async fn prepare_input(&self, pane: &str, terminal: &str) -> Result<bool> {
-        let reply = self.rpc("pane.get", json!({"pane_id":pane})).await?;
-        let info = &reply["pane"];
-        if info["terminal_id"]
-            .as_str()
-            .context("missing terminal ID")?
-            != terminal
-        {
+        let Some(info) = self.input_pane(pane, terminal).await? else {
             return Ok(false);
-        }
+        };
         if let Some(scroll) = info.get("scroll").filter(|scroll| !scroll.is_null()) {
             let offset = scroll["offset_from_bottom"]
                 .as_u64()

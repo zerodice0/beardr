@@ -70,6 +70,8 @@ fn app(dir: &Path, socket: PathBuf) -> Arc<App> {
         home: dir.into(),
         pi_dir: dir.into(),
         dist: dir.into(),
+        state_dir: dir.into(),
+        image_slot: Arc::new(Semaphore::new(1)),
         terminals: Terminals::new(rx),
         stop,
         revocations: watch::channel(0).0,
@@ -486,6 +488,7 @@ async fn input_rpc_order_pty_exceptions_and_pane_move() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let socket = dir.path().join("herdr.sock");
     let mut app = app(dir.path(), socket.clone());
     let script = dir.path().join("attach");
@@ -498,6 +501,8 @@ async fn input_rpc_order_pty_exceptions_and_pane_move() {
     Arc::get_mut(&mut app).unwrap().herdr.binary = script.into();
     let local = fake_local(&app.local.0).await;
     let fake = UnixListener::bind(socket).unwrap();
+    let state_dir = dir.path().canonicalize().unwrap();
+    Arc::get_mut(&mut app).unwrap().state_dir = state_dir.clone();
     let api = tokio::spawn(async move {
         let empty = json!({"result":{}});
         let missing = json!({"error":{"code":"pane_not_found"}});
@@ -509,6 +514,26 @@ async fn input_rpc_order_pty_exceptions_and_pane_move() {
                 json!({"pane_id":"p1","text":"한"}),
                 empty.clone(),
             ),
+            ("pane.list", json!({}), pane_list("p1", "w1")),
+            ("pane.get", json!({"pane_id":"p1"}), pane_get_result(0)),
+            ("pane.get", json!({"pane_id":"p1"}), pane_get_result(0)),
+        ] {
+            rpc_reply(rpc_expect(&fake, method, params).await, reply).await;
+        }
+        let stored = std::fs::read_dir(state_dir.join(".beardr"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "gif"))
+            .unwrap();
+        assert_eq!(std::fs::read(&stored).unwrap(), b"GIF89a");
+        let input = rpc_expect(
+            &fake,
+            "pane.send_text",
+            json!({"pane_id":"p1","text":format!("@{} ", stored.display())}),
+        )
+        .await;
+        rpc_reply(input, empty.clone()).await;
+        for (method, params, reply) in [
             ("pane.get", json!({"pane_id":"p1"}), pane_get_result(12)),
             (
                 "pane.scroll",
@@ -563,9 +588,9 @@ async fn input_rpc_order_pty_exceptions_and_pane_move() {
         json!({"type":"attach","hostId":"local","terminalId":"t1","cols":80,"rows":24}),
     )
     .await;
-    let mut input_ready = false;
+    let mut token = None;
     let mut started = Vec::new();
-    while !input_ready || started.len() < b"\x1b[?2026h".len() {
+    while token.is_none() || started.len() < b"\x1b[?2026h".len() {
         let msg = read(&mut browser).await;
         match msg["type"].as_str() {
             Some("snapshot" | "pty-data") => {
@@ -576,7 +601,7 @@ async fn input_rpc_order_pty_exceptions_and_pane_move() {
                 )
                 .await;
             }
-            Some("input-ready") => input_ready = true,
+            Some("input-ready") => token = Some(msg["imageToken"].as_str().unwrap().to_owned()),
             _ => panic!("unexpected startup message: {msg}"),
         }
     }
@@ -604,6 +629,77 @@ async fn input_rpc_order_pty_exceptions_and_pane_move() {
     // Match the browser FIFO: each input is released by the previous ACK.
     write(&mut browser, raw(1, "한")).await;
     accept_output(&mut browser, 1, "").await;
+    let token = token.unwrap();
+    let path = "/api/pane/image?hostId=local&terminalId=t1";
+    let upload = |path: &str, origin: &str, ip: &str, token: &str, body: Body| {
+        req("POST", path, ip)
+            .header("origin", origin)
+            .header("content-type", "application/octet-stream")
+            .header("x-beardr-image-token", token)
+            .body(body)
+            .unwrap()
+    };
+    for (request, expected) in [
+        (
+            upload(path, "https://elsewhere.invalid", OWNER, &token, body()),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            upload(path, ORIGIN, GUEST, &token, body()),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            upload(
+                "/api/pane/image?hostId=ssh%3Amachine&terminalId=t1",
+                ORIGIN,
+                OWNER,
+                &token,
+                body(),
+            ),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            upload(
+                path,
+                ORIGIN,
+                OWNER,
+                "00000000000000000000000000000000",
+                body(),
+            ),
+            StatusCode::CONFLICT,
+        ),
+        (
+            upload(path, ORIGIN, OWNER, &token, Body::from("not an image")),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        ),
+        (
+            upload(
+                path,
+                ORIGIN,
+                OWNER,
+                &token,
+                Body::from_stream(futures_util::stream::iter([
+                    Ok::<_, std::io::Error>(vec![0u8; image::MAX_BYTES]),
+                    Ok(vec![0]),
+                ])),
+            ),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+    ] {
+        assert_eq!(
+            router(app.clone()).oneshot(request).await.unwrap().status(),
+            expected
+        );
+    }
+    let uploaded = router(app.clone())
+        .oneshot(upload(path, ORIGIN, OWNER, &token, Body::from("GIF89a")))
+        .await
+        .unwrap();
+    assert_eq!(uploaded.status(), StatusCode::OK);
+    let payload: Value =
+        serde_json::from_slice(&to_bytes(uploaded.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(payload["usedFallback"], true);
+    assert!(Path::new(payload["path"].as_str().unwrap()).starts_with(app.state_dir.join(".beardr")));
     write(&mut browser, keys(2, "enter")).await;
     accept_output(&mut browser, 2, "").await;
     let prefix = "\x1b[98;69u";

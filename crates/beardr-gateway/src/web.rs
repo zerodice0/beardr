@@ -12,6 +12,7 @@ use std::{
 };
 
 use axum::{
+    body::{to_bytes, Body},
     extract::{
         ws::{CloseFrame, Message, WebSocket},
         DefaultBodyLimit, Path, Query, State, WebSocketUpgrade,
@@ -25,11 +26,15 @@ use axum::{
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::{sync::watch, time::timeout};
+use tokio::{
+    sync::{watch, Semaphore},
+    time::timeout,
+};
 
 use crate::{
     auth::{Auth, PairError, COOKIE_AGE, COOKIE_NAME},
     host::{self, Herdr, LocalApi, NodeIdentity, SelfCache},
+    image::{self, ImageError},
     machines::{MachineError, Machines},
     terminal::{Chunk, End, Input, PaneNotFound, Subscription, Terminals},
 };
@@ -45,6 +50,8 @@ pub struct App {
     pub home: PathBuf,
     pub pi_dir: PathBuf,
     pub dist: PathBuf,
+    pub state_dir: PathBuf,
+    pub image_slot: Arc<Semaphore>,
     pub terminals: Terminals,
     pub stop: watch::Sender<bool>,
     pub revocations: watch::Sender<u64>,
@@ -298,6 +305,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/panes", get(panes))
         .route("/api/hosts", get(hosts))
         .route("/api/keybindings", get(bindings))
+        .route("/api/pane/image", post(pane_image))
         .route("/api/ws", get(upgrade))
         .fallback(static_file)
         .layer(DefaultBodyLimit::max(4 * 1024))
@@ -466,6 +474,88 @@ async fn bindings(
             error(StatusCode::FORBIDDEN, "path_outside_pi_directory")
         }
         _ => error(StatusCode::INTERNAL_SERVER_ERROR, "keybindings_read_failed"),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ImagePane {
+    host_id: String,
+    terminal_id: String,
+}
+
+async fn pane_image(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    query: Result<Query<ImagePane>, axum::extract::rejection::QueryRejection>,
+    body: Body,
+) -> Response {
+    if !same_origin(&headers) {
+        return forbidden();
+    }
+    let access = match app.access(&headers).await {
+        Ok(access) => access,
+        Err(err) => return err.response(),
+    };
+    let Ok(Query(pane)) = query else {
+        return error(StatusCode::BAD_REQUEST, "invalid_image_target");
+    };
+    if pane.host_id != "local" {
+        return error(StatusCode::UNPROCESSABLE_ENTITY, "remote_image_unsupported");
+    }
+    if pane.terminal_id.is_empty() || pane.terminal_id.len() > 128 {
+        return error(StatusCode::BAD_REQUEST, "invalid_image_target");
+    }
+    let Some(token) = one(&headers, "x-beardr-image-token").filter(|token| token.len() == 32)
+    else {
+        return error(StatusCode::CONFLICT, "input_not_ready");
+    };
+    let Some(target) = app.terminals.image_target(&pane.terminal_id, token).await else {
+        return error(StatusCode::CONFLICT, "input_not_ready");
+    };
+    if one(&headers, "content-type") != Some("application/octet-stream") {
+        return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid_image_format");
+    }
+    if one(&headers, "content-length")
+        .and_then(|length| length.parse::<u64>().ok())
+        .is_some_and(|length| length > image::MAX_BYTES as u64)
+    {
+        return error(StatusCode::PAYLOAD_TOO_LARGE, "image_too_large");
+    }
+    // The buffers are larger than normal API bodies; bound them separately.
+    let Ok(permit) = app.image_slot.clone().try_acquire_owned() else {
+        return error(StatusCode::TOO_MANY_REQUESTS, "image_upload_busy");
+    };
+    let bytes = match timeout(Duration::from_secs(30), to_bytes(body, image::MAX_BYTES)).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err))
+            if std::error::Error::source(&err)
+                .is_some_and(|err| err.is::<http_body_util::LengthLimitError>()) =>
+        {
+            return error(StatusCode::PAYLOAD_TOO_LARGE, "image_too_large");
+        }
+        Ok(Err(_)) => return error(StatusCode::BAD_REQUEST, "image_upload_failed"),
+        Err(_) => return error(StatusCode::REQUEST_TIMEOUT, "image_upload_timeout"),
+    };
+    let result = target
+        .paste(&app.state_dir, bytes, permit, || {
+            app.active(&access) && !*app.stop.borrow()
+        })
+        .await;
+    match result {
+        Ok(stored) => {
+            Json(json!({"path":stored.path, "usedFallback":stored.used_fallback})).into_response()
+        }
+        Err(ImageError::NotReady) => error(StatusCode::CONFLICT, "input_not_ready"),
+        Err(ImageError::InvalidFormat) => {
+            error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid_image_format")
+        }
+        Err(ImageError::TooLarge) => error(StatusCode::PAYLOAD_TOO_LARGE, "image_too_large"),
+        Err(ImageError::PaneGone) => error(StatusCode::NOT_FOUND, "pane_not_found"),
+        Err(ImageError::Storage) => {
+            error(StatusCode::INTERNAL_SERVER_ERROR, "image_storage_failed")
+        }
+        Err(ImageError::Input) => error(StatusCode::BAD_GATEWAY, "image_input_failed"),
     }
 }
 
@@ -807,7 +897,11 @@ async fn socket(ws: &mut WebSocket, app: &App, access: &Access) -> Result<End, E
             },
             event = next(&sub, &mut updates, ready) => match event? {
                 Event::Ready => {
-                    send(ws, json!({"type":"input-ready"})).await?;
+                    let mut message = json!({"type":"input-ready"});
+                    if let Some(token) = sub.image_token() {
+                        message["imageToken"] = token.into();
+                    }
+                    send(ws, message).await?;
                     ready = true;
                 },
                 Event::Chunk(chunk) => output(ws, "pty-data", &chunk).await?,

@@ -1,12 +1,22 @@
 import { orderedInput, type HostStatus, type OutputChunk, type PaneInfo, type Stream, type StreamEnd, type Transport } from './transport.ts';
 
+export const MAX_IMAGE_BYTES = 32 * 1024 * 1024;
+
 const errorText: Record<string, string> = {
+  image_too_large: '이미지는 32 MiB까지 첨부할 수 있습니다.',
+  invalid_image_format: 'PNG, JPEG, GIF, WebP만 첨부할 수 있습니다.',
+  image_storage_failed: '호스트에서 이미지를 저장할 수 없습니다.',
+  image_input_failed: '이미지 경로를 입력하지 못했습니다. 자동으로 다시 보내지 않았습니다.',
+  image_upload_busy: '다른 이미지를 올리는 중입니다. 잠시 뒤 다시 시도하세요.',
+  image_upload_timeout: '이미지를 올리는 데 시간이 너무 오래 걸렸습니다.',
+  image_upload_failed: '이미지 데이터를 받지 못했습니다.',
+  remote_image_unsupported: '저장 머신의 pane에는 이미지를 첨부할 수 없습니다.',
   attach_busy: '다른 클라이언트가 이 pane에 연결되어 있습니다.',
   input_too_large: '입력이 너무 큽니다. 더 작은 단위로 나눠 보내세요.',
   identity_rate_limited: '게이트웨이에 요청이 몰렸습니다. 잠시 뒤 다시 시도하세요.',
   input_failed: '호스트에서 입력을 처리하지 못했습니다.',
   pane_send_failed: 'herdr가 입력을 받지 못했습니다. 자동으로 다시 보내지 않았습니다.',
-  pane_not_found: '연결된 pane을 찾지 못해 스트림을 닫았습니다. pane 목록을 새로고침하세요.',
+  pane_not_found: '연결한 pane을 찾을 수 없습니다. pane 목록을 새로고침하세요.',
   input_not_ready: '호스트가 아직 입력을 받을 수 없습니다.',
   unknown_host: '이 머신은 더 이상 공유되지 않습니다.',
   machine_unavailable: '저장 머신에 연결할 수 없습니다.',
@@ -112,12 +122,15 @@ export function webSocketStream(socket: WebSocket, attach: Attach): Stream {
   let ackOffset = 0;
   let nextId = 0;
   let pending: PendingInput | undefined;
+  let imageToken: string | undefined;
+  const uploads = new AbortController();
   let size = dimensions(attach.cols, attach.rows);
   const send = (message: object) => socket.send(JSON.stringify(message));
 
   function finish(reason: StreamEnd) {
     if (closed) return;
     closed = true;
+    uploads.abort();
     pending?.reject(new Error('입력 결과를 받기 전에 연결이 끊겼습니다. 입력을 다시 보내지 않았습니다.'));
     pending = undefined;
     reportReady(false);
@@ -162,6 +175,7 @@ export function webSocketStream(socket: WebSocket, attach: Attach): Stream {
         case 'input-ready':
           if (!seenSnapshot) throw invalid();
           if (!ready) {
+            if (typeof msg.imageToken === 'string' && /^[a-f0-9]{32}$/.test(msg.imageToken)) imageToken = msg.imageToken;
             ready = true;
             send({ type: 'resize', ...size });
             reportReady(true);
@@ -224,6 +238,17 @@ export function webSocketStream(socket: WebSocket, attach: Attach): Stream {
     inputReady, ended,
     write: data => input({ type: 'input', data }),
     sendKeys: keys => input({ type: 'send-keys', keys: [...keys] }),
+    attachImage: attach.hostId !== 'local' ? undefined : file => enqueue(async () => {
+      if (!imageToken) throw new GatewayError('input_not_ready');
+      if (file.size > MAX_IMAGE_BYTES) throw new GatewayError('image_too_large');
+      const query = new URLSearchParams({ hostId: attach.hostId, terminalId: attach.terminalId });
+      const response = await apiRequest(`pane/image?${query}`, {
+        method: 'POST', body: file, signal: uploads.signal,
+        headers: { 'Content-Type': 'application/octet-stream', 'X-Beardr-Image-Token': imageToken },
+      });
+      const result = await response.json();
+      return { usedFallback: result.usedFallback === true };
+    }),
     resize(cols, rows) {
       const next = dimensions(cols, rows);
       if (closed || (size.cols === next.cols && size.rows === next.rows)) return;

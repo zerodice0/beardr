@@ -9,6 +9,7 @@ publish.workspace = true
 anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }
 base64.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 hex = "0.4"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }

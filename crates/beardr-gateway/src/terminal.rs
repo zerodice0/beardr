@@ -2,12 +2,14 @@ use std::{
     collections::{HashMap, VecDeque},
     future::pending,
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use anyhow::{bail, ensure, Context, Result};
+use axum::body::Bytes;
+use subtle::ConstantTimeEq;
 use tokio::{
     io::AsyncReadExt,
     process::{Child, Command},
@@ -17,6 +19,7 @@ use tokio::{
 
 use crate::{
     host::{pane_not_found, Herdr},
+    image::{self, ImageError, StoredImage},
     machines::MachineError,
     pty::Pty,
 };
@@ -60,6 +63,7 @@ struct Client {
     last_progress: Instant,
     blocking_since: Option<Instant>,
     end: watch::Sender<Option<End>>,
+    image_token: String,
 }
 
 struct Output {
@@ -109,6 +113,14 @@ impl Output {
         }
     }
 
+    fn ready_for(&self, id: u64) -> bool {
+        self.ready
+            && self.writer == Some(id)
+            && !self.pane_missing
+            && !self.detached
+            && self.exit.is_none()
+    }
+
     fn reattach_until(&self) -> Option<Instant> {
         self.finished_at
             .filter(|_| self.detached && self.exit == Some(End::Normal))
@@ -152,6 +164,7 @@ impl Output {
                 last_progress: Instant::now(),
                 blocking_since: None,
                 end,
+                image_token: image::random_hex(),
             },
         );
         if self.writer.is_none() || takeover {
@@ -541,6 +554,19 @@ impl Terminals {
         }
     }
 
+    pub async fn image_target(&self, terminal: &str, token: &str) -> Option<ImageTarget> {
+        let key = ("local".into(), terminal.into(), None);
+        let session = self.sessions.lock().await.get(&key)?.clone();
+        let writer = {
+            let out = session.out.lock().unwrap();
+            let writer = out.writer?;
+            let expected = &out.clients.get(&writer)?.image_token;
+            (out.ready_for(writer) && bool::from(expected.as_bytes().ct_eq(token.as_bytes())))
+                .then_some(writer)?
+        };
+        Some(ImageTarget { session, writer })
+    }
+
     pub async fn wait_for_exit(&self) {
         let _ = timeout(crate::TERMINAL_SHUTDOWN, async {
             let sessions = self.sessions.lock().await;
@@ -723,6 +749,80 @@ impl Terminals {
             writer_on_join: out.writer == Some(id),
             updates,
         }))
+    }
+}
+
+pub struct ImageTarget {
+    session: Arc<Session>,
+    writer: u64,
+}
+
+impl ImageTarget {
+    fn ready(&self, authorized: &impl Fn() -> bool) -> bool {
+        authorized() && self.session.out.lock().unwrap().ready_for(self.writer)
+    }
+
+    pub async fn paste(
+        self,
+        state_dir: &Path,
+        bytes: Bytes,
+        permit: OwnedSemaphorePermit,
+        authorized: impl Fn() -> bool,
+    ) -> Result<StoredImage, ImageError> {
+        let format = image::Format::detect(&bytes)?;
+        // Use the same serial lock as WebSocket text and key input, including
+        // across a takeover. Never retry a send whose outcome is unknown.
+        let _serial = self.session.serial_input.lock().await;
+        if !self.ready(&authorized) {
+            return Err(ImageError::NotReady);
+        }
+        let Session {
+            herdr, terminal, ..
+        } = &*self.session;
+        let input_error = |error: anyhow::Error| {
+            if pane_not_found(&error) {
+                ImageError::PaneGone
+            } else {
+                ImageError::Input
+            }
+        };
+        let pane = herdr
+            .pane_for_terminal(terminal)
+            .await
+            .map_err(input_error)?
+            .ok_or(ImageError::PaneGone)?
+            .pane_id;
+        let info = herdr
+            .input_pane(&pane, terminal)
+            .await
+            .map_err(input_error)?
+            .ok_or(ImageError::PaneGone)?;
+        let cwd = info["cwd"].as_str().map(PathBuf::from);
+        if !self.ready(&authorized) {
+            return Err(ImageError::NotReady);
+        }
+        let state_dir = state_dir.to_owned();
+        let (stored, _permit) = tokio::task::spawn_blocking(move || {
+            (image::store(cwd, &state_dir, format, &bytes), permit)
+        })
+        .await
+        .map_err(|_| ImageError::Storage)?;
+        let stored = stored.map_err(|_| ImageError::Storage)?;
+        if !herdr
+            .prepare_input(&pane, terminal)
+            .await
+            .map_err(input_error)?
+        {
+            return Err(ImageError::PaneGone);
+        }
+        if !self.ready(&authorized) {
+            return Err(ImageError::NotReady);
+        }
+        herdr
+            .text(&pane, &format!("@{} ", stored.path), false)
+            .await
+            .map_err(input_error)?;
+        Ok(stored)
     }
 }
 
@@ -961,13 +1061,16 @@ pub struct Subscription {
 
 impl Subscription {
     pub fn ready(&self) -> bool {
+        self.session.out.lock().unwrap().ready_for(self.id) && self.session.remote_error().is_none()
+    }
+
+    pub fn image_token(&self) -> Option<String> {
+        if self.session.herdr.remote.is_some() {
+            return None;
+        }
         let out = self.session.out.lock().unwrap();
-        out.ready
-            && out.writer == Some(self.id)
-            && !out.pane_missing
-            && !out.detached
-            && out.exit.is_none()
-            && self.session.remote_error().is_none()
+        out.ready_for(self.id)
+            .then(|| out.clients[&self.id].image_token.clone())
     }
 
     pub fn stopped(&self) -> Option<End> {

@@ -47,7 +47,7 @@ export interface Stream {
   /** Resolves at disconnect (possibly before the consumer finishes rendering buffered output). */
   readonly ended: Promise<StreamEnd>;
   /**
-   * Both input methods share a FIFO. They reject before input-ready/after close;
+   * All input methods share a FIFO. They reject before input-ready/after close;
    * unsent inputs are discarded on disconnect. On the web, completion means
    * herdr accepted the input into its pane queue, or the gateway finished the
    * local PTY write for an attach-only input. It is not a pane-delivery receipt.
@@ -57,6 +57,8 @@ export interface Stream {
    */
   write(data: string): Promise<void>;
   sendKeys(keys: readonly string[]): Promise<void>;
+  /** Local web panes only. Saves an image and inserts its path, without submitting. */
+  attachImage?(file: Blob): Promise<{ usedFallback: boolean }>;
   resize(cols: number, rows: number): void;
   /** Acknowledge this stream's rendered output, not just received bytes. */
   ack(offset: number): void;
@@ -73,17 +75,17 @@ export interface Transport {
   readKeybindings(hostId: string, path?: string): Promise<string | null>;
 }
 
-/** Use one instance per stream for both input routes. */
+/** Use one instance per stream for every input route. */
 export function orderedInput(canSend: () => boolean) {
   let tail = Promise.resolve();
   const blocked = () => new Error('이 연결로 아직 입력을 보낼 수 없거나 이미 연결이 끊겼습니다.');
-  return (send: () => void | Promise<void>): Promise<void> => {
+  return <T>(send: () => T | Promise<T>): Promise<T> => {
     if (!canSend()) return Promise.reject(blocked());
     const next = tail.then(() => {
       if (!canSend()) throw blocked();
       return send();
     });
-    tail = next.catch(() => {});
+    tail = next.then(() => {}, () => {});
     return next;
   };
 }
