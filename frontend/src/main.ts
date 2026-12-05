@@ -5,6 +5,7 @@ import { bindKeyGesture } from './key-gesture.ts';
 import { loadEntries, paneProfile, parseKeybindings, profileNames, resolveEntry, saveEntries,
   type Keybindings, type KeyEntry, type Profile } from './keybar-model.ts';
 import { chordFromData, physicalChord, physicalOptionText, resolveChord, type Latch, type ResolvedKey } from './keys.ts';
+import { connectTerminalGraphics, graphicsPreference } from './terminal-graphics.ts';
 import { bindTerminalPaste } from './terminal-paste.ts';
 import { bindTerminalPinch } from './terminal-pinch.ts';
 import { clampFontSize, loadTerminalPreferences, MAX_FONT_SIZE, MIN_FONT_SIZE, saveTerminalPreferences } from './terminal-preferences.ts';
@@ -104,8 +105,33 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
   let storage: Storage | undefined;
   try { storage = localStorage; } catch { /* Storage may be blocked by the browser. */ }
   const preferences = loadTerminalPreferences(storage);
+  const graphicsSettings = byId<HTMLDetailsElement>('inline-images');
+  const graphicsCheckbox = byId<HTMLInputElement>('inline-images-enabled');
+  const graphicsStatus = byId('inline-images-status');
+  graphicsSettings.hidden = !!options.demo;
+  try { graphicsCheckbox.checked = storage?.getItem(graphicsPreference) === 'true'; } catch { /* Storage is optional. */ }
   let session: { pane: PaneInfo; terminal: Terminal; events: AbortController; stream?: Stream; cancelPaste?: () => void;
-    observer?: ResizeObserver; fitToContainer?: () => void; finished?: boolean } | undefined;
+    stopGraphics?: () => void; observer?: ResizeObserver; fitToContainer?: () => void; finished?: boolean } | undefined;
+  function syncGraphics() {
+    if (options.demo) return;
+    const current = session;
+    current?.stopGraphics?.();
+    if (current) current.stopGraphics = undefined;
+    if (!graphicsCheckbox.checked) {
+      graphicsStatus.textContent = '이 기능을 끈 동안 pi에서는 PI_IMAGE_PROTOCOL=none으로 이미지 전송을 끌 수 있습니다.';
+    } else if (current?.pane.host.id !== 'local') {
+      graphicsStatus.textContent = '저장 머신의 pane은 아직 지원하지 않습니다.';
+    } else if (!current.finished) {
+      current.stopGraphics = connectTerminalGraphics(current.terminal, current.pane.terminalId, text => {
+        if (session === current) graphicsStatus.textContent = text;
+      });
+    }
+  }
+  graphicsCheckbox.addEventListener('change', () => {
+    try { storage?.setItem(graphicsPreference, String(graphicsCheckbox.checked)); } catch { /* Use the choice for this page. */ }
+    syncGraphics();
+  });
+  syncGraphics();
   const viewportSettling = bindTerminalViewport(byId('workbench'), () => session?.fitToContainer?.());
   let hidden = document.visibilityState === 'hidden';
   let visibilityCycle = Number(hidden);
@@ -308,6 +334,7 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
     current?.observer?.disconnect();
     current?.events.abort();
     current?.stream?.close();
+    current?.stopGraphics?.();
     current?.terminal.dispose();
     container.replaceChildren();
   }
@@ -343,6 +370,7 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
   function endSession(current: NonNullable<typeof session>, reason: StreamEnd) {
     if (session !== current || current.finished) return;
     current.finished = true;
+    current.stopGraphics?.();
     ready = false;
     current.cancelPaste?.();
     held.clear();
@@ -457,6 +485,7 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
       };
       fitTerminal();
       const stream = current.stream = transport.attach(pane.host.id, pane.terminalId, terminal.cols, terminal.rows, { takeover });
+      syncGraphics();
       let pasting = false;
       current.cancelPaste = bindTerminalPaste(container, {
         hasBracketedPaste: () => terminal.hasBracketedPaste(),

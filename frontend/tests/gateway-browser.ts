@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as pause } from 'node:timers/promises';
 import { chromium, type Page } from 'playwright';
 import { withGateway } from './gateway-fixture.ts';
+import { testGatewayGraphics } from './gateway-graphics-browser.ts';
 
 const evidence = fileURLToPath(new URL('../../spike/output/web-gateway/', import.meta.url));
 type Frame = { type: string; id?: number; offset?: number; data?: string; keys?: string[]; cols?: number; rows?: number; role?: string };
@@ -318,3 +319,4 @@ await withGateway(evidence, async ({ origin, issueCode }) => {
     console.log('revocation: owner dialog revokes the live mobile client and returns it to pairing');
   } finally { await browser.close(); }
 });
+await testGatewayGraphics();

@@ -57,10 +57,11 @@
 | `GET /api/panes` | `PaneInfo[]`. 예: `[{"paneId":"p1","terminalId":"term-1","label":"Shell","host":{"id":"local","label":"This PC","platform":"linux"},"workspace":{"id":"w1","label":"Work"},"tab":{"id":"t1","label":"Shell"}}]`. `agent`는 있을 때만 포함한다. 원격 ID는 `ssh:<profile-id>`이며 원격 pane은 마지막 성공 목록을 사용한다. `stale: true`인 머신의 pane은 새로 attach할 수 없다. |
 | `GET /api/keybindings?hostId=local[&path=…]` | `{"text":"{}"}` 또는 파일이 없으면 `{"text":null}`. 기본값은 pi 에이전트 디렉터리의 `keybindings.json`. 절대 경로 및 `~/` 경로도 이 디렉터리 아래에서만 허용한다. 상대 경로는 디렉터리를 기준으로 해석한다. 원격은 경로를 지정하지 않으면 `{"text":null}`을 반환하고 경로를 지정하면 403 `remote_keybindings_unsupported`를 반환한다. 로컬은 `keybindings.json` 이름만 허용한다. pi 에이전트 디렉터리 자체는 현재 사용자 소유의 심볼릭 링크여도 되지만, 상위 경로 이동과 그 아래의 심볼릭 링크는 거부한다. |
 | `GET /api/ws` | 인증 및 Origin 검사를 통과하면 WebSocket으로 업그레이드한다. 한 연결은 한 번의 attach를 맡는다. |
+| `GET /api/graphics` | 인증 및 Origin 검사를 통과하면 로컬 pane의 별도 그래픽 WebSocket으로 업그레이드한다. |
 
 ## WebSocket
 
-모든 메시지는 JSON 텍스트다. `hostId`는 로컬 `local` 또는 허용된 `ssh:<profile-id>`다. attach와 입력권은 `(hostId, terminalId)`와 현재 SSH 연결 세대에 묶인다. 세대가 바뀌면 새로 attach해야 하며 입력권·미전송 입력·출력 재생 버퍼를 넘기지 않는다. 터미널 출력은 임의의 바이트를 전달할 수 있도록 표준 Base64를 사용한다. `cols`는 1–500, `rows`는 1–300이어야 한다. 연결 직후 5초 안에 다음 둘 중 하나를 보낸다.
+`/api/ws`의 모든 메시지는 JSON 텍스트다. `hostId`는 로컬 `local` 또는 허용된 `ssh:<profile-id>`다. attach와 입력권은 `(hostId, terminalId)`와 현재 SSH 연결 세대에 묶인다. 세대가 바뀌면 새로 attach해야 하며 입력권·미전송 입력·출력 재생 버퍼를 넘기지 않는다. 터미널 출력은 임의의 바이트를 전달할 수 있도록 표준 Base64를 사용한다. `cols`는 1–500, `rows`는 1–300이어야 한다. 연결 직후 5초 안에 다음 둘 중 하나를 보낸다.
 
 | 방향 | 메시지 예시 | 설명 |
 | --- | --- | --- |
@@ -89,6 +90,16 @@ pane이 다른 workspace로 옮겨져 herdr가 `pane_not_found`로 요청을 거
 기존처럼 attach는 출력과 크기 변경을 맡는다. 수식키 없는 PgUp·PgDn(Kitty 형식 포함), 마우스 보고, 포커스 이벤트(`CSI I`/`CSI O`), 원시 Ctrl+B attach 접두키와 이어지는 원시 입력도 attach가 해석한다. 포커스 이벤트를 소켓으로 우회하지 않고 attach에 넘겨 herdr가 해석하도록 한다. herdr 0.9.5의 일반 클라이언트는 포커스를 얻을 때 설정에 따라 재그리기와 색상 모드 질의를 하지만, 같은 버전의 직접 `terminal attach` 경로에서는 이 동작을 호출하지 않는다. 접두키 판정은 Kitty·modifyOtherKeys 키 코드와 수식키를 해석하며 Caps Lock·Num Lock 비트는 무시한다. **PTY 로컬 쓰기는 pane 큐 수락 응답이 아니므로 이 예외와 소켓 입력 사이에는 pane 순서를 보장하지 않는다.**
 
 브라우저는 직렬화한 입력 메시지가 256 KiB를 넘으면 전송하지 않고 더 작은 단위로 나누라고 알린다. 붙여넣기는 브라우저에서 화면의 bracketed paste 모드와 관계없이 `ESC[200~`와 `ESC[201~` 사이에 넣어 단일 `input`으로 전송한다. 브라우저와 게이트웨이는 본문에서 줄바꿈·탭을 제외한 제어 문자를 제거하고, 정리한 UTF-8 본문이 32 KiB를 넘으면 전체를 거부한다. 브라우저가 bracketed paste 꺼짐을 보고 있으면 줄바꿈이 든 텍스트는 확인을 받은 뒤에만 전송한다. 이때 LF·CRLF는 CR로, 탭은 공백으로 바꾼다. 게이트웨이는 전송용 wrapper를 제거해 `pane.send_input`을 호출한다. 실제 pane에 붙이는 wrapper는 herdr가 pane 모드를 기준으로 결정한다. attach 접두키가 대기 중인 예외에서는 wrapper를 유지해 attach에서 이어서 처리한다. macOS의 herdr 0.9.5는 `pane.send_input`을 큐에 넣기 전에 PTY가 canonical 모드인지 확인한다. 이 모드에서 인코딩한 입력에 `_PC_MAX_CANON`보다 긴 줄이 있으면 `pane_send_failed`로 요청 전체를 거부한다. 이 검사는 이전 입력에서 끝나지 않은 줄까지 합산하지 않으며, raw 모드와 `pane.send_text`에는 같은 검사를 적용하지 않는다. 따라서 게이트웨이의 32 KiB 제한을 넘지 않는 붙여넣기도 macOS에서 거부될 수 있다.
+
+### 인라인 이미지 WebSocket
+
+`GET /api/graphics`는 기본으로 꺼진 로컬 pane 실험 기능이다. 브라우저는 서랍에서 경고를 확인하고 기능을 켠 뒤에만 이 소켓을 열며 설정을 `localStorage`에 저장한다. 인증, `Origin` 확인, 기기 해지, 게이트웨이 종료는 `/api/ws`와 같은 정책을 따른다. 이미지 채널이 종료되어도 글자와 입력은 기존 `/api/ws` 연결에서 계속 처리한다.
+
+- 클라이언트는 첫 텍스트 메시지로 `{"type":"graphics-attach","terminalId":"…"}`를 보낸다. 게이트웨이는 로컬 pane 목록에서 `terminalId`를 확인하고, 현재 공유 레이아웃 영역의 열·행을 herdr gen-1에 선언한다. 활성 그래픽 연결은 게이트웨이당 하나만 허용한다.
+- 게이트웨이는 `remote-client-bridge`가 사용하는 로컬 클라이언트 소켓(`herdr-client.sock` 등)에 직접 연결하므로 herdr 서버를 시작하지 않는다. gen-1의 `direct_graphics`와 셀 패치를 협상하지 않는다. 다른 탭으로 포커스를 옮기지 않으므로 herdr가 현재 그리는 탭 밖의 pane에는 이미지가 표시되지 않는다. 저장 머신의 SSH 전달 소켓은 JSON API 전용이어서 이 채널에는 사용할 수 없다.
+- 서버가 보내는 바이너리 메시지는 `u32` 리틀 엔디언 JSON 바이트 길이, UTF-8 JSON, 이미지 데이터 순서로 구성한다. JSON의 `visible`, `cols`, `rows`는 대상 pane의 표시 여부와 영역이다. `assets`는 이 메시지에 들어 있는 이미지(`id`, `width`, `height`, `format`: `0` RGB, `1` RGBA, `2` PNG, `byteLength`)를 나열한다. 이미지 데이터를 `assets` 순서대로 연결한다. `placements`는 화면에 보여야 하는 전체 배치(`id`, `col`, `row`, `cols`, `rows`, `sourceX`, `sourceY`, `sourceWidth`, `sourceHeight`, `offsetX`, `offsetY`, `z`)다. 좌표는 pane 안쪽을 기준으로 하며, 오프셋은 gen-1에 선언한 8×16 픽셀 셀을 기준으로 한다. `retained`에는 현재 배치 밖에서도 유지할 자산 ID가 들어 있다. 다른 pane과 팝업의 그래픽은 보내지 않는다.
+- 클라이언트는 상태를 반영한 뒤 `{"type":"graphics-ack"}`를 보낸다. 게이트웨이는 확인을 받기 전에 다음 상태를 보내지 않는다. 확인이 4초 안에 오지 않거나 그래픽 연결이 실패하면 `{"type":"graphics-unavailable"}`를 보낸 뒤 채널을 닫는다. 이미지 데이터는 프레임당 16 MiB까지 보내며, 브라우저도 이보다 많은 이미지 바이트를 보관하지 않는다.
+- 텍스트 attach와 인라인 이미지는 서로 다른 연결로 전송되므로 프레임 동기화는 보장하지 않는다. 브라우저가 자체 스크롤백을 표시할 때는 현재 herdr 화면과 겹치는 행에만 이미지를 그린다. 과거 이미지가 필요하면 herdr 쪽에서 스크롤해야 한다. 토글을 끄거나 pane을 바꾸면 이전 채널과 배치를 버린다.
 
 ## 흐름 제어 및 종료
 

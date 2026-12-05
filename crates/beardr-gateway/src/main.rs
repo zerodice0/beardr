@@ -1,4 +1,5 @@
 mod auth;
+mod graphics;
 mod host;
 mod machines;
 mod plugin;
