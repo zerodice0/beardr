@@ -38,6 +38,10 @@ export function bindKeyGesture(button: HTMLButtonElement, press: () => void | Pr
   });
   button.addEventListener('pointercancel', cancel);
   button.addEventListener('lostpointercapture', cancel);
+  // The key was handled by pointerup. Suppress the native tap so Android
+  // won't reopen a hidden keyboard on the textarea that still has focus.
+  // Do not cancel touchstart: a swipe over the keys must still scroll.
+  button.addEventListener('touchend', event => event.preventDefault(), { passive: false });
   button.addEventListener('contextmenu', event => event.preventDefault());
   button.addEventListener('click', event => {
     if (event.detail === 0) lastPress = Promise.resolve(press());

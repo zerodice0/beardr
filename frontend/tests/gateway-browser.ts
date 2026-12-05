@@ -182,7 +182,11 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, root, herdr, ki
       await mkdir(imeEvidence, { recursive: true });
       const editor = owner.locator('#terminal textarea');
       const view = owner.locator('.ghostty-composition-view');
+      const requestedRow = Number(process.env.BEARDR_IME_ROW_HEIGHT ?? 0);
+      const gridRowHeight = () => owner.locator('#terminal canvas').first().evaluate(canvas =>
+        canvas.getBoundingClientRect().height / Number(document.querySelector('#dimensions')?.textContent?.split('×')[1]));
       const cdp = await owner.context().newCDPSession(owner);
+      let fontSteps = 0;
       async function compose(label: string) {
         await editor.focus();
         const first = frames.sent.length;
@@ -195,7 +199,11 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, root, herdr, ki
             underline: getComputedStyle(el).boxShadow,
             width: el.getBoundingClientRect().width,
             cell: Number.parseFloat(getComputedStyle(el).minWidth),
+            rowHeight: el.getBoundingClientRect().height,
+            font: getComputedStyle(el).fontFamily,
           }));
+          if (index === 0) console.log(`IME ${label}: ${layout.rowHeight}px rows, ${layout.font}`);
+          if (requestedRow) assert.equal(layout.rowHeight, requestedRow);
           assert.match(layout.underline, /0px -1px 0px.*inset/);
           assert.ok(layout.width >= layout.cell * 2 * text.length, 'Hangul preedit must occupy two cells per syllable');
           await owner.screenshot({ path: join(imeEvidence!, `${label}-${index + 1}-preedit.png`) });
@@ -208,6 +216,12 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, root, herdr, ki
         assert.deepEqual(input().map(({ type, data }) => [type, data]), [['input', '간다']]);
       }
       try {
+        // Capture the requested geometry using beardr's real font controls.
+        while (requestedRow && await gridRowHeight() < requestedRow && fontSteps < 10) {
+          await owner.locator('#font-larger').click();
+          fontSteps++;
+        }
+        if (requestedRow) assert.equal(await gridRowHeight(), requestedRow);
         await compose('shell');
         await assertInputLine(owner, '간다');
         await owner.screenshot({ path: join(imeEvidence, 'shell-committed.png') });
@@ -254,7 +268,10 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, root, herdr, ki
           await until(() => frames.output(exiting).includes('BEARDR_READY$'), 'Pi did not return to the shell');
         }
         console.log(`IME: Chromium CDP preedit stayed local; one commit reached ${pi ? 'shell and pi' : 'the shell'}`);
-      } finally { await cdp.detach(); }
+      } finally {
+        await cdp.detach();
+        for (; fontSteps > 0; fontSteps--) await owner.locator('#font-smaller').click();
+      }
     }
     await command("printf '%s%s\\n' 'GW_' 'OUTPUT'");
     await until(() => frames.output().includes('GW_OUTPUT'), 'Terminal command output missing');

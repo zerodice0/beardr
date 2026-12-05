@@ -89,16 +89,15 @@ for (const [button, direction] of [[prevKeys, -1], [nextKeys, 1]] as const) {
 }
 bar.addEventListener('scroll', updateScrollButtons);
 
-function showPanel(open: boolean, restore = false) {
+function showPanel(open: boolean, restore = false, focus = true) {
   // The wide layout keeps the list in a rail; the heading then just moves focus there.
   if (!narrow.matches) open = true;
   panel.classList.toggle('open', open);
   toggle.setAttribute('aria-expanded', String(open));
-  if (open) (panel.querySelector<HTMLButtonElement>('[aria-current="true"]') ?? panel.querySelector('button'))?.focus();
+  if (open && focus) (panel.querySelector<HTMLButtonElement>('[aria-current="true"]') ?? panel.querySelector('button'))?.focus();
   if (!open && restore) toggle.focus();
 }
 
-toggle.addEventListener('click', () => showPanel(!panel.classList.contains('open')));
 panel.addEventListener('keydown', event => {
   if (event.key === 'Escape' && narrow.matches && panel.classList.contains('open')) showPanel(false, true);
 });
@@ -263,6 +262,14 @@ export async function start(transport: Transport, options: { demo?: boolean; che
   let refreshButtons: (() => void)[] = [];
   const paneKey = (pane: PaneInfo) => JSON.stringify([pane.host.id, pane.terminalId]);
   const paneButtons = new Map<string, HTMLButtonElement>();
+  const isComposing = (terminal?: Terminal) => (terminal as (Terminal & { readonly isComposing?: boolean }) | undefined)?.isComposing;
+  const keepCompositionFocused = (event: PointerEvent) => {
+    // A pointer would blur the editor before the pane click can dispose of it.
+    // Keep it focused until the switch so the browser cannot commit on blur.
+    if (event.isPrimary && event.button === 0 && isComposing(session?.terminal)) event.preventDefault();
+  };
+  toggle.addEventListener('pointerdown', keepCompositionFocused);
+  toggle.addEventListener('click', () => showPanel(!panel.classList.contains('open'), false, !isComposing(session?.terminal)));
   const pathKey = (hostId: string) => `beardr.pi.path.v1:${hostId}`;
 
   function showFontSize() {
@@ -762,6 +769,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     if (details.length) button.setAttribute('aria-describedby', details.map(detail => detail.id).join(' '));
     button.disabled = stale;
     button.setAttribute('aria-current', String(selected === key));
+    button.addEventListener('pointerdown', keepCompositionFocused);
     button.addEventListener('click', () => {
       selectPane(pane);
       if (narrow.matches) showPanel(false, true);
