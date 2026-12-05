@@ -124,6 +124,8 @@ button:not(:disabled):hover { border-color: rgba(255, 255, 255, .24); }
 .tree-label { display: block; padding: 4px 8px; overflow-wrap: anywhere; }
 .host-label { display: flex; align-items: center; gap: 8px; color: var(--glyph); font: 600 var(--text-meta)/1.4 var(--mono); }
 .host-label::before { content: ''; flex: 0 0 6px; height: 6px; border-radius: 2px; background: var(--faint); }
+.host-state { margin-inline-start: auto; color: var(--faint); font-weight: 400; text-align: end; }
+.pane-choice:disabled { opacity: .6; cursor: default; }
 .tree > li:has([aria-current='true']) > .host-label::before { background: var(--mint); }
 .workspace-label { color: var(--dim); font-size: var(--text-meta); }
 .tab-label { color: var(--faint); font-size: var(--text-caption); }

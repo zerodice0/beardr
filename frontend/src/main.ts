@@ -8,7 +8,7 @@ import { chordFromData, physicalChord, physicalOptionText, resolveChord, type La
 import { bindTerminalPaste } from './terminal-paste.ts';
 import { bindTerminalPinch } from './terminal-pinch.ts';
 import { clampFontSize, loadTerminalPreferences, MAX_FONT_SIZE, MIN_FONT_SIZE, saveTerminalPreferences } from './terminal-preferences.ts';
-import type { NamedId, PaneInfo, Stream, StreamEnd, Transport } from './transport.ts';
+import type { HostStatus, NamedId, PaneInfo, Stream, StreamEnd, Transport } from './transport.ts';
 import { GatewayError } from './web-transport.ts';
 import './style.css';
 
@@ -82,7 +82,11 @@ function message(error: unknown): string {
 }
 
 export async function start(transport: Transport, options: { demo?: boolean; onConnectionError?: () => Promise<void> } = {}) {
-  const [ghostty, panes] = await Promise.all([Ghostty.load(wasmUrl), transport.listPanes(), document.fonts.ready]);
+  const [ghostty, initialPanes, initialHosts] = await Promise.all([
+    Ghostty.load(wasmUrl), transport.listPanes(), transport.listHosts?.().catch(() => undefined), document.fonts.ready,
+  ]);
+  let panes = initialPanes;
+  let hosts = initialHosts;
   // Use the keyboard's platform, not the remote host's. An iPad can report MacIntel.
   const isMacOS = navigator.platform.startsWith('Mac') && navigator.maxTouchPoints === 0;
   const memory = new Map<Profile, KeyEntry[]>();
@@ -115,7 +119,8 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
   let ready = false;
   let cancelGestures: (() => void)[] = [];
   let refreshButtons: (() => void)[] = [];
-  const paneButtons = new Map<PaneInfo, HTMLButtonElement>();
+  const paneKey = (pane: PaneInfo) => JSON.stringify([pane.host.id, pane.terminalId]);
+  const paneButtons = new Map<string, HTMLButtonElement>();
   const pathKey = (hostId: string) => `beardr.pi.path.v1:${hostId}`;
 
   function showFontSize() {
@@ -356,6 +361,10 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
         if (reason.error instanceof GatewayError && reason.error.code === 'attach_busy') {
           setStatus(message(reason.error));
           enableConnectionAction('연결 가져오기', current, true);
+        } else if (reason.error instanceof GatewayError && /^(machine_|unknown_host$)/u.test(reason.error.code)) {
+          setStatus(message(reason.error));
+          if (reason.error.code === 'unknown_host') connectionAction.hidden = true;
+          void refreshPanes();
         } else {
           setStatus('연결 오류');
           showNotice(message(reason.error));
@@ -386,7 +395,7 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
   }
 
   function selectPane(pane: PaneInfo, takeover = false) {
-    if (session?.pane === pane && !session.finished && !takeover) return;
+    if (session && paneKey(session.pane) === paneKey(pane) && !session.finished && !takeover) return;
     detach();
     connectionAction.hidden = true;
     showNotice();
@@ -395,7 +404,7 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
     bar.scrollLeft = 0;
     title.textContent = pane.label;
     path.textContent = [pane.host.label, pane.workspace.label, pane.tab.label].join(' / ');
-    for (const [target, button] of paneButtons) button.setAttribute('aria-current', String(target === pane));
+    for (const [target, button] of paneButtons) button.setAttribute('aria-current', String(target === paneKey(pane)));
     const profile = paneProfile(pane.agent);
     byId('profile').textContent = profileNames[profile];
     const cached = memory.get(profile);
@@ -528,32 +537,75 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
     return result.values();
   }
 
-  const tree = document.createElement('ul');
-  tree.className = 'tree';
-  for (const host of groups(panes, pane => pane.host)) {
-    const hostList = group(tree, 'host-label', host.name.label);
-    for (const workspace of groups(host.items, pane => pane.workspace)) {
-      const areaList = group(hostList, 'workspace-label', workspace.name.label);
-      for (const tab of groups(workspace.items, pane => pane.tab)) {
-        const tabList = group(areaList, 'tab-label', tab.name.label);
-        for (const pane of tab.items) {
-          const li = document.createElement('li');
-          const button = document.createElement('button');
-          button.type = 'button';
-          button.className = 'pane-choice';
-          button.textContent = pane.label;
-          button.addEventListener('click', () => {
-            selectPane(pane);
-            if (narrow.matches) showPanel(false, true);
-          });
-          paneButtons.set(pane, button);
-          li.append(button);
-          tabList.append(li);
+  const hostState: Record<HostStatus['status'], string> = {
+    local: '', connecting: '연결 중', connected: '연결됨', unavailable: '연결 불가',
+    auth_required: 'SSH 인증 필요', incompatible: '호환되지 않음',
+  };
+  let treeVersion = '';
+  function renderPanes() {
+    // Ignore refresh timestamps so an unchanged tree retains focus and scroll.
+    const version = JSON.stringify([panes, hosts?.map(({ id, label, status, stale }) => [id, label, status, stale])]);
+    if (version === treeVersion) return;
+    treeVersion = version;
+    const focused = [...paneButtons].find(([, button]) => button === document.activeElement)?.[0];
+    const selected = session && paneKey(session.pane);
+    const tree = document.createElement('ul');
+    tree.className = 'tree';
+    const listed = new Map([...groups(panes, pane => pane.host)].map(host => [host.name.id, host]));
+    const entries = hosts ?? [...listed.values()].map(({ name }) => ({ ...name, status: 'local' as const, stale: false }));
+    paneButtons.clear();
+    for (const machine of entries) {
+      const state = [hostState[machine.status], machine.stale ? '이전 목록' : ''].filter(Boolean).join(' · ');
+      const hostList = group(tree, 'host-label', machine.label);
+      if (state) {
+        const detail = document.createElement('span');
+        detail.className = 'host-state';
+        detail.textContent = state;
+        hostList.previousElementSibling?.append(detail);
+      }
+      for (const workspace of groups(listed.get(machine.id)?.items ?? [], pane => pane.workspace)) {
+        const areaList = group(hostList, 'workspace-label', workspace.name.label);
+        for (const tab of groups(workspace.items, pane => pane.tab)) {
+          const tabList = group(areaList, 'tab-label', tab.name.label);
+          for (const pane of tab.items) {
+            const li = document.createElement('li');
+            const button = document.createElement('button');
+            const key = paneKey(pane);
+            button.type = 'button';
+            button.className = 'pane-choice';
+            button.textContent = pane.label;
+            button.disabled = machine.stale;
+            button.setAttribute('aria-current', String(selected === key));
+            button.addEventListener('click', () => {
+              selectPane(pane);
+              if (narrow.matches) showPanel(false, true);
+            });
+            paneButtons.set(key, button);
+            li.append(button);
+            tabList.append(li);
+          }
         }
       }
     }
+    paneList.replaceChildren(tree);
+    if (focused) paneButtons.get(focused)?.focus({ preventScroll: true });
   }
-  paneList.append(tree);
+  let refreshing = false;
+  async function refreshPanes() {
+    if (!transport.listHosts || refreshing || hidden) return;
+    refreshing = true;
+    try {
+      const [paneReply, hostReply] = await Promise.allSettled([transport.listPanes(), transport.listHosts()]);
+      if (paneReply.status === 'fulfilled') panes = paneReply.value;
+      if (hostReply.status === 'fulfilled') hosts = hostReply.value;
+      renderPanes();
+    } finally { refreshing = false; }
+  }
+  renderPanes();
+  if (transport.listHosts) {
+    window.setInterval(() => { void refreshPanes(); }, 5000);
+    document.addEventListener('visibilitychange', () => { void refreshPanes(); });
+  }
   edit.addEventListener('click', () => {
     const initial = session;
     if (!initial) return;
@@ -588,7 +640,7 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
   window.addEventListener('pagehide', detach);
   window.addEventListener('pageshow', event => {
     if (event.persisted && panes[0]) {
-      const selected = panes.find(pane => paneButtons.get(pane)?.getAttribute('aria-current') === 'true');
+      const selected = panes.find(pane => paneButtons.get(paneKey(pane))?.getAttribute('aria-current') === 'true');
       selectPane(selected ?? panes[0]);
     }
   });

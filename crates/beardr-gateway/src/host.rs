@@ -29,6 +29,8 @@ use tokio::{
     time::timeout,
 };
 
+use crate::machines::{self, MachineError, Remote};
+
 const API_TIMEOUT: Duration = Duration::from_secs(3);
 const SELF_TTL: Duration = Duration::from_secs(2);
 const BINDINGS_MAX: u64 = 256 * 1024;
@@ -229,6 +231,7 @@ pub struct Herdr {
     pub socket: PathBuf,
     pub binary: OsString,
     pub label: String,
+    pub remote: Option<Arc<Remote>>,
 }
 
 #[derive(Deserialize)]
@@ -288,6 +291,19 @@ impl Herdr {
     }
 
     pub async fn rpc(&self, method: &str, params: Value) -> Result<Value> {
+        let result = self.rpc_on_socket(method, params);
+        if let Some(remote) = &self.remote {
+            tokio::select! {
+                biased;
+                error = remote.closed() => Err(error.into()),
+                result = result => result,
+            }
+        } else {
+            result.await
+        }
+    }
+
+    async fn rpc_on_socket(&self, method: &str, params: Value) -> Result<Value> {
         timeout(API_TIMEOUT, async {
             self.check_socket()?;
             let mut sock = UnixStream::connect(&self.socket)
@@ -330,13 +346,51 @@ impl Herdr {
         Ok(serde_json::from_value(reply["panes"].take())?)
     }
 
-    pub async fn pane_for_terminal(&self, terminal: &str) -> Result<Option<String>> {
+    pub async fn pane_for_terminal(&self, terminal: &str) -> Result<Option<Pane>> {
         Ok(self
             .panes()
             .await?
             .into_iter()
-            .find(|pane| pane.terminal_id == terminal)
-            .map(|pane| pane.pane_id))
+            .find(|pane| pane.terminal_id == terminal))
+    }
+
+    pub fn local_platform() -> &'static str {
+        if cfg!(target_os = "macos") {
+            "macos"
+        } else if std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .is_ok_and(|version| version.to_ascii_lowercase().contains("microsoft"))
+        {
+            "wsl"
+        } else {
+            "linux"
+        }
+    }
+
+    pub async fn remote_list(&self, host: &str) -> Result<Vec<Value>, MachineError> {
+        let mut reply = self
+            .rpc("session.snapshot", json!({}))
+            .await
+            .map_err(|err| {
+                if err.is::<HerdrRejected>() {
+                    MachineError::Incompatible
+                } else {
+                    MachineError::Unavailable
+                }
+            })?;
+        let snapshot = &mut reply["snapshot"];
+        if !machines::supported(snapshot) {
+            return Err(MachineError::Incompatible);
+        }
+        let panes = serde_json::from_value(snapshot["panes"].take())
+            .map_err(|_| MachineError::Incompatible)?;
+        self.project_list(
+            panes,
+            &snapshot["workspaces"],
+            &snapshot["tabs"],
+            host,
+            self.remote.as_ref().unwrap().platform,
+        )
+        .map_err(|_| MachineError::Incompatible)
     }
 
     pub async fn list(&self) -> Result<Value> {
@@ -345,6 +399,23 @@ impl Herdr {
             self.rpc("workspace.list", json!({})),
             self.rpc("tab.list", json!({}))
         )?;
+        Ok(Value::Array(self.project_list(
+            panes,
+            &workspaces["workspaces"],
+            &tabs["tabs"],
+            "local",
+            Self::local_platform(),
+        )?))
+    }
+
+    fn project_list(
+        &self,
+        panes: Vec<Pane>,
+        workspaces: &Value,
+        tabs: &Value,
+        host: &str,
+        platform: &str,
+    ) -> Result<Vec<Value>> {
         fn labels<'a>(list: &'a Value, key: &str) -> Result<HashMap<&'a str, &'a str>> {
             Ok(list
                 .as_array()
@@ -353,26 +424,17 @@ impl Herdr {
                 .filter_map(|item| Some((item[key].as_str()?, item["label"].as_str()?)))
                 .collect())
         }
-        let workspaces = labels(&workspaces["workspaces"], "workspace_id")?;
-        let tabs = labels(&tabs["tabs"], "tab_id")?;
-        let platform = if cfg!(target_os = "macos") {
-            "macos"
-        } else if std::fs::read_to_string("/proc/sys/kernel/osrelease")
-            .is_ok_and(|version| version.to_ascii_lowercase().contains("microsoft"))
-        {
-            "wsl"
-        } else {
-            "linux"
-        };
-        Ok(Value::Array(panes.into_iter().map(|pane| {
+        let workspaces = labels(workspaces, "workspace_id")?;
+        let tabs = labels(tabs, "tab_id")?;
+        Ok(panes.into_iter().map(|pane| {
             let mut item = json!({"paneId":pane.pane_id, "terminalId":pane.terminal_id,
                 "label":pane.label.or(pane.title).unwrap_or_else(|| pane.pane_id.clone()),
-                "host":{"id":"local", "label":self.label, "platform":platform},
+                "host":{"id":host, "label":self.label, "platform":platform},
                 "workspace":{"id":pane.workspace_id, "label":workspaces.get(pane.workspace_id.as_str()).copied().unwrap_or(&pane.workspace_id)},
                 "tab":{"id":pane.tab_id, "label":tabs.get(pane.tab_id.as_str()).copied().unwrap_or(&pane.tab_id)}});
             if let Some(agent) = pane.agent { item["agent"] = json!(agent); }
             item
-        }).collect()))
+        }).collect())
     }
 
     // A fresh read avoids stale scroll events after PTY input or pane moves.
@@ -570,6 +632,7 @@ mod tests {
             socket: socket.clone(),
             binary: "unused".into(),
             label: "Test".into(),
+            remote: None,
         };
         assert!(herdr.check_socket().is_err());
         let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();

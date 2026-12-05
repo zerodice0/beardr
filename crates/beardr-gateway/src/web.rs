@@ -27,6 +27,7 @@ use tokio::{sync::watch, time::timeout};
 use crate::{
     auth::{Auth, PairError, COOKIE_AGE, COOKIE_NAME},
     host::{self, Herdr, LocalApi, NodeIdentity, SelfCache},
+    machines::{MachineError, Machines},
     terminal::{Chunk, End, Input, PaneNotFound, Subscription, Terminals},
 };
 
@@ -36,6 +37,7 @@ pub struct App {
     pub identity_limit: IdentityLimit,
     pub self_cache: SelfCache,
     pub herdr: Herdr,
+    pub machines: Arc<Machines>,
     pub home: PathBuf,
     pub pi_dir: PathBuf,
     pub dist: PathBuf,
@@ -290,6 +292,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/devices", get(devices))
         .route("/api/devices/{id}", delete(revoke))
         .route("/api/panes", get(panes))
+        .route("/api/hosts", get(hosts))
         .route("/api/keybindings", get(bindings))
         .route("/api/ws", get(upgrade))
         .fallback(static_file)
@@ -393,10 +396,28 @@ async fn panes(State(app): State<Shared>, headers: HeaderMap) -> Response {
     if let Err(err) = app.access(&headers).await {
         return err.response();
     }
-    match app.herdr.list().await {
-        Ok(value) => Json(value).into_response(),
-        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "herdr_unavailable"),
+    let local = app.herdr.list().await;
+    let remote = app.machines.panes();
+    match local {
+        Ok(Value::Array(mut panes)) => {
+            panes.extend(remote);
+            Json(panes).into_response()
+        }
+        _ if !app.machines.hosts().is_empty() => Json(remote).into_response(),
+        _ => error(StatusCode::SERVICE_UNAVAILABLE, "herdr_unavailable"),
     }
+}
+
+async fn hosts(State(app): State<Shared>, headers: HeaderMap) -> Response {
+    if let Err(err) = app.access(&headers).await {
+        return err.response();
+    }
+    let mut hosts = vec![
+        json!({"id":"local", "label":app.herdr.label, "platform":Herdr::local_platform(),
+        "status":"local", "updatedAt":null, "stale":false}),
+    ];
+    hosts.extend(app.machines.hosts());
+    Json(hosts).into_response()
 }
 
 #[derive(Deserialize)]
@@ -415,7 +436,13 @@ async fn bindings(
         return err.response();
     }
     if query.host_id != "local" {
-        return error(StatusCode::NOT_FOUND, "unknown_host");
+        return match app.machines.route(&query.host_id) {
+            Err(MachineError::Unknown) => error(StatusCode::NOT_FOUND, "unknown_host"),
+            _ if query.path.is_some() => {
+                error(StatusCode::FORBIDDEN, "remote_keybindings_unsupported")
+            }
+            _ => Json(json!({"text":null})).into_response(),
+        };
     }
     let result = tokio::task::spawn_blocking(move || {
         host::keybindings(&app.pi_dir, &app.home, query.path.as_deref())
@@ -574,13 +601,16 @@ async fn close(ws: &mut WebSocket, end: End) {
         End::Exited(_) => (1000, "pty-exit"),
         End::Busy => (1011, "attach_busy"),
         End::PaneNotFound => (1011, "pane_not_found"),
+        End::Machine(error) => (1011, error.code()),
         End::Error => (1011, "error"),
     };
     let msg = match end {
         End::Exited(Some(exit_code)) => {
             json!({"type":"pty-exit", "reason":reason, "exitCode":exit_code})
         }
-        End::Busy | End::PaneNotFound | End::Error => json!({"type":"error", "code":reason}),
+        End::Busy | End::PaneNotFound | End::Machine(_) | End::Error => {
+            json!({"type":"error", "code":reason})
+        }
         _ => json!({"type":"pty-exit", "reason":reason}),
     };
     // A blocked write should not keep holding a PTY subscription during teardown.
@@ -607,6 +637,9 @@ async fn next(
     ready: bool,
 ) -> Result<Event, End> {
     loop {
+        if let Some(end) = sub.stopped() {
+            return Err(end);
+        }
         if !ready && sub.ready() {
             return Ok(Event::Ready);
         }
@@ -664,24 +697,42 @@ async fn socket(ws: &mut WebSocket, app: &App, access: &Access) -> Result<End, E
         } => (host_id, terminal_id, cols, rows),
         _ => return Err(End::Error),
     };
-    if host_id != "local"
-        || terminal_id.len() > 128
-        || !dimensions(cols, rows)
-        || !app.active(access)
-    {
+    let mut revoke = app.revocations.subscribe();
+    let mut stop = app.stop.subscribe();
+    if terminal_id.len() > 128 || !dimensions(cols, rows) || !app.active(access) {
         return Err(End::Error);
     }
-    let sub = app
+    let herdr = if host_id == "local" {
+        app.herdr.clone()
+    } else {
+        app.machines.route(&host_id).map_err(End::Machine)?
+    };
+    let attach = app
         .terminals
-        .attach(&app.herdr, &terminal_id, cols, rows, takeover)
-        .await
-        .map_err(|_| End::Error)?;
+        .attach((&host_id, &herdr), &terminal_id, cols, rows, takeover);
+    tokio::pin!(attach);
+    let sub = loop {
+        tokio::select! {
+            biased;
+            _ = revoke.changed() => if !app.active(access) { return Err(End::Error); },
+            _ = stop.wait_for(|stopped| *stopped) => return Ok(End::Normal),
+            result = &mut attach => break result.map_err(|error| {
+                if let Some(error) = error.downcast_ref::<MachineError>() { End::Machine(*error) }
+                else if error.is::<PaneNotFound>() { End::PaneNotFound }
+                else { End::Error }
+            })?,
+        }
+    };
+    if !app.active(access) {
+        return Err(End::Error);
+    }
+    if let Some(end) = sub.stopped() {
+        return Err(end);
+    }
     send(ws, json!({"type":"snapshot", "offset":sub.replay.offset, "data":STANDARD.encode(&sub.replay.bytes),
         "role":if sub.writer_on_join { "writer" } else { "observer" }})).await?;
     let mut updates = sub.updates.clone();
     let mut ready = false;
-    let mut revoke = app.revocations.subscribe();
-    let mut stop = app.stop.subscribe();
     let mut expiry = tokio::time::interval(Duration::from_secs(1));
     type Pending<'a> = (
         u32,
@@ -695,6 +746,9 @@ async fn socket(ws: &mut WebSocket, app: &App, access: &Access) -> Result<End, E
         if let Some(reason) = sub.stopped() {
             return Err(reason);
         }
+        if !app.active(access) {
+            return Err(End::Error);
+        }
         tokio::select! {
             _ = revoke.changed() => if !app.active(access) { return Err(End::Error); },
             _ = stop.changed() => {},
@@ -703,6 +757,7 @@ async fn socket(ws: &mut WebSocket, app: &App, access: &Access) -> Result<End, E
                 input = None;
                 match completed {
                     (id, Ok(())) => send(ws, json!({"type":"input-accepted", "id":id})).await?,
+                    (_, Err(error)) if error.is::<MachineError>() => return Err(End::Machine(error.downcast::<MachineError>().unwrap())),
                     (id, Err(error)) if error.is::<PaneNotFound>() => {
                         send(ws, json!({"type":"error", "code":"pane_not_found", "id":id})).await?;
                         return Err(End::PaneNotFound);
@@ -711,6 +766,7 @@ async fn socket(ws: &mut WebSocket, app: &App, access: &Access) -> Result<End, E
                 }
             },
             message = ws.recv() => if let Some(message) = decode(message)? {
+                if !app.active(access) { return Err(End::Error); }
                 let request = match message {
                     C::Detach => return Ok(End::Normal),
                     C::PtyAck { offset } => {

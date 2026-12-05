@@ -63,7 +63,9 @@ fn app(dir: &Path, socket: PathBuf) -> Arc<App> {
             socket,
             binary: "herdr".into(),
             label: "Test PC".into(),
+            remote: None,
         },
+        machines: Arc::default(),
         home: dir.into(),
         pi_dir: dir.into(),
         dist: dir.into(),
@@ -301,8 +303,12 @@ async fn isolated_herdr_gateway_roundtrip() {
         |kind| json!({"type":kind,"hostId":"local","terminalId":terminal,"cols":80,"rows":24});
     // Hold the real herdr terminal outside the gateway, then test both herdr's
     // busy diagnostic and the command-line --takeover path.
-    let (external_pty, mut external) =
-        crate::pty::Pty::spawn(&app.herdr, terminal, 80, 24, false).unwrap();
+    let mut command = tokio::process::Command::new(&app.herdr.binary);
+    command
+        .args(["terminal", "attach", terminal])
+        .env("HERDR_SOCKET_PATH", &app.herdr.socket)
+        .env_remove("HERDR_SESSION");
+    let (external_pty, mut external) = crate::pty::Pty::spawn(command, 80, 24).unwrap();
     timeout(Duration::from_secs(5), async {
         let mut received = Vec::new();
         let mut buffer = [0; 4096];
@@ -970,4 +976,400 @@ async fn advancing_slow_observer_is_closed_after_ten_seconds_and_writer_resumes(
     local.abort();
     api.await.unwrap();
     outcome.expect("advancing ACKs must not keep the writer blocked indefinitely");
+}
+
+async fn non_output(browser: &mut Browser) -> Value {
+    loop {
+        let frame = read(browser).await;
+        if frame["type"] != "pty-data" {
+            return frame;
+        }
+    }
+}
+
+#[tokio::test]
+async fn saved_machine_policy_routing_errors_generations_and_device_revocation() {
+    use crate::machines::{Policy, ALLOW};
+    use std::{ffi::OsString, os::unix::fs::PermissionsExt};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    const GOOD: &str = "11111111111111111111111111111111";
+    const OTHER: &str = "22222222222222222222222222222222";
+    const DISABLED: &str = "33333333333333333333333333333333";
+    const BAD_AUTH: &str = "44444444444444444444444444444444";
+    const BAD_VERSION: &str = "55555555555555555555555555555555";
+    const SECOND: &str = "66666666666666666666666666666666";
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("machine");
+    std::fs::create_dir(&state).unwrap();
+    let profile = |id, target, enabled| json!({"id":id,"target":target,"label":"Test machine","session":"machine-test","enabled":enabled});
+    let catalog = json!([
+        profile(GOOD, "operational", true),
+        profile(OTHER, "not-allowed", true),
+        profile(DISABLED, "not-enabled", false),
+        profile(BAD_AUTH, "authentication", true),
+        profile(BAD_VERSION, "incompatible", true),
+        profile(SECOND, "secondary", true),
+    ]);
+    let executable = |name, source: &str| -> OsString {
+        let path = dir.path().join(name);
+        std::fs::write(&path, source).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        path.into_os_string()
+    };
+    let herdr = executable(
+        "herdr-test",
+        &format!(
+            "#!/bin/sh\n[ \"$*\" = 'machine list --json' ] || exit 1\nprintf '%s\\n' '{catalog}'\n"
+        ),
+    );
+    let ssh = executable(
+        "ssh-test",
+        r#"#!/bin/sh
+set -eu
+case " $* " in
+    *' -M '*)
+        for arg do target=$arg; done
+        for arg do
+            if [ "$arg" = -S ]; then next=yes; elif [ "${next:-}" = yes ]; then control=$arg; next=no; fi
+        done
+        case "$*" in
+            *StrictHostKeyChecking=yes*UpdateHostKeys=no*ForwardAgent=no*ForwardX11=no*) ;;
+            *) exit 40;;
+        esac
+        case "$target" in
+            authentication) echo 'test-private: Permission denied (publickey).' >&2; exit 255;;
+            operational|secondary|incompatible) ;; *) exit 41;;
+        esac
+        printf '%s %s\n' "$target" "$$" > "$control.start"
+        exec sleep 60
+        ;;
+    *)
+        case " $* " in *' -F /dev/null '*ProxyCommand=false*' -- beardr.invalid'*) ;; *) exit 42;; esac
+        for arg do
+            if [ "$arg" = -S ]; then next=yes; elif [ "${next:-}" = yes ]; then control=$arg; next=no; fi
+            last=$arg
+        done
+        case "$last" in
+            *'status server --json')
+                [ "$last" = "uname -sr && exec herdr --session 'machine-test' status server --json" ] || exit 43
+                version=0.9.5
+                case "$(cat "$control.start")" in incompatible*) version=0.9.4;; esac
+                printf 'Linux test\n{"running":true,"compatible":true,"session":"machine-test","socket":"/dummy/herdr.sock","version":"%s","protocol":22}\n' "$version"
+                ;;
+            beardr.invalid) case " $* " in *' -O forward '*) exit 0;; *) exit 44;; esac;;
+            "exec herdr --session 'machine-test' terminal attach 'term_abcd'"*)
+                printf '%s' "$$" > "$control.attach"
+                stty raw -echo
+                printf 'STARTUP_DIAGNOSTIC\033[?2026hATTACHED'
+                exec cat
+                ;;
+            *) exit 45;;
+        esac
+        ;;
+esac
+"#,
+    );
+    let settings = dir.path().join("env");
+    std::fs::write(
+        &settings,
+        format!("{ALLOW}={GOOD},{DISABLED},{BAD_AUTH},{BAD_VERSION},{SECOND}\n"),
+    )
+    .unwrap();
+    let app = app(dir.path(), dir.path().join("local-herdr-not-running.sock"));
+    let local = fake_local(&app.local.0).await;
+    let router = router(app.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let web = tokio::spawn(axum::serve(listener, router.clone()).into_future());
+    let registry = app.machines.clone();
+    let manager_state = state.clone();
+    let cfg = settings.clone();
+    let stop = app.stop.subscribe();
+    let manager = tokio::spawn(async move {
+        registry
+            .run(
+                Policy {
+                    file: Some(cfg),
+                    env_override: None,
+                },
+                herdr,
+                ssh,
+                manager_state,
+                stop,
+            )
+            .await;
+    });
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let fake_calls = calls.clone();
+    let fixture = tokio::spawn(async move {
+        let mut seen = std::collections::HashSet::new();
+        let mut servers = tokio::task::JoinSet::new();
+        loop {
+            for item in std::fs::read_dir(&state).unwrap().flatten() {
+                let path = item.path();
+                if !path.join("c.start").is_file() || !seen.insert(path.clone()) {
+                    continue;
+                }
+                let mux = UnixListener::bind(path.join("c")).unwrap();
+                let api = UnixListener::bind(path.join("a")).unwrap();
+                let calls = fake_calls.clone();
+                servers.spawn(async move {
+                    let _mux = mux;
+                    let pane = json!({"pane_id":"p1","terminal_id":"term_abcd","workspace_id":"w1","tab_id":"t1","title":"Test pane"});
+                    loop {
+                        let (mut socket, _) = api.accept().await.unwrap();
+                        let mut line = String::new();
+                        BufReader::new(&mut socket).read_line(&mut line).await.unwrap();
+                        let req: Value = serde_json::from_str(&line).unwrap();
+                        let method = req["method"].as_str().unwrap();
+                        calls.lock().unwrap().push(method.to_owned());
+                        let result = match method {
+                            "ping" => json!({"version":"0.9.5","protocol":22}),
+                            "session.snapshot" => json!({"snapshot":{"version":"0.9.5","protocol":22,
+                                "workspaces":[{"workspace_id":"w1"}],"tabs":[{"tab_id":"t1"}],"panes":[pane]}}),
+                            "pane.list" => json!({"panes":[pane]}),
+                            "pane.get" => json!({"pane":{"terminal_id":"term_abcd","scroll":{"offset_from_bottom":0}}}),
+                            "pane.send_text" => { assert_eq!(req["params"]["pane_id"], "p1"); json!({}) },
+                            _ => panic!("unexpected test method {method}"),
+                        };
+                        let _ = socket.write_all(format!("{}\n",json!({"id":"beardr","result":result})).as_bytes()).await;
+                    }
+                });
+            }
+            while let Some(result) = servers.try_join_next() {
+                result.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    let host = |id| format!("ssh:{id}");
+    let wait_machine = |id, previous: &str| {
+        let app = app.clone();
+        let host = host(id);
+        let id = previous;
+        let id = id.to_owned();
+        async move {
+            timeout(Duration::from_secs(9), async {
+                loop {
+                    if let Ok(herdr) = app.machines.route(&host) {
+                        let root = herdr.remote.as_ref().unwrap().generation().to_owned();
+                        if root != Path::new(&id) {
+                            break root;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("machine did not connect")
+        }
+    };
+    let control = wait_machine(GOOD, "").await;
+    let open = |kind, machine, terminal| json!({"type":kind,"hostId":machine,"terminalId":terminal,"cols":80,"rows":24});
+    let connect =
+        |request| async move { tokio_tungstenite::connect_async(request).await.unwrap().0 };
+    for (id, error) in [
+        (OTHER, "unknown_host"),
+        (DISABLED, "unknown_host"),
+        (BAD_AUTH, "machine_auth_required"),
+        (BAD_VERSION, "machine_incompatible"),
+    ] {
+        if matches!(id, BAD_AUTH | BAD_VERSION) {
+            timeout(Duration::from_secs(5), async {
+                while !app
+                    .machines
+                    .route(&host(id))
+                    .is_err_and(|e| e.code() == error)
+                {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        let mut browser = connect(ws_request(addr, ORIGIN)).await;
+        write(&mut browser, open("attach", host(id), "term_abcd")).await;
+        assert_eq!(
+            read(&mut browser).await,
+            json!({"type":"error","code":error})
+        );
+    }
+    let get_panes = || async {
+        let response = router
+            .clone()
+            .oneshot(req("GET", "/api/panes", OWNER).body(body()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        serde_json::from_slice::<Value>(
+            &axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    wait_machine(SECOND, "").await;
+    let panes = get_panes().await;
+    assert_eq!(panes.as_array().unwrap().len(), 2);
+    assert_eq!(panes[0]["host"]["id"], host(GOOD));
+    assert_eq!(panes[1]["host"]["id"], host(SECOND));
+    assert_eq!(panes[0]["terminalId"], panes[1]["terminalId"]);
+    let bindings = router
+        .clone()
+        .oneshot(
+            req(
+                "GET",
+                &format!(
+                    "/api/keybindings?hostId={}&path=keybindings.json",
+                    host(GOOD)
+                ),
+                OWNER,
+            )
+            .body(body())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bindings.status(), StatusCode::FORBIDDEN);
+    let mut other = connect(ws_request(addr, ORIGIN)).await;
+    write(&mut other, open("attach", host(SECOND), "term_abcd")).await;
+    assert_eq!(
+        read(&mut other).await,
+        json!({"type":"snapshot","data":"","offset":0,"role":"writer"})
+    );
+    ready(&mut other).await;
+    let mut writer = connect(ws_request(addr, ORIGIN)).await;
+    write(&mut writer, open("attach", host(GOOD), "term_abcd")).await;
+    assert_eq!(
+        read(&mut writer).await,
+        json!({"type":"snapshot","data":"","offset":0,"role":"writer"})
+    );
+    let mut is_ready = false;
+    let mut output = Vec::new();
+    while !is_ready || !output.ends_with(b"ATTACHED") {
+        let message = read(&mut writer).await;
+        if message["type"] == "input-ready" {
+            is_ready = true;
+        } else {
+            assert_eq!(message["type"], "pty-data");
+            output.extend(STANDARD.decode(message["data"].as_str().unwrap()).unwrap());
+            write(
+                &mut writer,
+                json!({"type":"pty-ack","offset":message["offset"]}),
+            )
+            .await;
+        }
+    }
+    assert_eq!(output, b"\x1b[?2026hATTACHED");
+    for id in 1..=2 {
+        write(&mut writer, json!({"type":"input","id":id,"data":"test"})).await;
+        assert_eq!(
+            read(&mut writer).await,
+            json!({"type":"input-accepted","id":id})
+        );
+    }
+    assert_eq!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|method| method.as_str() == "pane.get")
+            .count(),
+        1
+    );
+    let mut replacement = connect(ws_request(addr, ORIGIN)).await;
+    write(&mut replacement, open("take-over", host(GOOD), "term_abcd")).await;
+    ready(&mut replacement).await;
+    assert_eq!(non_output(&mut writer).await["reason"], "takeover");
+    let data = std::fs::read_to_string(control.with_extension("start")).unwrap();
+    let pid = data
+        .split_whitespace()
+        .last()
+        .unwrap()
+        .parse::<i32>()
+        .unwrap();
+    assert_eq!(unsafe { nix::libc::kill(pid, nix::libc::SIGTERM) }, 0);
+    assert_eq!(
+        non_output(&mut replacement).await["code"],
+        "machine_unavailable"
+    );
+    let control = wait_machine(GOOD, control.to_str().unwrap()).await;
+    let code = app.auth.lock().unwrap().issue(Instant::now());
+    let response = router
+        .clone()
+        .oneshot(
+            req("POST", "/api/devices/pair", GUEST)
+                .header("origin", ORIGIN)
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"code":code}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let cookie = response.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let mut guest = ws_request(addr, ORIGIN);
+    guest
+        .headers_mut()
+        .insert("x-forwarded-for", HeaderValue::from_static(GUEST));
+    guest
+        .headers_mut()
+        .insert("cookie", HeaderValue::from_str(cookie).unwrap());
+    let mut guest = connect(guest).await;
+    write(&mut guest, open("attach", host(GOOD), "term_abcd")).await;
+    assert_eq!(
+        read(&mut guest).await,
+        json!({"type":"snapshot","data":"","offset":0,"role":"writer"})
+    );
+    ready(&mut guest).await;
+    let id = app.auth.lock().unwrap().devices()[0].id.clone();
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(
+                req("DELETE", &format!("/api/devices/{id}"), OWNER)
+                    .header("origin", ORIGIN)
+                    .body(body())
+                    .unwrap()
+            )
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(non_output(&mut guest).await["code"], "error");
+    let attach_pid = std::fs::read_to_string(control.with_extension("attach"))
+        .unwrap()
+        .parse::<i32>()
+        .unwrap();
+    timeout(Duration::from_secs(3), async {
+        while unsafe { nix::libc::kill(attach_pid, 0) } == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("remote PTY survived device revocation");
+    let mut owner = connect(ws_request(addr, ORIGIN)).await;
+    write(&mut owner, open("attach", host(GOOD), "term_abcd")).await;
+    ready(&mut owner).await;
+    std::fs::write(settings, format!("{ALLOW}=\n")).unwrap();
+    assert_eq!(non_output(&mut owner).await["code"], "unknown_host");
+    assert_eq!(non_output(&mut other).await["code"], "unknown_host");
+    assert!(app
+        .machines
+        .route(&host(GOOD))
+        .is_err_and(|e| e.code() == "unknown_host"));
+    app.stop.send_replace(true);
+    manager.await.unwrap();
+    assert!(!control.exists());
+    app.terminals.wait_for_exit().await;
+    fixture.abort();
+    web.abort();
+    local.abort();
 }

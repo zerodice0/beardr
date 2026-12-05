@@ -1,5 +1,6 @@
 mod auth;
 mod host;
+mod machines;
 mod plugin;
 mod pty;
 mod terminal;
@@ -49,6 +50,7 @@ struct Config {
     pi_dir: PathBuf,
     home: PathBuf,
     herdr: Herdr,
+    machines: machines::Policy,
 }
 
 impl Config {
@@ -58,7 +60,8 @@ impl Config {
             Some(value) => PathBuf::from(value),
             None => env::current_dir()?,
         };
-        let values = plugin::settings()?;
+        let settings_file = plugin::settings_path();
+        let values = plugin::settings(settings_file.as_deref())?;
         let get = |key| env::var_os(key).or_else(|| values.get(key).cloned().map(Into::into));
         let path =
             |key, fallback: PathBuf| absolute(get(key).unwrap_or_else(|| fallback.into()), key);
@@ -115,6 +118,11 @@ impl Config {
             label: get("BEARDR_HOST_LABEL")
                 .and_then(|value| value.into_string().ok())
                 .unwrap_or_else(|| "This PC".into()),
+            remote: None,
+        };
+        let machines = machines::Policy {
+            file: settings_file,
+            env_override: env::var_os(machines::ALLOW),
         };
         let dist = path("BEARDR_DIST_DIR", root.join("frontend/dist"))?;
         let pi_dir = path("PI_CODING_AGENT_DIR", home.join(".pi/agent"))?;
@@ -128,6 +136,7 @@ impl Config {
             pi_dir,
             home,
             herdr,
+            machines,
         })
     }
 
@@ -406,12 +415,25 @@ async fn run(config: Config) -> Result<()> {
     };
     let (stop, mut shutdown) = watch::channel(false);
     let (revocations, _) = watch::channel(0);
+    let machines = Arc::new(machines::Machines::default());
+    let machine_task = {
+        let machines = machines.clone();
+        let policy = config.machines;
+        let binary = config.herdr.binary.clone();
+        let stop = shutdown.clone();
+        tokio::spawn(async move {
+            machines
+                .run(policy, binary, "ssh".into(), config.state, stop)
+                .await
+        })
+    };
     let app = Arc::new(App {
         auth: Mutex::new(auth),
         local: config.local,
         identity_limit: Default::default(),
         self_cache: Default::default(),
         herdr: config.herdr,
+        machines,
         home: config.home,
         pi_dir: config.pi_dir,
         dist: config.dist,
@@ -436,7 +458,7 @@ async fn run(config: Config) -> Result<()> {
     server.abort();
     ctl_task.abort();
     // The terminal workers observe stop, close their PTYs and reap all attach children.
-    app.terminals.wait_for_exit().await;
+    let _ = tokio::join!(app.terminals.wait_for_exit(), machine_task);
     drop(backend_path);
     drop(control_path);
     outcome
@@ -494,6 +516,7 @@ async fn main() -> Result<()> {
             let status = ask(&config, "status").await?;
             ensure!(plugin::is_running(&status), "gateway not running");
             plugin::report_running(&status, "beardr gateway running").await;
+            machines::report_profiles(&config.herdr.binary, &config.machines).await;
             Ok(())
         }
         "phone-setup" => plugin::phone_setup(&config).await,

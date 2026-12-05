@@ -5,6 +5,12 @@ export interface NamedId {
 
 export type HostPlatform = 'linux' | 'macos' | 'wsl';
 export interface HostInfo extends NamedId { platform: HostPlatform }
+export interface HostStatus extends NamedId {
+  platform: HostPlatform | null;
+  status: 'local' | 'connecting' | 'connected' | 'unavailable' | 'auth_required' | 'incompatible';
+  stale: boolean;
+  updatedAt: number | null;
+}
 
 export interface PaneInfo {
   /** Native IDs are only unique within a host. */
@@ -59,6 +65,7 @@ export interface Stream {
 
 export interface Transport {
   listPanes(): Promise<PaneInfo[]>;
+  listHosts?(): Promise<HostStatus[]>;
   attach(hostId: string, terminalId: string, cols: number, rows: number,
     opts: { takeover?: boolean }): Stream;
   /** Read errors reject; a missing file resolves to null. */

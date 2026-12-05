@@ -14,8 +14,8 @@ use serde_json::{json, Value};
 
 use crate::{ask, fingerprint, private_directory, Config, PLUGIN};
 
-pub fn settings() -> Result<HashMap<String, String>> {
-    let dir = env::var_os("HERDR_PLUGIN_CONFIG_DIR")
+pub fn settings_path() -> Option<PathBuf> {
+    env::var_os("HERDR_PLUGIN_CONFIG_DIR")
         .map(PathBuf::from)
         .or_else(|| {
             let output =
@@ -27,11 +27,15 @@ pub fn settings() -> Result<HashMap<String, String>> {
                 return None;
             }
             Some(PathBuf::from(String::from_utf8(output.stdout).ok()?.trim()))
-        });
-    let Some(dir) = dir else {
+        })
+        .map(|dir| dir.join("env"))
+}
+
+pub fn settings(path: Option<&std::path::Path>) -> Result<HashMap<String, String>> {
+    let Some(path) = path else {
         return Ok(HashMap::new());
     };
-    let contents = match fs::read_to_string(dir.join("env")) {
+    let contents = match fs::read_to_string(path) {
         Ok(contents) => contents,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(HashMap::new()),
         Err(err) => return Err(err).context("read beardr env file"),

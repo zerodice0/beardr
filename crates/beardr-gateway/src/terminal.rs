@@ -1,6 +1,8 @@
 use std::{
     collections::{HashMap, VecDeque},
+    future::pending,
     io,
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -8,13 +10,14 @@ use std::{
 use anyhow::{bail, ensure, Context, Result};
 use tokio::{
     io::AsyncReadExt,
-    process::Child,
+    process::{Child, Command},
     sync::{watch, Mutex as AsyncMutex},
     time::{timeout, Instant},
 };
 
 use crate::{
     host::{pane_not_found, Herdr},
+    machines::MachineError,
     pty::Pty,
 };
 
@@ -26,6 +29,8 @@ const PAUSE_MAX: Duration = Duration::from_secs(10);
 const STALL: Duration = Duration::from_secs(2);
 const IDLE: Duration = Duration::from_secs(30);
 const READY_MAX: Duration = Duration::from_secs(6);
+const SCROLL_TTL: Duration = Duration::from_secs(1);
+const FRAME: &[u8] = b"\x1b[?2026h";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum End {
@@ -35,6 +40,7 @@ pub enum End {
     Exited(Option<i32>),
     Busy,
     PaneNotFound,
+    Machine(MachineError),
     Error,
 }
 
@@ -62,6 +68,7 @@ struct Output {
     paused: bool,
     last_empty: Instant,
     pane_missing: bool,
+    detached: bool,
     exit: Option<End>,
     startup_suffix: Vec<u8>,
 }
@@ -78,6 +85,7 @@ impl Output {
             paused: false,
             last_empty: Instant::now(),
             pane_missing: false,
+            detached: false,
             exit: None,
             startup_suffix: Vec::new(),
         }
@@ -181,7 +189,6 @@ impl Output {
         }
         if !self.ready {
             // v0.9.5 emits synchronized output only when it renders the first direct-attach frame.
-            const FRAME: &[u8] = b"\x1b[?2026h";
             self.startup_suffix.extend_from_slice(data);
             self.ready = self
                 .startup_suffix
@@ -262,6 +269,8 @@ fn continuation(byte: u8) -> bool {
 
 struct InputState {
     pane: String,
+    last_writer: Option<u64>,
+    bottom_checked: Option<Instant>,
     // Mirrors the attach CLI's raw Ctrl+B prefix between browser frames.
     prefix: bool,
 }
@@ -276,6 +285,17 @@ pub struct Session {
 }
 
 impl Session {
+    fn remote_error(&self) -> Option<MachineError> {
+        self.herdr.remote.as_ref().and_then(|remote| remote.error())
+    }
+
+    async fn remote_closed(&self) -> MachineError {
+        match &self.herdr.remote {
+            Some(remote) => remote.closed().await,
+            None => pending().await,
+        }
+    }
+
     fn changed(&self) {
         self.signal
             .send_modify(|generation| *generation = generation.wrapping_add(1));
@@ -294,6 +314,8 @@ impl Session {
         let started = Instant::now();
         let mut tick = tokio::time::interval(Duration::from_millis(50));
         let mut bytes = [0; CHUNK];
+        let mut remote_startup = Vec::new();
+        let remote_attach = self.herdr.remote.is_some();
         let forced = loop {
             if *stop.borrow() {
                 break Some(End::Normal);
@@ -302,6 +324,9 @@ impl Session {
                 let mut out = self.out.lock().unwrap();
                 if out.pane_missing {
                     break Some(End::PaneNotFound);
+                }
+                if out.detached {
+                    break Some(End::Normal);
                 }
                 let now = Instant::now();
                 let count = out.clients.len();
@@ -319,13 +344,29 @@ impl Session {
                 break Some(End::Error);
             }
             tokio::select! {
+                biased;
+                error = self.remote_closed() => break Some(End::Machine(error)),
                 _ = stop.changed() => {},
                 _ = tick.tick() => {},
                 _ = changed.changed() => {},
                 result = self.pty.read(&mut bytes[..budget]), if budget > 0 => match result {
                     Ok(0) => break None,
                     Ok(count) => {
-                        self.out.lock().unwrap().publish(&bytes[..count], Instant::now());
+                        let mut out = self.out.lock().unwrap();
+                        if remote_attach && !ready {
+                            // A remote PTY merges command diagnostics with output. Do not send
+                            // login banners or failed startup diagnostics to browsers.
+                            remote_startup.extend_from_slice(&bytes[..count]);
+                            if let Some(start) = remote_startup.windows(FRAME.len()).position(|bytes| bytes == FRAME) {
+                                out.publish(&remote_startup[start..], Instant::now());
+                                remote_startup.clear();
+                            } else {
+                                let drop = remote_startup.len().saturating_sub(CHUNK);
+                                remote_startup.drain(..drop);
+                            }
+                        } else {
+                            out.publish(&bytes[..count], Instant::now());
+                        }
                         self.changed();
                     },
                     Err(_) => break Some(End::Error),
@@ -356,9 +397,28 @@ impl Session {
         let diagnostic = String::from_utf8_lossy(&diagnostic);
         let mut out = self.out.lock().unwrap();
         let reason = forced.unwrap_or_else(|| {
-            if diagnostic.contains("terminal attach taken over") {
+            if let Some(error) = self.remote_error() {
+                End::Machine(error)
+            } else if remote_attach && code == Some(255) {
+                End::Machine(MachineError::Unavailable)
+            } else if diagnostic.contains("terminal attach taken over")
+                || (remote_attach
+                    && code == Some(1)
+                    && String::from_utf8_lossy(
+                        &out.tail
+                            .range(out.tail.len().saturating_sub(256)..)
+                            .copied()
+                            .collect::<Vec<_>>(),
+                    )
+                    .contains("terminal attach taken over"))
+            {
                 End::Takeover
-            } else if !out.ready && diagnostic.contains("already") && diagnostic.contains("attach")
+            } else if !out.ready
+                && ((!remote_attach
+                    && diagnostic.contains("already")
+                    && diagnostic.contains("attach"))
+                    || String::from_utf8_lossy(&remote_startup)
+                        .contains("already has an attached client"))
             {
                 End::Busy
             } else if !out.ready {
@@ -372,8 +432,10 @@ impl Session {
     }
 }
 
+type SessionKey = (String, String, Option<PathBuf>);
+
 pub struct Terminals {
-    sessions: AsyncMutex<HashMap<String, Arc<Session>>>,
+    sessions: AsyncMutex<HashMap<SessionKey, Arc<Session>>>,
     stop: watch::Receiver<bool>,
 }
 
@@ -402,48 +464,60 @@ impl Terminals {
 
     pub async fn attach(
         &self,
-        herdr: &Herdr,
+        (host_id, herdr): (&str, &Herdr),
         terminal: &str,
         cols: u16,
         rows: u16,
         takeover: bool,
     ) -> Result<Subscription> {
         ensure!(!*self.stop.borrow(), "gateway shutting down");
-        let mut sessions = self.sessions.lock().await;
-        ensure!(!*self.stop.borrow(), "gateway shutting down");
-        sessions.retain(|_, session| session.out.lock().unwrap().exit.is_none());
-        if let Some(session) = sessions.get(terminal) {
-            let session = session.clone();
-            drop(sessions);
-            let _ordered = session.serial_input.lock().await;
-            let mut out = session.out.lock().unwrap();
-            ensure!(
-                !out.pane_missing && out.exit.is_none(),
-                "attach ended; reconnect"
-            );
-            ensure!(out.clients.len() < 16, "too many viewers");
-            let (id, end, replay) = out.join(takeover);
-            if out.writer == Some(id) {
-                let _ = session.pty.resize(cols, rows);
-            }
-            session.changed();
-            let updates = session.signal.subscribe();
-            return Ok(Subscription {
-                session: session.clone(),
-                id,
-                end,
-                replay,
-                writer_on_join: out.writer == Some(id),
-                updates,
-            });
+        let key = (
+            host_id.into(),
+            terminal.into(),
+            herdr
+                .remote
+                .as_ref()
+                .map(|remote| remote.generation().into()),
+        );
+        let existing = self
+            .sessions
+            .lock()
+            .await
+            .get(&key)
+            .filter(|session| session.out.lock().unwrap().exit.is_none())
+            .cloned();
+        if let Some(session) = existing {
+            return Self::join(session, cols, rows, takeover).await;
         }
-        ensure!(sessions.len() < 32, "too many attached panes");
         let pane = herdr
             .pane_for_terminal(terminal)
             .await?
-            .context("unknown terminal")?;
+            .ok_or(PaneNotFound)?;
+        let mut sessions = self.sessions.lock().await;
         ensure!(!*self.stop.borrow(), "gateway shutting down");
-        let (pty, child) = Pty::spawn(herdr, terminal, cols, rows, takeover)?;
+        sessions.retain(|_, session| session.out.lock().unwrap().exit.is_none());
+        if let Some(session) = sessions.get(&key).cloned() {
+            drop(sessions);
+            return Self::join(session, cols, rows, takeover).await;
+        }
+        ensure!(sessions.len() < 32, "too many attached panes");
+        let command = if let Some(remote) = &herdr.remote {
+            if let Some(error) = remote.error() {
+                return Err(error.into());
+            }
+            remote.attach(&pane.terminal_id, takeover)?
+        } else {
+            let mut command = Command::new(&herdr.binary);
+            command
+                .args(["terminal", "attach", &pane.terminal_id])
+                .env("HERDR_SOCKET_PATH", &herdr.socket)
+                .env_remove("HERDR_SESSION");
+            if takeover {
+                command.arg("--takeover");
+            }
+            command
+        };
+        let (pty, child) = Pty::spawn(command, cols, rows)?;
         let (signal, updates) = watch::channel(0);
         let mut out = Output::new();
         let (id, end, replay) = out.join(false);
@@ -454,11 +528,13 @@ impl Terminals {
             out: Mutex::new(out),
             signal,
             serial_input: AsyncMutex::new(InputState {
-                pane,
+                pane: pane.pane_id,
+                last_writer: None,
+                bottom_checked: None,
                 prefix: false,
             }),
         });
-        sessions.insert(terminal.into(), session.clone());
+        sessions.insert(key, session.clone());
         tokio::spawn(session.clone().run(child, self.stop.clone()));
         Ok(Subscription {
             session,
@@ -466,6 +542,39 @@ impl Terminals {
             end,
             replay,
             writer_on_join: true,
+            updates,
+        })
+    }
+
+    async fn join(
+        session: Arc<Session>,
+        cols: u16,
+        rows: u16,
+        takeover: bool,
+    ) -> Result<Subscription> {
+        let mut state = session.serial_input.lock().await;
+        let mut out = session.out.lock().unwrap();
+        if let Some(error) = session.remote_error() {
+            return Err(error.into());
+        }
+        ensure!(
+            !out.pane_missing && !out.detached && out.exit.is_none(),
+            "attach ended; reconnect"
+        );
+        ensure!(out.clients.len() < 16, "too many viewers");
+        let (id, end, replay) = out.join(takeover);
+        if out.writer == Some(id) {
+            state.bottom_checked = None;
+            let _ = session.pty.resize(cols, rows);
+        }
+        session.changed();
+        let updates = session.signal.subscribe();
+        Ok(Subscription {
+            session: session.clone(),
+            id,
+            end,
+            replay,
+            writer_on_join: out.writer == Some(id),
             updates,
         })
     }
@@ -482,13 +591,25 @@ enum PaneInput<'a> {
 }
 
 impl PaneInput<'_> {
-    async fn submit(&self, herdr: &Herdr, pane: &str, terminal: &str) -> Result<bool> {
-        if !herdr.prepare_input(pane, terminal).await? {
-            return Ok(false);
+    async fn submit(&self, herdr: &Herdr, state: &mut InputState, terminal: &str) -> Result<bool> {
+        let checked = Instant::now();
+        let remote = herdr.remote.is_some();
+        if !remote
+            || !state
+                .bottom_checked
+                .is_some_and(|since| checked.duration_since(since) < SCROLL_TTL)
+        {
+            state.bottom_checked = None;
+            if !herdr.prepare_input(&state.pane, terminal).await? {
+                return Ok(false);
+            }
+            if remote {
+                state.bottom_checked = Some(checked);
+            }
         }
         match self {
-            Self::Text(text, paste) => herdr.text(pane, text, *paste).await?,
-            Self::Keys(keys) => herdr.keys(pane, keys).await?,
+            Self::Text(text, paste) => herdr.text(&state.pane, text, *paste).await?,
+            Self::Keys(keys) => herdr.keys(&state.pane, keys).await?,
         }
         Ok(true)
     }
@@ -695,16 +816,30 @@ pub struct Subscription {
 impl Subscription {
     pub fn ready(&self) -> bool {
         let out = self.session.out.lock().unwrap();
-        out.ready && out.writer == Some(self.id) && !out.pane_missing && out.exit.is_none()
+        out.ready
+            && out.writer == Some(self.id)
+            && !out.pane_missing
+            && !out.detached
+            && out.exit.is_none()
+            && self.session.remote_error().is_none()
     }
 
     pub fn stopped(&self) -> Option<End> {
-        self.end.borrow().clone()
+        self.session
+            .remote_error()
+            .map(End::Machine)
+            .or_else(|| self.end.borrow().clone())
     }
 
     pub fn resize(&self, cols: u16, rows: u16) {
         let out = self.session.out.lock().unwrap();
-        if out.writer == Some(self.id) && out.ready && !out.pane_missing && out.exit.is_none() {
+        if out.writer == Some(self.id)
+            && out.ready
+            && !out.pane_missing
+            && !out.detached
+            && out.exit.is_none()
+            && self.session.remote_error().is_none()
+        {
             let _ = self.session.pty.resize(cols, rows);
         }
     }
@@ -758,7 +893,7 @@ impl Subscription {
         let Session {
             herdr, terminal, ..
         } = &*self.session;
-        match input.submit(herdr, &state.pane, terminal).await {
+        match input.submit(herdr, state, terminal).await {
             Ok(true) => return Ok(()),
             Ok(false) => {} // The old ID now refers to a different terminal.
             Err(error) if pane_not_found(&error) => {}
@@ -767,8 +902,9 @@ impl Subscription {
         // An explicit rejection means this input did not enter the herdr queue.
         // Never retry timeouts, disconnections, or other ambiguous failures.
         if let Some(pane) = herdr.pane_for_terminal(terminal).await? {
-            state.pane = pane;
-            match input.submit(herdr, &state.pane, terminal).await {
+            state.pane = pane.pane_id;
+            state.bottom_checked = None;
+            match input.submit(herdr, state, terminal).await {
                 Ok(true) => return Ok(()),
                 Ok(false) => {}
                 Err(error) if pane_not_found(&error) => {}
@@ -785,14 +921,19 @@ impl Subscription {
         if !self.ready() {
             bail!("not the ready input owner");
         }
+        if state.last_writer != Some(self.id) {
+            state.last_writer = Some(self.id);
+            state.bottom_checked = None;
+        }
         let pty = &self.session.pty;
-        timeout(Duration::from_secs(3), async {
+        let send = timeout(Duration::from_secs(3), async {
             match input {
                 Input::Raw(raw) if raw.is_empty() => Ok(()),
                 Input::Raw(raw) => {
                     if let Some(body) = paste_body(&raw)? {
                         if state.prefix {
                             // Keep the complete paste with the raw CLI prefix.
+                            state.bottom_checked = None;
                             pty.write(format!("{PASTE_BEGIN}{body}{PASTE_END}").as_bytes())
                                 .await?;
                             state.prefix = false;
@@ -802,10 +943,12 @@ impl Subscription {
                                 .await
                         }
                     } else if let Some(pending) = attach_prefix(&raw, state.prefix) {
+                        state.bottom_checked = None;
                         pty.write(raw.as_bytes()).await?;
                         state.prefix = pending;
                         Ok(())
                     } else if attach_input(&raw) {
+                        state.bottom_checked = None;
                         pty.write(raw.as_bytes()).await?;
                         Ok(())
                     } else {
@@ -815,9 +958,16 @@ impl Subscription {
                 }
                 Input::Keys(keys) => self.pane_input(&mut state, PaneInput::Keys(&keys)).await,
             }
-        })
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "terminal input timed out"))?
+        });
+        let result = tokio::select! {
+            biased;
+            error = self.session.remote_closed() => Err(error.into()),
+            reply = send => reply.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "terminal input timed out").into())),
+        };
+        if result.is_err() {
+            state.bottom_checked = None;
+        }
+        result
     }
 }
 
@@ -825,6 +975,11 @@ impl Drop for Subscription {
     fn drop(&mut self) {
         let mut out = self.session.out.lock().unwrap();
         out.remove(self.id, End::Normal);
+        // A device may lose access while its socket is blocked on output.
+        // Do not retain an idle remote PTY with no subscribers.
+        if self.session.herdr.remote.is_some() && out.clients.is_empty() {
+            out.detached = true;
+        }
         out.trim();
         self.session.changed();
     }

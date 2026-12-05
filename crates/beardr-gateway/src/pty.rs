@@ -16,38 +16,23 @@ use tokio::{
     process::{Child, Command},
 };
 
-use crate::host::Herdr;
-
 pub struct Pty(AsyncFd<File>);
 
 impl Pty {
-    pub fn spawn(
-        herdr: &Herdr,
-        terminal_id: &str,
-        cols: u16,
-        rows: u16,
-        takeover: bool,
-    ) -> io::Result<(Self, Child)> {
+    pub fn spawn(mut command: Command, cols: u16, rows: u16) -> io::Result<(Self, Child)> {
         let open = openpty(Some(&size(cols, rows)), None)?;
         let master = File::from(open.master);
         fcntl(&master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
         cloexec(&master)?;
         cloexec(&open.slave)?;
         let slave = File::from(open.slave);
-        let mut command = Command::new(&herdr.binary);
         command
-            .args(["terminal", "attach", terminal_id])
-            .env("HERDR_SOCKET_PATH", &herdr.socket)
-            .env_remove("HERDR_SESSION")
             .env("TERM", "xterm-256color")
             .env("COLORTERM", "truecolor")
             .stdin(Stdio::from(slave.try_clone()?))
             .stdout(Stdio::from(slave))
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        if takeover {
-            command.arg("--takeover");
-        }
         // Only async-signal-safe syscalls run in the forked child before exec.
         unsafe {
             command.pre_exec(|| {

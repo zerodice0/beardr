@@ -1,4 +1,4 @@
-import { orderedInput, type OutputChunk, type PaneInfo, type Stream, type StreamEnd, type Transport } from './transport.ts';
+import { orderedInput, type HostStatus, type OutputChunk, type PaneInfo, type Stream, type StreamEnd, type Transport } from './transport.ts';
 
 const errorText: Record<string, string> = {
   attach_busy: '다른 클라이언트가 이 pane에 연결되어 있습니다.',
@@ -8,6 +8,11 @@ const errorText: Record<string, string> = {
   pane_send_failed: 'herdr가 입력을 받지 못했습니다. 자동으로 다시 보내지 않았습니다.',
   pane_not_found: '연결된 pane을 찾지 못해 스트림을 닫았습니다. pane 목록을 새로고침하세요.',
   input_not_ready: '호스트가 아직 입력을 받을 수 없습니다.',
+  unknown_host: '이 머신은 더 이상 공유되지 않습니다.',
+  machine_unavailable: '저장 머신에 연결할 수 없습니다.',
+  machine_auth_required: '호스트에서 저장 머신의 SSH 인증을 확인하세요.',
+  machine_incompatible: '저장 머신의 herdr 버전 또는 설정이 호환되지 않습니다.',
+  remote_keybindings_unsupported: '저장 머신의 키 설정 파일은 읽을 수 없습니다.',
   unauthenticated: '이 기기를 다시 페어링하세요.',
   owner_required: 'PC 주인만 페어링된 기기를 관리할 수 있습니다.',
 };
@@ -44,6 +49,8 @@ export async function apiRequest(path: string, init?: RequestInit): Promise<Resp
 export class WebSocketTransport implements Transport {
   async listPanes(): Promise<PaneInfo[]> { return (await apiRequest('panes')).json(); }
 
+  async listHosts(): Promise<HostStatus[]> { return (await apiRequest('hosts')).json(); }
+
   async readKeybindings(hostId: string, path?: string): Promise<string | null> {
     const query = new URLSearchParams({ hostId });
     if (path !== undefined) query.set('path', path);
@@ -70,6 +77,10 @@ function dimensions(cols: number, rows: number) {
 function endReason(reason: unknown, exitCode?: unknown): StreamEnd | undefined {
   switch (reason) {
     case 'normal': return { kind: 'normal' };
+    case 'unknown_host':
+    case 'machine_unavailable':
+    case 'machine_auth_required':
+    case 'machine_incompatible': return { kind: 'error', error: new GatewayError(reason) };
     case 'takeover': return { kind: 'takeover' };
     case 'flow-control': return { kind: 'flow-control', code: 4008 };
     case 'pty-exit': return Number.isInteger(exitCode) ? { kind: 'pty-exit', exitCode: exitCode as number } : { kind: 'pty-exit' };
