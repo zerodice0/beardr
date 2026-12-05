@@ -525,7 +525,7 @@ async fn discover(
     }
     if status["running"] != true
         || status["compatible"] != true
-        || status["session"] != profile.session
+        || !same_session(&status["session"], &profile.session)
         || !supported(&status)
     {
         return Err(MachineError::Incompatible);
@@ -547,6 +547,16 @@ async fn discover(
         return Err(MachineError::Unavailable);
     }
     Ok((platform, binary.into()))
+}
+
+/// herdr reports its default session as `"session": null`, while saved
+/// machine profiles name it `default`.
+fn same_session(reported: &Value, profile: &str) -> bool {
+    match reported {
+        Value::Null => profile == "default",
+        Value::String(name) => name == profile,
+        _ => false,
+    }
 }
 
 pub fn supported(reply: &Value) -> bool {
@@ -969,6 +979,15 @@ async fn generation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_profile_matches_the_unnamed_server_session() {
+        assert!(same_session(&Value::Null, "default"));
+        assert!(!same_session(&Value::Null, "work"));
+        assert!(same_session(&json!("work"), "work"));
+        assert!(!same_session(&json!("work"), "default"));
+        assert!(!same_session(&json!(1), "default"));
+    }
 
     #[test]
     fn reconcile_changes_labels_without_preserving_disabled_or_removed_profiles() {
