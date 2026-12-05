@@ -95,6 +95,32 @@ finally:
     os.write(1, b'\\x1b[<u')
     termios.tcsetattr(fd, termios.TCSADRAIN, state)
 `, { mode: 0o700 });
+    await writeFile(join(root, 'beardr-history'), `#!/usr/bin/env python3
+for i in range(1, 161):
+    print(f'{"A" * 10 if i <= 110 else "Z" * 10} {i:03d}')
+print('SCROLLBACK_FIXTURE_READY')
+`, { mode: 0o700 });
+    await writeFile(join(root, 'beardr-scroll-app'), `#!/usr/bin/env python3
+import os, re, select, sys, termios, time, tty
+fd = sys.stdin.fileno()
+state = termios.tcgetattr(fd)
+try:
+    tty.setraw(fd)
+    os.write(1, b'\\x1b[?1049h\\x1b[?1000h\\x1b[?1006hWHEEL_APP_READY\\r\\n')
+    data = b''
+    deadline = time.monotonic() + 6
+    while time.monotonic() < deadline and not re.search(rb'\\x1b\\[<64;\\d+;\\d+M', data):
+        if not select.select([fd], [], [], 0.25)[0]: continue
+        data += os.read(fd, 4096)
+    success = re.search(rb'\\x1b\\[<64;\\d+;\\d+M', data) is not None
+finally:
+    os.write(1, b'\\x1b[?1000l\\x1b[?1006l\\x1b[?1049l')
+    termios.tcsetattr(fd, termios.TCSADRAIN, state)
+with open('wheel-app-input.tmp', 'wb') as log:
+    log.write(data)
+os.replace('wheel-app-input.tmp', 'wheel-app-input')
+print('SCROLL_APP_CAPTURED' if success else 'SCROLL_APP_MISSING')
+`, { mode: 0o700 });
     await writeFile(join(root, 'beardr-flood'), `#!/usr/bin/env python3
 import os, sys, time
 cols, rows = os.get_terminal_size()

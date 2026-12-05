@@ -854,15 +854,60 @@ impl ImageTarget {
 pub enum Input {
     Raw(String),
     Keys(Vec<String>),
+    Scroll(Scroll),
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "action", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Scroll {
+    Wheel {
+        steps: i8,
+        column: u16,
+        row: u16,
+        modifiers: u8,
+    },
+    Bottom,
+    Position,
+}
+
+impl Scroll {
+    pub fn valid(&self) -> bool {
+        match self {
+            Self::Wheel {
+                steps, modifiers, ..
+            } => *steps != 0 && steps.unsigned_abs() <= 32 && modifiers & !28 == 0,
+            _ => true,
+        }
+    }
 }
 
 enum PaneInput<'a> {
     Text(&'a str, bool),
     Keys(&'a [String]),
+    ScrollPosition { reset: bool },
 }
 
 impl PaneInput<'_> {
-    async fn submit(&self, herdr: &Herdr, state: &mut InputState, terminal: &str) -> Result<bool> {
+    // Outer None denotes a stale pane ID; the inner value is a scroll position
+    // only for requests that read or set it through the herdr API.
+    async fn submit(
+        &self,
+        herdr: &Herdr,
+        state: &mut InputState,
+        terminal: &str,
+    ) -> Result<Option<Option<u64>>> {
+        if let Self::ScrollPosition { reset } = self {
+            let Some(info) = herdr.input_pane(&state.pane, terminal).await? else {
+                return Ok(None);
+            };
+            let mut offset = Herdr::scroll_offset(&info)?;
+            if *reset && offset != 0 {
+                herdr.scroll_to_bottom(&state.pane).await?;
+                state.bottom_checked = None;
+                offset = 0;
+            }
+            return Ok(Some(Some(offset)));
+        }
         let checked = Instant::now();
         let remote = herdr.remote.is_some();
         if !remote
@@ -872,7 +917,7 @@ impl PaneInput<'_> {
         {
             state.bottom_checked = None;
             if !herdr.prepare_input(&state.pane, terminal).await? {
-                return Ok(false);
+                return Ok(None);
             }
             if remote {
                 state.bottom_checked = Some(checked);
@@ -881,8 +926,9 @@ impl PaneInput<'_> {
         match self {
             Self::Text(text, paste) => herdr.text(&state.pane, text, *paste).await?,
             Self::Keys(keys) => herdr.keys(&state.pane, keys).await?,
+            Self::ScrollPosition { .. } => unreachable!(),
         }
-        Ok(true)
+        Ok(Some(None))
     }
 }
 
@@ -1169,13 +1215,17 @@ impl Subscription {
         ok
     }
 
-    async fn pane_input(&self, state: &mut InputState, input: PaneInput<'_>) -> Result<()> {
+    async fn pane_input(
+        &self,
+        state: &mut InputState,
+        input: PaneInput<'_>,
+    ) -> Result<Option<u64>> {
         let Session {
             herdr, terminal, ..
         } = &*self.session;
         match input.submit(herdr, state, terminal).await {
-            Ok(true) => return Ok(()),
-            Ok(false) => {} // The old ID now refers to a different terminal.
+            Ok(Some(offset)) => return Ok(offset),
+            Ok(None) => {} // The old ID now refers to a different terminal.
             Err(error) if pane_not_found(&error) => {}
             Err(error) => return Err(error),
         }
@@ -1185,8 +1235,8 @@ impl Subscription {
             state.pane = pane.pane_id;
             state.bottom_checked = None;
             match input.submit(herdr, state, terminal).await {
-                Ok(true) => return Ok(()),
-                Ok(false) => {}
+                Ok(Some(offset)) => return Ok(offset),
+                Ok(None) => {}
                 Err(error) if pane_not_found(&error) => {}
                 Err(error) => return Err(error),
             }
@@ -1196,7 +1246,7 @@ impl Subscription {
         Err(PaneNotFound.into())
     }
 
-    pub async fn input(&self, input: Input) -> Result<()> {
+    pub async fn input(&self, input: Input) -> Result<Option<u64>> {
         let mut state = self.session.serial_input.lock().await;
         if !self.ready() {
             bail!("not the ready input owner");
@@ -1205,10 +1255,13 @@ impl Subscription {
             state.last_writer = Some(self.id);
             state.bottom_checked = None;
         }
-        let pty = self.session.pty.lock().unwrap().pty.clone();
+        let (pty, cols, rows) = {
+            let pty = self.session.pty.lock().unwrap();
+            (pty.pty.clone(), pty.cols, pty.rows)
+        };
         let send = timeout(Duration::from_secs(3), async {
             match input {
-                Input::Raw(raw) if raw.is_empty() => Ok(()),
+                Input::Raw(raw) if raw.is_empty() => Ok(None),
                 Input::Raw(raw) => {
                     if let Some(body) = paste_body(&raw)? {
                         if state.prefix {
@@ -1217,7 +1270,7 @@ impl Subscription {
                             pty.write(format!("{PASTE_BEGIN}{body}{PASTE_END}").as_bytes())
                                 .await?;
                             state.prefix = false;
-                            Ok(())
+                            Ok(None)
                         } else {
                             self.pane_input(&mut state, PaneInput::Text(&body, true))
                                 .await
@@ -1226,17 +1279,44 @@ impl Subscription {
                         state.bottom_checked = None;
                         pty.write(raw.as_bytes()).await?;
                         state.prefix = pending;
-                        Ok(())
+                        Ok(None)
                     } else if attach_input(&raw) {
                         state.bottom_checked = None;
                         pty.write(raw.as_bytes()).await?;
-                        Ok(())
+                        Ok(None)
                     } else {
                         self.pane_input(&mut state, PaneInput::Text(&raw, false))
                             .await
                     }
                 }
                 Input::Keys(keys) => self.pane_input(&mut state, PaneInput::Keys(&keys)).await,
+                Input::Scroll(Scroll::Wheel {
+                    steps,
+                    column,
+                    row,
+                    modifiers,
+                }) => {
+                    state.bottom_checked = None;
+                    // The outer terminal's DEC mouse modes do not tell us the pane app's modes.
+                    // Herdr attach routes each wheel report to scrollback, app mouse or app arrows.
+                    let button = (if steps > 0 { 64 } else { 65 }) | modifiers;
+                    let column = column.min(cols.saturating_sub(1)) + 1;
+                    let row = row.min(rows.saturating_sub(1)) + 1;
+                    let report = format!("\x1b[<{button};{column};{row}M");
+                    pty.write(report.repeat(usize::from(steps.unsigned_abs())).as_bytes())
+                        .await?;
+                    state.prefix = false;
+                    Ok(None)
+                }
+                Input::Scroll(scroll) => {
+                    self.pane_input(
+                        &mut state,
+                        PaneInput::ScrollPosition {
+                            reset: matches!(scroll, Scroll::Bottom),
+                        },
+                    )
+                    .await
+                }
             }
         });
         let result = tokio::select! {

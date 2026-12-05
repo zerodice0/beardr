@@ -661,6 +661,32 @@ async fn input_rpc_order_pty_exceptions_and_pane_move() {
     }
     assert_eq!(started, b"\x1b[?2026h");
 
+    let (mut observer, _) = tokio_tungstenite::connect_async(ws_request(addr, ORIGIN))
+        .await
+        .unwrap();
+    write(
+        &mut observer,
+        json!({"type":"attach","hostId":"local","terminalId":"t1","cols":80,"rows":24}),
+    )
+    .await;
+    let snapshot = read(&mut observer).await;
+    assert_eq!(snapshot["role"], "observer");
+    write(
+        &mut observer,
+        json!({"type":"pty-ack","offset":snapshot["offset"]}),
+    )
+    .await;
+    write(
+        &mut observer,
+        json!({"type":"scroll","id":90,"scroll":{"action":"bottom"}}),
+    )
+    .await;
+    assert_eq!(
+        read(&mut observer).await,
+        json!({"type":"error","id":90,"code":"input_not_ready"})
+    );
+    drop(observer);
+
     async fn accept_output(browser: &mut Browser, id: u32, pty: &str) {
         let mut output = Vec::new();
         let mut accepted = false;
@@ -677,6 +703,18 @@ async fn input_rpc_order_pty_exceptions_and_pane_move() {
         }
         assert_eq!(output, pty.as_bytes());
     }
+
+    let wheel = |id, steps| {
+        json!({"type":"scroll","id":id,"scroll":
+        {"action":"wheel","steps":steps,"column":100,"row":2,"modifiers":4}})
+    };
+    write(&mut browser, wheel(91, 33)).await;
+    assert_eq!(
+        read(&mut browser).await,
+        json!({"type":"error","id":91,"code":"input_not_ready"})
+    );
+    write(&mut browser, wheel(92, -2)).await;
+    accept_output(&mut browser, 92, "\x1b[<69;80;3M\x1b[<69;80;3M").await;
 
     let raw = |id, text| json!({"type":"input","id":id,"data":text});
     let keys = |id, key| json!({"type":"send-keys","id":id,"keys":[key]});

@@ -456,23 +456,32 @@ impl Herdr {
             .then_some(info))
     }
 
+    pub async fn scroll_to_bottom(&self, pane: &str) -> Result<()> {
+        self.rpc(
+            "pane.scroll",
+            json!({"pane_id":pane,"offset_from_bottom":0}),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub fn scroll_offset(info: &Value) -> Result<u64> {
+        match info.get("scroll").filter(|scroll| !scroll.is_null()) {
+            Some(scroll) => scroll["offset_from_bottom"]
+                .as_u64()
+                .context("invalid herdr scroll offset"),
+            None => Ok(0),
+        }
+    }
+
     // A fresh read avoids stale scroll events after PTY input or pane moves.
     // The ID can also be stale: verify that it still names our terminal.
     pub async fn prepare_input(&self, pane: &str, terminal: &str) -> Result<bool> {
         let Some(info) = self.input_pane(pane, terminal).await? else {
             return Ok(false);
         };
-        if let Some(scroll) = info.get("scroll").filter(|scroll| !scroll.is_null()) {
-            let offset = scroll["offset_from_bottom"]
-                .as_u64()
-                .context("invalid herdr scroll offset")?;
-            if offset != 0 {
-                self.rpc(
-                    "pane.scroll",
-                    json!({"pane_id":pane,"offset_from_bottom":0}),
-                )
-                .await?;
-            }
+        if Self::scroll_offset(&info)? != 0 {
+            self.scroll_to_bottom(pane).await?;
         }
         Ok(true)
     }

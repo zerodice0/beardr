@@ -82,19 +82,23 @@
 | 게이트웨이 → 브라우저 | `{"type":"input-ready"}` | attach의 첫 화면을 확인하고 입력권을 얻으면 보낸다. 로컬 연결에만 이미지 업로드에 쓰는 `imageToken` 필드(32자리 소문자 16진수)를 추가한다. 입력권을 가진 브라우저가 닫히면 가장 먼저 접속한 관찰자가 입력권을 얻는다. |
 | 브라우저 → 게이트웨이 | `{"type":"input","id":1,"data":"한글"}` | UTF-8 원시 입력은 herdr `pane.send_text`, 붙여넣기는 `pane.send_input`으로 보낸다. attach에서 해석해야 하는 입력만 PTY에 쓴다. `data`는 Base64가 아니다. |
 | 브라우저 → 게이트웨이 | `{"type":"send-keys","id":2,"keys":["shift+enter"]}` | pane ID로 herdr의 `pane.send_keys`를 호출한다. |
-| 게이트웨이 → 브라우저 | `{"type":"input-accepted","id":2}` | herdr 소켓의 입력 큐 수락 응답을 받았거나, attach 예외에서 PTY 로컬 쓰기가 끝났다. 빈 입력은 아무 작업 없이 성공한다. 어느 경로에서도 pane의 프로그램이 읽거나 처리했음을 보장하지 않는다. |
+| 브라우저 → 게이트웨이 | `{"type":"scroll","id":3,"scroll":{"action":"wheel","steps":2,"column":10,"row":5,"modifiers":0}}` | 양수는 과거 출력 쪽, 음수는 최신 출력 쪽 휠 입력을 보낸다. `steps`는 ±1–32이며, 좌표는 0부터 시작하는 셀 번호다. `modifiers`의 Shift·Alt·Ctrl 비트는 각각 4·8·16이다. |
+| 브라우저 → 게이트웨이 | `{"type":"scroll","id":4,"scroll":{"action":"bottom"}}` 또는 `{"type":"scroll","id":4,"scroll":{"action":"position"}}` | `bottom`은 `pane.scroll`로 맨 아래로 이동하고, `position`은 `pane.get`으로 위치를 읽는다. 두 응답에는 `offsetFromBottom`(하단 기준 줄 수)이 포함된다. |
+| 게이트웨이 → 브라우저 | `{"type":"input-accepted","id":2}` | herdr 소켓의 응답을 받았거나, attach 예외에서 PTY 로컬 쓰기가 끝났다. 빈 입력은 아무 작업 없이 성공한다. 어느 경로에서도 pane의 프로그램이 읽거나 처리했음을 보장하지 않는다. |
 | 브라우저 → 게이트웨이 | `{"type":"resize","cols":100,"rows":32}` | 입력권이 있는 연결만 크기를 바꾼다. |
 | 브라우저 → 게이트웨이 | `{"type":"detach"}` | 이 연결을 끝낸다. herdr의 원래 pane 프로세스는 종료하지 않는다. |
 | 게이트웨이 → 브라우저 | `{"type":"pty-exit","reason":"pty-exit","exitCode":0}` | 종료 이유(`normal`, `takeover`, `flow-control`, `pty-exit`). `exitCode`는 확인할 수 있을 때만 보낸다. |
 | 게이트웨이 → 브라우저 | `{"type":"error","id":2,"code":"pane_send_failed"}` | herdr가 입력 큐 수락을 거부했다(예: 큐가 가득 찼거나 닫힘). 연결한 pane을 복구하지 못하면 `pane_not_found`를 보낸다. 그 밖의 입력 실패는 `input_failed`다. `id`가 없는 `attach_busy`, `pane_not_found`, `error`는 스트림 종료를 뜻한다. 머신 오류는 `unknown_host`(미허용·비활성·삭제), `machine_unavailable`(연결 불가), `machine_auth_required`(SSH 인증 실패), `machine_host_key_error`(호스트 키 불일치·미등록, 관리자 조치 필요), `machine_ssh_unsupported`(로컬 OpenSSH 8.7 미만), `machine_herdr_missing`(원격에서 herdr 실행 파일을 찾지 못함), `machine_target_changed`(같은 ID의 SSH 대상이 바뀜), `machine_session_refused`(원격 sshd의 세션 수 제한 등으로 새 세션 거부), `machine_incompatible`(지원하지 않는 herdr 버전 또는 설정)으로 알린다. |
 
-브라우저는 `input`, `send-keys`, 이미지 첨부를 같은 FIFO에 넣는다. WebSocket 입력은 해당 `id`의 `input-accepted` 또는 `error`를, 이미지 첨부는 HTTP 응답을 기다린 뒤에만 다음 입력을 보낸다. `id`는 32비트 부호 없는 정수다. 일반 입력 오류는 해당 Promise만 거부한다. `pane_not_found`는 스트림도 종료하므로 뒤의 입력을 처리하지 않는다. 연결이 끊기면 진행 중인 입력과 대기 중인 입력을 모두 거부한다. 이미 일부를 받았는지 알 수 없는 경우가 있으므로 실패한 입력을 자동으로 다시 보내지 않는다.
+브라우저는 `input`, `send-keys`, `scroll`, 이미지 첨부를 같은 FIFO에 넣는다. WebSocket 입력은 해당 `id`의 `input-accepted` 또는 `error`를, 이미지 첨부는 HTTP 응답을 기다린 뒤에만 다음 입력을 보낸다. `id`는 32비트 부호 없는 정수다. 일반 입력 오류는 해당 Promise만 거부한다. `pane_not_found`는 스트림도 종료하므로 뒤의 입력을 처리하지 않는다. 연결이 끊기면 진행 중인 입력과 대기 중인 입력을 모두 거부한다. 이미 일부를 받았는지 알 수 없는 경우가 있으므로 실패한 입력을 자동으로 다시 보내지 않는다.
 
 게이트웨이는 입력권과 준비 상태를 확인한 뒤 입력을 한 번에 하나씩 처리한다. herdr 0.9.5에서 `pane.send_text`, `pane.send_input`, `pane.send_keys`는 같은 pane 입력 큐에 기록하므로, 성공한 소켓 입력끼리는 큐 순서가 보장된다. 로컬의 일반 원시 입력, 붙여넣기, 논리 키는 전송 직전 `pane.get`으로 하단 기준 스크롤 위치를 읽고, 0이 아닐 때만 `pane.scroll(0)`을 호출한다. herdr 0.9.5의 `pane.scroll_changed` 구독도 100ms 주기로 내부에서 `pane.get`을 호출한다. 입력마다 소켓 왕복이 하나 더 들지만, 구독 알림이 늦거나 pane이 이동해 이전 ID로 구독이 남는 문제를 피한다. 조회·스크롤·입력이 하나의 원자적 연산은 아니므로, 조회 직후 다른 클라이언트가 스크롤하면 그 변화까지 반영하지는 못한다.
 
 원격은 `pane.get`으로 터미널 ID와 하단 스크롤을 확인한 시각을 최대 1초 동안 재사용한다. 같은 입력권으로 연속 타이핑할 때는 입력 RPC만 보내므로 왕복이 한 번이다. 권한 변경, attach 전용 입력, 오류나 pane 재탐색이 있으면 캐시를 초기화한다. 외부 클라이언트가 그 사이 스크롤을 변경하면 다음 확인 전까지는 화면을 하단으로 되돌리지 않을 수 있다. 머신이 하나라도 있을 때만 브라우저가 5초마다 목록을 갱신하며, 게이트웨이는 머신 목록을 5초마다 `session.snapshot`으로 갱신하고 브라우저에는 목록 필드만 보낸다. 머신별 재연결 대기는 약 2초에서 시작해 최대 약 60초까지 증가한다. 느린 머신을 기다리느라 HTTP 목록 응답을 멈추지 않는다.
 
 pane이 다른 workspace로 옮겨져 herdr가 `pane_not_found`로 요청을 거부하거나, `pane.get`의 `terminal_id`가 연결한 터미널과 다르면 `pane.list`에서 원래 `terminal_id`를 찾는다. 찾으면 새 pane ID로 한 번 더 시도한다. 다시 유효한 pane을 확인하지 못하면 입력과 스트림에 `pane_not_found`를 보내고 attach를 닫는다. 타임아웃이나 소켓 단절은 이미 입력을 받았는지 알 수 없으므로 재시도하지 않는다. 각 입력에 적용하는 3초 한도에는 조회, 조건부 스크롤, 입력 RPC와 pane 복구 시도가 모두 포함된다.
+
+로컬·저장 머신의 휠 요청은 attach PTY에 보낸다. 브라우저에 보이는 마우스 모드는 attach의 캡처 설정이므로 pane 앱의 모드를 알 수 없다. herdr는 실행 중인 앱의 모드를 보고, 마우스 보고가 켜져 있으면 앱에 휠 이벤트를 보내고 대체 화면과 대체 스크롤 모드가 함께 켜져 있으면 앱에 방향키를 보낸다. 그 외에는 pane의 스크롤백을 움직인다. 스크롤 위치는 pane의 공유 상태이므로 같은 화면을 보는 다른 기기에도 변화가 보인다. 관찰자는 입력권을 얻기 전에는 스크롤할 수 없다.
 
 기존처럼 attach는 출력과 크기 변경을 맡는다. 수식키 없는 PgUp·PgDn(Kitty 형식 포함), 마우스 보고, 포커스 이벤트(`CSI I`/`CSI O`), 원시 Ctrl+B attach 접두키와 이어지는 원시 입력도 attach가 해석한다. 포커스 이벤트를 소켓으로 우회하지 않고 attach에 넘겨 herdr가 해석하도록 한다. herdr 0.9.5의 일반 클라이언트는 포커스를 얻을 때 설정에 따라 재그리기와 색상 모드 질의를 하지만, 같은 버전의 직접 `terminal attach` 경로에서는 이 동작을 호출하지 않는다. 접두키 판정은 Kitty·modifyOtherKeys 키 코드와 수식키를 해석하며 Caps Lock·Num Lock 비트는 무시한다. **PTY 로컬 쓰기는 pane 큐 수락 응답이 아니므로 이 예외와 소켓 입력 사이에는 pane 순서를 보장하지 않는다.**
 

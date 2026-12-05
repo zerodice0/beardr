@@ -1,7 +1,7 @@
 import { clampFontSize } from './terminal-preferences.ts';
 
 export function bindTerminalPinch(element: HTMLElement, canvas: HTMLCanvasElement, readFontSize: () => number,
-  settle: (size?: number) => void, signal: AbortSignal) {
+  settle: (size?: number) => void, signal: AbortSignal, onPinchStart?: () => void) {
   let pinch: { ids: readonly [number, number]; distance: number; base: number; preview: number; cancelled: boolean; released: boolean } | undefined;
   const distance = (a: Touch, b: Touch) => Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
 
@@ -19,6 +19,7 @@ export function bindTerminalPinch(element: HTMLElement, canvas: HTMLCanvasElemen
     if (!pinch) {
       if (event.type !== 'touchstart' || touches.length < 2) return;
       const [first, second] = touches;
+      onPinchStart?.();
       const base = readFontSize();
       pinch = { ids: [first.identifier, second.identifier], distance: Math.max(1, distance(first, second)),
         base, preview: base, cancelled: false, released: false };
