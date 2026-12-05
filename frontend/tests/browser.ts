@@ -5,6 +5,7 @@ import { chromium, type Page } from 'playwright';
 import { createServer } from 'vite';
 import type { DemoInput } from '../src/fake-transport.ts';
 import { defaultEntries } from '../src/keybar-model.ts';
+import { checkAgentPicker } from './agent-picker-browser.ts';
 import { checkKeyboardViewport } from './keyboard-viewport-browser.ts';
 import { checkSidebar, closeSettings, openSettings } from './sidebar-browser.ts';
 import { checkTerminalControls } from './terminal-controls-browser.ts';
@@ -475,6 +476,7 @@ try {
     const refreshPage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     try { await checkPaneRefresh(refreshPage, origin); } finally { await refreshPage.close(); }
     await checkSidebar(browser, origin);
+    await checkAgentPicker(browser, origin);
     await checkTerminalControls(browser, origin);
     await checkTerminalFontFallback(browser, origin);
     await checkKeyboardViewport(browser, origin);

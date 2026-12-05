@@ -1,3 +1,14 @@
+#open-agent-picker {
+  flex: none;
+  min-height: var(--touch);
+  margin: 0 max(8px, env(safe-area-inset-right)) 0 max(8px, env(safe-area-inset-left));
+  padding-inline: 8px;
+  border-color: transparent;
+  background: transparent;
+  text-align: start;
+}
+#open-agent-picker:hover { background: var(--key); }
+
 #agent-picker {
   box-sizing: border-box;
   inline-size: min(34rem, calc(100% - max(12px, env(safe-area-inset-left)) - max(12px, env(safe-area-inset-right))));
@@ -16,7 +27,7 @@
 .agent-picker-head h2 { font-size: var(--text-heading); font-weight: 650; text-wrap: balance; }
 .agent-picker-head button, .agent-picker-reset { min-height: var(--touch); padding-inline: 12px; }
 .agent-picker-filters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-block: 12px; }
-.agent-picker-filters label { display: grid; min-width: 0; gap: 4px; color: var(--dim); font-size: var(--text-meta); }
+.agent-picker-filters > * { display: grid; min-width: 0; gap: 4px; color: var(--dim); font-size: var(--text-meta); }
 .agent-picker-search { grid-column: 1 / -1; }
 .agent-picker-filters :is(input, select) { box-sizing: border-box; width: 100%; min-width: 0; min-height: var(--touch); padding: 4px 8px; color: var(--glyph); font-size: 16px; }
 .agent-picker-results [role='status'] { margin: 0 0 8px; color: var(--dim); text-wrap: pretty; font-variant-numeric: tabular-nums; }

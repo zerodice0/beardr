@@ -1,5 +1,6 @@
 import { FitAddon, Ghostty, Terminal } from '@zerodice0/ghostty-web';
 import wasmUrl from '@zerodice0/ghostty-web/ghostty-vt.wasm?url';
+import { createAgentPicker } from './agent-picker.ts';
 import { byId, createEditor } from './editor.ts';
 import { bindImageAttachment } from './image-attachment.ts';
 import { bindKeyGesture } from './key-gesture.ts';
@@ -594,6 +595,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     const fit = new FitAddon();
     const current: NonNullable<typeof session> = { pane, terminal, events: new AbortController(), attempt, graphicsViewer };
     session = current;
+    agentPicker.update(panes, hosts, pane);
     try {
       terminal.loadAddon(fit);
       terminal.open(container);
@@ -755,10 +757,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     if (details.length) button.setAttribute('aria-describedby', details.map(detail => detail.id).join(' '));
     button.disabled = stale;
     button.setAttribute('aria-current', String(selected === key));
-    button.addEventListener('click', () => {
-      selectPane(pane);
-      sidebar.closeDrawer();
-    });
+    button.addEventListener('click', () => choosePane(pane));
     paneButtons.set(key, button);
     li.append(button);
     return li;
@@ -836,6 +835,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
       panes = await readPanes().catch(() => panes);
       if (transport.listHosts) hosts = await transport.listHosts().catch(() => hosts);
       renderPanes();
+      agentPicker.update(panes, hosts, session?.pane);
       const current = session;
       const fresh = current && panes.find(pane => paneKey(pane) === paneKey(current.pane));
       if (current && fresh) {
@@ -900,6 +900,15 @@ export async function start(transport: Transport, options: { demo?: boolean; che
       selectPane(selected ?? panes[0]);
     }
   });
+  function choosePane(pane: PaneInfo) {
+    selectPane(pane);
+    sidebar.closeDrawer();
+  }
+  const agentPicker = createAgentPicker(byId<HTMLButtonElement>('open-agent-picker'), {
+    choose: choosePane,
+    refresh: () => { void refreshPanes(); },
+  });
+  agentPicker.update(panes, hosts);
   if (panes[0]) selectPane(panes[0]);
   else setStatus('선택할 pane이 없습니다.');
   const sidebar = bindSidebar({

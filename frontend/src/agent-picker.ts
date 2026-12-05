@@ -19,16 +19,16 @@ export function createAgentPicker(trigger: HTMLButtonElement, options: {
     <div class="agent-picker-layout">
       <header class="agent-picker-head">
         <h2 id="agent-picker-title">에이전트 선택</h2>
-        <form method="dialog"><button type="submit">닫기</button></form>
+        <form method="dialog"><button type="submit" autofocus>닫기</button></form>
       </header>
       <div class="agent-picker-filters">
-        <label class="agent-picker-search">이름 검색<input type="search" autocomplete="off" autofocus></label>
-        <label>머신<select data-filter="machine"></select></label>
-        <label>프로젝트<select data-filter="project"></select></label>
-        <label>상태<select data-filter="state"></select></label>
-        <label>정렬<select data-filter="sort">
+        <label class="agent-picker-search">이름 검색<input type="search" autocomplete="off"></label>
+        <div><label for="agent-picker-machine">머신</label><select id="agent-picker-machine"></select></div>
+        <div><label for="agent-picker-project">프로젝트</label><select id="agent-picker-project"></select></div>
+        <div><label for="agent-picker-state">상태</label><select id="agent-picker-state"></select></div>
+        <div><label for="agent-picker-sort">정렬</label><select id="agent-picker-sort">
           <option value="attention">주의 필요순</option><option value="recent">머신별 최근 상태 변경순</option>
-        </select></label>
+        </select></div>
       </div>
       <div class="agent-picker-results">
         <p role="status"></p>
@@ -41,7 +41,7 @@ export function createAgentPicker(trigger: HTMLButtonElement, options: {
   trigger.setAttribute('aria-haspopup', 'dialog');
 
   const search = dialog.querySelector('input')!;
-  const select = (filter: string) => dialog.querySelector<HTMLSelectElement>(`select[data-filter="${filter}"]`)!;
+  const select = (filter: string) => dialog.querySelector<HTMLSelectElement>(`#agent-picker-${filter}`)!;
   const machine = select('machine');
   const project = select('project');
   const state = select('state');
@@ -118,6 +118,7 @@ export function createAgentPicker(trigger: HTMLButtonElement, options: {
   dialog.addEventListener('close', () => {
     if (trigger.getClientRects().length && document.activeElement === document.body) trigger.focus();
   });
+  window.addEventListener('popstate', () => { if (dialog.open) dialog.close(); });
   search.addEventListener('input', render);
   for (const input of [machine, project, state, sort]) input.addEventListener('change', render);
   reset.onclick = () => {

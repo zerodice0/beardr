@@ -910,8 +910,7 @@ mod tests {
             {"workspace_id":"second","label":"Also main","worktree":worktree(false)},
             {"workspace_id":"child","label":"Worktree","worktree":worktree(true)}
         ]);
-        let list =
-            project_list(panes, &workspaces, &json!([]), "machine", "Label", "linux").unwrap();
+        let list = project_list(panes, &workspaces, &json!([]), &Value::Null, "machine", "Label", "linux").unwrap();
         let child = &list[0]["workspace"];
         let second = &list[1]["workspace"];
         assert_eq!(child["order"], 2);
