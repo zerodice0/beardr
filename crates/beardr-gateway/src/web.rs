@@ -198,7 +198,10 @@ async fn pair(State(app): State<Shared>, headers: HeaderMap, Json(input): Json<P
         .pair(ip, &input.code, &input.label, Instant::now());
     match result {
         Ok(token) => (StatusCode::NO_CONTENT, [(header::SET_COOKIE, format!("{COOKIE_NAME}={token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age={COOKIE_AGE}"))]).into_response(),
-        Err(PairError::Invalid) => error(StatusCode::UNAUTHORIZED, "invalid_code"),
+        Err(PairError::Invalid { attempts_remaining }) => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": {"code": "invalid_code", "attemptsRemaining": attempts_remaining}})),
+        ).into_response(),
         Err(PairError::Storage) => error(StatusCode::SERVICE_UNAVAILABLE, "pairing_unavailable"),
         Err(PairError::RateLimited(seconds)) => {
             let mut response = error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");

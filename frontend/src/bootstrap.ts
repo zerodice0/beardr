@@ -1,0 +1,36 @@
+import { byId } from './editor.ts';
+import { showStartupError, start } from './main.ts';
+import { currentAccess, manageDevices, takePairCode, waitForPairing } from './web-access.ts';
+import { WebSocketTransport } from './web-transport.ts';
+
+function showWorkbench() {
+  byId('access-screen').hidden = true;
+  byId('workbench').hidden = false;
+  byId('pane-toggle').hidden = false;
+}
+
+async function boot() {
+  const qrCode = takePairCode();
+  const mode = new URLSearchParams(location.search).get('transport');
+  const demo = mode === 'fake' || (import.meta.env.DEV && mode !== 'websocket');
+  if (demo) {
+    const { FakeTransport } = await import('./fake-transport.ts');
+    byId('demo-badge').hidden = false;
+    showWorkbench();
+    await start(new FakeTransport(), { demo: true }).catch(showStartupError);
+    return;
+  }
+  const access = await currentAccess() ?? await waitForPairing(qrCode);
+  showWorkbench();
+  if (access.role === 'owner') manageDevices();
+  await start(new WebSocketTransport(), {
+    async onConnectionError() {
+      if (access.role === 'device' && await currentAccess() === null) location.reload();
+    },
+  }).catch(showStartupError);
+}
+
+void boot().catch(() => {
+  byId('access-status').hidden = false;
+  byId('access-status').textContent = '게이트웨이에 연결할 수 없습니다. PC의 게이트웨이와 Tailscale 연결을 확인한 뒤 새로고침하세요.';
+});

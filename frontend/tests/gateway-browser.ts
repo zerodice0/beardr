@@ -1,0 +1,184 @@
+import assert from 'node:assert/strict';
+import { fileURLToPath } from 'node:url';
+import { setTimeout as pause } from 'node:timers/promises';
+import { chromium, type Page } from 'playwright';
+import { withGateway } from './gateway-fixture.ts';
+
+const evidence = fileURLToPath(new URL('../../spike/output/web-gateway/', import.meta.url));
+type Frame = { type: string; id?: number; offset?: number; data?: string; keys?: string[]; cols?: number; rows?: number };
+const ready = (page: Page) => page.getByText('연결됨', { exact: true }).waitFor();
+const observe = (page: Page) => {
+  const sent: Frame[] = [], received: Frame[] = [];
+  page.on('websocket', ws => {
+    ws.on('framesent', event => sent.push(JSON.parse(event.payload.toString())));
+    ws.on('framereceived', event => received.push(JSON.parse(event.payload.toString())));
+  });
+  return { sent, received, output(from = 0) {
+    return Buffer.concat(received.slice(from).filter(frame => frame.type === 'snapshot' || frame.type === 'pty-data')
+      .map(frame => Buffer.from(frame.data ?? '', 'base64'))).toString('utf8');
+  } };
+};
+async function until(condition: () => unknown, message: string, timeout = 8500) {
+  const end = Date.now() + timeout;
+  do { if (condition()) return; await pause(25); } while (Date.now() < end);
+  assert.fail(message);
+}
+async function paste(page: Page, text: string, source: 'paste' | 'beforeinput' = 'paste') {
+  await page.locator('#terminal textarea').evaluate((el, { text, source }) => {
+    el.focus();
+    const data = new DataTransfer();
+    data.setData('text/plain', text);
+    el.dispatchEvent(source === 'paste' ? new ClipboardEvent('paste', { clipboardData: data, cancelable: true, bubbles: true })
+      : new InputEvent('beforeinput', { inputType: 'insertFromPaste', dataTransfer: data, cancelable: true, bubbles: true }));
+  }, { text, source });
+}
+
+await withGateway(evidence, async ({ origin, issueCode }) => {
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH || undefined,
+    args: ['--no-proxy-server', '--host-resolver-rules=MAP *.beardr.test.ts.net 127.0.0.1', ...(process.platform === 'linux'
+      ? ['--use-gl=angle', '--use-angle=gl-egl', '--ignore-gpu-blocklist', '--enable-gpu-rasterization'] : [])] });
+  try {
+    const errors: string[] = [];
+    const owner = await browser.newPage({ ignoreHTTPSErrors: true, viewport: { width: 1440, height: 900 } });
+    owner.setDefaultTimeout(9000);
+    owner.on('pageerror', error => errors.push(error.message));
+    const frames = observe(owner);
+    const panes = owner.waitForResponse('**/api/panes');
+    const ownerSession = owner.waitForResponse('**/api/session');
+    await owner.goto(`https://owner.${origin}/`);
+    assert.equal((await (await ownerSession).json()).role, 'owner');
+    assert.equal((await (await panes).json()).length, 1);
+    await ready(owner);
+    await until(() => frames.output().includes('BEARDR_READY$'), 'Disposable shell prompt missing');
+    assert.equal(await owner.locator('.pane-choice').count(), 1);
+    console.log('owner: unaided authentication, pane list, attachment and shell prompt');
+    console.log('renderer:', await owner.evaluate(() => {
+      const gl = document.createElement('canvas').getContext('webgl');
+      const info = gl?.getExtension('WEBGL_debug_renderer_info');
+      return gl && info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : 'unavailable';
+    }));
+    await owner.screenshot({ path: `${evidence}owner-1440x900.png` });
+
+    const enter = owner.locator('#keybar').getByRole('button', { name: 'Enter', exact: true });
+    async function command(text: string) {
+      const first = frames.sent.length;
+      await owner.locator('#terminal textarea').focus();
+      await owner.keyboard.insertText(text);
+      await until(() => frames.sent.slice(first).some(frame => frame.type === 'input' && frame.data === text), 'Raw input missing');
+      const raw = frames.sent.slice(first).find(frame => frame.type === 'input' && frame.data === text);
+      await until(() => frames.received.some(frame => frame.type === 'input-accepted' && frame.id === raw?.id), 'Raw input not accepted');
+      // Refer to the actual shell echo before issuing a logical key: herdr 0.9.5 has no pane-delivery ACK.
+      const lastWord = text.match(/([A-Za-z0-9_]+)'?$/)?.[1];
+      await until(() => lastWord && frames.output().includes(lastWord), 'Raw input not echoed by pane');
+      await enter.click();
+      await until(() => frames.sent.slice(first).some(frame => frame.type === 'send-keys' && frame.keys?.[0] === 'enter'), 'Logical Enter missing');
+    }
+    await command("printf '%s%s\\n' 'GW_' 'OUTPUT'");
+    await until(() => frames.output().includes('GW_OUTPUT'), 'Terminal command output missing');
+    console.log('input: raw terminal input and key-bar logical Enter round trip');
+
+    const resizeAt = frames.sent.length;
+    const sizeOutput = frames.received.length;
+    const before = await owner.locator('#dimensions').textContent();
+    await owner.setViewportSize({ width: 1060, height: 720 });
+    await until(() => frames.sent.slice(resizeAt).some(frame => frame.type === 'resize' && `${frame.cols}×${frame.rows}` !== before), 'Resize frame missing');
+    const lastSize = frames.sent.findLast(frame => frame.type === 'resize');
+    // herdr redraws the newly sized grid. Check the last row and its width in the remote redraw.
+    await until(() => frames.output(sizeOutput).includes(`\x1b[${lastSize?.rows};1H${' '.repeat(lastSize?.cols ?? 0)}\x1b`), 'Resized grid not returned by herdr');
+    console.log('resize: herdr redraw matches the browser grid');
+
+    for (const [source, suffix] of [['paste', 'abc'], ['beforeinput', 'def']] as const) {
+      const testText = `a\x1b[201~b\x01\x9b${suffix}`;
+      const start = frames.sent.length;
+      await paste(owner, testText, source);
+      await until(() => frames.sent.slice(start).some(frame => frame.type === 'input'), `No input for ${source}`);
+      const frame = frames.sent.slice(start).find(frame => frame.type === 'input');
+      assert.equal(frame?.data, `\x1b[200~a[201~b${suffix}\x1b[201~`);
+      await until(() => frames.output().includes(`a[201~b${suffix}`), 'Sanitized paste not echoed');
+      const clear = frames.sent.length;
+      await owner.locator('#terminal textarea').press('Control+U');
+      await until(() => frames.sent.slice(clear).some(frame => (frame.type === 'input' && frame.data === '\x15') ||
+        (frame.type === 'send-keys' && frame.keys?.[0] === 'ctrl+u')), 'Line clear was not sent');
+    }
+    console.log('paste: clipboard and beforeinput strip C0/C1 and preserve only Ghostty wrapper');
+
+    const mobile = await browser.newPage({ ignoreHTTPSErrors: true, viewport: { width: 390, height: 844 },
+      isMobile: true, hasTouch: true });
+    mobile.setDefaultTimeout(9000);
+    mobile.on('pageerror', error => errors.push(error.message));
+    const deviceFrames = observe(mobile);
+    const code = await issueCode();
+    assert.match(code, /^\d{6}$/);
+    const deviceUrl = `https://device.${origin}/`;
+    await mobile.goto(deviceUrl);
+    await mobile.getByRole('heading', { name: '기기 페어링' }).waitFor();
+    await mobile.locator('#pair-code').fill(code === '000000' ? '111111' : '000000');
+    await mobile.getByRole('button', { name: '기기 연결' }).click();
+    await mobile.getByText('코드가 틀렸습니다. 4회 더 시도할 수 있습니다.').waitFor();
+    await mobile.screenshot({ path: `${evidence}pair-390x844.png` });
+    // Honor the real pair endpoint's first-failure backoff before exercising the QR flow.
+    await pause(1050);
+    await mobile.goto(`${deviceUrl}#pair=${code}`);
+    await mobile.getByText('보기 중 · 입력권 대기').waitFor();
+    assert.equal(new URL(mobile.url()).hash, '');
+    assert.equal(await mobile.getByRole('button', { name: '페어링된 기기' }).isHidden(), true);
+    assert.equal(await mobile.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    await mobile.getByRole('button', { name: 'pane 목록' }).click();
+    assert.equal(await mobile.locator('.pane-choice').first().isVisible(), true);
+    await mobile.getByRole('button', { name: 'pane 목록' }).click();
+    assert.ok(deviceFrames.received.some(frame => frame.type === 'snapshot' && (frame.offset ?? 0) > 0));
+    await mobile.getByRole('button', { name: '연결 가져오기' }).click();
+    await ready(mobile);
+    await owner.getByText('다른 클라이언트가 연결을 가져갔습니다.').waitFor();
+    await mobile.screenshot({ path: `${evidence}device-390x844.png` });
+    await owner.getByRole('button', { name: '다시 가져오기' }).click();
+    await ready(owner);
+    await mobile.getByText('다른 클라이언트가 연결을 가져갔습니다.').waitFor();
+    assert.ok(frames.sent.some(frame => frame.type === 'take-over'));
+    assert.ok(deviceFrames.sent.some(frame => frame.type === 'take-over'));
+    console.log('pairing: 401 + 4 tries, QR removed, replay, 390×844, takeover in both directions');
+
+    // Chromium headless does not consistently mark other tabs hidden. Deterministically simulate
+    // visibilitychange and rAF suspension, while preserving WebSocket and parser execution.
+    const beforeFlood = frames.received.length;
+    const sentBeforeFlood = frames.sent.length;
+    await owner.evaluate(() => {
+      const raf = window.requestAnimationFrame;
+      window.requestAnimationFrame = callback => document.hidden ? 0 : raf.call(window, callback);
+      Object.defineProperty(document, 'visibilityState', { get: () => 'hidden', configurable: true });
+      Object.defineProperty(document, 'hidden', { get: () => true, configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await command('beardr-flood');
+    await until(() => frames.output(beforeFlood).includes('LOOD_DONE'), 'Hidden tab stalled before the flood completed', 12000).catch(error => {
+      console.error(JSON.stringify(frames.output(beforeFlood).slice(-1400)), frames.received.slice(-2).map(frame => frame.type));
+      throw error;
+    });
+    await pause(2150);
+    await ready(owner);
+    const outputFrames = frames.received.slice(beforeFlood).filter(frame => frame.type === 'pty-data');
+    assert.ok(outputFrames.length > 5);
+    const bytes = outputFrames.reduce((total, frame) => total + Buffer.from(frame.data ?? '', 'base64').length, 0);
+    assert.ok(bytes > 256 * 1024, `Expected more than 256 KiB of output, got ${bytes} bytes`);
+    assert.equal(frames.sent.slice(sentBeforeFlood).findLast(frame => frame.type === 'pty-ack')?.offset, outputFrames.at(-1)?.offset);
+    await owner.evaluate(() => {
+      Reflect.deleteProperty(document, 'hidden');
+      Reflect.deleteProperty(document, 'visibilityState');
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    console.log('hidden: suspended rAF, >256 KiB drained, ACK reached final offset, still connected after >2s');
+
+    await mobile.getByRole('button', { name: '다시 가져오기' }).click();
+    await ready(mobile);
+    await owner.getByRole('button', { name: '페어링된 기기' }).click();
+    const devices = owner.getByRole('dialog', { name: '페어링된 기기' });
+    await devices.getByRole('button', { name: /기기 해지/ }).waitFor();
+    await owner.screenshot({ path: `${evidence}devices-1060x720.png` });
+    await devices.getByRole('button', { name: /기기 해지/ }).click();
+    await owner.getByRole('alertdialog').getByRole('button', { name: '기기 해지', exact: true }).click();
+    await devices.getByText('기기를 해지했습니다. 페어링된 기기가 없습니다.').waitFor();
+    await mobile.getByRole('heading', { name: '기기 페어링' }).waitFor();
+    assert.deepEqual(errors, []);
+    console.log('revocation: owner dialog revokes the live mobile client and returns it to pairing');
+  } finally { await browser.close(); }
+});

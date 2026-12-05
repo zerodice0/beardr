@@ -3,17 +3,36 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="description" content="herdr pane과 키 바를 보여 주는 beardr 데모입니다.">
+  <meta name="description" content="beardr로 herdr pane을 보고 입력할 수 있습니다.">
   <link rel="icon" href="data:,">
   <title>beardr</title>
 </head>
 <body>
   <header class="masthead">
     <h1 class="wordmark"><span aria-hidden="true" class="mark">›_</span> beardr</h1>
-    <span class="demo-badge">로컬 데모</span>
-    <button id="pane-toggle" class="pane-toggle" type="button" aria-expanded="false" aria-controls="pane-panel">pane 목록</button>
+    <span id="demo-badge" class="demo-badge" hidden>로컬 데모</span>
+    <div class="masthead-actions">
+      <button id="manage-devices" type="button" aria-haspopup="dialog" hidden>페어링된 기기</button>
+      <button id="pane-toggle" class="pane-toggle" type="button" aria-expanded="false" aria-controls="pane-panel" hidden>pane 목록</button>
+    </div>
   </header>
-  <div class="workbench">
+  <main id="access-screen" class="access-screen" aria-labelledby="access-title">
+    <div class="access-content">
+      <h2 id="access-title">PC에 연결</h2>
+      <p id="access-status" role="status">기기 인증을 확인하고 있습니다.</p>
+      <form id="pair-form" class="pair-form" aria-labelledby="access-title" novalidate hidden>
+        <p id="pair-help">PC에서 herdr의 Phone setup을 열어 코드를 확인하세요. 코드는 10분 동안 유효하며, 5회 틀리면 새 코드가 필요합니다.</p>
+        <label for="pair-code">페어링 코드 (숫자 6자리)</label>
+        <div class="pair-entry">
+          <input id="pair-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="16" required aria-describedby="pair-help pair-error">
+          <button id="pair-submit" class="primary-action" type="submit">기기 연결</button>
+        </div>
+        <p id="pair-error" class="access-error" role="alert"></p>
+        <p id="pair-status" role="status"></p>
+      </form>
+    </div>
+  </main>
+  <div id="workbench" class="workbench" hidden>
     <nav id="pane-panel" aria-labelledby="panes-title">
       <h2 id="panes-title">pane 목록</h2>
       <div id="pane-list"></div>
@@ -24,7 +43,10 @@
           <p id="pane-path" class="path"></p>
           <h2 id="pane-title">선택한 pane</h2>
         </div>
-        <p class="terminal-state"><span aria-hidden="true" class="status-dot"></span><span id="connection-status" role="status">불러오는 중</span><span id="dimensions"></span></p>
+        <div class="connection-controls">
+          <p class="terminal-state"><span aria-hidden="true" class="status-dot"></span><span id="connection-status" role="status">불러오는 중</span><span id="dimensions"></span></p>
+          <button id="connection-action" type="button" hidden></button>
+        </div>
       </header>
       <section class="key-deck" aria-labelledby="keybar-title">
         <header class="deck-header">
@@ -74,6 +96,23 @@
     </section>
     <footer class="editor-footer"><button id="reset-keys" type="button">기본값으로 되돌리기</button></footer>
   </dialog>
-  <script type="module" src="/src/demo.ts"></script>
+  <dialog id="devices-dialog" class="access-dialog" aria-labelledby="devices-title">
+    <header class="editor-header">
+      <h2 id="devices-title">페어링된 기기</h2>
+      <button id="close-devices" type="button" autofocus>닫기</button>
+    </header>
+    <p id="devices-status" role="status"></p>
+    <ul id="devices-list" class="devices-list"></ul>
+  </dialog>
+  <dialog id="revoke-dialog" class="access-dialog" role="alertdialog" aria-labelledby="revoke-title" aria-describedby="revoke-info">
+    <h2 id="revoke-title">기기 해지</h2>
+    <p id="revoke-info"></p>
+    <p id="revoke-error" class="access-error" role="alert"></p>
+    <form method="dialog" class="editor-footer" id="revoke-form">
+      <button id="cancel-revoke" type="submit" value="cancel" autofocus>취소</button>
+      <button id="confirm-revoke" type="submit" value="confirm">기기 해지</button>
+    </form>
+  </dialog>
+  <script type="module" src="/src/bootstrap.ts"></script>
 </body>
 </html>

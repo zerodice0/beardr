@@ -1,0 +1,113 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { setImmediate } from 'node:timers/promises';
+import { sanitizePaste } from '../src/terminal-paste.ts';
+import { GatewayError, webSocketStream } from '../src/web-transport.ts';
+
+class TestSocket extends EventTarget {
+  readyState = WebSocket.CONNECTING as number;
+  sent: Array<Record<string, unknown>> = [];
+  send(data: string) { this.sent.push(JSON.parse(data)); }
+  open() { this.readyState = WebSocket.OPEN; this.dispatchEvent(new Event('open')); }
+  close() { this.disconnect(1000); }
+  disconnect(code: number, reason = '') {
+    this.readyState = WebSocket.CLOSED;
+    this.dispatchEvent(Object.assign(new Event('close'), { code, reason }));
+  }
+  receive(data: object) { this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(data) })); }
+}
+function attach(type: 'attach' | 'take-over' = 'attach') {
+  const socket = new TestSocket();
+  const stream = webSocketStream(socket as unknown as WebSocket,
+    { type, hostId: 'local', terminalId: 'term-1', cols: 80, rows: 24 });
+  return { socket, stream };
+}
+
+const snapshot = { type: 'snapshot', data: btoa('abc'), offset: 3 };
+const ready = { type: 'input-ready' };
+
+test('attachment waits for input-ready; raw and logical input share a host-confirmed FIFO', async () => {
+  const { socket, stream } = attach();
+  await assert.rejects(stream.write('blocked'));
+  stream.resize(90, 28);
+  socket.open();
+  assert.deepEqual(socket.sent[0], { type: 'attach', hostId: 'local', terminalId: 'term-1', cols: 90, rows: 28 });
+  socket.receive(snapshot);
+  await assert.rejects(stream.sendKeys(['enter']));
+  socket.receive(ready);
+  assert.equal(await stream.inputReady, true);
+  let accepted = false;
+  const raw = stream.write('한글').then(() => { accepted = true; });
+  const keys = stream.sendKeys(['shift+enter']);
+  const rejected = assert.rejects(keys, (error: unknown) => error instanceof GatewayError && error.code === 'input_failed');
+  const next = stream.write('next');
+  await setImmediate();
+  assert.equal(accepted, false);
+  assert.deepEqual(socket.sent.at(-1), { type: 'input', data: '한글', id: 1 });
+  socket.receive({ type: 'input-accepted', id: 1 });
+  await raw;
+  await setImmediate();
+  assert.deepEqual(socket.sent.at(-1), { type: 'send-keys', keys: ['shift+enter'], id: 2 });
+  socket.receive({ type: 'error', code: 'input_failed', id: 2 });
+  await rejected;
+  await setImmediate();
+  assert.deepEqual(socket.sent.at(-1), { type: 'input', data: 'next', id: 3 });
+  socket.receive({ type: 'input-accepted', id: 3 });
+  await next;
+  stream.close();
+  assert.deepEqual(await stream.ended, { kind: 'normal' });
+});
+
+test('takeover rejects outstanding input; reconnect has its own replay offset and no old inputs', async () => {
+  const first = attach();
+  first.socket.open();
+  first.socket.receive(snapshot);
+  first.socket.receive(ready);
+  const raw = assert.rejects(first.stream.write('not replayed'));
+  const keys = assert.rejects(first.stream.sendKeys(['enter']));
+  await setImmediate();
+  first.socket.disconnect(4009);
+  await Promise.all([raw, keys]);
+  assert.deepEqual(await first.stream.ended, { kind: 'takeover' });
+  assert.equal(first.socket.sent.some(frame => frame.type === 'send-keys'), false);
+
+  const second = attach('take-over');
+  second.socket.open();
+  assert.equal(second.socket.sent[0].type, 'take-over');
+  second.socket.receive(snapshot);
+  second.stream.ack(4);
+  assert.equal(second.socket.sent.length, 1);
+  const reader = second.stream.output[Symbol.asyncIterator]();
+  assert.deepEqual((await reader.next()).value, { data: Uint8Array.of(97, 98, 99), offset: 3 });
+  second.stream.ack(3);
+  second.stream.ack(3);
+  assert.deepEqual(second.socket.sent.slice(1), [{ type: 'pty-ack', offset: 3 }]);
+  second.socket.receive({ type: 'pty-data', data: btoa('d'), offset: 4 });
+  second.socket.disconnect(4008);
+  assert.equal(await second.stream.inputReady, false);
+  assert.deepEqual(await second.stream.ended, { kind: 'flow-control', code: 4008 });
+  assert.deepEqual((await reader.next()).value, { data: Uint8Array.of(100), offset: 4 });
+  assert.equal((await reader.next()).done, true);
+});
+
+test('PTY exit code, attach busy and invalid offsets are distinguished', async () => {
+  const exit = attach();
+  exit.socket.open();
+  exit.socket.receive({ type: 'pty-exit', reason: 'pty-exit', exitCode: 2 });
+  assert.deepEqual(await exit.stream.ended, { kind: 'pty-exit', exitCode: 2 });
+  const busy = attach();
+  busy.socket.open();
+  busy.socket.receive({ type: 'error', code: 'attach_busy' });
+  const end = await busy.stream.ended;
+  assert.ok(end.kind === 'error' && end.error instanceof GatewayError && end.error.code === 'attach_busy');
+  const invalid = attach();
+  invalid.socket.open();
+  invalid.socket.receive({ ...snapshot, offset: 4 });
+  assert.equal((await invalid.stream.ended).kind, 'error');
+});
+
+test('paste strips escape and C0/C1 controls and folds line breaks outside bracketed mode', () => {
+  const text = '가\x1b[201~나\r\n\t다\u009b\x03\x7f🙂';
+  assert.equal(sanitizePaste(text, true), '가[201~나\r\n\t다🙂');
+  assert.equal(sanitizePaste(text, false), '가[201~나  다🙂');
+});

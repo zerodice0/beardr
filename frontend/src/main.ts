@@ -5,7 +5,9 @@ import { bindKeyGesture } from './key-gesture.ts';
 import { loadEntries, paneProfile, parseKeybindings, profileNames, resolveEntry, saveEntries,
   type Keybindings, type KeyEntry, type Profile } from './keybar-model.ts';
 import { chordFromData, physicalChord, physicalOptionText, resolveChord, type Latch, type ResolvedKey } from './keys.ts';
+import { bindTerminalPaste } from './terminal-paste.ts';
 import type { NamedId, PaneInfo, Stream, StreamEnd, Transport } from './transport.ts';
+import { GatewayError } from './web-transport.ts';
 import './style.css';
 
 const panel = byId('pane-panel');
@@ -15,6 +17,7 @@ const title = byId('pane-title');
 const path = byId('pane-path');
 const status = byId('connection-status');
 const dimensions = byId('dimensions');
+const connectionAction = byId<HTMLButtonElement>('connection-action');
 const container = byId('terminal');
 const bar = byId('keybar');
 const strip = byId('key-strip');
@@ -69,7 +72,7 @@ function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-export async function start(transport: Transport) {
+export async function start(transport: Transport, options: { demo?: boolean; onConnectionError?: () => Promise<void> } = {}) {
   const [ghostty, panes] = await Promise.all([Ghostty.load(wasmUrl), transport.listPanes(), document.fonts.ready]);
   // Use the keyboard's platform, not the remote host's. An iPad can report MacIntel.
   const isMacOS = navigator.platform.startsWith('Mac') && navigator.maxTouchPoints === 0;
@@ -77,7 +80,8 @@ export async function start(transport: Transport) {
   const paths = new Map<string, string>();
   let storage: Storage | undefined;
   try { storage = localStorage; } catch { /* Storage may be blocked by the browser. */ }
-  let session: { pane: PaneInfo; terminal: Terminal; stream?: Stream; observer?: ResizeObserver; finished?: boolean } | undefined;
+  let session: { pane: PaneInfo; terminal: Terminal; events: AbortController; stream?: Stream;
+    observer?: ResizeObserver; finished?: boolean } | undefined;
   const damagedProfiles = new Set<Profile>();
   const overflowObserver = new ResizeObserver(updateOverflow);
   overflowObserver.observe(strip);
@@ -220,6 +224,7 @@ export async function start(transport: Transport) {
     cancelGestures.forEach(cancel => cancel());
     held.clear();
     current?.observer?.disconnect();
+    current?.events.abort();
     current?.stream?.close();
     current?.terminal.dispose();
     container.replaceChildren();
@@ -247,29 +252,55 @@ export async function start(transport: Transport) {
     return result;
   }
 
+  function enableConnectionAction(label: string, current: NonNullable<typeof session>, takeover = false) {
+    connectionAction.textContent = label;
+    connectionAction.onclick = () => { if (session === current) selectPane(current.pane, takeover); };
+    connectionAction.hidden = false;
+  }
+
   function endSession(current: NonNullable<typeof session>, reason: StreamEnd) {
     if (session !== current || current.finished) return;
     current.finished = true;
     ready = false;
     held.clear();
     edit.disabled = true;
+    enableConnectionAction('다시 연결', current);
     switch (reason.kind) {
       case 'normal': setStatus('연결 종료'); break;
-      case 'takeover': setStatus('다른 클라이언트가 연결을 가져갔습니다.'); break;
+      case 'takeover':
+        setStatus('다른 클라이언트가 연결을 가져갔습니다.');
+        enableConnectionAction('다시 가져오기', current, true);
+        break;
       case 'flow-control': setStatus(`출력 확인 지연으로 연결이 끊겼습니다. (${reason.code})`); break;
       case 'pty-exit': setStatus(reason.exitCode === undefined ? '터미널 종료' : `터미널 종료 (${reason.exitCode})`); break;
-      case 'error': setStatus('연결 오류'); showNotice(message(reason.error)); break;
+      case 'error':
+        if (reason.error instanceof GatewayError && reason.error.code === 'attach_busy') {
+          setStatus(message(reason.error));
+          enableConnectionAction('연결 가져오기', current, true);
+        } else {
+          setStatus('연결 오류');
+          showNotice(message(reason.error));
+          void options.onConnectionError?.().catch(() => {});
+        }
+        break;
     }
     renderBar();
   }
 
   async function consume(current: NonNullable<typeof session>, stream: Stream) {
     try {
+      let firstChunk = true;
       for await (const chunk of stream.output) {
         if (session !== current) return;
-        await new Promise<void>(resolveWrite => current.terminal.write(chunk.data, resolveWrite));
-        if (session !== current) return;
+        // @zerodice0/ghostty-web 0.4.0-beardr.1 parses bytes in WASM synchronously in write().
+        // Its optional callback waits for animation frames, which pause in hidden tabs.
+        if (chunk.data.byteLength) current.terminal.write(chunk.data);
         stream.ack(chunk.offset);
+        if (firstChunk && !ready && !current.finished && !options.demo) {
+          setStatus('보기 중 · 입력권 대기');
+          enableConnectionAction('연결 가져오기', current, true);
+        }
+        firstChunk = false;
       }
     } catch (error) {
       endSession(current, { kind: 'error', error });
@@ -277,9 +308,10 @@ export async function start(transport: Transport) {
     }
   }
 
-  function selectPane(pane: PaneInfo) {
-    if (session?.pane === pane && !session.finished) return;
+  function selectPane(pane: PaneInfo, takeover = false) {
+    if (session?.pane === pane && !session.finished && !takeover) return;
     detach();
+    connectionAction.hidden = true;
     showNotice();
     setStatus('연결 중');
     dimensions.textContent = '';
@@ -307,7 +339,7 @@ export async function start(transport: Transport) {
       theme: { background: '#101a21', foreground: '#eff5ed', cursor: '#91ddcb' },
     });
     const fit = new FitAddon();
-    const current: NonNullable<typeof session> = { pane, terminal };
+    const current: NonNullable<typeof session> = { pane, terminal, events: new AbortController() };
     session = current;
     try {
       terminal.loadAddon(fit);
@@ -315,7 +347,8 @@ export async function start(transport: Transport) {
       const input = container.querySelector('textarea');
       input?.setAttribute('aria-label', `${pane.label} 터미널 입력`);
       fit.fit();
-      const stream = current.stream = transport.attach(pane.host.id, pane.terminalId, terminal.cols, terminal.rows, {});
+      const stream = current.stream = transport.attach(pane.host.id, pane.terminalId, terminal.cols, terminal.rows, { takeover });
+      bindTerminalPaste(container, terminal, () => session === current && ready, current.events.signal);
       const updateSize = ({ cols, rows }: { cols: number; rows: number }) => {
         dimensions.textContent = `${cols}×${rows}`;
         if (!current.finished) stream.resize(cols, rows);
@@ -358,7 +391,8 @@ export async function start(transport: Transport) {
         if (!allowed || session !== current || current.finished) return;
         ready = true;
         edit.disabled = false;
-        setStatus('재생 중', true);
+        setStatus(options.demo ? '재생 중' : '연결됨', true);
+        connectionAction.hidden = true;
         renderBar();
       });
       void stream.ended.then(reason => endSession(current, reason));

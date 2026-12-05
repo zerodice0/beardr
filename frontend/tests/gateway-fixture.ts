@@ -1,0 +1,150 @@
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
+import { createServer as http, request, type IncomingMessage } from 'node:http';
+import { createServer as https } from 'node:https';
+import { connect, type Socket } from 'node:net';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { openSync, closeSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as pause } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+
+async function waitForSocket(path: string, process: ChildProcess) {
+  for (let i = 0; i < 80; i++) {
+    if (process.exitCode !== null || process.signalCode !== null) break;
+    if (await stat(path).then(data => data.isSocket(), () => false)) return;
+    await pause(100);
+  }
+  throw new Error(`Fixture socket unavailable: ${path}`);
+}
+
+export async function withGateway<T>(evidence: string, run: (fixture: {
+  origin: string; issueCode(): Promise<string>;
+}) => Promise<T>) {
+  if (process.getuid === undefined) throw new Error('The gateway fixture requires Unix sockets');
+  const repo = fileURLToPath(new URL('../../', import.meta.url));
+  await mkdir(evidence, { recursive: true });
+  const root = await mkdtemp(join(tmpdir(), 'beardr-e2e-'));
+  const config = join(root, 'config/herdr');
+  const name = 'browser';
+  const herdrSocket = join(config, 'sessions', name, 'herdr.sock');
+  const state = join(root, 'gateway');
+  const localSocket = join(root, 'local.sock');
+  const traffic = new Set<Socket>();
+  const children: { child: ChildProcess; log: number }[] = [];
+  const env: NodeJS.ProcessEnv = { PATH: `${root}:${process.env.PATH}`, LANG: 'C.UTF-8', TERM: 'xterm-256color', SHELL: '/bin/bash',
+    HOME: root, XDG_CONFIG_HOME: join(root, 'config'), XDG_DATA_HOME: join(root, 'data'),
+    XDG_STATE_HOME: join(root, 'state'), XDG_CACHE_HOME: join(root, 'cache'), XDG_RUNTIME_DIR: root,
+    HERDR_CONFIG_PATH: join(config, 'config.toml'), BEARDR_STATE_DIR: state, BEARDR_HERDR_SOCKET: herdrSocket,
+    BEARDR_HOST_LABEL: 'Isolated test PC', BEARDR_TAILSCALED_SOCKET: localSocket, BEARDR_TAILSCALED_UID: String(process.getuid()),
+  };
+  const local = http((req, res) => {
+    const url = new URL(req.url ?? '/', 'http://localhost');
+    res.setHeader('Content-Type', 'application/json');
+    if (url.pathname === '/localapi/v0/status') {
+      res.end(JSON.stringify({ BackendState: 'Running', Self: { UserID: 1, DNSName: 'beardr.test.ts.net.' } }));
+    } else if (url.pathname === '/localapi/v0/whois') {
+      const id = url.searchParams.get('addr') === '100.64.0.1:0' ? 1 : 2;
+      res.end(JSON.stringify({ Node: { User: id }, UserProfile: { ID: id } }));
+    } else { res.writeHead(404); res.end(); }
+  });
+  let proxy: ReturnType<typeof https> | undefined;
+  function start(label: string, command: string, args: string[]) {
+    const log = openSync(join(evidence, `${label}.log`), 'w');
+    const child = spawn(command, args, { cwd: repo, env, stdio: ['ignore', log, log] });
+    child.on('error', error => console.error(`${label}:`, error.message));
+    children.push({ child, log });
+    return child;
+  }
+  function track(socket: Socket) {
+    traffic.add(socket);
+    socket.once('close', () => traffic.delete(socket));
+  }
+
+  try {
+    await mkdir(config, { recursive: true });
+    await writeFile(join(config, 'shell'), '#!/bin/sh\nexport PS1="BEARDR_READY$ "\nexec /bin/bash --noprofile --norc -i\n', { mode: 0o700 });
+    await writeFile(join(root, 'beardr-flood'), `#!/usr/bin/env python3
+import os, sys, time
+cols, rows = os.get_terminal_size()
+for i in range(190):
+    sys.stdout.write('\\x1b[H' + '\\n'.join(chr(65 + (i + r) % 26) * (cols - 2) for r in range(rows - 1)))
+    sys.stdout.flush()
+    time.sleep(0.03)
+print('\\r\\nFLOOD_DONE')
+`, { mode: 0o700 });
+    await writeFile(env.HERDR_CONFIG_PATH!, `onboarding = false\n[terminal]\ndefault_shell = ${JSON.stringify(join(config, 'shell'))}\nshell_mode = "non_login"\n`);
+    local.listen(localSocket);
+    await once(local, 'listening');
+    const herdr = start('herdr', 'herdr', ['--session', name, 'server']);
+    await waitForSocket(herdrSocket, herdr);
+    execFileSync('herdr', ['--session', name, 'workspace', 'create', '--cwd', root, '--label', 'Gateway test'], { env, timeout: 3000 });
+    const gateway = start('gateway', join(repo, 'target/debug/beardr-gateway'), ['run']);
+    const backend = join(state, 'http.sock');
+    await waitForSocket(backend, gateway);
+    const key = join(root, 'key.pem'), cert = join(root, 'cert.pem');
+    execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+      '-subj', '/CN=beardr.test.ts.net', '-keyout', key, '-out', cert], { stdio: 'ignore' });
+    function forwarded(req: IncomingMessage) {
+      const host = req.headers.host ?? '';
+      return { ...req.headers, 'x-forwarded-host': host, 'x-forwarded-proto': 'https',
+        'x-forwarded-for': host.startsWith('owner.') ? '100.64.0.1' : '100.64.0.2' };
+    }
+    proxy = https({ key: await readFile(key), cert: await readFile(cert) }, (req, res) => {
+      const upstream = request({ socketPath: backend, method: req.method, path: req.url, headers: forwarded(req), agent: false }, response => {
+        res.writeHead(response.statusCode ?? 502, response.headers);
+        response.pipe(res);
+      });
+      upstream.on('error', () => { if (!res.headersSent) res.writeHead(502); res.end(); });
+      req.pipe(upstream);
+    });
+    proxy.on('connection', track);
+    proxy.on('upgrade', (req, socket, head) => {
+      const upstream = connect(backend);
+      track(upstream);
+      upstream.on('error', () => socket.destroy());
+      socket.on('error', () => upstream.destroy());
+      upstream.on('close', () => socket.destroy());
+      socket.on('close', () => upstream.destroy());
+      const lines = Object.entries(forwarded(req)).flatMap(([name, value]) => (Array.isArray(value) ? value : [value]).map(item => `${name}: ${item}`));
+      upstream.write(`${req.method} ${req.url} HTTP/1.1\r\n${lines.join('\r\n')}\r\n\r\n`);
+      upstream.write(head);
+      socket.pipe(upstream).pipe(socket);
+    });
+    proxy.listen(0, '127.0.0.1');
+    await once(proxy, 'listening');
+    const address = proxy.address();
+    if (!address || typeof address === 'string') throw new Error('HTTPS fixture did not start');
+    function issueCode() {
+      return new Promise<string>((resolve, reject) => {
+        const socket = connect(join(state, 'ctl.sock'));
+        track(socket);
+        let output = '';
+        socket.on('error', reject);
+        socket.setTimeout(2000, () => socket.destroy(new Error('Code request timed out')));
+        socket.on('data', chunk => { output += chunk.toString(); });
+        socket.on('end', () => resolve(output.trim()));
+        socket.write('code\n');
+      });
+    }
+    return await run({ origin: `beardr.test.ts.net:${address.port}`, issueCode });
+  } finally {
+    for (const socket of traffic) socket.destroy();
+    proxy?.close();
+    local.close();
+    for (const { child, log } of children.reverse()) {
+      try {
+        if (child.pid && child.exitCode === null && child.signalCode === null) {
+          child.kill('SIGTERM');
+          const exited = once(child, 'exit');
+          if (!await Promise.race([exited.then(() => true), pause(2500, false, { ref: false })])) {
+            child.kill('SIGKILL');
+            await exited;
+          }
+        }
+      } finally { closeSync(log); }
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+}

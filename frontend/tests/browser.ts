@@ -70,14 +70,16 @@ try {
 
     // Use the same application with a recording FakeTransport; the production
     // entry does not expose a global or add test events to the application.
-    await desktop.route('**/src/demo.ts', route => route.fulfill({ contentType: 'application/javascript', body: `
+    await desktop.route('**/src/bootstrap.ts', route => route.fulfill({ contentType: 'application/javascript', body: `
       import { FakeTransport } from '/src/fake-transport.ts';
       import { start, showStartupError } from '/src/main.ts';
       window.demoInputs = [];
+      for (const id of ['workbench', 'pane-toggle', 'demo-badge']) document.getElementById(id).hidden = false;
+      document.getElementById('access-screen').hidden = true;
       start(new FakeTransport(async input => {
         window.demoInputs.push(input);
         if (window.holdDemoSend) await window.holdDemoSend;
-      })).catch(showStartupError);` }));
+      }), { demo: true }).catch(showStartupError);` }));
     await desktop.reload();
     await ready(desktop);
     await key(desktop, '생각 수준').click();

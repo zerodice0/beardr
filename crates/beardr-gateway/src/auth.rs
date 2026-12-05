@@ -70,7 +70,7 @@ struct Code {
 
 #[derive(Debug)]
 pub enum PairError {
-    Invalid,
+    Invalid { attempts_remaining: u8 },
     RateLimited(u64),
     Storage,
 }
@@ -139,7 +139,10 @@ impl Auth {
             .chain((self.shared.len() >= 50).then(|| self.shared[0] + TTL))
             .max();
         if let Some(until) = wait.filter(|&until| until > now) {
-            return Err(PairError::RateLimited((until - now).as_secs().max(1)));
+            let remaining = until - now;
+            return Err(PairError::RateLimited(
+                remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0),
+            ));
         }
         // Keep the Ovis six-digit format, including leading zeroes and presentation separators.
         let digits: String = value.chars().filter(char::is_ascii_digit).collect();
@@ -147,11 +150,16 @@ impl Auth {
             now < code.expires && bool::from(code.value.as_bytes().ct_eq(digits.as_bytes()))
         });
         if !valid {
-            if let Some(code) = &mut self.pending {
-                code.failures += 1;
-                if code.failures >= 5 || now >= code.expires {
-                    self.pending = None;
-                }
+            let attempts_remaining = self
+                .pending
+                .as_mut()
+                .filter(|code| now < code.expires)
+                .map_or(0, |code| {
+                    code.failures += 1;
+                    5 - code.failures
+                });
+            if attempts_remaining == 0 {
+                self.pending = None;
             }
             self.shared.push_back(now);
             let count = self.rates.get(&ip).map_or(1, |&(count, until)| {
@@ -175,7 +183,7 @@ impl Auth {
                 ip,
                 (count, now + Duration::from_secs((1 << (count - 1)).min(60))),
             );
-            return Err(PairError::Invalid);
+            return Err(PairError::Invalid { attempts_remaining });
         }
         let token = random_hex::<32>();
         let label: String = label
@@ -263,7 +271,9 @@ mod tests {
         let expired = auth.issue(t);
         assert!(matches!(
             auth.pair(ip, &expired, "", t + TTL),
-            Err(PairError::Invalid)
+            Err(PairError::Invalid {
+                attempts_remaining: 0
+            })
         ));
         let code = auth.issue(t + TTL);
         assert_eq!(code.len(), 6);
@@ -274,13 +284,15 @@ mod tests {
         for i in 1..=5 {
             assert!(matches!(
                 auth.pair(ip, "wrong", "", t + TTL + Duration::from_secs(i * 60)),
-                Err(PairError::Invalid)
+                Err(PairError::Invalid { attempts_remaining }) if u64::from(attempts_remaining) == 5 - i
             ));
         }
         let now = t + TTL + Duration::from_secs(360);
         assert!(matches!(
             auth.pair(ip, &code, "", now),
-            Err(PairError::Invalid)
+            Err(PairError::Invalid {
+                attempts_remaining: 0
+            })
         ));
         let now = now + Duration::from_secs(60);
         let code = auth.issue(now);

@@ -1,6 +1,6 @@
 # beardr 웹 게이트웨이 프로토콜
 
-이 문서는 `beardr-gateway`와 브라우저의 WebSocket Transport 사이의 계약을 정의한다. [`docs/plan.ko.md`](plan.ko.md)의 웹 경로와 [`frontend/src/transport.ts`](../frontend/src/transport.ts)의 인터페이스를 구현한다. 이 변경은 프런트엔드 Transport를 포함하지 않는다.
+이 문서는 `beardr-gateway`와 브라우저의 WebSocket Transport 사이의 계약을 정의한다. [`docs/plan.ko.md`](plan.ko.md)의 웹 경로와 [`frontend/src/transport.ts`](../frontend/src/transport.ts)의 인터페이스를 구현한다.
 
 ## 시작과 인증
 
@@ -33,7 +33,7 @@
 | 메서드·경로 | 요청과 성공 응답 |
 | --- | --- |
 | `GET /api/session` | `{"role":"owner"}` 또는 `{"role":"device","deviceId":"…"}`. 미인증은 401. |
-| `POST /api/devices/pair` | `{"code":"012345","label":"Phone"}`. `label`은 선택. 성공은 204 및 `Set-Cookie`. 틀렸거나 만료된 코드는 401 `invalid_code`, 제한은 429 `rate_limited`와 `Retry-After`(초). |
+| `POST /api/devices/pair` | `{"code":"012345","label":"Phone"}`. `label`은 선택. 성공은 204 및 `Set-Cookie`. 틀렸거나 만료된 코드는 401 `invalid_code`와 `error.attemptsRemaining`(남은 시도 횟수, 0이면 새 코드 필요), 제한은 429 `rate_limited`와 `Retry-After`(초). |
 | `GET /api/devices` | 주인 전용. `{"devices":[{"id":"…","label":"Phone","createdAt":1750000000}]}`. `createdAt`은 Unix 초. |
 | `DELETE /api/devices/{id}` | 주인 전용. 성공 204, 없는 기기 404. |
 | `GET /api/panes` | `PaneInfo[]`. 예: `[{"paneId":"p1","terminalId":"term-1","label":"Shell","host":{"id":"local","label":"This PC","platform":"linux"},"workspace":{"id":"w1","label":"Work"},"tab":{"id":"t1","label":"Shell"}}]`. `agent`는 있을 때만 포함한다. |
@@ -64,9 +64,9 @@
 
 ## 흐름 제어 및 종료
 
-- 브라우저의 ACK는 수신 시점이 아니라 렌더러가 바이트를 처리한 뒤 보낸다. ghostty-web의 `write` callback은 탭이 숨겨지면 멈출 수 있으므로, 후속 Transport에서는 wasm 파서가 동기적으로 처리한 시점에 ACK할 방법을 확인한다. 처리하지 않은 출력의 ACK를 보내면 안 된다.
+- 브라우저는 고정 버전의 ghostty-web `Terminal.write()`가 WASM에서 바이트를 동기적으로 파싱하고 반환한 뒤 ACK를 보낸다. 탭이 숨겨지면 멈출 수 있는 `requestAnimationFrame` 기반 콜백은 기다리지 않는다. 처리하지 않은 출력의 ACK는 보내지 않는다. 브라우저나 운영체제가 페이지 자체를 멈추면 ACK도 멈출 수 있다.
 - 한 구독의 미확인 출력이 256 KiB에 차면 PTY 읽기를 중단한다. 남은 모든 구독의 미확인 출력이 64 KiB 이하가 되면 읽기를 재개한다. 중단 상태에서 64 KiB를 넘은 구독의 ACK가 2초 동안 전진하지 않으면 해당 구독만 4008로 종료한다. 출력 중단과 입력 경로는 독립적이다.
-- 마지막 연결이 떠난 뒤에도 최대 30초 동안 attach를 유지한다. 이 사이 다시 연결하면 마지막 최대 128 KiB를 재전송한다. 이 데이터는 터미널 스냅샷이 아니라 바이트열의 끝부분이므로 임의의 ANSI 상태를 완전히 복원할 수 없다.
+- 마지막 연결이 떠난 뒤에도 최대 30초 동안 attach를 유지한다. 이 사이 다시 연결하면 마지막 최대 128 KiB를 재전송한다. 프런트엔드는 새 터미널에 재전송분을 적용하고, 연결별 오프셋으로 ACK를 보낸다. 이전 연결의 입력은 다시 보내지 않는다. 재전송분은 터미널 스냅샷이 아니라 바이트열의 끝부분이므로 임의의 ANSI 상태를 완전히 복원할 수 없다.
 - Close 코드 `1000`은 `normal` 또는 `pty-exit`, `4008`은 `flow-control`, `4009`는 `takeover`, `1011`은 `error`(`attach_busy` 포함)다. 전송 버퍼까지 막힌 경우에는 종료 프레임이 전달되지 않을 수 있다. `takeover`라면 “다른 클라이언트가 가져감”을 표시한다. `attach_busy`인 경우 사용자가 명시적으로 `take-over`할지 결정한다.
 
 | Transport 항목 | 대응 |

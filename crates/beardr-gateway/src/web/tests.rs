@@ -97,6 +97,25 @@ async fn owner_whois_pair_cookie_revoke_and_origin() {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
     let code = app.auth.lock().unwrap().issue(Instant::now());
+    let failure = router
+        .clone()
+        .oneshot(
+            req("POST", "/api/devices/pair", "100.64.0.3")
+                .header("origin", ORIGIN)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"code":"wrong"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(failure.status(), StatusCode::UNAUTHORIZED);
+    let payload = axum::body::to_bytes(failure.into_body(), 4096)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&payload).unwrap(),
+        json!({"error": {"code": "invalid_code", "attemptsRemaining": 4}}),
+    );
     let response = router
         .clone()
         .oneshot(

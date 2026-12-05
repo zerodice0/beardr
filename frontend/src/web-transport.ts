@@ -1,0 +1,213 @@
+import { orderedInput, type PaneInfo, type Stream, type StreamEnd, type Transport } from './transport.ts';
+
+const errorText: Record<string, string> = {
+  attach_busy: '다른 클라이언트가 이 pane에 연결되어 있습니다.',
+  input_failed: '호스트에서 입력을 처리하지 못했습니다.',
+  input_not_ready: '호스트가 아직 입력을 받을 수 없습니다.',
+  unauthenticated: '이 기기를 다시 페어링하세요.',
+  owner_required: 'PC 주인만 페어링된 기기를 관리할 수 있습니다.',
+};
+
+export class GatewayError extends Error {
+  readonly code: string;
+  readonly status?: number;
+  readonly attemptsRemaining?: number;
+  readonly retryAfter?: number;
+
+  constructor(code: string, status?: number, attemptsRemaining?: number, retryAfter?: number) {
+    super(Object.hasOwn(errorText, code) ? errorText[code] : status
+      ? `게이트웨이 요청에 실패했습니다. (${status})` : '게이트웨이 연결에 실패했습니다.');
+    this.code = code;
+    this.status = status;
+    this.attemptsRemaining = attemptsRemaining;
+    this.retryAfter = retryAfter;
+  }
+}
+
+export async function apiRequest(path: string, init?: RequestInit): Promise<Response> {
+  const response = await fetch(`/api/${path}`, { ...init, credentials: 'same-origin', cache: 'no-store' });
+  if (!response.ok) {
+    const { error } = await response.json().catch(() => ({})) ?? {};
+    const attempts: unknown = error?.attemptsRemaining;
+    const retry = Number(response.headers.get('Retry-After'));
+    throw new GatewayError(typeof error?.code === 'string' ? error.code : 'error', response.status,
+      typeof attempts === 'number' && Number.isInteger(attempts) && attempts >= 0 && attempts <= 5 ? attempts : undefined,
+      Number.isFinite(retry) && retry > 0 ? retry : undefined);
+  }
+  return response;
+}
+
+export class WebSocketTransport implements Transport {
+  async listPanes(): Promise<PaneInfo[]> { return (await apiRequest('panes')).json(); }
+
+  async readKeybindings(hostId: string, path?: string): Promise<string | null> {
+    const query = new URLSearchParams({ hostId });
+    if (path !== undefined) query.set('path', path);
+    return (await (await apiRequest(`keybindings?${query}`)).json()).text;
+  }
+
+  attach(hostId: string, terminalId: string, cols: number, rows: number, opts: { takeover?: boolean }): Stream {
+    const url = new URL('/api/ws', location.href);
+    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+    return webSocketStream(new WebSocket(url), { type: opts.takeover ? 'take-over' : 'attach', hostId, terminalId, cols, rows });
+  }
+}
+
+type Attach = { type: 'attach' | 'take-over'; hostId: string; terminalId: string; cols: number; rows: number };
+type Chunk = { data: Uint8Array; offset: number };
+type Input = { type: 'input'; data: string } | { type: 'send-keys'; keys: string[] };
+type PendingInput = { id: number; resolve: () => void; reject: (error: unknown) => void };
+
+function dimensions(cols: number, rows: number) {
+  const clamp = (value: number, max: number) => Number.isFinite(value) ? Math.min(max, Math.max(1, Math.trunc(value))) : 1;
+  return { cols: clamp(cols, 500), rows: clamp(rows, 300) };
+}
+
+function endReason(reason: unknown, exitCode?: unknown): StreamEnd | undefined {
+  switch (reason) {
+    case 'normal': return { kind: 'normal' };
+    case 'takeover': return { kind: 'takeover' };
+    case 'flow-control': return { kind: 'flow-control', code: 4008 };
+    case 'pty-exit': return Number.isInteger(exitCode) ? { kind: 'pty-exit', exitCode: exitCode as number } : { kind: 'pty-exit' };
+  }
+}
+
+/** Each socket owns its output offsets and pending inputs; reconnect creates a fresh stream. */
+export function webSocketStream(socket: WebSocket, attach: Attach): Stream {
+  let controller!: ReadableStreamDefaultController<Chunk>;
+  let reportReady!: (value: boolean) => void;
+  let reportEnd!: (reason: StreamEnd) => void;
+  const output = new ReadableStream<Chunk>({ start: value => { controller = value; } });
+  const inputReady = new Promise<boolean>(resolve => { reportReady = resolve; });
+  const ended = new Promise<StreamEnd>(resolve => { reportEnd = resolve; });
+  let closed = false;
+  let ready = false;
+  let seenSnapshot = false;
+  let receivedOffset = 0;
+  let ackOffset = 0;
+  let nextId = 0;
+  let pending: PendingInput | undefined;
+  let size = dimensions(attach.cols, attach.rows);
+  const send = (message: object) => socket.send(JSON.stringify(message));
+
+  function finish(reason: StreamEnd) {
+    if (closed) return;
+    closed = true;
+    pending?.reject(new Error('입력 결과를 받기 전에 연결이 끊겼습니다. 입력을 다시 보내지 않았습니다.'));
+    pending = undefined;
+    reportReady(false);
+    reportEnd(reason);
+    controller.close();
+  }
+
+  function fail(error: unknown) {
+    finish({ kind: 'error', error });
+    socket.close();
+  }
+
+  socket.addEventListener('open', () => {
+    if (closed) return;
+    try { send({ ...attach, ...size }); } catch (error) { fail(error); }
+  });
+  socket.addEventListener('close', event => {
+    const reason = event.code === 4008 ? endReason('flow-control') : event.code === 4009 ? endReason('takeover')
+      : event.code === 1000 ? endReason(event.reason === 'pty-exit' ? 'pty-exit' : 'normal') : undefined;
+    finish(reason ?? { kind: 'error', error: new GatewayError(event.reason === 'attach_busy' ? 'attach_busy' : 'error') });
+  });
+  socket.addEventListener('message', event => {
+    if (closed) return;
+    const invalid = () => new Error('게이트웨이가 알 수 없는 메시지를 보냈습니다.');
+    try {
+      if (typeof event.data !== 'string') throw invalid();
+      const msg = JSON.parse(event.data);
+      switch (msg?.type) {
+        case 'snapshot':
+        case 'pty-data': {
+          if (seenSnapshot !== (msg.type === 'pty-data') || typeof msg.data !== 'string') throw invalid();
+          const data = Uint8Array.from(atob(msg.data), char => char.charCodeAt(0));
+          if (!Number.isSafeInteger(msg.offset) || msg.offset !== receivedOffset + data.byteLength) throw invalid();
+          seenSnapshot = true;
+          receivedOffset = msg.offset;
+          controller.enqueue({ data, offset: receivedOffset });
+          break;
+        }
+        case 'input-ready':
+          if (!seenSnapshot) throw invalid();
+          if (!ready) {
+            ready = true;
+            send({ type: 'resize', ...size });
+            reportReady(true);
+          }
+          break;
+        case 'input-accepted':
+        case 'error': {
+          if (msg.type === 'error' && msg.id == null) {
+            fail(new GatewayError(typeof msg.code === 'string' ? msg.code : 'error'));
+            break;
+          }
+          const input = pending;
+          if (!input || msg.id !== input.id) throw invalid();
+          pending = undefined;
+          if (msg.type === 'input-accepted') input.resolve();
+          else input.reject(new GatewayError(typeof msg.code === 'string' ? msg.code : 'error'));
+          break;
+        }
+        case 'pty-exit': {
+          const reason = endReason(msg.reason, msg.exitCode);
+          if (!reason) throw invalid();
+          finish(reason);
+          socket.close();
+          break;
+        }
+        default: throw invalid();
+      }
+    } catch (error) { fail(error); }
+  });
+
+  const enqueue = orderedInput(() => ready && !closed && socket.readyState === WebSocket.OPEN);
+  const input = (data: Input) => enqueue(() => new Promise<void>((resolve, reject) => {
+    const id = nextId = (nextId + 1) >>> 0;
+    pending = { id, resolve, reject };
+    try { send({ ...data, id }); } catch (error) { fail(error); }
+  }));
+
+  return {
+    output: {
+      async *[Symbol.asyncIterator]() {
+        const reader = output.getReader();
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) return;
+            yield value;
+          }
+        } finally { reader.releaseLock(); }
+      },
+    },
+    inputReady, ended,
+    write: data => input({ type: 'input', data }),
+    sendKeys: keys => input({ type: 'send-keys', keys: [...keys] }),
+    resize(cols, rows) {
+      const next = dimensions(cols, rows);
+      if (closed || (size.cols === next.cols && size.rows === next.rows)) return;
+      size = next;
+      if (ready && socket.readyState === WebSocket.OPEN) {
+        try { send({ type: 'resize', ...size }); } catch (error) { fail(error); }
+      }
+    },
+    ack(offset) {
+      if (closed || socket.readyState !== WebSocket.OPEN || !Number.isSafeInteger(offset) ||
+        offset <= ackOffset || offset > receivedOffset) return;
+      try {
+        send({ type: 'pty-ack', offset });
+        ackOffset = offset;
+      } catch (error) { fail(error); }
+    },
+    close() {
+      if (closed) return;
+      finish({ kind: 'normal' });
+      try { if (socket.readyState === WebSocket.OPEN) send({ type: 'detach' }); }
+      finally { socket.close(); }
+    },
+  };
+}

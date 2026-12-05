@@ -1,6 +1,6 @@
 # beardr
 
-beardr는 herdr의 pane을 원격에서 보고 입력하는 최소 클라이언트입니다. 현재는 실제 호스트에 연결하지 않고, 녹화한 터미널 화면을 재생하는 공통 프런트엔드 데모를 실행할 수 있습니다. 전체 계획은 [docs/plan.ko.md](docs/plan.ko.md)에 있습니다.
+beardr는 herdr의 pane을 원격에서 보고 입력하는 최소 클라이언트입니다. 웹 게이트웨이를 통해 실제 pane에 연결하거나, 호스트에 연결하지 않는 데모에서 녹화한 터미널 화면을 재생할 수 있습니다. 전체 계획은 [docs/plan.ko.md](docs/plan.ko.md)에 있습니다.
 
 ## 데모 실행
 
@@ -16,7 +16,11 @@ npm run build
 npm run dev
 ```
 
-브라우저에서 Vite가 표시한 주소(기본값 `http://127.0.0.1:5173`)를 엽니다. 빌드 결과는 `frontend/dist/`에 있습니다.
+브라우저에서 Vite가 표시한 주소(기본값 `http://127.0.0.1:5173`)를 엽니다. 빌드 결과는 `frontend/dist/`에 있습니다. Vite 개발 서버에서는 가짜 Transport가 기본입니다. 빌드한 페이지를 데모로 열려면 주소 끝에 `?transport=fake`를 붙입니다.
+
+## 게이트웨이 연결
+
+게이트웨이가 제공하는 페이지는 기본적으로 WebSocket으로 연결합니다. 게이트웨이를 시작하는 방법은 [웹 게이트웨이 프로토콜](docs/gateway-protocol.md#시작과-인증)을 참고하세요. PC와 같은 소유자의 태그 없는 Tailscale 기기는 바로 연결됩니다. 그 외에는 PC의 herdr에서 **Phone setup**을 열고 QR을 스캔하거나 코드를 입력합니다. PC 소유자는 웹 화면의 **페어링된 기기**에서 연결을 해지할 수 있습니다.
 
 포크를 직접 수정해 시험하려면 로컬에서 포크를 빌드한 뒤 `frontend/package.json`의 `@zerodice0/ghostty-web` 버전을 `file:<포크 경로>`로 잠시 바꾸고 `npm install --ignore-scripts`를 실행합니다.
 
@@ -49,6 +53,8 @@ npm run test:browser
 ```
 
 브라우저 시험은 임시 Vite 서버를 띄우고 데스크톱(1440×900)과 휴대전화(390×844) 화면을 검사합니다. 휴대전화에서는 키 바를 오른쪽 끝까지 이동한 상태도 확인합니다. 스크린샷은 `spike/output/phase1-final/`에 저장하며 커밋하지 않습니다. 설치한 Chromium을 쓰려면 `CHROMIUM_PATH`에 실행 파일 경로를 지정합니다.
+
+실제 연결 시험은 herdr 0.9.5, OpenSSL, Python 3, Chromium을 사용합니다. 저장소 루트에서 `cargo build --locked`, `npm --prefix frontend run build`, `npm --prefix frontend run test:gateway`를 차례로 실행합니다. 시험은 격리한 herdr 세션과 가짜 Tailscale LocalAPI로 주인 인증 및 기기 페어링을 확인합니다. 스크린샷과 서버 로그는 `spike/output/web-gateway/`에 저장하며 커밋하지 않습니다.
 
 `frontend/fixtures/herdr-0.9.5.json`에는 격리된 herdr 세션의 `terminal attach` 출력과 `pane read` 참조값이 들어 있습니다. 브라우저 시험은 재생한 화면의 텍스트, 박스 문자, 트루컬러 및 한글·이모지의 셀 폭을 이 참조값과 비교합니다. 녹화를 갱신하려면 Linux에서 herdr 0.9.5를 PATH에 둔 뒤 저장소 루트에서 다음 명령을 실행합니다. 사용자 기본 세션에는 붙지 않습니다.
 
