@@ -271,9 +271,12 @@ button:not(:disabled):hover { border-color: rgba(255, 255, 255, .24); }
 #keybar .keycap[aria-pressed='true']::before { background: rgba(145, 221, 203, .16); border-color: rgba(145, 221, 203, .6); }
 #keybar .keycap[aria-disabled='true'] { color: var(--faint); cursor: help; }
 #keybar .keycap[aria-disabled='true']::before { background: transparent; border: 1px dashed var(--seam-strong); }
-#attach-image:disabled, #edit-keybar:disabled { opacity: .45; }
+#attach-image:disabled, #edit-keybar:disabled, #open-keyboard:disabled { opacity: .45; }
 #attach-image[data-remote] { opacity: .65; }
-.key-controls:has(.key-strip[hidden]) :is(#edit-keybar, #attach-image) { display: none; }
+.key-controls:has(.key-strip[hidden]) :is(#open-keyboard, #edit-keybar, #attach-image) { display: none; }
+@media not (any-pointer: coarse) {
+  #open-keyboard { display: none; }
+}
 #toggle-keybar { outline-offset: -2px; -webkit-tap-highlight-color: transparent; }
 #toggle-keybar svg { box-sizing: content-box; border: 1px solid transparent; border-radius: 6px; padding: 4px 6px; }
 #toggle-keybar:hover svg, #toggle-keybar:focus-visible svg { color: var(--dim); }

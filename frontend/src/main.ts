@@ -41,6 +41,7 @@ const nextKeys = byId<HTMLButtonElement>('next-keys');
 const notice = byId('key-notice');
 const storageNotice = byId('storage-notice');
 const edit = byId<HTMLButtonElement>('edit-keybar');
+const openKeyboard = byId<HTMLButtonElement>('open-keyboard');
 const keybarToggle = byId<HTMLButtonElement>('toggle-keybar');
 const fontPanel = byId('terminal-font');
 const fontSmaller = byId<HTMLButtonElement>('font-smaller');
@@ -255,6 +256,12 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     // Do not let a pointer move focus before navigation can discard the preedit.
     if (event.isPrimary && event.button === 0 && session?.terminal.isComposing) event.preventDefault();
   };
+  openKeyboard.addEventListener('mousedown', event => {
+    if (container.contains(document.activeElement)) event.preventDefault();
+  });
+  openKeyboard.addEventListener('click', () => {
+    if (ready && !preferences.keybarCollapsed) session?.terminal.focus();
+  });
   const pathKey = (hostId: string) => `beardr.pi.path.v1:${hostId}`;
 
   function showFontSize() {
@@ -384,6 +391,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
   }
 
   function renderBar() {
+    openKeyboard.disabled = !ready;
     const previousScroll = bar.scrollLeft;
     let restoreFocus: HTMLButtonElement | undefined;
     const pendingFocus = bar.contains(document.activeElement) && document.activeElement instanceof HTMLElement
@@ -469,6 +477,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     const current = session;
     session = undefined;
     ready = false;
+    openKeyboard.disabled = true;
     cancelGestures.forEach(cancel => cancel());
     held.clear();
     current?.observer?.disconnect();

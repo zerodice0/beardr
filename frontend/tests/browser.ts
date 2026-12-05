@@ -146,8 +146,9 @@ async function checkMobileIme(page: Page) {
   const button = key(page, 'Esc');
   await button.tap({ timeout: 5_000 });
   assert.deepEqual(await inputState(), closed, 'A key bar tap must not focus an editor');
-  await page.locator('#terminal canvas').first().tap();
-  assert.deepEqual(await inputState(), { editor: true, editable: true, mode: '' }, 'The canvas tap must enable text input');
+  const openKeyboard = page.getByRole('button', { name: '키보드 열기' });
+  await openKeyboard.tap();
+  assert.deepEqual(await inputState(), { editor: true, editable: true, mode: '' }, 'The keyboard button must focus the real editor');
 
   // Android Back can dismiss the keyboard without blurring. Chromium's mobile
   // emulation has no OS keyboard, so observe the cancellation at the DOM edge.
@@ -211,7 +212,7 @@ async function checkMobileIme(page: Page) {
     };
     const drawer = page.locator('#pane-drawer');
     const toggle = page.locator('#toggle-keybar');
-    await page.locator('#terminal canvas').first().tap();
+    await openKeyboard.tap();
     await setComposition('간');
     const latch = key(page, 'Ctrl');
     await latch.tap();
@@ -226,7 +227,7 @@ async function checkMobileIme(page: Page) {
     assert.equal(await latch.getAttribute('aria-pressed'), 'false');
     for (const [trigger, target, text] of [['#pane-menu', '셸', '간'], ['#pane-toggle', 'Codex', '닭']] as const) {
       if (text !== '간') {
-        await page.locator('#terminal canvas').first().tap();
+        await openKeyboard.tap();
         await setComposition(text);
       }
       await page.locator(trigger).tap();
@@ -244,7 +245,7 @@ async function checkMobileIme(page: Page) {
 
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.locator('#open-settings').waitFor();
-    await page.locator('#terminal canvas').first().tap();
+    await openKeyboard.tap();
     await setComposition('값');
     await page.locator('#open-settings').click();
     await page.locator('#settings-screen').waitFor();
@@ -298,8 +299,9 @@ try {
     assert.equal(await desktop.locator('.ws-num').count(), 0);
     assert.deepEqual(await desktop.locator('.space').first().locator('.tab > ul').evaluateAll(
       groups => groups.map(group => group.children.length)), [2, 2]);
-    // Image attachment sits with the input controls, beside the key bar editor.
-    assert.equal(await desktop.locator('.key-actions > #attach-image + #image-picker + #edit-keybar').count(), 1);
+    // Image attachment and editor stay with the input controls; the additional keyboard button is for touch.
+    assert.equal(await desktop.locator('.key-actions > #attach-image + #image-picker ~ #edit-keybar').count(), 1);
+    assert.equal(await desktop.locator('#open-keyboard').isVisible(), false);
     // The grid size is not chrome: it appears mid-terminal only while the font size changes.
     const readout = desktop.locator('#grid-readout');
     assert.equal(await readout.evaluate(el => getComputedStyle(el).opacity), '0');
