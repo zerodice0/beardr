@@ -127,6 +127,22 @@ export function resolveEntry(item: Exclude<KeyEntry, { type: 'latch' }>, binding
   return resolveChord(chord);
 }
 
+const compactModifiers: Readonly<Record<string, string>> = { ctrl: '^', shift: '⇧' };
+
+/**
+ * Text shown on a key bar button. A key whose label is still its own caption
+ * (no name given) shows the short terminal form, such as ^C or ⇧Tab. `mono` is
+ * true for caption-like text, so names in prose keep the interface font.
+ */
+export function keyFace(item: KeyEntry): { text: string; mono: boolean } {
+  let text = item.label;
+  const chord = item.type === 'key' ? parseChord(item.value) : null;
+  if (chord && chordCaption(chord) === item.label && chord.mods.every(mod => Object.hasOwn(compactModifiers, mod))) {
+    text = chord.mods.map(mod => compactModifiers[mod]).join('') + chordCaption({ key: chord.key, mods: [] });
+  }
+  return { text, mono: /^[\x21-\x7e←→↑↓⇧⌫]+$/u.test(text) };
+}
+
 const storageKey = 'beardr.keybar.v1:';
 export type BarStorage = Pick<Storage, 'getItem' | 'setItem'>;
 

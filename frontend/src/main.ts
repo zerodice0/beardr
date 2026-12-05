@@ -2,7 +2,7 @@ import { FitAddon, Ghostty, Terminal } from '@zerodice0/ghostty-web';
 import wasmUrl from '@zerodice0/ghostty-web/ghostty-vt.wasm?url';
 import { byId, createEditor } from './editor.ts';
 import { bindKeyGesture } from './key-gesture.ts';
-import { loadEntries, paneProfile, parseKeybindings, profileNames, resolveEntry, saveEntries,
+import { keyFace, loadEntries, paneProfile, parseKeybindings, profileNames, resolveEntry, saveEntries,
   type Keybindings, type KeyEntry, type Profile } from './keybar-model.ts';
 import { chordFromData, physicalChord, physicalOptionText, resolveChord, type Latch, type ResolvedKey } from './keys.ts';
 import { bindTerminalPaste } from './terminal-paste.ts';
@@ -40,6 +40,7 @@ const narrow = window.matchMedia('(max-width: 1023px)');
 const nerdFont = '"D2KodingLigature Nerd Font Mono"';
 const fallbackFonts = 'ui-monospace, "DejaVu Sans Mono", monospace, "Noto Sans CJK KR", "Noto Color Emoji"';
 const fontLoadTimeout = 4000;
+const arrowNames = new Map([['←', '왼쪽'], ['→', '오른쪽'], ['↑', '위'], ['↓', '아래']]);
 
 async function loadTerminalFont(): Promise<string> {
   let timer: number | undefined;
@@ -260,11 +261,23 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
       button.type = 'button';
       button.className = 'keycap';
       button.dataset.entryId = item.id;
+      const name = arrowNames.get(item.label) ?? item.label;
+      const face = keyFace(item);
       const label = document.createElement('span');
-      label.textContent = item.label;
-      const description = document.createElement('small');
+      label.textContent = face.text;
+      button.classList.toggle('caption', face.mono);
+      button.setAttribute('aria-label', name);
+      button.append(label);
+      // The key combination, or the reason a key cannot be sent, is the button's
+      // description and its hover text rather than a second visible line.
+      const description = document.createElement('span');
+      description.className = 'visually-hidden';
       description.id = `key-description-${index}`;
-      button.append(label, description);
+      const describe = (text: string) => {
+        description.textContent = text;
+        if (text && text !== name && text !== item.label) button.setAttribute('aria-describedby', description.id);
+        else button.removeAttribute('aria-describedby');
+      };
       if (item.type === 'latch') {
         refreshButtons.push(() => {
           button.setAttribute('aria-pressed', String(held.has(item.value)));
@@ -277,7 +290,8 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
           refreshButtons.forEach(refresh => refresh());
           showNotice();
         }, () => false));
-        description.textContent = '고정';
+        describe('고정 키. 다음에 누르는 키와 함께 보냅니다.');
+        button.title = `${item.label} 고정`;
       } else {
         let resolved = resolve(item);
         const update = () => {
@@ -285,20 +299,8 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
           resolved = next;
           const disabled = next.kind === 'disabled';
           button.setAttribute('aria-disabled', String(disabled));
-          button.setAttribute('aria-describedby', description.id);
-          description.textContent = disabled ? '보낼 수 없음' : next.caption;
-          description.hidden = !disabled && next.caption === item.label;
+          describe(disabled ? `보낼 수 없음. ${next.reason}` : next.caption);
           button.title = disabled ? next.reason : next.caption;
-          const oldReason = li.querySelector('.visually-hidden');
-          oldReason?.remove();
-          if (disabled) {
-            const explanation = document.createElement('span');
-            explanation.className = 'visually-hidden';
-            explanation.id = `${description.id}-reason`;
-            explanation.textContent = next.reason;
-            li.append(explanation);
-            button.setAttribute('aria-describedby', `${description.id} ${explanation.id}`);
-          }
         };
         refreshButtons.push(update);
         button.addEventListener('focus', () => {
@@ -307,10 +309,8 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
         cancelGestures.push(bindKeyGesture(button, () => send(resolved),
           () => resolved.kind !== 'disabled' && resolved.repeats));
       }
-      li.append(button);
+      li.append(button, description);
       bar.append(li);
-      button.setAttribute('aria-label', item.label === '←' || item.label === '→' || item.label === '↑' || item.label === '↓'
-        ? ({ '←': '왼쪽', '→': '오른쪽', '↑': '위', '↓': '아래' })[item.label] : item.label);
       if (item.id === pendingFocus) restoreFocus = button;
     }
     refreshButtons.forEach(refresh => refresh());
