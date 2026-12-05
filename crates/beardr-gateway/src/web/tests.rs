@@ -511,13 +511,16 @@ async fn rejects_overload_before_opening_localapi_socket() {
         .await
         .is_err());
     drop(permits);
+    // The rejected request refilled the bucket at the real clock, which is
+    // later than `now`; measure the refill from that point instead.
+    let later = Instant::now();
     for _ in IP_CONCURRENT..IP_BURST as usize {
-        assert!(app.identity_limit.admit(ip, now).is_some());
+        assert!(app.identity_limit.admit(ip, later).is_some());
     }
-    assert!(app.identity_limit.admit(ip, now).is_none());
+    assert!(app.identity_limit.admit(ip, later).is_none());
     assert!(app
         .identity_limit
-        .admit(ip, now + Duration::from_millis(125))
+        .admit(ip, later + Duration::from_millis(125))
         .is_some());
 }
 
