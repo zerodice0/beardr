@@ -12,10 +12,12 @@ import { agentStatus, displayText, headingStateNames, paneColor, paneHeading, st
 import { bindPaneHeadingGesture } from './pane-heading-gesture.ts';
 import { createPaneShortcuts, navigablePanes, paneKey } from './pane-shortcuts.ts';
 import './pane-shortcuts.css';
+import { terminalLinkHit } from './terminal-links.ts';
 import { bindTerminalPaste } from './terminal-paste.ts';
 import { bindTerminalPinch } from './terminal-pinch.ts';
 import { clampFontSize, loadTerminalPreferences, MAX_FONT_SIZE, MIN_FONT_SIZE, saveTerminalPreferences } from './terminal-preferences.ts';
 import { bindTerminalScroll } from './terminal-scroll.ts';
+import { bindTerminalTouch } from './terminal-touch.ts';
 import { bindTerminalViewport } from './terminal-viewport.ts';
 import { hostAllowsPane, type HostStatus, type NamedId, type PaneInfo, type Stream, type StreamEnd, type Transport } from './transport.ts';
 import { GatewayError } from './web-transport.ts';
@@ -639,6 +641,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
         reportError: error => showNotice(`터미널을 스크롤하지 못했습니다. ${message(error)}`),
         focusInput: () => terminal.focus(),
       });
+      if (canvas) bindTerminalTouch(container, canvas, current.events.signal, terminalLinkHit(terminal, canvas));
       syncGraphics();
       imageAttachment.setTarget(stream, pane.host.id !== 'local');
       let pasting = false;

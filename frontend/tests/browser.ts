@@ -11,6 +11,7 @@ import { checkPaneShortcuts } from './pane-shortcuts-browser.ts';
 import { checkSidebar, closeSettings, openSettings } from './sidebar-browser.ts';
 import { checkTerminalControls } from './terminal-controls-browser.ts';
 import { checkTerminalFontFallback } from './terminal-font-browser.ts';
+import { checkDesktopLinks, checkMobileLinks } from './terminal-touch-browser.ts';
 
 declare global { interface Window { demoInputs: DemoInput[]; endDemoPane: () => void } }
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -482,5 +483,7 @@ try {
     await checkTerminalControls(browser, origin);
     await checkTerminalFontFallback(browser, origin);
     await checkKeyboardViewport(browser, origin);
+    await checkMobileLinks(browser, origin);
+    await checkDesktopLinks(browser, origin);
   } finally { await browser.close(); }
 } finally { await server.close(); }
