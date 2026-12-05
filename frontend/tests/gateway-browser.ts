@@ -80,9 +80,12 @@ async function pasteImage(page: Page, source: 'paste' | 'beforeinput') {
   }, { bytes: [...image], source });
 }
 
+const isImageUpload = (url: URL) => url.pathname === '/api/pane/image';
+
 await withGateway(evidence, async ({ origin, issueCode, paneCwd, killGateway, stopGateway, startGateway }) => {
   async function uploaded(page: Page, select: () => Promise<void>) {
-    const response = page.waitForResponse('**/api/pane/image?*');
+    const response = page.waitForResponse(response => response.request().method() === 'POST' &&
+      isImageUpload(new URL(response.url())));
     const [result] = await Promise.all([response, select()]);
     const payload = await result.json();
     assert.equal(result.status(), 200, JSON.stringify(payload));
@@ -143,18 +146,24 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, killGateway, st
     await owner.screenshot({ path: `${evidence}owner-1440x900.png` });
 
     const clipSentAt = frames.sent.length;
-    const imageRoute = '**/api/pane/image?*';
     let releaseImage!: () => void;
     const heldImage = new Promise<void>(resolve => { releaseImage = resolve; });
-    await owner.route(imageRoute, async route => { await heldImage; await route.continue(); }, { times: 1 });
+    let imageIntercepted = false;
+    await owner.route(isImageUpload, async route => {
+      imageIntercepted = true;
+      await heldImage;
+      await route.continue();
+    }, { times: 1 });
     const clipboardPath = await uploaded(owner, async () => {
       try {
         await owner.locator('#terminal textarea').focus();
         await owner.keyboard.insertText('before ');
         await pasteImage(owner, 'paste');
-        await owner.getByText('이미지를 올리는 중입니다.').waitFor();
+        // Confirm the POST is actually paused before exercising the busy path.
+        await until(() => imageIntercepted, 'Image paste did not reach the upload route', 5000);
+        await owner.getByText('이미지를 올리는 중입니다.').waitFor({ timeout: 2000 });
         await pasteImage(owner, 'paste');
-        await owner.getByText('이미지를 올리는 중이어서 두 번째 이미지는 보내지 않았습니다.').waitFor();
+        await owner.getByText('이미지를 올리는 중이어서 두 번째 이미지는 보내지 않았습니다.').waitFor({ timeout: 2000 });
         await owner.keyboard.insertText('after');
       } finally {
         releaseImage();
@@ -163,6 +172,7 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, killGateway, st
     assert.ok(frames.sent.slice(clipSentAt).every(frame => frame.type !== 'send-keys' && !frame.data?.includes('IMAGE_TEXT_MUST_NOT_BE_PASTED')));
     await assertInputLine(owner, `before @"${clipboardPath}" after`);
     await owner.locator('#terminal textarea').press('Control+U');
+    console.log('image paste: clipboard bytes saved and path inserted in input order');
 
     const enter = owner.locator('#keybar').getByRole('button', { name: 'Enter', exact: true });
     async function command(text: string) {
