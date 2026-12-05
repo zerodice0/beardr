@@ -371,7 +371,15 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
       input?.setAttribute('aria-label', `${pane.label} 터미널 입력`);
       fit.fit();
       const stream = current.stream = transport.attach(pane.host.id, pane.terminalId, terminal.cols, terminal.rows, { takeover });
-      current.cancelPaste = bindTerminalPaste(container, terminal, pasteDialog, () => session === current && ready,
+      let pasting = false;
+      current.cancelPaste = bindTerminalPaste(container, {
+        hasBracketedPaste: () => terminal.hasBracketedPaste(),
+        paste: data => {
+          // Ghostty emits onData synchronously from paste(). Keep it on the same input FIFO.
+          pasting = true;
+          try { terminal.paste(data); } finally { pasting = false; }
+        },
+      }, pasteDialog, () => session === current && ready,
         () => showNotice('붙여넣을 텍스트가 32 KiB를 넘어 보내지 않았습니다. 나눠서 붙여넣으세요.'), current.events.signal);
       const updateSize = ({ cols, rows }: { cols: number; rows: number }) => {
         dimensions.textContent = `${cols}×${rows}`;
@@ -391,8 +399,11 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
         queueMicrotask(() => { if (softInput === event) softInput = undefined; });
       }, true);
       terminal.onData(data => {
-        const chord = softInput && chordFromData(data, held);
+        const chord = !pasting && softInput && chordFromData(data, held);
         softInput = undefined;
+        // A web paste always carries a wrapper as a message marker. Herdr, not the
+        // outer renderer, decides whether to write those delimiters into the pane.
+        if (pasting && !options.demo && !terminal.hasBracketedPaste()) data = `\x1b[200~${data}\x1b[201~`;
         void send(chord ? resolveChord(chord) : { kind: 'raw', value: data }, current);
       });
       terminal.attachCustomKeyEventHandler(event => {

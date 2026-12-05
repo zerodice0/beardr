@@ -5,6 +5,7 @@ const errorText: Record<string, string> = {
   input_too_large: '입력이 너무 큽니다. 더 작은 단위로 나눠 보내세요.',
   identity_rate_limited: '게이트웨이에 요청이 몰렸습니다. 잠시 뒤 다시 시도하세요.',
   input_failed: '호스트에서 입력을 처리하지 못했습니다.',
+  pane_send_failed: 'herdr가 입력을 받지 못했습니다. 자동으로 다시 보내지 않았습니다.',
   input_not_ready: '호스트가 아직 입력을 받을 수 없습니다.',
   unauthenticated: '이 기기를 다시 페어링하세요.',
   owner_required: 'PC 주인만 페어링된 기기를 관리할 수 있습니다.',
@@ -168,6 +169,8 @@ export function webSocketStream(socket: WebSocket, attach: Attach): Stream {
     } catch (error) { fail(error); }
   });
 
+  // Keep exactly one input in flight, even after a refusal. Never retry an input:
+  // a failed RPC or disconnected socket may have already queued part of it.
   const enqueue = orderedInput(() => ready && !closed && socket.readyState === WebSocket.OPEN);
   const encoder = new TextEncoder();
   const input = (data: Input) => enqueue(() => new Promise<void>((resolve, reject) => {

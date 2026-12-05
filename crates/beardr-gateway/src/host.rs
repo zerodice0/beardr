@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use axum::{
     body::Bytes,
     http::{HeaderMap, Request, StatusCode},
@@ -310,10 +310,11 @@ impl Herdr {
             let mut reply: Value = serde_json::from_slice(&response)?;
             ensure!(reply["id"] == "beardr", "unexpected herdr reply ID");
             if let Some(error) = reply.get("error").filter(|error| !error.is_null()) {
-                bail!(
-                    "herdr rejected {method}: {}",
-                    error["code"].as_str().unwrap_or("unknown")
-                );
+                return Err(HerdrRejected {
+                    method: method.into(),
+                    code: error["code"].as_str().unwrap_or("unknown").into(),
+                }
+                .into());
             }
             reply
                 .get_mut("result")
@@ -365,12 +366,46 @@ impl Herdr {
         }).collect()))
     }
 
+    pub async fn reset_scroll(&self, pane: &str) -> Result<()> {
+        self.rpc(
+            "pane.scroll",
+            json!({"pane_id":pane,"offset_from_bottom":0}),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn text(&self, pane: &str, text: &str, paste: bool) -> Result<()> {
+        let method = if paste {
+            "pane.send_input"
+        } else {
+            "pane.send_text"
+        };
+        self.rpc(method, json!({"pane_id":pane,"text":text}))
+            .await?;
+        Ok(())
+    }
+
     pub async fn keys(&self, pane: &str, keys: Vec<String>) -> Result<()> {
         self.rpc("pane.send_keys", json!({"pane_id":pane,"keys":keys}))
             .await?;
         Ok(())
     }
 }
+
+#[derive(Debug)]
+pub struct HerdrRejected {
+    method: String,
+    pub code: String,
+}
+
+impl std::fmt::Display for HerdrRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "herdr rejected {}: {}", self.method, self.code)
+    }
+}
+
+impl std::error::Error for HerdrRejected {}
 
 /// Open path components relative to already-open directories, never following a symlink.
 /// A concurrent rename therefore cannot redirect a checked path outside the directory.

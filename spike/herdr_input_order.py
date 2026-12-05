@@ -31,6 +31,14 @@ with (root / 'bytes').open('ab', buffering=0) as out:
             os.write(1, b'\x1b[?2004l\x1b[<u')
             if mode == 'Bracketed': os.write(1, b'\x1b[?2004h')
             if mode == 'Kitty': os.write(1, b'\x1b[>1u')
+            if mode.startswith('Matrix'):
+                os.write(1, b'\x1b[?1049l\x1b[?1l\x1b[?1000l\x1b[?1006l\x1b[?1004l')
+                flags = mode.split('-')[1:]
+                for flag in flags:
+                    os.write(1, {'alt': b'\x1b[?1049h', 'app': b'\x1b[?1h', 'mouse': b'\x1b[?1000h\x1b[?1006h',
+                                 'focus': b'\x1b[?1004h', 'kitty': b'\x1b[>3u', 'paste': b'\x1b[?2004h'}[flag])
+                if mode == 'Matrix':
+                    os.write(1, b''.join(f'\r\nBEARDR_HISTORY_{i:03d}'.encode() for i in range(130)))
             os.write(1, (f'\r\nBEARDR_MODE_{mode}\r\n').encode())
             (root / 'mode-ready').write_text(mode)
         if mode.startswith('Pause'):
@@ -66,7 +74,106 @@ def metrics(samples):
             'max_ms': round(ordered[-1], 3)}
 
 
-def run(root, herdr, trials):
+def compare_modes(capture, set_mode, rpc, pane_id, raw, text, received, trials):
+    def scroll(offset):
+        reply = rpc('pane.scroll', pane_id=pane_id, offset_from_bottom=offset)
+        assert 'result' in reply, reply
+        return reply['result']['pane']['scroll']['offset_from_bottom']
+
+    def offset():
+        return rpc('pane.get', pane_id=pane_id)['result']['pane']['scroll']['offset_from_bottom']
+
+    def reset_and_text(data):
+        scroll(0)
+        return text(data)
+
+    begin, end = b'\x1b[200~', b'\x1b[201~'
+
+    def paste(data):
+        scroll(0)
+        return rpc('pane.send_input', pane_id=pane_id, text=data[len(begin):-len(end)].decode())
+
+    comparisons = {}
+
+    def compare(label, data, initial=0, paths=(('attach', raw), ('send_text', text))):
+        comparisons[label] = {'submitted': data.hex(), 'initial_scroll_offset': initial}
+        for name, send in paths:
+            assert scroll(initial) == initial
+            start = capture.stat().st_size
+            reply = send(data)
+            assert 'result' in reply, reply
+            # Some events are consumed by attach and never produce pane bytes.
+            time.sleep(.11)
+            comparisons[label][name] = {'bytes': capture.read_bytes()[start:].hex(), 'scroll_offset': offset()}
+
+    set_mode('Matrix')
+    pages = {'PageUp': b'5', 'PageDown': b'6', 'Home': b'1', 'End': b'4'}
+    for mode in ('Matrix', 'Matrix-alt'):
+        set_mode(mode)
+        for label, code in pages.items():
+            for modifier in (b'', b';2', b';3', b';5', b';8'):
+                compare(f'{mode}/{label}{modifier.decode()}', b'\x1b[' + code + modifier + b'~',
+                        35 if label == 'PageDown' and mode == 'Matrix' and not modifier else 0)
+    for mode in ('Matrix', 'Matrix-app'):
+        set_mode(mode)
+        for direction in b'ABCDHF':
+            for prefix in (b'\x1b[', b'\x1bO'):
+                compare(f'{mode}/arrow-{prefix.hex()}-{chr(direction)}', prefix + bytes([direction]))
+    for mode in ('Matrix', 'Matrix-mouse', 'Matrix-alt', 'Matrix-alt-mouse'):
+        set_mode(mode)
+        for label, data in {'wheel-up': b'\x1b[<64;3;2M', 'wheel-down': b'\x1b[<65;3;2M',
+                            'press': b'\x1b[<0;3;2M', 'release': b'\x1b[<0;3;2m'}.items():
+            compare(f'{mode}/{label}', data, 10 if label == 'wheel-down' and mode == 'Matrix' else 0)
+        for label, data in {'x10-wheel': b'\x1b[M`#!', 'x10-press': b'\x1b[M #!'}.items():
+            compare(f'{mode}/{label}', data)
+    for mode in ('Matrix', 'Matrix-focus'):
+        set_mode(mode)
+        compare(f'{mode}/focus-in', b'\x1b[I')
+        compare(f'{mode}/focus-out', b'\x1b[O')
+    for mode in ('Matrix', 'Matrix-kitty'):
+        set_mode(mode)
+        for label, data in {'korean': '한글 한글'.encode(), 'emoji': '🙂🧸'.encode(),
+                            'controls': b'\x00\x03\x04\t\r\n\x7f'}.items():
+            compare(f'{mode}/{label}', data)
+    compare('Matrix-kitty/shift-enter', b'\x1b[13;2u')
+    compare('Matrix-kitty/arrow-release', b'\x1b[1;1:3A')
+    compare('Matrix-kitty/page-up-press', b'\x1b[5;1:1~')
+    compare('Matrix-kitty/page-up-repeat', b'\x1b[5;1:2~')
+    compare('Matrix-kitty/page-up-release', b'\x1b[5;1:3~')
+    compare('Matrix-kitty/page-up-functional-code', b'\x1b[57354;1u')
+    set_mode('Matrix')
+    compare('Matrix/ctrl-b', b'\x02')
+    # Clear the attach command prefix before any subsequent probe.
+    start = capture.stat().st_size
+    raw(b'x')
+    received(start, 2)
+    compare('Matrix/reset-with-text', b'x', 18, (('attach', raw), ('send_text', text), ('scroll+send_text', reset_and_text)))
+    for mode in ('Matrix-paste', 'Matrix'):
+        set_mode(mode)
+        compare(f'{mode}/paste', begin + '한글\r\n🙂'.encode() + end, 18,
+                (('attach', raw), ('send_text', text), ('scroll+send_input', paste)))
+
+    latency = {}
+    for name, send in [('attach_local_write', raw), ('send_text_rpc', text), ('scroll_and_send_text', reset_and_text)]:
+        latency[name] = {}
+        for rate in (0, 40, 80):
+            expected = (b'abcdefghijklmnopqrstuvwxyz' * (1 + trials // 26))[:trials]
+            start = capture.stat().st_size
+            samples = []
+            clock = time.perf_counter()
+            for i, char in enumerate(expected):
+                target = clock + i / rate if rate else time.perf_counter()
+                if (delay := target - time.perf_counter()) > 0:
+                    time.sleep(delay)
+                reply = send(bytes([char]))
+                samples.append((time.perf_counter() - target) * 1000)
+                assert 'result' in reply, reply
+            assert received(start, trials) == expected, name
+            latency[name][str(rate) if rate else 'unpaced'] = {'samples': trials, **metrics(samples)}
+    return {'comparisons': comparisons, 'latency': latency}
+
+
+def run(root, herdr, trials, modes=False):
     cfg = root / 'config/herdr'
     cfg.mkdir(parents=True)
     config = cfg / 'config.toml'
@@ -170,8 +277,10 @@ def run(root, herdr, trials):
         def received(start, size):
             return wait(lambda: (data if len(data := capture.read_bytes()[start:]) >= size else None))
 
-        results = {'version': subprocess.check_output([herdr, '--version'], text=True).strip(),
-                   'ordering': {}, 'bytes': {}, 'saturation': {}}
+        version = subprocess.check_output([herdr, '--version'], text=True).strip()
+        if modes:
+            return {'version': version, **compare_modes(capture, set_mode, rpc, pane_id, raw, text, received, trials)}
+        results = {'version': version, 'ordering': {}, 'bytes': {}, 'saturation': {}}
         start = capture.stat().st_size
         key()
         wait(lambda: capture.stat().st_size > start)
@@ -272,12 +381,14 @@ def run(root, herdr, trials):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--herdr', default='herdr')
-    parser.add_argument('--trials', type=int, default=400)
+    parser.add_argument('--trials', type=int, default=None)
+    parser.add_argument('--modes', action='store_true', help='compare VT modes, scrollback, and per-key latency')
     args = parser.parse_args()
     binary = shutil.which(args.herdr)
-    if not binary or args.trials < 1:
+    trials = args.trials if args.trials is not None else (120 if args.modes else 400)
+    if not binary or trials < 1:
         parser.error('pass an executable herdr and a positive trial count')
     if subprocess.check_output([binary, '--version'], text=True).strip() != 'herdr 0.9.5':
         parser.error('this probe expects herdr 0.9.5')
     with tempfile.TemporaryDirectory(prefix='beardr-order-') as fixture:
-        print(json.dumps(run(Path(fixture), os.path.abspath(binary), args.trials), indent=2))
+        print(json.dumps(run(Path(fixture), os.path.abspath(binary), trials, modes=args.modes), indent=2))

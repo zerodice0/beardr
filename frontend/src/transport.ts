@@ -41,11 +41,12 @@ export interface Stream {
   readonly ended: Promise<StreamEnd>;
   /**
    * Both input methods share a FIFO. They reject before input-ready/after close;
-   * unsent inputs are discarded on disconnect. Completion means the host accepted
-   * the input in order, not just that bytes were locally queued. A failed send
-   * does not stall the queue and must not be retried automatically. On disconnect,
-   * the Transport must reject any in-flight send so queued input promises can
-   * also settle.
+   * unsent inputs are discarded on disconnect. On the web, completion means
+   * herdr accepted the input into its pane queue, or the gateway finished the
+   * local PTY write for an attach-only input. It is not a pane-delivery receipt.
+   * A failed send does not stall the queue and must not be retried automatically.
+   * On disconnect the Transport must reject any in-flight send so queued sends
+   * can also settle.
    */
   write(data: string): Promise<void>;
   sendKeys(keys: readonly string[]): Promise<void>;

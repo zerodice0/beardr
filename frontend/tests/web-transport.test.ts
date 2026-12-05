@@ -39,7 +39,7 @@ test('attachment waits for input-ready; raw and logical input share a host-confi
   let accepted = false;
   const raw = stream.write('한글').then(() => { accepted = true; });
   const keys = stream.sendKeys(['shift+enter']);
-  const rejected = assert.rejects(keys, (error: unknown) => error instanceof GatewayError && error.code === 'input_failed');
+  const rejected = assert.rejects(keys, (error: unknown) => error instanceof GatewayError && error.code === 'pane_send_failed');
   const next = stream.write('next');
   await setImmediate();
   assert.equal(accepted, false);
@@ -48,7 +48,7 @@ test('attachment waits for input-ready; raw and logical input share a host-confi
   await raw;
   await setImmediate();
   assert.deepEqual(socket.sent.at(-1), { type: 'send-keys', keys: ['shift+enter'], id: 2 });
-  socket.receive({ type: 'error', code: 'input_failed', id: 2 });
+  socket.receive({ type: 'error', code: 'pane_send_failed', id: 2 });
   await rejected;
   await setImmediate();
   assert.deepEqual(socket.sent.at(-1), { type: 'input', data: 'next', id: 3 });

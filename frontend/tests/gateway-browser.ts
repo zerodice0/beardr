@@ -94,7 +94,7 @@ await withGateway(evidence, async ({ origin, issueCode }) => {
       await until(() => frames.sent.slice(first).some(frame => frame.type === 'input' && frame.data === text), 'Raw input missing');
       const raw = frames.sent.slice(first).find(frame => frame.type === 'input' && frame.data === text);
       await until(() => frames.received.some(frame => frame.type === 'input-accepted' && frame.id === raw?.id), 'Raw input not accepted');
-      // Refer to the actual shell echo before issuing a logical key: herdr 0.9.5 has no pane-delivery ACK.
+      // Keep the shell command tests separate from the immediate-input ordering regression below.
       const lastWord = text.match(/([A-Za-z0-9_]+)'?$/)?.[1];
       await until(() => lastWord && frames.output().includes(lastWord), 'Raw input not echoed by pane');
       await enter.click();
@@ -103,6 +103,28 @@ await withGateway(evidence, async ({ origin, issueCode }) => {
     await command("printf '%s%s\\n' 'GW_' 'OUTPUT'");
     await until(() => frames.output().includes('GW_OUTPUT'), 'Terminal command output missing');
     console.log('input: raw terminal input and key-bar logical Enter round trip');
+
+    const captureAt = frames.received.length;
+    await command('beardr-order');
+    await until(() => frames.output(captureAt).includes('ORDER_CAPTURE_READY'), 'Raw pane fixture not ready');
+    const orderAt = frames.sent.length;
+    await owner.locator('#terminal textarea').evaluate(input => {
+      input.focus();
+      for (let i = 0; i < 80; i++) {
+        input.dispatchEvent(new InputEvent('beforeinput', {
+          inputType: 'insertText', data: `x${String(i).padStart(3, '0')}`, bubbles: true, cancelable: true,
+        }));
+        input.dispatchEvent(new KeyboardEvent('keydown', {
+          key: 'Enter', code: 'Enter', shiftKey: true, bubbles: true, cancelable: true,
+        }));
+      }
+    });
+    await until(() => /ORDER_CAPTURE_(OK|MISMATCH)/.test(frames.output(captureAt)),
+      'Pane did not receive 80 raw + logical input pairs');
+    assert.ok(frames.output(captureAt).includes('ORDER_CAPTURE_OK'), frames.output(captureAt).match(/ORDER_CAPTURE_MISMATCH[^\r\n]*/)?.[0]);
+    const ordered = frames.sent.slice(orderAt).filter(frame => frame.type === 'input' || frame.type === 'send-keys');
+    assert.equal(ordered.filter(frame => frame.type === 'send-keys' && frame.keys?.[0] === 'shift+enter').length, 80);
+    console.log('input order: pane verified 80 raw text + logical Shift+Enter pairs, with no delay between submissions');
 
     const resizeAt = frames.sent.length;
     const sizeOutput = frames.received.length;
@@ -149,7 +171,7 @@ await withGateway(evidence, async ({ origin, issueCode }) => {
     const cancelPaste = dialog.getByRole('button', { name: '취소' });
     const singleAt = frames.sent.length;
     await paste(owner, ' ');
-    await until(() => frames.sent.slice(singleAt).some(frame => frame.data === ' '), 'Single-line paste needs no confirmation');
+    await until(() => frames.sent.slice(singleAt).some(frame => frame.data === '\x1b[200~ \x1b[201~'), 'Single-line paste needs no confirmation');
     const statusAt = frames.sent.length;
     await paste(owner, ':\r\n:\r:\n');
     await dialog.waitFor();
@@ -165,8 +187,9 @@ await withGateway(evidence, async ({ origin, issueCode }) => {
     assert.ok(!frames.sent.slice(statusAt).some(frame => frame.type === 'input'));
     await owner.keyboard.press('Enter');
     await dialog.waitFor({ state: 'hidden' });
-    await until(() => frames.sent.slice(statusAt).some(frame => frame.data === ':\r:\r:\r'), 'Confirmed paste must send CR for each line break');
-    assert.deepEqual(frames.sent.slice(statusAt).filter(frame => frame.type === 'input').map(frame => frame.data), [':\r:\r:\r']);
+    const confirmed = '\x1b[200~:\r:\r:\r\x1b[201~';
+    await until(() => frames.sent.slice(statusAt).some(frame => frame.data === confirmed), 'Confirmed paste must send CR for each line break');
+    assert.deepEqual(frames.sent.slice(statusAt).filter(frame => frame.type === 'input').map(frame => frame.data), [confirmed]);
     console.log('paste: bracketed multiline and unbracketed single-line paste immediately; Escape cancels, Tab and Enter confirm');
 
     const mobile = await browser.newPage({ ignoreHTTPSErrors: true, viewport: { width: 390, height: 844 },
@@ -215,7 +238,8 @@ await withGateway(evidence, async ({ origin, issueCode }) => {
     assert.ok(!deviceFrames.sent.slice(mobilePasteAt).some(frame => frame.type === 'input'));
     await paste(mobile, ':\r\n:\n', 'beforeinput');
     await mobileDialog.getByRole('button', { name: '붙여넣기', exact: true }).tap();
-    await until(() => deviceFrames.sent.slice(mobilePasteAt).some(frame => frame.data === ':\r:\r'), 'Mobile confirmation did not send returns');
+    await until(() => deviceFrames.sent.slice(mobilePasteAt).some(frame => frame.data === '\x1b[200~:\r:\r\x1b[201~'),
+      'Mobile confirmation did not send returns');
     await owner.getByRole('button', { name: '다시 가져오기' }).click();
     await ready(owner);
     await mobile.getByText('다른 클라이언트가 연결을 가져갔습니다.').waitFor();

@@ -65,6 +65,26 @@ export async function withGateway<T>(evidence: string, run: (fixture: {
   try {
     await mkdir(config, { recursive: true });
     await writeFile(join(config, 'shell'), '#!/bin/sh\nexport PS1="BEARDR_READY$ "\nexec /bin/bash --noprofile --norc -i\n', { mode: 0o700 });
+    await writeFile(join(root, 'beardr-order'), `#!/usr/bin/env python3
+import os, sys, termios, tty
+fd = sys.stdin.fileno()
+state = termios.tcgetattr(fd)
+try:
+    tty.setraw(fd)
+    os.write(1, b'\\x1b[>1uORDER_CAPTURE_READY\\r\\n')
+    expected = b''.join(f'x{i:03d}'.encode() + b'\\x1b[13;2u' for i in range(80))
+    actual = bytearray()
+    while len(actual) < len(expected):
+        actual.extend(os.read(fd, len(expected) - len(actual)))
+    if actual == expected:
+        os.write(1, b'ORDER_CAPTURE_OK\\r\\n')
+    else:
+        n = next(i for i, (a, b) in enumerate(zip(actual, expected)) if a != b)
+        os.write(1, f'ORDER_CAPTURE_MISMATCH at {n}: {actual[n:n+16].hex()}\\r\\n'.encode())
+finally:
+    os.write(1, b'\\x1b[<u')
+    termios.tcsetattr(fd, termios.TCSADRAIN, state)
+`, { mode: 0o700 });
     await writeFile(join(root, 'beardr-flood'), `#!/usr/bin/env python3
 import os, sys, time
 cols, rows = os.get_terminal_size()

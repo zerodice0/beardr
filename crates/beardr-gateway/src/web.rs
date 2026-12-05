@@ -625,6 +625,17 @@ async fn serve_socket(mut ws: WebSocket, app: Shared, access: Access) {
     close(&mut ws, end).await;
 }
 
+fn input_error_code(error: &anyhow::Error) -> &'static str {
+    if error
+        .downcast_ref::<crate::host::HerdrRejected>()
+        .is_some_and(|reply| reply.code == "pane_send_failed")
+    {
+        "pane_send_failed"
+    } else {
+        "input_failed"
+    }
+}
+
 async fn socket(ws: &mut WebSocket, app: &App, access: &Access) -> Result<End, End> {
     use ClientMessage as C;
     let attach = timeout(Duration::from_secs(5), async {
@@ -672,7 +683,7 @@ async fn socket(ws: &mut WebSocket, app: &App, access: &Access) -> Result<End, E
     let mut stop = app.stop.subscribe();
     let mut expiry = tokio::time::interval(Duration::from_secs(1));
     type Pending<'a> = (
-        Option<u32>,
+        u32,
         Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>,
     );
     let mut input: Option<Pending<'_>> = None;
@@ -690,9 +701,8 @@ async fn socket(ws: &mut WebSocket, app: &App, access: &Access) -> Result<End, E
             completed = async { match &mut input { Some((id, future)) => (*id, future.await), None => pending().await } } => {
                 input = None;
                 match completed {
-                    (Some(id), Ok(())) => send(ws, json!({"type":"input-accepted", "id":id})).await?,
-                    (id, Err(_)) => send(ws, json!({"type":"error", "code":"input_failed", "id":id})).await?,
-                    _ => {},
+                    (id, Ok(())) => send(ws, json!({"type":"input-accepted", "id":id})).await?,
+                    (id, Err(error)) => send(ws, json!({"type":"error", "code":input_error_code(&error), "id":id})).await?,
                 }
             },
             message = ws.recv() => if let Some(message) = decode(message)? {
@@ -702,10 +712,10 @@ async fn socket(ws: &mut WebSocket, app: &App, access: &Access) -> Result<End, E
                         if !sub.ack(offset) { return Err(End::Error); }
                         None
                     },
-                    C::Input { id, data } => Some((Some(id), Input::Raw(data), ready)),
+                    C::Input { id, data } => Some((id, Input::Raw(data), ready)),
                     C::SendKeys { id, keys } => {
                         let valid = !keys.is_empty() && keys.len() <= 64 && keys.iter().all(|key| !key.is_empty() && key.len() <= 64);
-                        Some((Some(id), Input::Keys(keys), ready && valid))
+                        Some((id, Input::Keys(keys), ready && valid))
                     },
                     C::Resize { cols, rows } => {
                         // Do not displace an in-flight write; apply resize independently.

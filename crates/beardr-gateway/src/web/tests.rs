@@ -413,38 +413,68 @@ async fn isolated_herdr_gateway_roundtrip() {
     local.abort();
 }
 
+async fn fake_herdr_input(listener: UnixListener, path: PathBuf, inputs: &[(&str, bool)]) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    async fn request(listener: &UnixListener) -> (tokio::net::UnixStream, Value) {
+        let (mut conn, _) = listener.accept().await.unwrap();
+        let mut request = String::new();
+        BufReader::new(&mut conn)
+            .read_line(&mut request)
+            .await
+            .unwrap();
+        (conn, serde_json::from_str(&request).unwrap())
+    }
+
+    let (mut conn, list) = request(&listener).await;
+    assert_eq!(list["method"], "pane.list");
+    conn.write_all(b"{\"id\":\"beardr\",\"result\":{\"panes\":[{\"pane_id\":\"p1\",\"terminal_id\":\"t1\",\"workspace_id\":\"w1\",\"tab_id\":\"tab1\"}]}}\n").await.unwrap();
+    for &(text, accept) in inputs {
+        let (mut conn, scroll) = request(&listener).await;
+        assert_eq!(scroll["method"], "pane.scroll");
+        assert_eq!(
+            scroll["params"],
+            json!({"pane_id":"p1","offset_from_bottom":0})
+        );
+        conn.write_all(b"{\"id\":\"beardr\",\"result\":{}}\n")
+            .await
+            .unwrap();
+        let (mut conn, input) = request(&listener).await;
+        assert_eq!(input["method"], "pane.send_text");
+        assert_eq!(input["params"], json!({"pane_id":"p1","text":text}));
+        if accept {
+            tokio::fs::write(&path, text).await.unwrap();
+            conn.write_all(b"{\"id\":\"beardr\",\"result\":{}}\n")
+                .await
+                .unwrap();
+        } else {
+            conn.write_all(b"{\"id\":\"beardr\",\"error\":{\"code\":\"pane_send_failed\"}}\n")
+                .await
+                .unwrap();
+        }
+    }
+}
+
 #[tokio::test]
 async fn full_output_window_still_accepts_ctrl_c_and_closes_with_4008() {
     use std::os::unix::fs::PermissionsExt;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("herdr.sock");
     let mut app = app(dir.path(), socket.clone());
     let script = dir.path().join("attach");
     let capture = dir.path().join("input");
-    // Keep writing beyond the window while a separate foreground read accepts input.
-    std::fs::write(&script, format!(
-        "#!/bin/sh\nstty raw -echo\n( printf '\\033[?2026h'; dd if=/dev/zero bs=8192 count=40 2>/dev/null ) &\ndd bs=1 count=1 of='{}' 2>/dev/null\nwait\n",
-        capture.display(),
-    )).unwrap();
+    // Keep the attach PTY blocked on output while the herdr socket handles input.
+    std::fs::write(&script, "#!/bin/sh\nstty raw -echo\nprintf '\\033[?2026h'\nexec dd if=/dev/zero bs=8192 count=40 2>/dev/null\n").unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
     Arc::get_mut(&mut app).unwrap().herdr.binary = script.into();
     let local = fake_local(&app.local.0).await;
     let fake = UnixListener::bind(socket).unwrap();
-    let api = tokio::spawn(async move {
-        let (mut connection, _) = fake.accept().await.unwrap();
-        let mut request = String::new();
-        BufReader::new(&mut connection)
-            .read_line(&mut request)
-            .await
-            .unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(&request).unwrap()["method"],
-            "pane.list"
-        );
-        connection.write_all(b"{\"id\":\"beardr\",\"result\":{\"panes\":[{\"pane_id\":\"p1\",\"terminal_id\":\"t1\",\"workspace_id\":\"w1\",\"tab_id\":\"tab1\"}]}}\n").await.unwrap();
-    });
+    let api = tokio::spawn(fake_herdr_input(
+        fake,
+        capture.clone(),
+        &[("x", false), ("\u{3}", true)],
+    ));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let web = tokio::spawn(axum::serve(listener, router(app.clone())).into_future());
@@ -467,19 +497,15 @@ async fn full_output_window_still_accepts_ctrl_c_and_closes_with_4008() {
         }
     }
     assert_eq!(offset, 256 * 1024);
+    write(&mut browser, json!({"type":"input","id":8,"data":"x"})).await;
+    assert_eq!(
+        read(&mut browser).await,
+        json!({"type":"error","code":"pane_send_failed","id":8})
+    );
     write(&mut browser, json!({"type":"input","id":9,"data":"\u{3}"})).await;
     let accepted = read(&mut browser).await;
     assert_eq!(accepted, json!({"type":"input-accepted","id":9}));
-    timeout(Duration::from_millis(500), async {
-        loop {
-            if std::fs::read(&capture).is_ok_and(|data| data == [3]) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("Ctrl+C was not read from the saturated PTY");
+    assert_eq!(std::fs::read(&capture).unwrap(), [3]);
     let ended = read(&mut browser).await;
     assert_eq!(ended["reason"], "flow-control");
     let close = browser.next().await.unwrap().unwrap();
@@ -672,27 +698,20 @@ async fn cached_self_cannot_grant_owner_after_identity_change() {
 #[tokio::test]
 async fn advancing_slow_observer_is_closed_after_ten_seconds_and_writer_resumes() {
     use std::os::unix::fs::PermissionsExt;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("herdr.sock");
     let mut app = app(dir.path(), socket.clone());
     let script = dir.path().join("attach");
-    // The writer starts output after both subscribers join. Hold the PTY open after the flood.
-    std::fs::write(&script, "#!/bin/sh\nstty raw -echo\nprintf '\\033[?2026h'\ndd bs=1 count=1 of=/dev/null 2>/dev/null\ndd if=/dev/zero bs=8192 count=40 2>/dev/null\nexec cat\n").unwrap();
+    // The fake herdr writes the trigger after both subscribers join.
+    let trigger = dir.path().join("trigger");
+    nix::unistd::mkfifo(&trigger, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    std::fs::write(&script, format!("#!/bin/sh\nstty raw -echo\nprintf '\\033[?2026h'\ndd bs=1 count=1 if='{}' of=/dev/null 2>/dev/null\ndd if=/dev/zero bs=8192 count=40 2>/dev/null\nexec cat\n", trigger.display())).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
     Arc::get_mut(&mut app).unwrap().herdr.binary = script.into();
     let local = fake_local(&app.local.0).await;
     let fake = UnixListener::bind(socket).unwrap();
-    let api = tokio::spawn(async move {
-        let (mut conn, _) = fake.accept().await.unwrap();
-        let mut request = String::new();
-        BufReader::new(&mut conn)
-            .read_line(&mut request)
-            .await
-            .unwrap();
-        conn.write_all(b"{\"id\":\"beardr\",\"result\":{\"panes\":[{\"pane_id\":\"p1\",\"terminal_id\":\"t1\",\"workspace_id\":\"w1\",\"tab_id\":\"tab1\"}]}}\n").await.unwrap();
-    });
+    let api = tokio::spawn(fake_herdr_input(fake, trigger, &[("x", true)]));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let web = tokio::spawn(axum::serve(listener, router(app.clone())).into_future());

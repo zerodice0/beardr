@@ -58,17 +58,19 @@
 | 게이트웨이 → 브라우저 | `{"type":"pty-data","offset":6,"data":"DQo="}` | 새 출력. `offset`은 이 연결의 재전송분을 포함한 누적 원본 바이트 수다. |
 | 브라우저 → 게이트웨이 | `{"type":"pty-ack","offset":6}` | 렌더러가 처리한 마지막 누적 오프셋. 이전/중복 ACK는 무시하고, 미래 오프셋은 오류로 처리한다. |
 | 게이트웨이 → 브라우저 | `{"type":"input-ready"}` | attach의 첫 화면을 확인하고 입력권을 얻으면 보낸다. 입력권을 가진 브라우저가 닫히면 가장 먼저 접속한 관찰자가 입력권을 얻는다. |
-| 브라우저 → 게이트웨이 | `{"type":"input","id":1,"data":"한글"}` | UTF-8 원시 입력을 attach PTY에 쓴다. `data`는 Base64가 아니다. |
-| 브라우저 → 게이트웨이 | `{"type":"send-keys","id":2,"keys":["shift+enter"]}` | pane ID로 herdr의 `pane.send_keys`를 호출한다. 기존 목록에 논리 키 전송이 없어 별도 메시지를 추가했다. |
-| 게이트웨이 → 브라우저 | `{"type":"input-accepted","id":2}` | 해당 입력을 호스트가 받아들였다. 입력 Promise를 실제 호스트 응답에 맞춰 완료할 수 있도록 추가했다. |
+| 브라우저 → 게이트웨이 | `{"type":"input","id":1,"data":"한글"}` | UTF-8 원시 입력은 herdr `pane.send_text`, 붙여넣기는 `pane.send_input`으로 보낸다. attach에서 해석해야 하는 입력만 PTY에 쓴다. `data`는 Base64가 아니다. |
+| 브라우저 → 게이트웨이 | `{"type":"send-keys","id":2,"keys":["shift+enter"]}` | pane ID로 herdr의 `pane.send_keys`를 호출한다. |
+| 게이트웨이 → 브라우저 | `{"type":"input-accepted","id":2}` | herdr 소켓의 입력 큐 수락 응답을 받았거나, attach 예외에서 PTY 로컬 쓰기가 끝났다. 빈 입력은 아무 작업 없이 성공한다. 어느 경로에서도 pane의 프로그램이 읽거나 처리했음을 보장하지 않는다. |
 | 브라우저 → 게이트웨이 | `{"type":"resize","cols":100,"rows":32}` | 입력권이 있는 연결만 크기를 바꾼다. |
 | 브라우저 → 게이트웨이 | `{"type":"detach"}` | 이 연결을 끝낸다. herdr의 원래 pane 프로세스는 종료하지 않는다. |
 | 게이트웨이 → 브라우저 | `{"type":"pty-exit","reason":"pty-exit","exitCode":0}` | 종료 이유(`normal`, `takeover`, `flow-control`, `pty-exit`). `exitCode`는 확인할 수 있을 때만 보낸다. |
-| 게이트웨이 → 브라우저 | `{"type":"error","id":2,"code":"input_failed"}` | `id`가 있으면 해당 입력만 실패했다. `id`가 없는 `attach_busy`/`error`는 스트림을 종료한다. |
+| 게이트웨이 → 브라우저 | `{"type":"error","id":2,"code":"pane_send_failed"}` | herdr가 입력 큐 수락을 거부했다(예: 큐가 가득 찼거나 닫힘). 그 밖의 입력 실패는 `input_failed`다. `id`가 없으면 `attach_busy`/`error`로 스트림을 종료한다. |
 
-브라우저는 `input`과 `send-keys`를 단일 FIFO에 넣고, 응답을 받기 전에는 다음 입력을 보내지 않는다. `id`는 32비트 부호 없는 정수다. 서버는 PTY 기록 완료와 `pane.send_keys` 응답을 순차로 기다린다. **herdr 0.9.5의 attach CLI는 원시 입력이 pane까지 도착했는지 확인해 주지 않는다.** 먼저 PTY에 쓴 원시 입력을 논리 키가 pane에서 앞지를 수 있으므로, 현재 보장 범위는 게이트웨이에서 두 전송을 시작하는 순서다. pane에서까지 순서를 보장하려면 herdr에서 입력 확인 또는 동일한 입력 채널을 지원해야 한다. 입력 연결이 끊기면 Transport는 진행 중인 Promise와 큐를 거부한다. 실패한 입력은 자동으로 다시 보내지 않는다.
+브라우저는 `input`과 `send-keys`를 같은 FIFO에 넣고, 해당 `id`의 `input-accepted` 또는 `error`를 기다린 뒤에만 다음 입력을 보낸다. `id`는 32비트 부호 없는 정수다. 입력이 거부되면 해당 Promise만 거부하고 뒤의 입력을 계속 처리한다. 연결이 끊기면 진행 중인 입력과 대기 중인 입력을 모두 거부한다. 이미 일부를 받았는지 알 수 없는 경우가 있으므로 실패한 입력을 자동으로 다시 보내지 않는다.
 
-브라우저는 직렬화한 입력 메시지가 256 KiB를 넘으면 전송하지 않고 더 작은 단위로 나누라고 알린다. 붙여넣기는 정리한 본문의 UTF-8 크기가 32 KiB를 넘으면 전체를 거부한다. bracketed paste를 여러 메시지로 쪼개면 중간 조각이 일반 입력으로 처리될 수 있기 때문이다. 제어 문자는 줄바꿈과 탭을 제외하고 제거한다. bracketed paste가 꺼져 있으면 Ghostty와 같이 줄바꿈이 든 텍스트는 확인을 받은 뒤에만 보낸다. 이때 LF·CRLF를 CR로, 탭을 공백으로 바꾼다. 줄바꿈이 없는 붙여넣기와 bracketed paste는 확인 없이 보낸다. 32 KiB 한도는 PTY에 오래 걸리는 쓰기를 줄이기 위한 것이지 쓰기 완료나 pane 도착을 보장하지 않는다. 서버에서 각 PTY 쓰기와 논리 키 호출에는 계속 3초 한도를 적용한다. 실패하면 해당 입력에 `input_failed`를 반환한다.
+게이트웨이는 입력권과 준비 상태를 확인한 뒤 입력을 한 번에 하나씩 처리한다. herdr 0.9.5에서 `pane.send_text`, `pane.send_input`, `pane.send_keys`는 같은 pane 입력 큐에 기록하므로, 성공한 소켓 입력끼리는 큐 순서가 보장된다. 일반 원시 입력과 붙여넣기는 먼저 `pane.scroll`로 하단으로 돌아간다. 기존처럼 attach는 출력과 크기 변경을 맡는다. 수식키 없는 PgUp·PgDn(Kitty 형식 포함), 마우스 보고, 원시 Ctrl+B attach 접두키와 이어지는 원시 입력은 attach의 해석을 유지한다. 이 예외는 herdr가 판정한 pane 모드에 따라 스크롤하거나, 보고를 변환하거나, 입력을 소비할 수 있다. **PTY 로컬 쓰기는 pane 큐 수락 응답이 아니므로 이 예외와 소켓 입력 사이에는 pane 순서를 보장하지 않는다.** 각 입력 처리에 적용하는 3초 한도는 스크롤과 입력 RPC를 함께 포함한다.
+
+브라우저는 직렬화한 입력 메시지가 256 KiB를 넘으면 전송하지 않고 더 작은 단위로 나누라고 알린다. 붙여넣기는 브라우저에서 화면의 bracketed paste 모드와 관계없이 `ESC[200~`와 `ESC[201~` 사이에 넣어 단일 `input`으로 전송한다. 브라우저와 게이트웨이는 본문에서 줄바꿈·탭을 제외한 제어 문자를 제거하고, 정리한 UTF-8 본문이 32 KiB를 넘으면 전체를 거부한다. 브라우저가 bracketed paste 꺼짐을 보고 있으면 줄바꿈이 든 텍스트는 확인을 받은 뒤에만 전송한다. 이때 LF·CRLF는 CR로, 탭은 공백으로 바꾼다. 게이트웨이는 전송용 wrapper를 제거해 `pane.send_input`을 호출한다. 실제 pane에 붙이는 wrapper는 herdr가 pane 모드를 기준으로 결정한다. attach 접두키가 대기 중인 예외에서는 wrapper를 유지해 attach에서 이어서 처리한다.
 
 ## 흐름 제어 및 종료
 

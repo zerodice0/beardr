@@ -260,7 +260,8 @@ pub struct Session {
     herdr: Herdr,
     out: Mutex<Output>,
     signal: watch::Sender<u64>,
-    serial_input: AsyncMutex<()>,
+    // Also tracks the attach CLI's raw Ctrl+B prefix between browser frames.
+    serial_input: AsyncMutex<bool>,
 }
 
 impl Session {
@@ -437,7 +438,7 @@ impl Terminals {
             herdr: herdr.clone(),
             out: Mutex::new(out),
             signal,
-            serial_input: AsyncMutex::new(()),
+            serial_input: AsyncMutex::new(false),
         });
         sessions.insert(terminal.into(), session.clone());
         tokio::spawn(session.clone().run(child, self.stop.clone()));
@@ -455,6 +456,67 @@ impl Terminals {
 pub enum Input {
     Raw(String),
     Keys(Vec<String>),
+}
+
+const PASTE_BEGIN: &str = "\x1b[200~";
+const PASTE_END: &str = "\x1b[201~";
+
+fn paste_body(raw: &str) -> Result<Option<String>> {
+    let Some(body) = raw.strip_prefix(PASTE_BEGIN) else {
+        return Ok(None);
+    };
+    let body = body
+        .strip_suffix(PASTE_END)
+        .context("incomplete bracketed paste")?;
+    let filtered: String = body
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+        .collect();
+    ensure!(filtered.len() <= 32 * 1024, "paste exceeds 32 KiB");
+    Ok(Some(filtered))
+}
+
+fn plain_page_event(csi: &str) -> bool {
+    // Plain PgUp/PgDn may scroll herdr's viewport instead of writing pane bytes.
+    // Attach also consumes an unmodified Kitty release for these two keys.
+    let Some((_, params)) = csi.split_at_checked(1) else {
+        return false;
+    };
+    matches!(csi.as_bytes()[0], b'5' | b'6')
+        && matches!(params, "~" | ";1~" | ";1:1~" | ";1:2~" | ";1:3~")
+}
+
+fn attach_input(raw: &str) -> bool {
+    raw.split("\x1b[").skip(1).any(|tail| {
+        // Leave mouse reports to attach: it converts their coordinates/encoding,
+        // and may turn the wheel into host scrollback or application arrows.
+        if tail.starts_with('M') && tail.len() >= 4 {
+            return true; // X10
+        }
+        let Some(end) = tail.bytes().position(|b| (0x40..=0x7e).contains(&b)) else {
+            return false;
+        };
+        let csi = &tail[..=end];
+        (csi.starts_with('<') && csi.ends_with(['M', 'm'])) || plain_page_event(csi)
+    })
+}
+
+// The raw prefix is mostly relevant to direct WebSocket clients: the browser
+// normally sends physical Ctrl+B as a logical key. Keep attach's next raw
+// event with the prefix instead of bypassing the CLI state machine.
+fn attach_prefix(raw: &str, pending: bool) -> Option<bool> {
+    match raw {
+        "\x1b[98;5u" | "\x1b[98;5:1u" | "\x1b[27;5;98~" => Some(!pending),
+        "\x1b[98;5:2u" | "\x1b[98;5:3u" => Some(pending),
+        raw if raw.contains('\x02') => {
+            let state = raw
+                .bytes()
+                .fold(pending, |prefix, byte| byte == 0x02 && !prefix);
+            Some(state)
+        }
+        _ if pending => Some(false),
+        _ => None,
+    }
 }
 
 pub struct Subscription {
@@ -526,39 +588,46 @@ impl Subscription {
     }
 
     pub async fn input(&self, input: Input) -> Result<()> {
-        let _ordered = self.session.serial_input.lock().await;
+        let mut prefix = self.session.serial_input.lock().await;
         if !self.ready() {
             bail!("not the ready input owner");
         }
+        let Session {
+            herdr, pane, pty, ..
+        } = &*self.session;
         timeout(Duration::from_secs(3), async {
             match input {
+                Input::Raw(raw) if raw.is_empty() => {}
                 Input::Raw(raw) => {
-                    // Bracketed paste carries a distinct delimiter; strip control characters
-                    // from its payload, not from ordinary input such as Ctrl+C and escape keys.
-                    const BEGIN: &str = "\x1b[200~";
-                    const END: &str = "\x1b[201~";
-                    if let Some(raw) = raw.strip_prefix(BEGIN) {
-                        let payload = raw
-                            .strip_suffix(END)
-                            .context("incomplete bracketed paste")?;
-                        let filtered: String = payload
-                            .chars()
-                            .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
-                            .collect();
-                        self.session
-                            .pty
-                            .write(format!("{BEGIN}{filtered}{END}").as_bytes())
-                            .await?;
+                    if let Some(body) = paste_body(&raw)? {
+                        if *prefix {
+                            // Forward the complete paste after the raw CLI prefix, just as
+                            // attach would do without a separate socket input path.
+                            pty.write(format!("{PASTE_BEGIN}{body}{PASTE_END}").as_bytes())
+                                .await?;
+                            *prefix = false;
+                        } else {
+                            herdr.reset_scroll(pane).await?;
+                            herdr.text(pane, &body, true).await?;
+                        }
+                    } else if let Some(pending) = attach_prefix(&raw, *prefix) {
+                        pty.write(raw.as_bytes()).await?;
+                        *prefix = pending;
+                    } else if attach_input(&raw) {
+                        pty.write(raw.as_bytes()).await?;
                     } else {
-                        self.session.pty.write(raw.as_bytes()).await?;
+                        // Unlike attach input, pane.send_text does not return the viewport
+                        // to the bottom. Do it before writing so typing remains visible.
+                        herdr.reset_scroll(pane).await?;
+                        herdr.text(pane, &raw, false).await?;
                     }
                 }
-                Input::Keys(keys) => self.session.herdr.keys(&self.session.pane, keys).await?,
+                Input::Keys(keys) => herdr.keys(pane, keys).await?,
             }
             Ok(())
         })
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "PTY input timed out"))?
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "terminal input timed out"))?
     }
 }
 
@@ -574,6 +643,48 @@ impl Drop for Subscription {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_attach_semantics_keep_the_pty_input_path() {
+        for input in [
+            "\x1b[5~",
+            "\x1b[6;1:2~",
+            "\x1b[5;1:3~",
+            "\x1b[<64;3;2M",
+            "\x1b[M`#!",
+        ] {
+            assert!(attach_input(input), "{input:?}");
+        }
+        for input in [
+            "\x1b[6;2~",
+            "\x1b[5;3~",
+            "\x1b[1;5H",
+            "\x1bOF",
+            "\x1b[I",
+            "\x1b[13;2u",
+            "한글🙂\x03",
+        ] {
+            assert!(!attach_input(input), "{input:?}");
+        }
+        assert_eq!(attach_prefix("\x02", false), Some(true));
+        assert_eq!(attach_prefix("\x02\x02", false), Some(false));
+        assert_eq!(attach_prefix("\x1b[98;5u", false), Some(true));
+        assert_eq!(attach_prefix("\x1b[98;5:3u", true), Some(true));
+        assert_eq!(attach_prefix("q", true), Some(false));
+        assert_eq!(attach_prefix("q", false), None);
+    }
+
+    #[test]
+    fn paste_removes_wrappers_and_disallows_control_characters() {
+        let raw = format!("{PASTE_BEGIN}한\x1b[201~\x03글\r\n\t🙂{PASTE_END}");
+        assert_eq!(
+            paste_body(&raw).unwrap().as_deref(),
+            Some("한[201~글\r\n\t🙂")
+        );
+        assert!(paste_body(PASTE_BEGIN).is_err());
+        assert!(paste_body(&format!("{PASTE_BEGIN}{}{PASTE_END}", "🙂".repeat(8193))).is_err());
+        assert_eq!(paste_body("\x03").unwrap(), None);
+    }
 
     #[test]
     fn credit_pause_resume_and_replay() {
