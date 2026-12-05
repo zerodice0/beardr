@@ -11,6 +11,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { chromium, type Page } from 'playwright';
 import { withGateway } from './gateway-fixture.ts';
 import { closeSettings, openSettings } from './sidebar-browser.ts';
+import { graphicsPreference } from '../src/terminal-graphics.ts';
 import type { PaneInfo } from '../src/transport.ts';
 
 const evidence = fileURLToPath(new URL('../../spike/output/images/', import.meta.url));
@@ -78,12 +79,13 @@ async function noPong(origin: string, terminalId: string) {
 function colors(page: Page) {
   return page.locator('#terminal canvas').first().evaluate((el: HTMLCanvasElement) => {
     const { data } = el.getContext('2d')!.getImageData(0, 0, el.width, el.height);
-    const result = { red: 0, green: 0, greenBottom: -1, x: -1, y: -1, inkInRed: 0, inkInGreen: 0 };
+    const result = { red: 0, green: 0, blue: 0, greenBottom: -1, x: -1, y: -1, inkInRed: 0, inkInGreen: 0 };
     const bounds = Array.from({ length: 2 }, () => [Infinity, Infinity, -1, -1]);
     for (let i = 0; i < data.length; i += 4) {
       const [r, g, b] = [data[i], data[i + 1], data[i + 2]];
       const red = r > 245 && g < 10 && b < 10;
       const green = r < 10 && g > 245 && b < 10;
+      if (r < 10 && g < 10 && b > 245) result.blue++;
       if (!red && !green) continue;
       const x = (i / 4) % el.width, y = Math.floor(i / 4 / el.width);
       const box = bounds[red ? 0 : 1];
@@ -121,6 +123,8 @@ export async function testGatewayGraphics() {
         if (path === '/api/graphics') graphicsSockets++;
         if (path === '/api/ws') terminalSockets++;
       });
+      // Start with a saved opt-out so the layout probe has a stable baseline.
+      await page.addInitScript(key => localStorage.setItem(key, 'false'), graphicsPreference);
       await page.addInitScript(() => {
         let latest: WebSocket | undefined;
         let terminal: WebSocket | undefined;
@@ -299,7 +303,7 @@ while not os.path.exists(path + '.stop'):
       await until(async () => { const c = await colors(page); return c.red === 0 && c.green === 0; }, 'Image survived opt-out');
       assert.equal(await page.evaluate(() => localStorage.getItem('beardr.inline-images.v1')), 'false');
       await changeImages(true);
-      await until(async () => (await colors(page)).y === initial.y, 'Image did not return after opt-in');
+      await until(async () => (await colors(page)).y === initial.y, 'Image did not return after re-enabling graphics');
       const startSocket = async () => await page.evaluate(async terminalId => {
         const second = new WebSocket(new URL('/api/graphics', location.href.replace(/^http/, 'ws')));
         const result = await new Promise<number>((resolve, reject) => {
@@ -412,7 +416,7 @@ while not os.path.exists(path + '.stop'):
       assert.equal(await page.evaluate(() => localStorage.getItem('beardr.inline-images.v1')), 'false');
       await noPong(origin, target.terminalId);
       assert.deepEqual(errors, []);
-      console.log('images: opt-in, PNG layering, scroll, font/viewport resize, pinch, pane switch, opt-out', JSON.stringify({ before, during, after }));
+      console.log('images: toggle, PNG layering, scroll, font/viewport resize, pinch, pane switch, opt-out', JSON.stringify({ before, during, after }));
     } finally { await browser.close(); }
   });
 }
@@ -459,12 +463,21 @@ async function testRemoteGraphics() {
         await choice(label).click({ timeout: 12_000 });
         await ready.waitFor();
       };
+      const checkbox = page.locator('#inline-images-enabled');
       const changeImages = async (enabled: boolean) => {
         await openSettings(page);
-        const checkbox = page.getByRole('checkbox', { name: '인라인 이미지 표시' });
         if (!await checkbox.isVisible()) await page.locator('#inline-images summary').click();
         await checkbox.setChecked(enabled);
         await closeSettings(page);
+      };
+      const assertRemoteInput = async (text: string) => {
+        const input = page.locator('#terminal textarea');
+        await input.focus();
+        await page.keyboard.insertText(text);
+        await input.press('Control+G');
+        await until(async () => await readFile(join(remoteCwd, 'input-line'), 'utf8').catch(() => '') === text,
+          'Remote terminal did not accept input without graphics');
+        await input.press('Control+U');
       };
       let graphicsClosed = 0, graphicsOpened = 0;
       page.on('websocket', ws => {
@@ -483,10 +496,8 @@ async function testRemoteGraphics() {
         return !!localPane && !!remotePane;
       }, 'The remote machine did not appear');
       assert.ok(localPane && remotePane);
-      assert.equal(graphicsOpened, 0, 'Graphics must stay off until opted in');
+      assert.equal(await page.evaluate(key => localStorage.getItem(key), graphicsPreference), null);
       const image = (data: string) => `printf '\\033[2J\\033[4;2H\\033_Ga=T,t=d,f=100,i=1,c=6,r=2,q=2;${data}\\033\\\\\\033[8;1H'`;
-      await choose('Isolated test PC');
-      await changeImages(true);
       herdr('pane', 'run', localPane.paneId, image(red));
       await until(async () => { const c = await colors(page); return c.red > 50 && c.green === 0; }, 'Local red PNG did not render');
       await choose(label);
@@ -519,20 +530,30 @@ async function testRemoteGraphics() {
       try {
         await choose(label);
         await until(async () => !!(await graphicsStatus.textContent()), 'No graphics failure was shown');
-        const text = 'TEXT_WITHOUT_GRAPHICS';
-        const input = page.locator('#terminal textarea');
-        await input.focus();
-        await page.keyboard.insertText(text);
-        await input.press('Control+G');
-        await until(async () => await readFile(join(remoteCwd, 'input-line'), 'utf8').catch(() => '') === text,
-          'Remote terminal did not accept input with the graphics socket missing');
+        await assertRemoteInput('TEXT_WITHOUT_GRAPHICS');
         const c = await colors(page);
         assert.equal(c.red + c.green, 0, 'An image persisted with the graphics socket missing');
-        await input.press('Control+U');
       } finally { mux(dir, 'forward'); }
       await changeImages(false);
       await changeImages(true);
       await until(async () => (await colors(page)).green > 50, 'Remote image did not return after the socket recovered');
+
+      await changeImages(false);
+      const offSockets = graphicsOpened;
+      await page.reload();
+      await ready.waitFor();
+      await choose(label);
+      assert.equal(await checkbox.isChecked(), false);
+      assert.equal(await page.evaluate(key => localStorage.getItem(key), graphicsPreference), 'false');
+      remote('pane', 'run', remotePane.paneId, `printf '\\033[38;2;0;0;255mTEXT_WITH_GRAPHICS_OFF\\033[0m\\n'`);
+      await until(async () => (await colors(page)).blue > 20, 'Remote terminal text did not render with graphics off');
+      await assertRemoteInput('INPUT_WITH_GRAPHICS_OFF');
+      const off = await colors(page);
+      assert.equal(off.red + off.green, 0, 'An inline image rendered with the saved setting off');
+      assert.equal(graphicsOpened, offSockets, 'Saved opt-out opened a graphics socket after reload');
+      await page.screenshot({ path: join(proof, 'remote-saved-off.png') });
+      await changeImages(true);
+      await until(async () => (await colors(page)).green > 50, 'Remote image did not return after enabling graphics');
 
       const beforeDrop = graphicsClosed;
       mux(dir, 'exit');
@@ -550,7 +571,18 @@ async function testRemoteGraphics() {
       await choose('Isolated test PC');
       await until(async () => { const c = await colors(page); return c.red > 50 && c.green === 0; }, 'Local image did not survive remote revocation');
       await page.screenshot({ path: join(proof, 'local-after-revocation.png') });
-      console.log('remote images: red local/green SSH PNGs, host switches, graphics-only failure, SSH reconnect, allowlist revocation');
+
+      await changeImages(false);
+      await page.addInitScript(() => Object.defineProperty(window, 'localStorage', {
+        get() { throw new DOMException('Storage blocked for this page', 'SecurityError'); },
+      }));
+      await page.reload();
+      await ready.waitFor();
+      await until(async () => (await colors(page)).red > 50, 'The default did not enable graphics with storage blocked');
+      await changeImages(false);
+      await until(async () => (await colors(page)).red === 0, 'Could not disable graphics for the page with storage blocked');
+      assert.equal(await checkbox.isChecked(), false);
+      console.log('remote images: default-on local/SSH PNGs, saved off with text/input after reload, blocked storage, host switches, graphics-only failure, SSH reconnect, allowlist revocation');
     } finally { await browser.close(); }
   }, async ({ root, env, start }) => {
     assert.notEqual(process.getuid?.(), 0, 'Run the loopback SSH fixture without root');

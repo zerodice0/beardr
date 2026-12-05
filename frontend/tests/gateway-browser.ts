@@ -20,6 +20,7 @@ const observe = (page: Page) => {
   const sent: Frame[] = [], received: Frame[] = [];
   let sockets = 0;
   page.on('websocket', ws => {
+    if (new URL(ws.url()).pathname !== '/api/ws') return;
     sockets++;
     ws.on('framesent', event => sent.push(JSON.parse(event.payload.toString())));
     ws.on('framereceived', event => received.push(JSON.parse(event.payload.toString())));

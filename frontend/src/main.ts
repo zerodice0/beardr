@@ -147,7 +147,10 @@ export async function start(transport: Transport, options: { demo?: boolean; che
   const graphicsCheckbox = byId<HTMLInputElement>('inline-images-enabled');
   const graphicsStatus = byId('inline-images-status');
   graphicsSettings.hidden = !!options.demo;
-  try { graphicsCheckbox.checked = storage?.getItem(graphicsPreference) === 'true'; } catch { /* Storage is optional. */ }
+  if (!options.demo) {
+    graphicsCheckbox.checked = true;
+    try { graphicsCheckbox.checked = storage?.getItem(graphicsPreference) !== 'false'; } catch { /* Keep the default if storage is blocked. */ }
+  }
   let session: { pane: PaneInfo; terminal: Terminal; events: AbortController; stream?: Stream; cancelPaste?: () => void;
     graphics?: ReturnType<typeof connectTerminalGraphics>; graphicsViewer?: GraphicsViewer; connected?: boolean;
     scroll?: ReturnType<typeof bindTerminalScroll>;
