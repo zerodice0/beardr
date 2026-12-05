@@ -11,6 +11,7 @@ beardr 자체 코드는 [MIT 라이선스](LICENSE)를 따른다. 아래 표는 
 | xterm.js PR #6090 | MIT | 한글 입력의 설계 참고 자료다. [PR #6090](https://github.com/xtermjs/xterm.js/pull/6090)과 [PR 브랜치의 라이선스](https://raw.githubusercontent.com/xtermjs/xterm.js/refs/pull/6090/head/LICENSE)를 참고한다. |
 | herdr-terminal-android | MIT | SSH 및 페어링 crate를 복사했다. 아래에 원본 경로와 커밋을 기록했다. |
 | `herdr-gen1` (herdr 유래) | Apache-2.0 | **아직 포함하지 않았다.** herdr-terminal-android는 이 crate를 herdr v0.9.5의 프로토콜에서 추출했다. [herdr 원본 커밋의 라이선스](https://github.com/herdrdev/herdr/blob/2ecf19a92fc3a7fff75b6ce3655ef04f4625ec01/LICENSE)를 참고한다. |
+| D2KodingLigature Nerd Font Mono | OFL-1.1 | 터미널의 웹 글꼴이다. [Nerd Fonts v3.5.1의 D2Coding.tar.xz](https://github.com/ryanoasis/nerd-fonts/releases/download/v3.5.1/D2Coding.tar.xz)에 든 `D2KodingLigatureNerdFontMono-Regular.ttf`와 `D2KodingLigatureNerdFontMono-Bold.ttf`를 서브셋 없이 WOFF2로 변환했다. [OFL 원문](frontend/public/fonts/OFL-D2Coding.txt)과 [아이콘 세트별 출처를 담은 배포본 README](frontend/public/fonts/D2Coding-Nerd-Fonts-README.md)를 함께 배포한다. |
 
 ## herdr-terminal-android에서 복사한 코드
 

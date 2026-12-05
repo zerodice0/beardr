@@ -37,6 +37,26 @@ const fontLarger = byId<HTMLButtonElement>('font-larger');
 const fontSize = byId<HTMLOutputElement>('font-size');
 const openEditor = createEditor(edit);
 const narrow = window.matchMedia('(max-width: 1023px)');
+const nerdFont = '"D2KodingLigature Nerd Font Mono"';
+const fallbackFonts = 'ui-monospace, "DejaVu Sans Mono", monospace, "Noto Sans CJK KR", "Noto Color Emoji"';
+const fontLoadTimeout = 4000;
+
+async function loadTerminalFont(): Promise<string> {
+  let timer: number | undefined;
+  try {
+    // Canvas measures cells at open() and on size changes. Load both faces up
+    // front (the same files cover all sizes), or keep the fallback for this page
+    // so a late download cannot change glyphs without changing the cell grid.
+    const loaded = Promise.all([400, 700].map(weight => document.fonts.load(`${weight} 15px ${nerdFont}`)))
+      .then(faces => faces.every(match => match.length > 0));
+    const deadline = new Promise<boolean>(resolve => { timer = window.setTimeout(() => resolve(false), fontLoadTimeout); });
+    return await Promise.race([loaded, deadline]) ? `${nerdFont}, ${fallbackFonts}` : fallbackFonts;
+  } catch {
+    return fallbackFonts;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
 
 function updateOverflow() {
   if (strip.hidden) return;
@@ -91,9 +111,9 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
     }
   }
   const paneRequest = readPanes();
-  const [ghostty, initialPanes, initialHosts] = await Promise.all([
+  const [ghostty, initialPanes, initialHosts, fontFamily] = await Promise.all([
     Ghostty.load(wasmUrl), paneRequest,
-    paneRequest.then(() => transport.listHosts?.()).catch(() => undefined), document.fonts.ready,
+    paneRequest.then(() => transport.listHosts?.()).catch(() => undefined), loadTerminalFont(),
   ]);
   let panes = initialPanes;
   let hosts = initialHosts;
@@ -431,8 +451,7 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
     bindingError = undefined;
     bindingPending = profile === 'pi';
     edit.disabled = true;
-    const terminal = new Terminal({ ghostty, fontSize: preferences.fontSize, cursorBlink: false,
-      fontFamily: 'ui-monospace, "DejaVu Sans Mono", monospace, "Noto Sans CJK KR", "Noto Color Emoji"',
+    const terminal = new Terminal({ ghostty, fontFamily, fontSize: preferences.fontSize, cursorBlink: false,
       theme: { background: '#101a21', foreground: '#eff5ed', cursor: '#91ddcb' },
     });
     const fit = new FitAddon();

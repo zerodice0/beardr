@@ -3,6 +3,20 @@
  * Chrome sits on a surface darker than the terminal, uses small type and
  * low-contrast seams, and gives colour only to state (mint ready, amber waiting).
  */
+@font-face {
+  font-family: 'D2KodingLigature Nerd Font Mono';
+  src: url('./fonts/D2KodingLigatureNerdFontMono-Regular.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+}
+
+@font-face {
+  font-family: 'D2KodingLigature Nerd Font Mono';
+  src: url('./fonts/D2KodingLigatureNerdFontMono-Bold.woff2') format('woff2');
+  font-weight: 700;
+  font-style: normal;
+}
+
 :root {
   color-scheme: dark;
   /* Must match the terminal theme background in main.ts. */

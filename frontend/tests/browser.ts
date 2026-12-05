@@ -6,6 +6,7 @@ import { createServer } from 'vite';
 import type { DemoInput } from '../src/fake-transport.ts';
 import { checkKeyboardViewport } from './keyboard-viewport-browser.ts';
 import { checkTerminalControls } from './terminal-controls-browser.ts';
+import { checkTerminalFontFallback } from './terminal-font-browser.ts';
 
 declare global { interface Window { demoInputs: DemoInput[] } }
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -296,6 +297,7 @@ try {
     console.log('Browser checks passed: navigation, bindings, soft/hardware input, macOS Option, repeat, storage and mobile reachability');
     await phone.close();
     await checkTerminalControls(browser, origin);
+    await checkTerminalFontFallback(browser, origin);
     await checkKeyboardViewport(browser, origin);
   } finally { await browser.close(); }
 } finally { await server.close(); }

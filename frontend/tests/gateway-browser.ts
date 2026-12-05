@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import { mkdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as pause } from 'node:timers/promises';
 import { chromium, type Page } from 'playwright';
 import { withGateway } from './gateway-fixture.ts';
+import { checkRenderedFont, recordTerminalFont } from './terminal-font-browser.ts';
 
 const evidence = fileURLToPath(new URL('../../spike/output/web-gateway/', import.meta.url));
+const fontEvidence = fileURLToPath(new URL('../../spike/output/font/', import.meta.url));
 type Frame = { type: string; id?: number; offset?: number; data?: string; keys?: string[]; cols?: number; rows?: number; role?: string };
 const ready = (page: Page) => page.getByText('연결됨', { exact: true }).waitFor();
 const observe = (page: Page) => {
@@ -195,6 +198,13 @@ await withGateway(evidence, async ({ origin, issueCode }) => {
     const mobile = await browser.newPage({ ignoreHTTPSErrors: true, viewport: { width: 390, height: 844 },
       isMobile: true, hasTouch: true });
     mobile.setDefaultTimeout(9000);
+    await recordTerminalFont(mobile);
+    const fontResponses: { status: number; mime: string }[] = [];
+    mobile.on('response', response => {
+      if (response.request().resourceType() === 'font') {
+        fontResponses.push({ status: response.status(), mime: response.headers()['content-type'] });
+      }
+    });
     // The owner's marker can reappear in the mobile client's replay or resize redraw.
     const mobilePasteMarker = 'PHONE_PASTE_OFF';
     await installPasteModeFixture(mobile, mobilePasteMarker);
@@ -224,6 +234,23 @@ await withGateway(evidence, async ({ origin, issueCode }) => {
     await ready(mobile);
     await owner.getByText('다른 클라이언트가 연결을 가져갔습니다.').waitFor();
     await mobile.screenshot({ path: `${evidence}device-390x844.png` });
+
+    // Print glyphs in the isolated shell rather than in the browser fixture.
+    const mobileInput = mobile.locator('#terminal textarea');
+    await mobileInput.press('Control+U');
+    await mobile.keyboard.insertText(String.raw`printf '\033[2J\033[H\033[32mPowerline \ue0b0 Nerd \uf015\033[0m\nRegular: \ud55c\uae00\n\033[1mBold: \uad75\uac8c \ue0b0 \uf015\033[0m\n'`);
+    await mobileInput.press('Enter');
+    await checkRenderedFont(mobile);
+    assert.deepEqual(fontResponses, Array(2).fill({ status: 200, mime: 'font/woff2' }));
+    const transfer = await mobile.evaluate(() => (performance.getEntriesByType('resource') as PerformanceResourceTiming[])
+      .filter(entry => entry.name.endsWith('.woff2')).map(({ name, transferSize, encodedBodySize }) =>
+        ({ file: new URL(name).pathname.split('/').at(-1), transferSize, encodedBodySize })));
+    assert.equal(transfer.length, 2);
+    assert.ok(transfer.every(entry => entry.transferSize > 0 && entry.encodedBodySize > 0));
+    console.log('terminal fonts: both faces loaded before first measurement, glyphs painted, cold load:', JSON.stringify(transfer));
+    await mkdir(fontEvidence, { recursive: true });
+    await mobile.screenshot({ path: `${fontEvidence}d2coding-390x844.png` });
+
     const triggerOff = deviceFrames.received.length;
     await mobile.locator('#terminal textarea').press('Control+U');
     await mobile.keyboard.insertText("printf '%s%s\\n' 'PHONE_' 'PASTE_OFF'");
