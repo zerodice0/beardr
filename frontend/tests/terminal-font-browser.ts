@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import type { Browser, Page } from 'playwright';
 
 const family = 'D2KodingLigature Nerd Font Mono';
-const regular = '한글\ue0b0\uf015';
-const bold = '굵게\ue0b0\uf015';
+// Powerline separators are drawn from cell geometry, not by fillText.
+const regular = '한글\uf015';
+const bold = '굵게\uf015';
 
 declare global {
   interface Window {
