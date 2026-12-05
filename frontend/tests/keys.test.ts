@@ -199,15 +199,29 @@ test('soft keyboard data uses only held modifiers and never treats a text run as
   assert.equal(chordFromData('c', held), null);
 });
 
-test('pi uses the plan preset, WSL defaults, and explicit bindings before defaults', () => {
+test('the pi preset contains Esc, two pi actions, modifier latches, and arrows', () => {
   const defaults = defaultEntries('pi');
-  assert.deepEqual(defaults.map(item => item.label),
-    ['중단', '^C', '생각 수준', '줄바꿈', '후속 메시지', '도구 출력', '생각 블록', '모델 선택', '모델 순환', '←', '↓', '↑', '→', 'PgUp', 'PgDn']);
-  assert.ok(defaults.every(item => item.type !== 'latch'));
-  assert.deepEqual(defaults.slice(0, 9).map(item => {
-    const key = resolveEntry(item, new Map(), held, 'linux');
-    return key.kind === 'logical' && key.value;
-  }), ['esc', 'ctrl+c', 'shift+tab', 'shift+enter', 'alt+enter', 'ctrl+o', 'ctrl+t', 'ctrl+l', 'ctrl+p']);
+  assert.deepEqual(defaults.map(({ type, value, label }) => [type, value, label]), [
+    ['key', 'esc', 'Esc'], ['action', 'app.clear', '^C'], ['action', 'tui.input.newLine', '줄바꿈'],
+    ['latch', 'ctrl', 'Ctrl'], ['latch', 'alt', 'Alt'], ['latch', 'shift', 'Shift'],
+    ['key', 'left', '←'], ['key', 'down', '↓'], ['key', 'up', '↑'], ['key', 'right', '→'],
+  ]);
+  assert.deepEqual(defaults.flatMap(item => {
+    if (item.type === 'latch') return [];
+    const key = resolveEntry(item, new Map([['app.interrupt', 'ctrl+g']]), held, 'linux');
+    return [key.kind === 'logical' && key.value];
+  }), ['esc', 'ctrl+c', 'shift+enter', 'left', 'down', 'up', 'right']);
+});
+
+test('pi actions still resolve when added to the key bar and respect host bindings', () => {
+  for (const [value, expected] of Object.entries({
+    'app.interrupt': 'esc', 'app.thinking.cycle': 'shift+tab', 'app.message.followUp': 'alt+enter',
+    'app.tools.expand': 'ctrl+o', 'app.thinking.toggle': 'ctrl+t', 'app.model.select': 'ctrl+l',
+    'app.model.cycleForward': 'ctrl+p',
+  })) {
+    const result = resolveEntry({ ...thinking, value }, new Map(), held, 'linux');
+    assert.equal(result.kind === 'logical' && result.value, expected);
+  }
   for (const [value, expected] of Object.entries({
     'app.message.followUp': 'ctrl+q', 'app.message.dequeue': 'alt+q', 'tui.editor.undo': 'alt+z',
     'tui.altScreen.search': 'ctrl+f', 'app.model.cycleBackward': 'alt+p', 'app.clipboard.pasteImage': 'alt+v',

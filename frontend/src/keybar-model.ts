@@ -19,14 +19,7 @@ const defaults: Record<Profile, readonly KeyEntry[]> = {
   shell,
   claude: agentShell,
   codex: agentShell,
-  pi: [
-    action('app.interrupt', '중단'), action('app.clear', '^C'),
-    action('app.thinking.cycle', '생각 수준'), action('tui.input.newLine', '줄바꿈'),
-    action('app.message.followUp', '후속 메시지'), action('app.tools.expand', '도구 출력'),
-    action('app.thinking.toggle', '생각 블록'), action('app.model.select', '모델 선택'),
-    action('app.model.cycleForward', '모델 순환'), ...arrows,
-    action('tui.altScreen.pageUp', 'PgUp'), action('tui.altScreen.pageDown', 'PgDn'),
-  ],
+  pi: [key('esc', 'Esc'), action('app.clear', '^C'), action('tui.input.newLine', '줄바꿈'), ...latches, ...arrows],
 };
 
 // First documented pi 1.8.0 key for each action, on Linux/macOS hosts.

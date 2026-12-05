@@ -173,13 +173,13 @@ pi의 주요 단축키는 수식키가 붙은 Enter·Tab·화살표다(Shift+Ent
 
 | 에이전트 | 키 바 (기본값 기준) |
 |---|---|
-| pi | Esc(중단), ^C, Shift+Tab(생각 수준), Shift+Enter(줄바꿈), Alt+Enter(후속 메시지), Ctrl+O(도구 출력), Ctrl+T(생각 블록), Ctrl+L(모델 선택), Ctrl+P(모델 순환), 화살표, PgUp/PgDn |
+| pi | Esc, ^C, Shift+Enter(줄바꿈), Ctrl/Alt/Shift 고정, ←/↓/↑/→ |
 | Claude Code, Codex | 임시값: 셸 프리셋에 Shift+Tab을 더한다. 개발 호스트에 두 CLI가 없어 기본 단축키를 확인하지 못했다(2026-12-05). 확인한 뒤 정한다 |
 | 셸과 기타 | Esc, Tab, ^C, Ctrl/Alt/Shift 고정, 화살표, Enter |
 
 ### pi `keybindings.json` 반영
 
-- pi 프로필의 버튼은 키가 아니라 pi 동작 이름(예: `app.thinking.cycle`, `app.message.followUp`, `tui.input.newLine`)을 가리킨다.
+- pi 동작 버튼은 키가 아니라 동작 이름(예: `app.thinking.cycle`, `app.message.followUp`, `tui.input.newLine`)을 가리킨다. Esc는 pi 동작이 아닌 일반 키 버튼이다.
 - 연결할 때 호스트의 `~/.pi/agent/keybindings.json`을 읽어 동작마다 실제 키를 정한다. 파일이 없거나 동작이 빠져 있으면 pi 기본값을 쓴다. 값이 목록이면 첫 키를 쓴다. pi 기본값은 호스트 플랫폼마다 다르므로(WSL은 후속 메시지 `ctrl+q` 등) Transport가 알려 주는 플랫폼(linux, macos, wsl)에 맞춰 고른다.
 - 빈 목록으로 꺼 둔 동작의 버튼은 비활성으로 표시하고 이유를 보여 준다.
 - pi 에이전트 디렉터리를 바꾼 호스트를 위해 호스트 프로필에 경로를 지정할 수 있게 한다. 파일을 다시 읽는 시점은 연결할 때와 사용자가 새로고침할 때다.

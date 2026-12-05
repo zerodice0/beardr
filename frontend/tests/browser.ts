@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { chromium, type Page } from 'playwright';
 import { createServer } from 'vite';
 import type { DemoInput } from '../src/fake-transport.ts';
+import { defaultEntries } from '../src/keybar-model.ts';
 import { checkKeyboardViewport } from './keyboard-viewport-browser.ts';
 import { checkTerminalControls } from './terminal-controls-browser.ts';
 import { checkTerminalFontFallback } from './terminal-font-browser.ts';
@@ -19,6 +20,16 @@ async function ready(page: Page) {
   await page.waitForFunction(() => document.querySelector('#dimensions')?.textContent?.includes('×'));
 }
 function key(page: Page, name: string) { return page.locator('#keybar').getByRole('button', { name, exact: true }); }
+const piPresetLabels = ['Esc', '^C', '줄바꿈', 'Ctrl', 'Alt', 'Shift', '←', '↓', '↑', '→'];
+const piStorage = 'beardr.keybar.v1:pi';
+const customizedPiBar = JSON.stringify([
+  ...defaultEntries('pi'),
+  ...[
+    ['app.interrupt', '중단'], ['app.thinking.cycle', '생각 수준'],
+    ['tui.altScreen.pageUp', 'PgUp'], ['app.message.followUp', '후속 메시지'],
+  ].map(([value, label]) => ({ id: value, type: 'action', value, label })),
+]);
+const keyLabels = (page: Page) => page.locator('#keybar button > span:first-child').allTextContents();
 // The key combination is the button's description and hover text, not a second visible line.
 function keyDescription(page: Page, name: string) {
   return key(page, name).evaluate(button => ({
@@ -119,7 +130,7 @@ try {
     desktop.on('pageerror', error => errors.push(error.message));
     await desktop.goto(origin);
     await ready(desktop);
-    await desktop.waitForFunction(() => document.querySelector('#keybar button[aria-label="생각 수준"]')?.getAttribute('aria-disabled') === 'false');
+    assert.deepEqual(await keyLabels(desktop), piPresetLabels);
     console.log('Renderer:', await desktop.evaluate(() => {
       const gl = document.createElement('canvas').getContext('webgl');
       const info = gl?.getExtension('WEBGL_debug_renderer_info');
@@ -127,8 +138,7 @@ try {
     }));
     const fixture = await desktop.evaluate(async path => (await import(path)).checkFixture(), '/tests/fixture-browser.ts');
     console.log('herdr fixture:', JSON.stringify(fixture));
-    assert.deepEqual(await keyDescription(desktop, '중단'), { visible: '중단', title: 'Esc', description: 'Esc' });
-    assert.deepEqual(await keyDescription(desktop, 'PgUp'), { visible: 'PgUp', title: 'PgUp', description: '' });
+    assert.deepEqual(await keyDescription(desktop, 'Esc'), { visible: 'Esc', title: 'Esc', description: '' });
     // The heading says where the agent works and what it is doing: state and workspace, then the summary.
     // The local machine, the workspace number and the agent kind stay out of it.
     const heading = () => desktop.evaluate(() => ['pane-state', 'pane-path', 'pane-title', 'pane-status']
@@ -170,8 +180,13 @@ try {
         window.demoInputs.push(input);
         if (window.holdDemoSend) await window.holdDemoSend;
       }), { demo: true }).catch(showStartupError);` }));
+    await desktop.evaluate(([name, value]) => localStorage.setItem(name, value), [piStorage, customizedPiBar]);
     await desktop.reload();
     await ready(desktop);
+    assert.equal(await desktop.evaluate(name => localStorage.getItem(name), piStorage), customizedPiBar);
+    await desktop.locator('#keybar button[aria-label="생각 수준"][aria-disabled="false"]').waitFor();
+    assert.deepEqual(await keyDescription(desktop, '중단'), { visible: '중단', title: 'Esc', description: 'Esc' });
+    assert.deepEqual(await keyDescription(desktop, 'PgUp'), { visible: 'PgUp', title: 'PgUp', description: '' });
     await key(desktop, '생각 수준').click();
     await key(desktop, 'PgUp').click();
     await desktop.locator('#terminal textarea').focus();
@@ -198,6 +213,13 @@ try {
     await ready(desktop);
     await key(desktop, '후속 메시지').click();
     assert.equal((await logical()).at(-1), 'ctrl+q');
+    const opener = desktop.getByRole('button', { name: '키 바 편집', exact: true });
+    const dialog = desktop.getByRole('dialog');
+    await opener.click();
+    await dialog.getByRole('button', { name: '기본값으로 되돌리기' }).click();
+    await dialog.getByRole('button', { name: '닫기', exact: true }).click();
+    assert.deepEqual(await keyLabels(desktop), piPresetLabels);
+    assert.deepEqual(JSON.parse((await desktop.evaluate(name => localStorage.getItem(name), piStorage))!), defaultEntries('pi'));
 
     const shell = desktop.getByRole('button', { name: '셸', exact: true });
     await shell.click();
@@ -272,7 +294,6 @@ try {
     assert.ok(raw.includes('text'));
     assert.ok(raw.includes('붙여넣기'));
     await desktop.keyboard.press('F6');
-    const opener = desktop.getByRole('button', { name: '키 바 편집', exact: true });
     assert.equal(await opener.evaluate(el => document.activeElement === el), false);
     assert.equal(await desktop.evaluate(() => {
       const input = window.demoInputs.at(-1);
@@ -280,7 +301,6 @@ try {
     }), '\x1b[17~');
     await desktop.evaluate(() => Object.defineProperty(crypto, 'randomUUID', { value: undefined, configurable: true }));
     await opener.click();
-    const dialog = desktop.getByRole('dialog');
     await dialog.waitFor();
     const character = dialog.getByRole('textbox', { name: '글자 한 개' });
     const modifier = (name: string) => dialog.getByRole('button', { name, exact: true });
@@ -375,6 +395,7 @@ try {
     await desktop.close();
 
     const phone = await browser.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 1, isMobile: true, hasTouch: true });
+    await phone.addInitScript(([name, value]) => localStorage.setItem(name, value), [piStorage, customizedPiBar]);
     await phone.goto(origin);
     await ready(phone);
     await phone.waitForFunction(() => document.querySelector('#keybar button[aria-label="생각 수준"]')?.getAttribute('aria-disabled') === 'false');
