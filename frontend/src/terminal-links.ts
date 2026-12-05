@@ -31,6 +31,9 @@ const trailingPunctuation = /[.,;!?)\]]+$/;
 const listMarker = /^(?:[-+*]|\d{1,9}[.)]) +(?:\[[ xX]\] +)?/;
 const distinctScheme = /^[a-z][\w+.-]*:(?:\/\/|[^/]|$)/i;
 const standalonePath = /^(?:\.{1,2}|~)?\//;
+const singlePathSegment = /^\/[\w~]*[._-][\w~.-]+$/;
+const inlineLabel = /^[\p{L}\p{N}_-]+[:：]$/u;
+const closers = new Map([['(', ')'], ['[', ']'], ['<', '>'], ['"', '"']]);
 const separator = /^([-=_*~.])\1+$/;
 const pathEvidence = /(?:\/[\w~%-]|[?&][\w%-]+=|#[\w%-]|%[0-9a-f]{2})/i;
 const queryValue = /[?&][\w%-]+=[^?#&]*$/;
@@ -44,11 +47,19 @@ function inferredLink(terminal: Terminal, hitRow: number, hitCol: number): LinkH
   function read(y: number) {
     if (!cache.has(y)) {
       const line = buffer.getLine(y);
-      // translateToString omits unprinted cells; retain their columns when
-      // checking the right edge and the next line's left padding.
-      const row = line && Array.from({ length: line.length }, (_, x) => line.getCell(x)?.getChars() || ' ').join('');
-      const text = row?.trimEnd();
-      cache.set(y, line && row && text ? { line, text, end: line.length - (row.length - text.length) } : undefined);
+      // Keep unprinted columns, but not the spacer that belongs to a wide glyph.
+      // Track the edge in cells independently of the text used for matching.
+      let row = '';
+      let end = 0;
+      if (line) for (let x = 0; x < line.length;) {
+        const cell = line.getCell(x);
+        const chars = cell?.getChars() || ' ';
+        row += chars;
+        x += cell?.getWidth() === 2 ? 2 : 1;
+        if (chars.trim()) end = x;
+      }
+      const text = row.trimEnd();
+      cache.set(y, line && text ? { line, text, end } : undefined);
     }
     return cache.get(y);
   }
@@ -69,15 +80,18 @@ function inferredLink(terminal: Terminal, hitRow: number, hitCol: number): LinkH
     const indent = prefix.length - prefix.trimStart().length;
     const marker = listMarker.exec(prefix.slice(indent));
     const opening = prefix.slice(indent + (marker?.[0].length ?? 0));
-    // pi emits any preceding words on a separate row before breaking a long
-    // token. The URL may follow indentation, a bullet, or a tight opening paren.
-    if (indent < margin || (opening && opening !== '(')) continue;
+    const closing = closers.get(opening.slice(-1));
+    const label = closing ? opening.slice(0, -1) : opening;
+    // pi moves preceding words to a separate row before breaking a long token.
+    // At the physical edge the shell can instead wrap a URL after any prefix.
+    if (margin === 1 && (indent < margin || (label && !inlineLabel.test(label)))) continue;
     const urlCol = first.end - url[0].length;
     const last = first.line.getCell(first.end - 1);
     if (!last || first.line.getCell(urlCol)?.getHyperlinkId() || last.getHyperlinkId()) continue;
     const sameStyle = (cell: ReturnType<BufferLine['getCell']>) => cell && !cell.getHyperlinkId() &&
       cell.getFgColor() === last.getFgColor() && cell.getBgColor() === last.getBgColor() &&
       cell.isUnderline() === last.isUnderline() && cell.isBold() === last.isBold() && cell.isItalic() === last.isItalic();
+    const underlined = last.isUnderline();
     let link = url[0];
     let hitOffset = y === hitRow && hitCol >= urlCol && hitCol < first.end ? hitCol - urlCol : -1;
     let added = false;
@@ -96,14 +110,20 @@ function inferredLink(terminal: Terminal, hitRow: number, hitCol: number): LinkH
       // prefix added to the original line, but retains the outer margin.
       const expected = indent + (marker?.[0].length ?? 0);
       const codeContinuation = !marker && indent === margin + 2 && leading === margin;
-      if ((leading !== expected && !codeContinuation) || tokenEnd > first.end ||
-        (!suffix && standalonePath.test(token)) || !sameStyle(part.line.getCell(leading)) ||
-        !sameStyle(part.line.getCell(tokenEnd - 1))) break;
-      // An edge-to-edge fragment can establish continuity. For a short final
-      // fragment require that continuity, URL syntax, style, or an inline end.
-      const inlineEnd = /^[a-z][\w.-]*$/.test(token) &&
-        (/^\s+\S/.test(suffix) || (suffix.codePointAt(0) ?? 0) > 127 || (opening === '(' && suffix.startsWith(')')));
-      if (!full && !added && !last.isUnderline() && !pathEvidence.test(token) && !queryValue.test(link) && !inlineEnd) break;
+      const shellContinuation = margin === 0 && leading === 0;
+      if ((!shellContinuation && leading !== expected && !codeContinuation) || tokenEnd > first.end ||
+        !sameStyle(part.line.getCell(leading)) || !sameStyle(part.line.getCell(tokenEnd - 1))) break;
+      // A short unstyled directory path could be a separate line. A full row,
+      // matching underline, or a single filename-like segment is better evidence.
+      if (!full && !underlined && !suffix && standalonePath.test(token) &&
+        !singlePathSegment.test(token.replace(trailingPunctuation, ''))) break;
+      const inlineEnd = (closing && suffix.startsWith(closing)) ||
+        (/^\w[\w.-]*$/.test(token) && /^\p{Script=Hangul}/u.test(suffix)) ||
+        (/\/\d+$/.test(link) && /^\d+$/.test(token) && /^\s+\p{Script=Hangul}/u.test(suffix));
+      // Even after a full intermediate row, a bare word followed by prose may
+      // start a separate sentence. Require specific URL evidence in that case.
+      if (!full && !underlined && !pathEvidence.test(token) && !inlineEnd &&
+        !(!suffix && (added || queryValue.test(link)))) break;
       if (next === hitRow && hitCol >= leading && hitCol < tokenEnd) hitOffset = link.length + hitCol - leading;
       link += token;
       added = true;

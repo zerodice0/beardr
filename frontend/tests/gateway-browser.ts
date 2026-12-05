@@ -623,7 +623,10 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, killGateway, st
     console.log('revocation: owner dialog revokes the live mobile client and returns it to pairing');
   } finally { await browser.close(); }
 });
-const longUrl = `https://wrap.test/${'x'.repeat(90)}/complete`;
+const shellLinks = [
+  { label: 'see', prefix: 'see ', url: `https://wrap.test/${'x'.repeat(90)}/complete` },
+  { label: 'remote:', prefix: 'remote:      ', url: `https://remote.test/${'y'.repeat(75)}/complete` },
+];
 await withGateway(join(evidence, 'wrapped-url'), async ({ origin }) => {
   const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH || undefined,
     args: ['--no-proxy-server', '--host-resolver-rules=MAP *.beardr.test.ts.net 127.0.0.1', ...(process.platform === 'linux'
@@ -645,22 +648,18 @@ await withGateway(join(evidence, 'wrapped-url'), async ({ origin }) => {
     await page.keyboard.insertText('beardr-wrap-url');
     await until(() => frames.sent.slice(inputAt).some(frame => frame.type === 'input' && frame.data === 'beardr-wrap-url'),
       'Wrapped URL fixture command was not sent');
-    await input.press('Enter');
-    await until(() => frames.output(first).includes('details.'), 'Wrapped URL fixture did not send its final word');
-    // herdr places the continuation at an explicit cursor coordinate (not a VT wrap).
+    await page.locator('#keybar').getByRole('button', { name: 'Enter', exact: true }).click();
+    await until(() => frames.sent.slice(inputAt).some(frame => frame.type === 'send-keys' && frame.keys?.[0] === 'enter'),
+      'Wrapped URL fixture key-bar Enter was not sent');
+    await until(() => frames.output(first).split('details.').length === 3, 'Wrapped URL fixture did not send both final words');
+    // herdr places each continuation at an explicit cursor coordinate (not a VT wrap).
     const output = frames.output(first);
-    const row = Number(output.split('\x1b[').map((chunk, index, chunks) => (
-      /^(\d+);1Hhttps:\/\/wrap\.test\//.exec(chunk)?.[1] ??
-      (/^[\d;]+mhttps:\/\/wrap\.test\//.test(chunk) ? /^(\d+);1H$/.exec(chunks[index - 1])?.[1] : undefined)
-    )).find(Boolean));
-    assert.ok(row > 0 && output.includes(`\x1b[${row + 1};1H`), 'herdr must redraw the URL onto multiple rows');
+    const chunks = output.split('\x1b[');
     await page.evaluate(() => {
       (document.activeElement as HTMLElement | null)?.blur();
       return new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
     });
     const cols = Number((await page.locator('#dimensions').textContent())?.split('×')[0]);
-    const finalRow = row + Math.floor((longUrl.length - 1) / cols);
-    const finalLength = (longUrl.length - 1) % cols + 1;
     const tapCell = async (x: number, y: number) => {
       const point = await page.locator('#terminal canvas').evaluate((canvas, [x, y]) => {
         const [cols, rows] = document.getElementById('dimensions')!.textContent!.split('×').map(Number);
@@ -669,17 +668,33 @@ await withGateway(join(evidence, 'wrapped-url'), async ({ origin }) => {
       }, [x, y]);
       await page.touchscreen.tap(point.x, point.y);
     };
-    assert.ok(finalRow > row + 1 && finalLength + 2 <= cols);
-    for (let y = row; y <= finalRow; y++) await tapCell(3, y);
-    const expected = Array.from({ length: finalRow - row + 1 }, () => [longUrl, '_blank', 'noopener,noreferrer']);
-    assert.deepEqual(await page.evaluate(() => window.openedTerminalLinks), expected);
-    assert.equal(await page.locator('#terminal textarea').evaluate(el => document.activeElement === el), false);
-    await tapCell(finalLength + 2, finalRow);
-    assert.deepEqual(await page.evaluate(() => window.openedTerminalLinks), expected);
-    assert.equal(await page.locator('#terminal textarea').evaluate(el => document.activeElement === el), true);
-    console.log('links: every redrawn URL row opens the whole address, but trailing prose does not');
+    const expected: string[][] = [];
+    for (const { label, prefix, url } of shellLinks) {
+      const row = Number(chunks.map((chunk, index) => {
+        const at = /^(\d+);1H/.exec(chunk);
+        if (!at) return;
+        const text = chunk.slice(at[0].length) || chunks[index + 1]?.replace(/^[\d;]+m/, '');
+        return text?.startsWith(label) ? at[1] : undefined;
+      }).find(Boolean));
+      assert.ok(row > 0 && output.includes(`\x1b[${row + 1};1H`), `herdr must redraw the URL after ${label}`);
+      const finalRow = row + Math.floor((prefix.length + url.length - 1) / cols);
+      const finalLength = (prefix.length + url.length - 1) % cols + 1;
+      assert.ok(finalRow > row + 1 && finalLength + 2 <= cols);
+      for (let y = row; y <= finalRow; y++) {
+        await tapCell(y === row ? prefix.length + 3 : 3, y);
+        expected.push([url, '_blank', 'noopener,noreferrer']);
+        assert.deepEqual(await page.evaluate(() => window.openedTerminalLinks), expected);
+      }
+      assert.equal(await input.evaluate(el => document.activeElement === el), false);
+      await tapCell(finalLength + 2, finalRow);
+      assert.deepEqual(await page.evaluate(() => window.openedTerminalLinks), expected);
+      assert.equal(await input.evaluate(el => document.activeElement === el), true);
+      await input.evaluate(el => el.blur());
+    }
+    console.log('links: key-bar Enter ran both prefixed shell URLs; all redrawn rows open, but trailing prose does not');
   } finally { await browser.close(); }
 }, async ({ root }) => {
-  await writeFile(join(root, 'beardr-wrap-url'), `#!/bin/sh\nprintf '%s\\n' '${longUrl} for details.'\n`, { mode: 0o700 });
+  const lines = shellLinks.map(({ prefix, url }) => `'${prefix}${url} for details.'`).join(' ');
+  await writeFile(join(root, 'beardr-wrap-url'), `#!/bin/sh\nprintf '%s\\n' ${lines}\n`, { mode: 0o700 });
 });
 await testGatewayGraphics();

@@ -109,16 +109,16 @@ export async function checkMobileLinks(browser: Browser, origin: string) {
     const code = pad('   ', 'code.test');
     const list = pad(' - ', 'list.test');
     const hard = pad(' ', 'hard-break.test');
-    await write(page, `\x1b[15;1H ${paragraph}\r\n a/paragraph-path` +
-      `\x1b[18;1H   ${code}\r\n a/code-path` +
-      `\x1b[21;1H - ${list}\r\n   a/list-path` +
+    await write(page, `\x1b[15;1H ${paragraph}\r\n /paragraph-path` +
+      `\x1b[18;1H   ${code}\r\n /code-path` +
+      `\x1b[21;1H - ${list}\r\n   /list-path` +
       `\x1b[24;1H ${hard}\r\n Next sentence.` +
       `\x1b[27;1H - ${list}\r\n - /new-item` +
       `\x1b[30;1H ${hard}\r\n Anotherword` +
       `\x1b[33;1H ${hard}\r\n https://single.test/path`);
-    for (const [col, row, url] of [[3, 15, `${paragraph}a/paragraph-path`], [5, 16, `${paragraph}a/paragraph-path`],
-      [5, 18, `${code}a/code-path`], [5, 19, `${code}a/code-path`],
-      [5, 21, `${list}a/list-path`], [5, 22, `${list}a/list-path`], [3, 24, hard], [5, 27, list],
+    for (const [col, row, url] of [[3, 15, `${paragraph}/paragraph-path`], [5, 16, `${paragraph}/paragraph-path`],
+      [5, 18, `${code}/code-path`], [5, 19, `${code}/code-path`],
+      [5, 21, `${list}/list-path`], [5, 22, `${list}/list-path`], [3, 24, hard], [5, 27, list],
       [3, 30, hard], [3, 33, hard], [3, 34, 'https://single.test/path']] as const) {
       await tap(col, row);
       expected.push(openArgs(url));
@@ -138,19 +138,48 @@ export async function checkMobileLinks(browser: Browser, origin: string) {
       assert.equal(await page.locator('#terminal textarea').evaluate(el => document.activeElement === el), true);
       await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
     };
-    const parenthesized = pad(' (', 'inline.test');
-    for (const [first, url, tail, suffix] of [
+    const underline = (text: string) => `\x1b[4m${text}\x1b[24m`;
+    const issue = `${paragraph.slice(0, -10)}/issues/12`;
+    const labelled = pad(' '.repeat(6), 'inline.test'); // One margin, four Hangul cells and a colon.
+    for (const [first, url, tail, suffix, styled] of [
       [` ${paragraph}`, paragraph, 'a/end', ' 를 참고하세요'],
-      [` ${paragraph}`, paragraph, 'end', ' for details.'],
-      [` (${parenthesized}`, parenthesized, 'end', ')'],
-      [` ${paragraph}`, paragraph, 'path', '에서'],
-      [` ${paragraph}`, paragraph, 'a/end', '. See details.'],
-    ]) {
-      await setRows([first, ` ${tail}${suffix}`, '']);
-      await expectLink(4, 15, url + tail);
+      [` ${underline(paragraph)}`, paragraph, 'end', ' for details.', true],
+      [` ${paragraph}`, paragraph, 'README', '에서'],
+      [` ${issue}`, issue, '34', ' 참고'],
+      [` 주소:${labelled}`, labelled, 'a/end', '. See details.'],
+      ...[['(', ')'], ['[', ']'], ['<', '>'], ['"', '"']].map(([opening, closing]) => {
+        const wrapped = pad(` ${opening}`, 'inline.test');
+        return [` ${opening}${wrapped}`, wrapped, 'end', closing] as const;
+      }),
+    ] as const) {
+      await setRows([first, ` ${styled ? underline(tail) : tail}${suffix}`, '']);
+      await expectLink(cols - url.length, 15, url + tail);
       await expectLink(2, 16, url + tail);
       await expectLink(1 + tail.length, 16, url + tail);
       await expectPlain(2 + tail.length, 16); // Space, closing punctuation, or Hangul is not part of the link.
+    }
+    const src = `${paragraph.slice(0, -4)}/src`;
+    await setRows([` ${src}`, ' /file.ts.', '']);
+    await expectLink(3, 15, `${src}/file.ts`);
+    await expectLink(2, 16, `${src}/file.ts`);
+    await expectPlain(10, 16); // The sentence-ending dot is not a link cell.
+    await setRows([` ${underline(src)}`, ` ${underline('/dir/file')}`, '']);
+    await expectLink(2, 16, `${src}/dir/file`);
+    const fullPath = '/directory/'.padEnd(cols - 2, 'a');
+    await setRows([` ${src}`, ` ${fullPath}`, ' /file.ts']);
+    for (const row of [15, 16, 17]) await expectLink(3, row, `${src}${fullPath}/file.ts`);
+    const edge = hard.padEnd(cols, 'a');
+    for (const margin of [0, 1]) {
+      const prefix = ' '.repeat(margin);
+      const atEdge = margin === 0 ? edge : hard;
+      const middle = 'a'.repeat(cols - margin * 2);
+      await setRows([prefix + atEdge, `${prefix}for details.`, '']);
+      await expectLink(3, 15, atEdge);
+      await expectPlain(3, 16);
+      await setRows([prefix + atEdge, prefix + middle, `${prefix}Next sentence.`]);
+      await expectLink(3, 15, atEdge + middle);
+      await expectLink(3, 16, atEdge + middle);
+      await expectPlain(3, 17);
     }
     const archive = pad(' ', 'archive.test');
     const nestedStart = 'web/https://inner.test/';
