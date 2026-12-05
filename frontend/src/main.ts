@@ -604,8 +604,17 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     bindingError = undefined;
     bindingPending = profile === 'pi';
     edit.disabled = true;
-    const terminal = new Terminal({ ghostty, fontFamily, fontSize: preferences.fontSize, cursorBlink: false,
-      theme: { background: '#101a21', foreground: '#eff5ed', cursor: '#91ddcb' },
+    // The published renderer ignores these until beardr updates its pinned version.
+    const renderOptions = { lineHeight: 1.2, minimumContrastRatio: 4.5 };
+    const terminal = new Terminal({
+      ghostty, fontFamily, fontSize: preferences.fontSize, ...renderOptions, cursorBlink: false,
+      theme: {
+        background: '#101a21', foreground: '#eff5ed', cursor: '#91ddcb',
+        black: '#778693', red: '#e28082', green: '#9bbe8c', yellow: '#cba96f',
+        blue: '#82aad5', magenta: '#b79aca', cyan: '#81bdb8', white: '#c7d0ca',
+        brightBlack: '#9aa9ad', brightRed: '#f7a1a1', brightGreen: '#b9dba2', brightYellow: '#e8cb8a',
+        brightBlue: '#a2c7f1', brightMagenta: '#d3b5e7', brightCyan: '#91ddcb', brightWhite: '#eff5ed',
+      },
     });
     const fit = new FitAddon();
     const current: NonNullable<typeof session> = { pane, terminal, events: new AbortController(), attempt, graphicsViewer };
