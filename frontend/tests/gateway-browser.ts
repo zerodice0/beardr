@@ -533,13 +533,14 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, killGateway, st
     const beforeRestart = deviceFrames.sent.length;
     const restartSockets = deviceFrames.sockets;
     const ownerSockets = frames.sockets;
+    const reconnecting = (attempt: number) => mobileBanner.and(mobile.locator(`[data-attempt="${attempt}"]`))
+      .getByText('다시 연결하는 중…', { exact: true });
     await killGateway();
-    await mobileBanner.getByText('다시 연결하는 중… (1번째)', { exact: true }).waitFor();
+    await reconnecting(1).waitFor();
     await mobileBanner.getByRole('button', { name: '다시 연결', exact: true }).waitFor();
     assert.equal(await mobile.locator('#key-notice').isHidden(), true);
     await mobile.screenshot({ path: `${reconnectEvidence}reconnecting-390x844.png` });
-    const lateAttempt = mobileBanner.getByText('다시 연결하는 중… (6번째)', { exact: true });
-    await lateAttempt.waitFor({ timeout: 30000 });
+    await reconnecting(6).waitFor({ timeout: 30000 });
     assert.ok(deviceFrames.sockets >= restartSockets + 5, 'Must keep trying while the gateway is down');
     assert.equal(frames.sockets, ownerSockets, 'Takeover must not retry even through a gateway outage');
     await mobile.screenshot({ path: `${reconnectEvidence}still-retrying-390x844.png` });
@@ -554,7 +555,7 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, killGateway, st
 
     const beforeStop = deviceFrames.sent.length;
     await stopGateway();
-    await mobileBanner.getByText('다시 연결하는 중… (1번째)', { exact: true }).waitFor();
+    await reconnecting(1).waitFor();
     await startGateway();
     await ready(mobile);
     assert.equal(deviceFrames.sent.slice(beforeStop).filter(frame => frame.type === 'attach').length, 1);

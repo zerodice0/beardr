@@ -29,24 +29,14 @@ export function paneColor(value: unknown): PaneColor | undefined {
   return paneColors.find(color => color === value);
 }
 
-function groupNumber(group: PaneGroup): string | undefined {
-  return Number.isInteger(group.number) && group.number! > 0 ? String(group.number) : undefined;
+export function workspaceName(workspace: PaneGroup): string {
+  return displayText(workspace.label, 80) || workspace.id;
 }
 
-/** herdr shows a workspace as its number and label (for example `1 ~`). */
-export function workspaceName(workspace: PaneGroup): { number?: string; label: string } {
-  return { number: groupNumber(workspace), label: displayText(workspace.label, 80) || workspace.id };
-}
-
-/**
- * An unnamed tab is labelled with its own number. Alone in its workspace it
- * adds nothing, so it is omitted; next to other tabs it reads `탭 2`.
- */
-export function tabName(tab: PaneGroup, tabsInWorkspace: number): string | undefined {
-  const label = displayText(tab.label, 80) || tab.id;
-  const unnamed = label === groupNumber(tab) || /^\d+$/.test(label);
-  if (!unnamed) return label;
-  return tabsInWorkspace > 1 ? `탭 ${label}` : undefined;
+/** Unnamed tabs still group their panes, but their automatic labels need no row. */
+export function tabName(tab: PaneGroup): string | undefined {
+  const label = displayText(tab.label, 80);
+  return label && label !== tab.id && !/^\d+$/.test(label) ? label : undefined;
 }
 
 export type HeadingState = AgentStatus | 'unknown';
@@ -72,8 +62,8 @@ export function paneHeading(pane: {
   const state = agentStatus(pane.agentStatus) ?? (pane.agent ? 'unknown' : undefined);
   const place = [
     ...remote ? [displayText(pane.host.label, 80) || pane.host.id] : [],
-    workspaceName(pane.workspace).label,
-    ...[tabName(pane.tab, 1)].filter(name => name !== undefined),
+    workspaceName(pane.workspace),
+    ...[tabName(pane.tab)].filter(name => name !== undefined),
   ];
   const name = displayText(pane.label, 80) || pane.paneId;
   const summary = displayText(pane.summary);

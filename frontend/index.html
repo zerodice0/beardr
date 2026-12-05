@@ -64,13 +64,14 @@
         <button id="manage-devices" type="button" aria-haspopup="dialog" hidden>페어링된 기기</button>
       </footer>
     </nav>
-    <main aria-labelledby="pane-title">
+    <main aria-labelledby="terminal-label">
+      <span id="terminal-label" hidden>선택한 pane</span>
       <div id="connection-banner" class="connection-banner">
         <p id="connection-status" role="status">불러오는 중</p>
         <button id="connection-action" type="button" hidden></button>
       </div>
-      <div class="terminal-stage">
-        <div id="terminal" role="region" aria-labelledby="pane-title"></div>
+      <div class="terminal-stage" role="region" aria-labelledby="terminal-label">
+        <div id="terminal"></div>
         <p id="grid-readout" class="grid-readout" aria-hidden="true"><span id="dimensions"></span><span id="readout-font"></span></p>
         <button id="terminal-bottom" type="button" aria-controls="terminal" hidden>맨 아래로 <span aria-hidden="true">↓</span></button>
       </div>

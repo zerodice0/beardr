@@ -141,7 +141,6 @@ button:not(:disabled):hover { border-color: rgba(255, 255, 255, .24); }
 .pane-choice[data-state='blocked'] .choice-state { color: var(--coral); }
 .pane-choice[data-state='done'] .choice-state { color: var(--mint); }
 .pane-choice[data-state='idle'] .choice-state { color: var(--faint); }
-.ws-num { flex: none; display: inline-grid; place-items: center; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 4px; background: rgba(255, 255, 255, .08); color: var(--dim); font: 600 10.5px/1 var(--mono); font-variant-numeric: tabular-nums; align-self: center; }
 
 /* Grid size, shown mid-screen only while the font size changes. */
 .grid-readout { position: absolute; left: 50%; top: 50%; z-index: 2; display: grid; justify-items: center; gap: 2px; margin: 0; padding: 10px 16px; translate: -50% -50%; border: 1px solid var(--seam-strong); border-radius: 10px; background: rgba(11, 19, 24, .88); opacity: 0; pointer-events: none; transition: opacity 160ms ease-out; }
@@ -175,8 +174,7 @@ button:not(:disabled):hover { border-color: rgba(255, 255, 255, .24); }
 #font-size { min-width: 5ch; text-align: center; white-space: nowrap; color: var(--glyph); font: var(--text-meta) var(--mono); font-variant-numeric: tabular-nums; }
 #manage-devices { width: 100%; text-align: left; border-color: transparent; background: transparent; color: var(--dim); font-size: var(--text-meta); }
 #manage-devices:hover { color: var(--glyph); background: var(--key); }
-/* Machine → workspace → tab → pane, laid out like herdr's sidebar: a numbered
-   workspace row, then its panes with a state mark, name and one-line summary. */
+/* Machine → workspace → tab → pane; only named tabs have a heading row. */
 .tree, .tree ul { list-style: none; padding-left: 0; }
 .host + .host { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--seam); }
 .host-row { display: flex; align-items: baseline; gap: 8px; padding: 8px 8px 2px; color: var(--glyph); font: 600 var(--text-meta)/1.4 var(--mono); }
@@ -185,6 +183,8 @@ button:not(:disabled):hover { border-color: rgba(255, 255, 255, .24); }
 .space-row { display: flex; align-items: center; gap: 6px; min-width: 0; padding: 8px 8px 2px; color: var(--dim); font-size: var(--text-meta); font-weight: 600; }
 .space-row .ws-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .space-row .state-glyph { margin-inline-start: auto; }
+.tab > ul { padding-inline-start: 18px; }
+.tab + .tab { margin-top: 4px; }
 .tab-row { display: block; padding: 6px 8px 0 26px; color: var(--faint); font-size: var(--text-caption); overflow-wrap: anywhere; }
 .pane-choice { position: relative; display: grid; gap: 1px; width: 100%; min-height: 40px; padding: 6px 8px; text-align: left; border-color: transparent; background: transparent; color: var(--dim); }
 .pane-choice:not(:disabled):hover { border-color: transparent; background: var(--key); }

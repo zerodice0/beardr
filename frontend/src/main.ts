@@ -22,6 +22,7 @@ const panel = byId('pane-panel');
 const toggle = byId<HTMLButtonElement>('pane-toggle');
 const paneList = byId('pane-list');
 const title = byId('pane-title');
+const terminalLabel = byId('terminal-label');
 const path = byId('pane-path');
 const status = byId('connection-status');
 const connectionBanner = byId('connection-banner');
@@ -92,15 +93,15 @@ for (const [button, direction] of [[prevKeys, -1], [nextKeys, 1]] as const) {
 bar.addEventListener('scroll', updateScrollButtons);
 
 function showPanel(open: boolean, restore = false) {
-  // The wide layout keeps the list in a rail; the heading then just moves focus there.
-  if (!narrow.matches) open = true;
-  panel.classList.toggle('open', open);
-  toggle.setAttribute('aria-expanded', String(open));
+  // The wide layout keeps the rail visible without putting the narrow sheet in its open state.
+  panel.classList.toggle('open', narrow.matches && open);
+  toggle.setAttribute('aria-expanded', String(!narrow.matches || open));
   if (open) (panel.querySelector<HTMLButtonElement>('[aria-current="true"]') ?? panel.querySelector('button'))?.focus();
   if (!open && restore) toggle.focus();
 }
 
-toggle.addEventListener('click', () => showPanel(!panel.classList.contains('open')));
+showPanel(false);
+narrow.addEventListener('change', () => showPanel(false, narrow.matches && panel.contains(document.activeElement)));
 panel.addEventListener('keydown', event => {
   if (event.key === 'Escape' && narrow.matches && panel.classList.contains('open')) showPanel(false, true);
 });
@@ -108,8 +109,10 @@ window.addEventListener('pointerdown', event => {
   if (narrow.matches && event.target instanceof Node && !toggle.contains(event.target) && !panel.contains(event.target)) showPanel(false);
 });
 
-function setStatus(text: string, ready = false) {
-  status.textContent = text;
+function setStatus(text: string, ready = false, attempt?: number) {
+  if (status.textContent !== text) status.textContent = text;
+  if (attempt === undefined) delete connectionBanner.dataset.attempt;
+  else connectionBanner.dataset.attempt = String(attempt);
   connectionBanner.dataset.ready = String(ready);
   connectionIndicator.dataset.ready = String(ready);
   connectionIndicator.title = text;
@@ -130,14 +133,6 @@ function span(className: string, text: string) {
   return node;
 }
 
-/** herdr's workspace mark: the number in a small box, then the label. */
-function workspaceNodes(workspace: PaneInfo['workspace']) {
-  const name = workspaceName(workspace);
-  const nodes: (Node | string)[] = [];
-  if (name.number) nodes.push(span('ws-num', name.number), ' ');
-  nodes.push(span('ws-label', name.label));
-  return nodes;
-}
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -227,7 +222,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     const retry: NonNullable<typeof waiting> = { current, checking: Boolean(checkAccess) };
     waiting = retry;
     if (hidden && reason.kind === 'flow-control') setStatus(`출력 확인 지연으로 연결이 끊겼습니다. (${reason.code})`);
-    else setStatus(reconnecting(current.attempt + 1));
+    else setStatus(reconnecting, false, current.attempt + 1);
     if (checkAccess) {
       // A WebSocket close cannot report a rejected upgrade's HTTP status. Check
       // before retrying, but keep retrying if the gateway itself is unreachable.
@@ -251,7 +246,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     else reconnectNow();
   });
   window.addEventListener('online', reconnectNow);
-  const reconnecting = (attempt: number) => `다시 연결하는 중… (${attempt}번째)`;
+  const reconnecting = '다시 연결하는 중…';
   const damagedProfiles = new Set<Profile>();
   const overflowObserver = new ResizeObserver(updateOverflow);
   overflowObserver.observe(strip);
@@ -313,6 +308,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     }));
     title.textContent = heading.alias ?? '';
     title.hidden = !heading.alias;
+    terminalLabel.textContent = heading.alias ?? heading.doing;
     paneStatus.dataset.state = heading.state ?? 'none';
     paneStatus.textContent = heading.doing;
     paneStatus.classList.toggle('is-summary', Boolean(heading.alias));
@@ -588,7 +584,8 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     connectionAction.hidden = !attempt;
     connectionAction.disabled = Boolean(attempt);
     showNotice();
-    setStatus(attempt ? reconnecting(attempt) : '연결 중');
+    if (attempt) setStatus(reconnecting, false, attempt);
+    else setStatus('연결 중');
     dimensions.textContent = '';
     bar.scrollLeft = 0;
     renderHeading(pane);
@@ -623,8 +620,11 @@ export async function start(transport: Transport, options: { demo?: boolean; che
       const pinching = canvas ? bindTerminalPinch(container, canvas, () => preferences.fontSize,
         size => {
           if (session !== current) return;
+          if ((size === undefined || size === preferences.fontSize) && gridReadout.dataset.mode === 'pinch') {
+            window.clearTimeout(readoutTimer);
+            gridReadout.classList.remove('show');
+          }
           changeFontSize(size);
-          flashReadout('grid');
         }, current.events.signal, {
           onPinchStart: () => current.scroll?.reset(),
           preview: size => flashReadout('pinch', size),
@@ -809,21 +809,20 @@ export async function start(transport: Transport, options: { demo?: boolean; che
         const row = document.createElement('div');
         row.className = 'space-row';
         const spaceState = agentStatus(workspace.name.agentStatus);
-        row.append(...workspaceNodes(workspace.name), glyph(spaceState));
+        row.append(span('ws-label', workspaceName(workspace.name)), glyph(spaceState));
         if (spaceState) row.title = statusNames[spaceState];
         const list = document.createElement('ul');
         space.append(row, list);
         spaces.append(space);
-        const tabs = [...groups(workspace.items, pane => pane.tab)];
-        for (const tab of tabs) {
-          const name = tabName(tab.name, tabs.length);
-          if (name) {
-            const label = span('tab-row', name);
-            const item = document.createElement('li');
-            item.append(label);
-            list.append(item);
-          }
-          for (const pane of tab.items) list.append(paneChoice(pane, machine.stale, selected));
+        for (const tab of groups(workspace.items, pane => pane.tab)) {
+          const item = document.createElement('li');
+          item.className = 'tab';
+          const name = tabName(tab.name);
+          if (name) item.append(span('tab-row', name));
+          const choices = document.createElement('ul');
+          for (const pane of tab.items) choices.append(paneChoice(pane, machine.stale, selected));
+          item.append(choices);
+          list.append(item);
         }
       }
     }
@@ -832,32 +831,42 @@ export async function start(transport: Transport, options: { demo?: boolean; che
   }
   let refreshing = false;
   let refreshTimer: number | undefined;
+  let refreshInterval = 0;
   function scheduleRefresh() {
     const hasRemote = hosts?.some(host => host.id !== 'local');
-    if (hasRemote && refreshTimer === undefined) {
-      refreshTimer = window.setInterval(() => { void refreshPanes(); }, 5000);
-    } else if (!hasRemote && refreshTimer !== undefined) {
-      window.clearInterval(refreshTimer);
-      refreshTimer = undefined;
-    }
+    const interval = hidden ? 0 : hasRemote ? 5000 : 10000;
+    if (interval === refreshInterval) return;
+    window.clearInterval(refreshTimer);
+    refreshInterval = interval;
+    if (interval) refreshTimer = window.setInterval(() => { void refreshPanes(); }, interval);
   }
   async function refreshPanes() {
-    if (!transport.listHosts || refreshing || hidden) return;
+    if (refreshing || hidden) return;
     refreshing = true;
     try {
       panes = await readPanes().catch(() => panes);
-      hosts = await transport.listHosts().catch(() => hosts);
+      if (transport.listHosts) hosts = await transport.listHosts().catch(() => hosts);
       renderPanes();
-      const fresh = session && panes.find(pane => paneKey(pane) === paneKey(session!.pane));
-      if (fresh) renderHeading(fresh);
+      const current = session;
+      const fresh = current && panes.find(pane => paneKey(pane) === paneKey(current.pane));
+      if (current && fresh) {
+        current.pane = fresh;
+        renderHeading(fresh);
+      }
       scheduleRefresh();
     } finally { refreshing = false; }
   }
   renderPanes();
-  if (transport.listHosts) {
+  scheduleRefresh();
+  document.addEventListener('visibilitychange', () => {
     scheduleRefresh();
-    document.addEventListener('visibilitychange', () => { void refreshPanes(); });
-  }
+    void refreshPanes();
+  });
+  toggle.addEventListener('click', () => {
+    const open = !panel.classList.contains('open');
+    showPanel(open);
+    if (open && narrow.matches) void refreshPanes();
+  });
   edit.addEventListener('click', () => {
     const initial = session;
     if (!initial) return;

@@ -8,7 +8,7 @@ import { checkKeyboardViewport } from './keyboard-viewport-browser.ts';
 import { checkTerminalControls } from './terminal-controls-browser.ts';
 import { checkTerminalFontFallback } from './terminal-font-browser.ts';
 
-declare global { interface Window { demoInputs: DemoInput[] } }
+declare global { interface Window { demoInputs: DemoInput[]; endDemoPane: () => void } }
 const root = fileURLToPath(new URL('../', import.meta.url));
 const evidence = fileURLToPath(new URL('../../spike/output/phase1-final/', import.meta.url));
 const server = await createServer({ root, server: { host: '127.0.0.1', port: 0 } });
@@ -50,6 +50,59 @@ async function softKey(page: Page, key: 'Unidentified' | 'Process', data: string
   }, { key, data });
 }
 
+async function checkPaneRefresh(page: Page, origin: string) {
+  await page.clock.install();
+  await page.route('**/src/bootstrap.ts', route => route.fulfill({ contentType: 'application/javascript', body: `
+    import { FakeTransport } from '/src/fake-transport.ts';
+    import { start, showStartupError } from '/src/main.ts';
+    class RefreshTransport extends FakeTransport {
+      revision = 0;
+      async listPanes() {
+        this.revision++;
+        return (await super.listPanes()).filter(pane => pane.host.id === 'local').map(pane => pane.paneId === 'p1'
+          ? { ...pane, label: 'pane ' + this.revision, summary: 'summary ' + this.revision,
+            agentStatus: this.revision === 1 ? 'working' : 'done' } : pane);
+      }
+      async listHosts() {
+        const local = { id: 'local', label: 'lab', platform: 'linux', status: 'local', stale: false };
+        return this.revision < 3 ? [local] : [local, { ...local, id: 'remote', label: 'Remote', status: 'offline' }];
+      }
+      attach(...args) {
+        const stream = super.attach(...args);
+        window.endDemoPane = stream.close;
+        return stream;
+      }
+    }
+    for (const id of ['workbench', 'pane-toggle']) document.getElementById(id).hidden = false;
+    document.getElementById('access-screen').hidden = true;
+    start(new RefreshTransport(), { demo: true }).catch(showStartupError);` }));
+  await page.goto(origin);
+  await ready(page);
+  const chooser = page.getByRole('button', { name: 'pane 목록' });
+  const summary = (revision: number) => page.getByText(`summary ${revision}`, { exact: true })
+    .and(page.locator('#pane-status')).waitFor({ timeout: 5000 });
+  assert.equal(await chooser.getAttribute('aria-expanded'), 'true');
+  await chooser.click();
+  assert.equal(await page.getByRole('button', { name: 'pane 1', exact: true }).evaluate(el => el === document.activeElement), true);
+  await page.setViewportSize({ width: 1023, height: 844 });
+  await page.locator('#pane-toggle[aria-expanded="false"]').waitFor();
+  assert.equal(await page.locator('#pane-panel').isVisible(), false);
+  await page.clock.fastForward(5000);
+  await summary(1);
+  await page.clock.fastForward(5000);
+  await summary(2);
+  assert.equal(await page.locator('#pane-state .state-glyph').getAttribute('data-state'), 'done');
+  await chooser.click();
+  await summary(3);
+  await page.keyboard.press('Escape');
+  await page.clock.fastForward(5000);
+  await summary(4);
+  await page.evaluate(() => window.endDemoPane());
+  await page.getByRole('button', { name: '다시 연결', exact: true }).click();
+  await ready(page);
+  assert.equal(await page.locator('#pane-status').textContent(), 'summary 4');
+}
+
 try {
   await server.listen();
   const address = server.httpServer?.address();
@@ -87,8 +140,11 @@ try {
     assert.equal(await codex.getAttribute('data-state'), 'blocked');
     assert.equal(await codex.evaluate(button => button.getAttribute('aria-describedby')!.split(' ')
       .map(id => document.getElementById(id)?.textContent).join(' / ')), '입력 필요 / 명령 실행 승인을 기다립니다');
-    // An unnamed tab is shown as "탭 n" only when its workspace has other tabs.
-    assert.deepEqual(await desktop.locator('.tab-row').allTextContents(), ['개발', '탭 2']);
+    // Only named tabs get heading rows; each tab still groups its own panes.
+    assert.deepEqual(await desktop.locator('.tab-row').allTextContents(), ['개발']);
+    assert.equal(await desktop.locator('.ws-num').count(), 0);
+    assert.deepEqual(await desktop.locator('.space').first().locator('.tab > ul').evaluateAll(
+      groups => groups.map(group => group.children.length)), [2, 2]);
     // Image attachment sits with the input controls, beside the key bar editor.
     assert.equal(await desktop.locator('.key-actions > #attach-image + #image-picker + #edit-keybar').count(), 1);
     // The grid size is not chrome: it appears mid-terminal only while the font size changes.
@@ -368,6 +424,8 @@ try {
     await phone.evaluate(raw => localStorage.setItem('beardr.keybar.v1:shell', raw), damaged);
     await chooser.tap();
     await phone.getByRole('button', { name: '셸', exact: true }).tap();
+    await phone.getByRole('main', { name: '셸', exact: true }).waitFor();
+    await phone.getByRole('region', { name: '셸', exact: true }).waitFor();
     assert.equal(await phone.locator('#profile').textContent(), '셸과 기타');
     await key(phone, '보존 키').waitFor();
     await phone.locator('#storage-notice').filter({ hasText: '원본을 따로 보관합니다.' }).waitFor();
@@ -390,6 +448,8 @@ try {
       .map(key => localStorage.getItem(key))), [damaged]);
     console.log('Browser checks passed: navigation, bindings, soft/hardware input, macOS Option, repeat, storage and mobile reachability');
     await phone.close();
+    const refreshPage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    try { await checkPaneRefresh(refreshPage, origin); } finally { await refreshPage.close(); }
     await checkTerminalControls(browser, origin);
     await checkTerminalFontFallback(browser, origin);
     await checkKeyboardViewport(browser, origin);

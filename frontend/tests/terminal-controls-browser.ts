@@ -69,6 +69,7 @@ async function checkPinch(page: Page, grid: () => Promise<number[]>) {
   await settle(page);
   assert.equal(await page.evaluate(() => window.terminalResizes.length), start + 1);
   assert.equal(await page.locator('#font-size').textContent(), '21 px');
+  assert.equal(await page.locator('#grid-readout.show').count(), 0);
 
   // Fingers may start over different terminal elements (canvas and its gutter).
   await canvas.evaluate(el => {

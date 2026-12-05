@@ -18,12 +18,12 @@ test('only herdr agent states and named colours are accepted', () => {
   assert.equal(paneColor('url(x)'), undefined);
 });
 
-test('workspaces keep their number; unnamed tabs only show beside other tabs', () => {
-  assert.deepEqual(workspaceName({ id: 'w1', label: '~', number: 1 }), { number: '1', label: '~' });
-  assert.deepEqual(workspaceName({ id: 'w2', label: '' }), { number: undefined, label: 'w2' });
-  assert.equal(tabName({ id: 't1', label: '1', number: 1 }, 1), undefined);
-  assert.equal(tabName({ id: 't2', label: '2', number: 2 }, 2), '탭 2');
-  assert.equal(tabName({ id: 't3', label: 'logs', number: 3 }, 1), 'logs');
+test('workspaces show only their name and unnamed tabs do not get a title row', () => {
+  assert.equal(workspaceName({ id: 'w1', label: '~', number: 1 }), '~');
+  assert.equal(workspaceName({ id: 'w2', label: '' }), 'w2');
+  assert.equal(tabName({ id: 't1', label: '1', number: 1 }), undefined);
+  assert.equal(tabName({ id: 't2', label: 't2' }), undefined);
+  assert.equal(tabName({ id: 't3', label: 'logs', number: 3 }), 'logs');
 });
 
 test('the heading leads with state and workspace, then what the pane is doing', () => {

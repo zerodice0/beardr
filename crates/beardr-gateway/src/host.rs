@@ -583,8 +583,8 @@ fn project_list(
     Ok(panes
         .into_iter()
         .map(|pane| {
-            // herdr's sidebar name: a rename, then the agent's display name, then the title.
-            let label = [&pane.label, &pane.display_agent, &pane.title, &pane.terminal_title_stripped, &pane.agent]
+            // An explicit rename wins, then the reported or terminal title, then the agent display name.
+            let label = [&pane.label, &pane.title, &pane.terminal_title_stripped, &pane.display_agent]
                 .into_iter()
                 .find_map(|text| text.as_deref().and_then(|text| display_text(text, LABEL_MAX)))
                 .unwrap_or_else(|| pane.pane_id.clone());
@@ -778,11 +778,14 @@ mod tests {
             {"pane_id":"w1:p1","terminal_id":"t1","workspace_id":"w1","tab_id":"w1:t1",
              "display_agent":"🟧 [main] orange-beaver","agent":"pi","agent_status":"working",
              "state_labels":{"working":"Running\ttests\u{1b}","done":7},"tokens":{"color":"orange","summary":"Other"},
-             "terminal_title_stripped":"~/src - fish"},
+             "title":"Test runner","terminal_title_stripped":"~/src - fish"},
             {"pane_id":"w1:p2","terminal_id":"t2","workspace_id":"w1","tab_id":"w1:t2",
-             "agent_status":"unknown","terminal_title_stripped":"~/src - fish",
+             "agent_status":"unknown","terminal_title_stripped":"~/src - fish","display_agent":"Pi",
              "state_labels":{"idle":"x"},"tokens":{"color":"url(x)","summary":"Shell summary"}},
-            {"pane_id":"w2:p1","terminal_id":"t3","workspace_id":"w2","tab_id":"w2:t1","label":"\u{1b}"}
+            {"pane_id":"w2:p1","terminal_id":"t3","workspace_id":"w2","tab_id":"w2:t1","label":"\u{1b}","agent":"pi"},
+            {"pane_id":"w2:p2","terminal_id":"t4","workspace_id":"w2","tab_id":"w2:t1","display_agent":"Pi"},
+            {"pane_id":"w2:p3","terminal_id":"t5","workspace_id":"w2","tab_id":"w2:t1",
+             "label":"Renamed","title":"Reported title","terminal_title_stripped":"fish","display_agent":"Pi"}
         ]))
         .unwrap();
         let workspaces = json!([{"workspace_id":"w1","number":1,"label":"~","agent_status":"working"},
@@ -792,7 +795,7 @@ mod tests {
         let list = project_list(panes, &workspaces, &tabs, "local", "devbox", "linux").unwrap();
         assert_eq!(
             list[0],
-            json!({"paneId":"w1:p1","terminalId":"t1","label":"🟧 [main] orange-beaver",
+            json!({"paneId":"w1:p1","terminalId":"t1","label":"Test runner",
             "host":{"id":"local","label":"devbox","platform":"linux"},
             "workspace":{"id":"w1","label":"~","number":1,"agentStatus":"working"},
             "tab":{"id":"w1:t1","label":"1","number":1},
@@ -804,6 +807,8 @@ mod tests {
         assert_eq!(list[2]["label"], "w2:p1");
         assert_eq!(list[2]["workspace"], json!({"id":"w2","label":"w2"}));
         assert_eq!(list[2]["tab"], json!({"id":"w2:t1","label":"w2:t1"}));
+        assert_eq!(list[3]["label"], "Pi");
+        assert_eq!(list[4]["label"], "Renamed");
     }
 
     #[test]
