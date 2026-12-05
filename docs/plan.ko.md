@@ -103,7 +103,8 @@ interface Stream {                                // 모든 동작은 이 attach
 }
 ```
 
-- `write`와 `sendKeys`는 한 대기열에서 부른 순서대로 보낸다. 두 입력이 다른 채널(attach PTY와 herdr 소켓 API)로 가도 순서가 바뀌지 않게, 앞 입력을 호스트가 받은 뒤 다음 입력을 보낸다. 연결이 끊기면 보내지 못한 입력은 버리고 자동으로 다시 보내지 않는다.
+- `write`와 `sendKeys`는 한 대기열에서 부른 순서대로 보내고, 앞 입력이 수락된 뒤 다음 입력을 보낸다. 연결이 끊기면 보내지 못한 입력은 버리고 자동으로 다시 보내지 않는다.
+- 웹 게이트웨이(2026-12-05 결정): herdr 0.9.5의 attach는 원시 입력이 pane에 도착했는지 알려 주지 않아, attach PTY로 보낸 글자 뒤의 논리 키가 먼저 도착하는 일이 측정됐다(`spike/herdr-input-order.ko.md`). 그래서 일반 입력은 `pane.send_text`, 붙여넣기는 `pane.send_input`, 논리 키는 `pane.send_keys`로 보내 herdr의 같은 pane 입력 큐에서 순서를 지킨다. 보내기 전에 `pane.get`으로 스크롤 위치를 보고 맨 아래가 아닐 때만 `pane.scroll`한다. herdr가 attach에서 직접 해석하는 입력(수식키 없는 PgUp·PgDn, 마우스, 포커스 보고, Ctrl+B 접두키와 그다음 입력)만 attach PTY로 보내며, 이 예외 입력과 소켓 입력 사이의 순서는 보장하지 않는다. `input-accepted`는 herdr 큐가 받았거나 PTY에 썼다는 뜻이고 pane 프로그램이 읽었다는 뜻은 아니다. 앱(SSH) Transport도 같은 분류를 따를지는 2단계에서 정한다.
 
 ### 앱 경로 (Tauri 2)
 
