@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, readFile, realpath, rm, stat } from 'node:fs/promises';
+import { mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as pause } from 'node:timers/promises';
@@ -78,7 +78,7 @@ async function pasteImage(page: Page, source: 'paste' | 'beforeinput') {
   }, { bytes: [...image], source });
 }
 
-await withGateway(evidence, async ({ origin, issueCode, paneCwd, killGateway, stopGateway, startGateway }) => {
+await withGateway(evidence, async ({ origin, issueCode, paneCwd, root, herdr, killGateway, stopGateway, startGateway }) => {
   async function uploaded(page: Page, select: () => Promise<void>) {
     const response = page.waitForResponse('**/api/pane/image?*');
     const [result] = await Promise.all([response, select()]);
@@ -175,6 +175,103 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, killGateway, st
       await until(() => lastWord && frames.output().includes(lastWord), 'Raw input not echoed by pane');
       await enter.click();
       await until(() => frames.sent.slice(first).some(frame => frame.type === 'send-keys' && frame.keys?.[0] === 'enter'), 'Logical Enter missing');
+    }
+    // Opt in with a locally built IME-capable fork until the dependency is released.
+    const imeEvidence = process.env.BEARDR_IME_EVIDENCE;
+    if (imeEvidence) {
+      await mkdir(imeEvidence, { recursive: true });
+      const editor = owner.locator('#terminal textarea');
+      const view = owner.locator('.ghostty-composition-view');
+      const requestedRow = Number(process.env.BEARDR_IME_ROW_HEIGHT ?? 0);
+      const gridRowHeight = () => owner.locator('#terminal canvas').first().evaluate(canvas =>
+        canvas.getBoundingClientRect().height / Number(document.querySelector('#dimensions')?.textContent?.split('×')[1]));
+      const cdp = await owner.context().newCDPSession(owner);
+      let fontSteps = 0;
+      async function compose(label: string) {
+        await editor.focus();
+        const first = frames.sent.length;
+        const input = () => frames.sent.slice(first).filter(frame => frame.type === 'input' || frame.type === 'send-keys');
+        for (const [index, text] of ['ㄱ', '가', '간', '간다'].entries()) {
+          await cdp.send('Input.imeSetComposition', { text, selectionStart: text.length, selectionEnd: text.length });
+          await view.waitFor({ state: 'visible' });
+          assert.equal(await view.textContent(), text);
+          const layout = await view.evaluate(el => ({
+            underline: getComputedStyle(el).boxShadow,
+            width: el.getBoundingClientRect().width,
+            cell: Number.parseFloat(getComputedStyle(el).minWidth),
+            rowHeight: el.getBoundingClientRect().height,
+            font: getComputedStyle(el).fontFamily,
+          }));
+          if (index === 0) console.log(`IME ${label}: ${layout.rowHeight}px rows, ${layout.font}`);
+          if (requestedRow) assert.equal(layout.rowHeight, requestedRow);
+          assert.match(layout.underline, /0px -1px 0px.*inset/);
+          assert.ok(layout.width >= layout.cell * 2 * text.length, 'Hangul preedit must occupy two cells per syllable');
+          await owner.screenshot({ path: join(imeEvidence!, `${label}-${index + 1}-preedit.png`) });
+          assert.deepEqual(input(), [], 'Preedit must stay in the browser');
+        }
+        await cdp.send('Input.insertText', { text: '간다' });
+        await view.waitFor({ state: 'hidden' });
+        await until(() => input().some(frame => frames.received.some(ack => ack.type === 'input-accepted' && ack.id === frame.id)),
+          'IME commit was not accepted');
+        assert.deepEqual(input().map(({ type, data }) => [type, data]), [['input', '간다']]);
+      }
+      try {
+        // Capture the requested geometry using beardr's real font controls.
+        while (requestedRow && await gridRowHeight() < requestedRow && fontSteps < 10) {
+          await owner.locator('#font-larger').click();
+          fontSteps++;
+        }
+        if (requestedRow) assert.equal(await gridRowHeight(), requestedRow);
+        await compose('shell');
+        await assertInputLine(owner, '간다');
+        await owner.screenshot({ path: join(imeEvidence, 'shell-committed.png') });
+        await editor.press('Control+U');
+
+        const latch = owner.locator('#keybar').getByRole('button', { name: 'Ctrl', exact: true });
+        await latch.click();
+        await editor.focus();
+        const orderAt = frames.sent.length;
+        await cdp.send('Input.imeSetComposition', { text: '한', selectionStart: 1, selectionEnd: 1 });
+        await view.waitFor({ state: 'visible' });
+        await owner.locator('#keybar').getByRole('button', { name: '왼쪽', exact: true }).click();
+        await cdp.send('Input.imeSetComposition', { text: '', selectionStart: 0, selectionEnd: 0 });
+        await until(() => frames.sent.slice(orderAt).some(frame => frame.type === 'send-keys'), 'Key bar chord not sent');
+        assert.deepEqual(frames.sent.slice(orderAt).filter(frame => frame.type === 'input' || frame.type === 'send-keys')
+          .map(({ type, data, keys }) => [type, data ?? keys?.[0]]), [['input', '한'], ['send-keys', 'ctrl+left']]);
+        assert.equal(await latch.getAttribute('aria-pressed'), 'true');
+        await latch.click();
+        await editor.press('Control+E');
+        await editor.press('Control+U');
+
+        const pi = process.env.BEARDR_IME_PI;
+        if (pi) {
+          const agentDir = join(root, 'pi-ime');
+          await mkdir(agentDir);
+          await writeFile(join(agentDir, 'models.json'), JSON.stringify({ providers: { 'ime-fixture': {
+            baseUrl: 'http://127.0.0.1:1/v1', api: 'openai-completions', apiKey: 'placeholder',
+            models: [{ id: 'ime-offline' }],
+          } } }));
+          const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+          const paneId = JSON.parse(herdr('api', 'snapshot')).result.snapshot.focused_pane_id as string;
+          const readPane = () => herdr('pane', 'read', paneId, '--source', 'visible', '--raw');
+          await command(`PI_CODING_AGENT_DIR=${quote(agentDir)} ${quote(pi)} --offline --no-session --no-extensions --no-skills --no-themes --no-prompt-templates --no-tools --provider ime-fixture --model ime-offline`);
+          await until(() => readPane().split('\n').some(line => line.includes('ime-offline') && !line.includes('--model')),
+            'Isolated pi prompt not ready');
+          await compose('pi');
+          await until(() => readPane().includes('간다'), 'Pi did not echo the commit');
+          assert.equal(readPane().match(/간다/g)?.length, 1);
+          await owner.screenshot({ path: join(imeEvidence, 'pi-committed.png') });
+          // Clear the pi editor and exit. Never send Enter to the prompt.
+          await editor.press('Control+C');
+          const exiting = frames.received.length;
+          await editor.press('Control+D');
+          await until(() => frames.output(exiting).includes('BEARDR_READY$'), 'Pi did not return to the shell');
+        }
+        console.log(`IME: Chromium CDP preedit stayed local; one commit reached ${pi ? 'shell and pi' : 'the shell'}`);
+      } finally {
+        await cdp.detach();
+        for (; fontSteps > 0; fontSteps--) await owner.locator('#font-smaller').click();
+      }
     }
     await command("printf '%s%s\\n' 'GW_' 'OUTPUT'");
     await until(() => frames.output().includes('GW_OUTPUT'), 'Terminal command output missing');

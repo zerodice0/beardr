@@ -114,6 +114,70 @@ async function checkPaneRefresh(page: Page, origin: string) {
   assert.equal(await page.locator('#pane-status').textContent(), 'summary 4');
 }
 
+// Use the same application with a recording FakeTransport; the production
+// entry does not expose a global or add test events to the application.
+function recordDemoInput(page: Page) {
+  return page.route('**/src/bootstrap.ts', route => route.fulfill({ contentType: 'application/javascript', body: `
+    import { FakeTransport } from '/src/fake-transport.ts';
+    import { start, showStartupError } from '/src/main.ts';
+    window.demoInputs = [];
+    for (const id of ['workbench', 'pane-toggle', 'demo-badge']) document.getElementById(id).hidden = false;
+    document.getElementById('access-screen').hidden = true;
+    start(new FakeTransport(async input => {
+      window.demoInputs.push(input);
+      if (window.holdDemoSend) await window.holdDemoSend;
+    }), { demo: true }).catch(showStartupError);` }));
+}
+
+async function checkMobileIme(page: Page) {
+  const editor = page.locator('#terminal textarea');
+  const inputState = () => editor.evaluate(el => {
+    const active = document.activeElement;
+    return {
+      editor: active === el,
+      editable: active instanceof HTMLElement && (active.isContentEditable || active.matches('textarea, input')),
+      mode: active?.getAttribute('inputmode') ?? '',
+    };
+  });
+  const closed = { editor: false, editable: false, mode: '' };
+  assert.deepEqual(await inputState(), closed, 'Mobile attach must not focus a text editor');
+  const button = key(page, 'Esc');
+  await button.tap({ timeout: 5_000 });
+  assert.deepEqual(await inputState(), closed, 'A key bar tap must not focus an editor');
+  await page.locator('#terminal canvas').first().tap();
+  assert.deepEqual(await inputState(), { editor: true, editable: true, mode: '' }, 'The canvas tap must enable text input');
+
+  // Android Back can dismiss the keyboard without blurring. Chromium's mobile
+  // emulation has no OS keyboard, so observe the cancellation at the DOM edge.
+  const tapState = () => page.locator('#keybar').getAttribute('data-test-touchend');
+  await page.locator('#keybar').evaluate(el => el.addEventListener('touchend', event => {
+    el.setAttribute('data-test-touchend', String(event.defaultPrevented));
+  }));
+  await button.tap({ timeout: 5_000 });
+  assert.equal(await tapState(), 'true', 'Key bar touchend must not reactivate the focused editor');
+  assert.equal((await inputState()).editor, true, 'Touch cancellation must not steal editor focus');
+  await editor.blur();
+  await button.tap({ timeout: 5_000 });
+  assert.deepEqual(await inputState(), closed, 'A tap after editor blur must not refocus it');
+
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    await page.locator('#terminal canvas').first().tap();
+    await cdp.send('Input.imeSetComposition', { text: '간', selectionStart: 1, selectionEnd: 1 });
+    const composition = page.locator('.ghostty-composition-view');
+    await composition.waitFor({ state: 'visible' });
+    const chooser = page.getByRole('button', { name: 'pane 목록' });
+    await chooser.tap();
+    assert.equal((await inputState()).editor, true, 'Opening the pane chooser must not commit on blur');
+    await page.getByRole('button', { name: '셸', exact: true }).tap();
+    await ready(page);
+    await composition.waitFor({ state: 'hidden' });
+    assert.equal(await page.evaluate(() => window.demoInputs.some(input => input.kind === 'raw' && input.data === '간')), false,
+      'Switching panes must not send the unfinished syllable to either pane');
+    console.log('Mobile IME: initial focus, cancelled key-bar tap, input after blur, and pane switch');
+  } finally { await cdp.detach(); }
+}
+
 try {
   await server.listen();
   const address = server.httpServer?.address();
@@ -168,18 +232,7 @@ try {
     await desktop.screenshot({ path: `${evidence}desktop-1440x900.png` });
     await reachLastKey(desktop);
 
-    // Use the same application with a recording FakeTransport; the production
-    // entry does not expose a global or add test events to the application.
-    await desktop.route('**/src/bootstrap.ts', route => route.fulfill({ contentType: 'application/javascript', body: `
-      import { FakeTransport } from '/src/fake-transport.ts';
-      import { start, showStartupError } from '/src/main.ts';
-      window.demoInputs = [];
-      for (const id of ['workbench', 'pane-toggle', 'demo-badge']) document.getElementById(id).hidden = false;
-      document.getElementById('access-screen').hidden = true;
-      start(new FakeTransport(async input => {
-        window.demoInputs.push(input);
-        if (window.holdDemoSend) await window.holdDemoSend;
-      }), { demo: true }).catch(showStartupError);` }));
+    await recordDemoInput(desktop);
     await desktop.evaluate(([name, value]) => localStorage.setItem(name, value), [piStorage, customizedPiBar]);
     await desktop.reload();
     await ready(desktop);
@@ -471,6 +524,15 @@ try {
     await phone.close();
     const refreshPage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     try { await checkPaneRefresh(refreshPage, origin); } finally { await refreshPage.close(); }
+    // The mobile IME fixture needs a newer renderer than the pinned package.
+    if (process.env.BEARDR_IME_REVIEW) {
+      const imePhone = await browser.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 1, isMobile: true, hasTouch: true });
+      await recordDemoInput(imePhone);
+      await imePhone.goto(origin);
+      await ready(imePhone);
+      await checkMobileIme(imePhone);
+      await imePhone.close();
+    }
     await checkTerminalControls(browser, origin);
     await checkTerminalFontFallback(browser, origin);
     await checkKeyboardViewport(browser, origin);
