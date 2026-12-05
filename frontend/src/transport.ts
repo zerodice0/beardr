@@ -22,6 +22,8 @@ export type PaneColor = typeof paneColors[number];
 export interface PaneGroup extends NamedId { number?: number }
 export interface WorkspaceInfo extends PaneGroup {
   agentStatus?: AgentStatus;
+  /** Repository name, not a checkout path or a host-specific repository key. */
+  repoName?: string;
   /** Order in the host's workspace listing, independent of pane arrival order. */
   order?: number;
   worktree?: { repoKey: string; isLinkedWorktree: boolean; emptyParents?: WorkspaceInfo[] };
@@ -37,7 +39,10 @@ export interface PaneInfo {
   workspace: WorkspaceInfo;
   tab: PaneGroup;
   agent?: string;
+  agentName?: string;
   agentStatus?: AgentStatus;
+  /** State change counter, comparable only within this host. */
+  stateChangeSeq?: number;
   /** The agent's one-line summary for its current state. */
   summary?: string;
   color?: PaneColor;

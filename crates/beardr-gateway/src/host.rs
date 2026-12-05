@@ -454,6 +454,7 @@ impl Herdr {
             panes,
             &snapshot["workspaces"],
             &snapshot["tabs"],
+            &snapshot["agents"],
             host,
             self.remote.as_ref().unwrap().platform,
         )
@@ -461,15 +462,18 @@ impl Herdr {
     }
 
     pub async fn list(&self) -> Result<Value> {
-        let (panes, workspaces, tabs) = tokio::try_join!(
+        let (panes, workspaces, tabs, agents) = tokio::try_join!(
             self.panes(),
             self.rpc("workspace.list", json!({})),
-            self.rpc("tab.list", json!({}))
+            self.rpc("tab.list", json!({})),
+            // Older servers can still provide the pane list without agent ordering metadata.
+            async { Ok(self.rpc("agent.list", json!({})).await.unwrap_or(Value::Null)) }
         )?;
         Ok(Value::Array(self.project_list(
             panes,
             &workspaces["workspaces"],
             &tabs["tabs"],
+            &agents["agents"],
             "local",
             Self::local_platform(),
         )?))
@@ -480,10 +484,11 @@ impl Herdr {
         panes: Vec<Pane>,
         workspaces: &Value,
         tabs: &Value,
+        agents: &Value,
         host: &str,
         platform: &str,
     ) -> Result<Vec<Value>> {
-        project_list(panes, workspaces, tabs, host, &self.label, platform)
+        project_list(panes, workspaces, tabs, agents, host, &self.label, platform)
     }
 
     pub async fn input_pane(&self, pane: &str, terminal: &str) -> Result<Option<Value>> {
@@ -566,6 +571,7 @@ fn project_list(
     panes: Vec<Pane>,
     workspaces: &Value,
     tabs: &Value,
+    agents: &Value,
     host: &str,
     host_label: &str,
     platform: &str,
@@ -596,6 +602,9 @@ fn project_list(
         let mut item = named(&workspace_index, id);
         item["order"] = json!(order);
         let worktree = &workspace["worktree"];
+        if let Some(repo) = worktree["repo_name"].as_str().and_then(|repo| display_text(repo, SUMMARY_MAX)) {
+            item["repoName"] = json!(repo);
+        }
         if let (Some(repo_key), Some(is_linked)) = (
             worktree["repo_key"].as_str().filter(|key| !key.is_empty()),
             worktree["is_linked_worktree"].as_bool(),
@@ -621,6 +630,7 @@ fn project_list(
         }
     }
     let tabs = index(tabs, "tab_id")?;
+    let agents = index(agents, "pane_id").unwrap_or_default();
     Ok(panes
         .into_iter()
         .map(|pane| {
@@ -635,8 +645,26 @@ fn project_list(
                     .unwrap_or_else(|| named(&workspace_index, &pane.workspace_id)),
                 "tab":named(&tabs, &pane.tab_id)});
             item["tab"].as_object_mut().unwrap().remove("agentStatus");
-            if let Some(agent) = pane.agent.as_deref().and_then(|agent| display_text(agent, LABEL_MAX)) {
+            let agent = pane.agent.as_deref().and_then(|agent| display_text(agent, LABEL_MAX));
+            if let Some(agent) = &agent {
                 item["agent"] = json!(agent);
+            }
+            let agent_info = agents.get(pane.pane_id.as_str())
+                .filter(|info| info["terminal_id"].as_str() == Some(pane.terminal_id.as_str()));
+            if agent.is_some() || agent_info.is_some() {
+                let info = agent_info.copied().unwrap_or(&Value::Null);
+                let name = [pane.display_agent.as_deref(), info["display_agent"].as_str(), info["name"].as_str()]
+                    .into_iter()
+                    .find_map(|name| name.and_then(|name| display_text(name, LABEL_MAX)))
+                    .or(agent)
+                    .unwrap_or_else(|| pane.pane_id.clone());
+                item["agentName"] = json!(name);
+                // The local pane and agent queries can straddle a state change.
+                if info["agent_status"].as_str() == pane.agent_status.as_deref() {
+                    if let Some(seq) = info["state_change_seq"].as_u64().filter(|seq| *seq <= (1 << 53) - 1) {
+                        item["stateChangeSeq"] = json!(seq);
+                    }
+                }
             }
             let status = agent_status(pane.agent_status.as_deref());
             if let Some(status) = status {
@@ -825,35 +853,45 @@ mod tests {
              "agent_status":"unknown","terminal_title_stripped":"~/src - fish","display_agent":"Pi",
              "state_labels":{"idle":"x"},"tokens":{"color":"url(x)","summary":"Shell summary"}},
             {"pane_id":"w2:p1","terminal_id":"t3","workspace_id":"w2","tab_id":"w2:t1","label":"\u{1b}","agent":"pi"},
-            {"pane_id":"w2:p2","terminal_id":"t4","workspace_id":"w2","tab_id":"w2:t1","display_agent":"Pi"},
+            {"pane_id":"w2:p2","terminal_id":"t4","workspace_id":"w2","tab_id":"w2:t1","display_agent":"Pi","agent_status":"unknown"},
             {"pane_id":"w2:p3","terminal_id":"t5","workspace_id":"w2","tab_id":"w2:t1",
              "label":"Renamed","title":"Reported title","terminal_title_stripped":"fish","display_agent":"Pi"}
         ]))
         .unwrap();
-        let workspaces = json!([{"workspace_id":"w1","number":1,"label":"~","agent_status":"working"},
+        let workspaces = json!([{"workspace_id":"w1","number":1,"label":"~","agent_status":"working",
+            "worktree":{"repo_name":"beardr\u{202e}","repo_root":"/not-returned"}},
             {"workspace_id":"w2","number":0,"label":"","agent_status":"unknown"}]);
         let tabs = json!([{"tab_id":"w1:t1","number":1,"label":"1","agent_status":"working"},
             {"tab_id":"w1:t2","number":2,"label":"logs"}]);
-        let list = project_list(panes, &workspaces, &tabs, "local", "devbox", "linux").unwrap();
+        let agents = json!([
+            {"pane_id":"w1:p1","terminal_id":"t1","agent_status":"working","state_change_seq":23},
+            {"pane_id":"w1:p2","terminal_id":"different","agent_status":"unknown","state_change_seq":99},
+            {"pane_id":"w2:p1","terminal_id":"t3","agent_status":"working","state_change_seq":71},
+            {"pane_id":"w2:p2","terminal_id":"t4","agent_status":"unknown","state_change_seq":9007199254740992u64}
+        ]);
+        let list = project_list(panes, &workspaces, &tabs, &agents, "local", "devbox", "linux").unwrap();
         assert_eq!(
             list[0],
             json!({"paneId":"w1:p1","terminalId":"t1","label":"Test runner",
             "host":{"id":"local","label":"devbox","platform":"linux"},
-            "workspace":{"id":"w1","label":"~","number":1,"agentStatus":"working","order":0},
+            "workspace":{"id":"w1","label":"~","number":1,"agentStatus":"working","order":0,"repoName":"beardr"},
             "tab":{"id":"w1:t1","label":"1","number":1},
-            "agent":"pi","agentStatus":"working","summary":"Running tests","color":"orange"})
+            "agent":"pi","agentName":"🟧 [main] orange-beaver","agentStatus":"working","stateChangeSeq":23,
+            "summary":"Running tests","color":"orange"})
         );
         assert_eq!(list[1]["label"], "~/src - fish");
         assert_eq!(list[1]["summary"], "Shell summary");
         assert!(list[1].get("agentStatus").is_none() && list[1].get("color").is_none());
+        assert!(list[1].get("agentName").is_none());
         assert_eq!(list[2]["label"], "w2:p1");
-        assert_eq!(
-            list[2]["workspace"],
-            json!({"id":"w2","label":"w2","order":1})
-        );
+        assert_eq!(list[2]["agentName"], "pi");
+        assert!(list[2].get("stateChangeSeq").is_none());
+        assert_eq!(list[2]["workspace"], json!({"id":"w2","label":"w2","order":1}));
         assert_eq!(list[2]["tab"], json!({"id":"w2:t1","label":"w2:t1"}));
-        assert_eq!(list[3]["label"], "Pi");
+        assert_eq!(list[3]["agentName"], "Pi");
+        assert!(list[3].get("stateChangeSeq").is_none());
         assert_eq!(list[4]["label"], "Renamed");
+        assert!(list[4].get("agentName").is_none());
     }
 
     #[test]
