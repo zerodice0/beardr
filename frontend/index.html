@@ -8,17 +8,10 @@
   <title>beardr</title>
 </head>
 <body>
-  <header class="masthead">
-    <h1 class="wordmark"><span aria-hidden="true" class="mark">›_</span> beardr</h1>
-    <span id="demo-badge" class="demo-badge" hidden>로컬 데모</span>
-    <div class="masthead-actions">
-      <button id="manage-devices" type="button" aria-haspopup="dialog" hidden>페어링된 기기</button>
-      <button id="pane-toggle" class="pane-toggle" type="button" aria-expanded="false" aria-controls="pane-panel" hidden>pane 목록</button>
-    </div>
-  </header>
   <main id="access-screen" class="access-screen" aria-labelledby="access-title">
     <div class="access-content">
-      <h2 id="access-title">PC에 연결</h2>
+      <p class="wordmark"><span aria-hidden="true" class="mark">›_</span> beardr</p>
+      <h1 id="access-title">PC에 연결</h1>
       <p id="access-status" role="status">기기 인증을 확인하고 있습니다.</p>
       <form id="pair-form" class="pair-form" aria-labelledby="access-title" novalidate hidden>
         <p id="pair-help">PC에서 herdr의 Phone setup을 열어 코드를 확인하세요. 코드는 10분 동안 유효하며, 5회 틀리면 새 코드가 필요합니다.</p>
@@ -33,26 +26,39 @@
     </div>
   </main>
   <div id="workbench" class="workbench" hidden>
+    <header class="topbar">
+      <button id="pane-toggle" class="pane-toggle icon-button" type="button" aria-label="pane 목록" aria-expanded="false" aria-controls="pane-panel" hidden>
+        <svg aria-hidden="true" viewBox="0 0 20 20" width="20" height="20"><path d="M3 5h14M3 10h14M3 15h9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+      </button>
+      <div class="pane-heading">
+        <h2 id="pane-title">선택한 pane</h2>
+        <p class="pane-meta"><span id="pane-path" class="path"></span><span class="profile"><span class="visually-hidden">키 바 프리셋 </span><span id="profile" class="profile-token"></span></span></p>
+      </div>
+      <div class="connection-controls">
+        <p class="terminal-state"><span aria-hidden="true" class="status-dot"></span><span id="connection-status" role="status">불러오는 중</span><span id="dimensions"></span></p>
+        <button id="connection-action" type="button" hidden></button>
+      </div>
+      <button id="edit-keybar" class="icon-button" type="button" aria-label="키 바 편집" title="키 바 편집" disabled>
+        <svg aria-hidden="true" viewBox="0 0 20 20" width="20" height="20"><rect x="2.5" y="5.5" width="15" height="9" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M5.5 8.5h1M9.5 8.5h1M13.5 8.5h1M6.5 11.5h7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+      </button>
+    </header>
     <nav id="pane-panel" aria-labelledby="panes-title">
+      <header class="panel-head">
+        <h1 class="wordmark"><span aria-hidden="true" class="mark">›_</span> beardr</h1>
+        <span id="demo-badge" class="demo-badge" hidden>로컬 데모</span>
+      </header>
       <h2 id="panes-title">pane 목록</h2>
       <div id="pane-list"></div>
+      <footer class="panel-foot">
+        <button id="manage-devices" type="button" aria-haspopup="dialog" hidden>페어링된 기기</button>
+      </footer>
     </nav>
     <main aria-labelledby="pane-title">
-      <header class="pane-header">
-        <div class="pane-heading">
-          <p id="pane-path" class="path"></p>
-          <h2 id="pane-title">선택한 pane</h2>
-        </div>
-        <div class="connection-controls">
-          <p class="terminal-state"><span aria-hidden="true" class="status-dot"></span><span id="connection-status" role="status">불러오는 중</span><span id="dimensions"></span></p>
-          <button id="connection-action" type="button" hidden></button>
-        </div>
-      </header>
+      <div class="terminal-stage">
+        <div id="terminal" role="region" aria-labelledby="pane-title"></div>
+      </div>
       <section class="key-deck" aria-labelledby="keybar-title">
-        <header class="deck-header">
-          <h3 id="keybar-title">키 바 <span id="profile" class="profile-token"></span></h3>
-          <button id="edit-keybar" type="button" disabled>키 바 편집</button>
-        </header>
+        <h3 id="keybar-title" class="visually-hidden">키 바</h3>
         <p id="storage-notice" class="key-notice" role="status" hidden></p>
         <p id="key-notice" class="key-notice" role="status" hidden></p>
         <div id="key-strip" class="key-strip">
@@ -61,9 +67,6 @@
           <button id="next-keys" class="scroll-keys" type="button" aria-label="다음 키 보기" aria-controls="keybar" hidden>›</button>
         </div>
       </section>
-      <div class="terminal-stage">
-        <div id="terminal" role="region" aria-labelledby="pane-title"></div>
-      </div>
     </main>
   </div>
   <dialog id="key-editor" aria-labelledby="editor-title">
