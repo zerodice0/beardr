@@ -8,6 +8,7 @@ import { keyFace, loadEntries, paneProfile, parseKeybindings, profileNames, reso
 import { chordFromData, physicalChord, physicalOptionText, resolveChord, type Latch, type ResolvedKey } from './keys.ts';
 import { connectTerminalGraphics, graphicsPreference, graphicsReplaced, type GraphicsViewer } from './terminal-graphics.ts';
 import { agentStatus, displayText, headingStateNames, paneColor, paneHeading, statusNames, tabName, workspaceName } from './pane-display.ts';
+import { bindTerminalKeyboardTouch, visibleCursorHit } from './terminal-keyboard.ts';
 import { bindTerminalPaste } from './terminal-paste.ts';
 import { bindTerminalPinch } from './terminal-pinch.ts';
 import { clampFontSize, loadTerminalPreferences, MAX_FONT_SIZE, MIN_FONT_SIZE, saveTerminalPreferences } from './terminal-preferences.ts';
@@ -654,6 +655,11 @@ export async function start(transport: Transport, options: { demo?: boolean; che
         reportError: error => showNotice(`터미널을 스크롤하지 못했습니다. ${message(error)}`),
         focusInput: () => terminal.focus(),
       });
+      // Pinch and scroll claim their gestures before a touch can open the keyboard.
+      if (canvas) bindTerminalKeyboardTouch(container, canvas, current.events.signal,
+        point => session === current && ready && !pinching() && (current.scroll?.atBottom() ?? true) &&
+          visibleCursorHit(terminal, canvas, point),
+        () => terminal.focus());
       syncGraphics();
       imageAttachment.setTarget(stream, pane.host.id !== 'local');
       let pasting = false;

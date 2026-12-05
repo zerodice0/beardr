@@ -45,6 +45,7 @@ export function bindTerminalScroll(element: HTMLElement, button: HTMLButtonEleme
   let reading = false;
   let timer = 0;
   let statusVersion = 0;
+  let atBottom = false;
   const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
   const active = () => !options.signal.aborted && options.active();
   const readPosition = () => {
@@ -57,7 +58,10 @@ export function bindTerminalScroll(element: HTMLElement, button: HTMLButtonEleme
       const version = statusVersion;
       reading = true;
       void options.send({ action: 'position' }).then(offset => {
-        if (active() && statusVersion === version) button.hidden = !offset;
+        if (active() && statusVersion === version && !sending) {
+          atBottom = offset === 0;
+          button.hidden = !offset;
+        }
       }, () => {}).finally(() => {
         reading = false;
         if (statusVersion !== version) readPosition();
@@ -70,6 +74,7 @@ export function bindTerminalScroll(element: HTMLElement, button: HTMLButtonEleme
     pending = undefined;
     if (!wheel.steps) return;
     sending = true;
+    atBottom = false;
     void options.send({ action: 'wheel', ...wheel }).catch(error => {
       if (active()) options.reportError(error);
       stopMotion();
@@ -180,9 +185,11 @@ export function bindTerminalScroll(element: HTMLElement, button: HTMLButtonEleme
     if (!active()) return;
     stopMotion();
     statusVersion++;
+    atBottom = false;
     const keyboard = event.detail === 0;
-    void options.send({ action: 'bottom' }).then(() => {
+    void options.send({ action: 'bottom' }).then(offset => {
       if (!active()) return;
+      atBottom = offset === 0;
       button.hidden = true;
       if (keyboard) options.focusInput();
     }, error => { if (active()) options.reportError(error); });
@@ -198,5 +205,7 @@ export function bindTerminalScroll(element: HTMLElement, button: HTMLButtonEleme
     button.hidden = true;
   };
   options.signal.addEventListener('abort', close, { once: true });
-  return { reset, close, readPosition, rendered: () => { if (sending || !button.hidden) readPosition(); } };
+  // An unconfirmed host viewport may show scrollback even if Ghostty has a VT cursor.
+  return { reset, close, readPosition, atBottom: () => atBottom && !sending,
+    rendered: () => { if (!atBottom || !button.hidden) readPosition(); } };
 }

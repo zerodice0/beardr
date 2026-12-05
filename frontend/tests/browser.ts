@@ -8,6 +8,7 @@ import { defaultEntries } from '../src/keybar-model.ts';
 import { checkKeyboardViewport } from './keyboard-viewport-browser.ts';
 import { checkSidebar, closeSettings, openSettings } from './sidebar-browser.ts';
 import { checkTerminalControls } from './terminal-controls-browser.ts';
+import { checkKeyboardOpen } from './terminal-keyboard-browser.ts';
 import { checkTerminalFontFallback } from './terminal-font-browser.ts';
 
 declare global { interface Window { demoInputs: DemoInput[]; endDemoPane: () => void } }
@@ -614,6 +615,7 @@ try {
       await ready(imePhone);
       await checkMobileIme(imePhone);
     } finally { await imePhone.close(); }
+    await checkKeyboardOpen(browser, origin);
     await checkTerminalControls(browser, origin);
     await checkTerminalFontFallback(browser, origin);
     await checkKeyboardViewport(browser, origin);
