@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { navigablePanes, paneKey, workspacePanes } from '../src/pane-shortcuts.ts';
+import { chipNames, navigablePanes, paneKey, workspacePanes } from '../src/pane-shortcuts.ts';
 import type { HostStatus, PaneInfo } from '../src/transport.ts';
 
 function pane(host: string, id: string, workspace: string, tab: string): PaneInfo {
@@ -32,4 +32,15 @@ test('shortcut targets exclude removed or stale hosts, even if their pane data i
   const inputs = [local, stale, remote, revoked];
   assert.deepEqual(navigablePanes(inputs, [host('local'), host('stale', true), host('remote')]), [local, remote]);
   assert.deepEqual(navigablePanes(inputs), [local]);
+  assert.deepEqual(navigablePanes(inputs, [{ ...host('local'), status: 'local_unavailable' }, host('remote')]), [remote]);
+});
+
+test('chips omit automatic tab numbers and only disambiguate duplicate displayed names', () => {
+  const shell = { ...pane('local', '1', 'a', 'x'), label: '셸' };
+  const duplicate = { ...shell, terminalId: '2', tab: { id: 'tab2', label: '2', number: 2 } };
+  const explicit = { ...shell, terminalId: '3', tab: { id: 'tab3', label: '작업' } };
+  const unnamed = { ...duplicate, terminalId: '4', label: '' };
+  assert.deepEqual(chipNames([shell, duplicate, explicit, unnamed]), ['1. 셸', '2. 셸', '작업 / 셸', '이름 없는 pane']);
+  assert.deepEqual(chipNames([shell, { ...shell, terminalId: '2' }]), ['1. 셸', '2. 셸']);
+  assert.deepEqual(chipNames([shell, duplicate, { ...unnamed, label: '1. 셸' }]), ['2. 셸', '3. 셸', '1. 셸']);
 });

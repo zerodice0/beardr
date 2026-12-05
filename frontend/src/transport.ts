@@ -13,6 +13,13 @@ export interface HostStatus extends NamedId {
   updatedAt: number | null;
 }
 
+/** A remote pane is selectable only when the latest machine lookup confirms its host. */
+export function hostAllowsPane(hostId: string, hosts?: readonly HostStatus[]): boolean {
+  if (!hosts) return hostId === 'local';
+  const host = hosts.find(host => host.id === hostId);
+  return !!host && !host.stale && (host.status === 'local' || host.status === 'connected');
+}
+
 /** herdr's agent lifecycle. Panes without an agent (herdr `unknown`) omit it. */
 export type AgentStatus = 'working' | 'blocked' | 'done' | 'idle';
 export const paneColors = ['red', 'orange', 'yellow', 'green', 'blue', 'purple', 'cyan', 'magenta'] as const;

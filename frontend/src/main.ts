@@ -17,13 +17,14 @@ import { bindTerminalPinch } from './terminal-pinch.ts';
 import { clampFontSize, loadTerminalPreferences, MAX_FONT_SIZE, MIN_FONT_SIZE, saveTerminalPreferences } from './terminal-preferences.ts';
 import { bindTerminalScroll } from './terminal-scroll.ts';
 import { bindTerminalViewport } from './terminal-viewport.ts';
-import type { HostStatus, NamedId, PaneInfo, Stream, StreamEnd, Transport } from './transport.ts';
+import { hostAllowsPane, type HostStatus, type NamedId, type PaneInfo, type Stream, type StreamEnd, type Transport } from './transport.ts';
 import { GatewayError } from './web-transport.ts';
 import { isTransientEnd, reconnectDelay } from './reconnect.ts';
 import { bindSidebar } from './sidebar.ts';
 import { workspaceRows } from './workspace-tree.ts';
 import './style.css';
 const paneList = byId('pane-tree');
+const paneHostNotice = byId('pane-host-notice');
 const title = byId('pane-title');
 const terminalLabel = byId('terminal-label');
 const path = byId('pane-path');
@@ -734,7 +735,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
   };
   let treeVersion = '';
   // Name it by the pane name alone; state and summary are its description.
-  function paneChoice(pane: PaneInfo, stale: boolean, selected: string | undefined) {
+  function paneChoice(pane: PaneInfo, disabledReasonId: string | undefined, selected: string | undefined) {
     const li = document.createElement('li');
     const button = document.createElement('button');
     const key = paneKey(pane);
@@ -758,8 +759,9 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     const color = paneColor(pane.color);
     if (color) button.dataset.color = color;
     button.setAttribute('aria-labelledby', name.id);
-    if (details.length) button.setAttribute('aria-describedby', details.map(detail => detail.id).join(' '));
-    button.disabled = stale;
+    const descriptionIds = [...disabledReasonId ? [disabledReasonId] : [], ...details.map(detail => detail.id)];
+    if (descriptionIds.length) button.setAttribute('aria-describedby', descriptionIds.join(' '));
+    button.disabled = disabledReasonId !== undefined;
     button.setAttribute('aria-current', String(selected === key));
     button.addEventListener('click', () => choosePane(pane));
     paneButtons.set(key, button);
@@ -777,7 +779,11 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     const tree = document.createElement('ul');
     tree.className = 'tree';
     const listed = new Map([...groups(panes, pane => pane.host)].map(host => [host.name.id, host]));
-    const entries = hosts ?? [...listed.values()].map(({ name }) => ({ ...name, status: 'local' as const, stale: false }));
+    // On lookup failure, pane data alone cannot confirm which remote hosts remain allowed.
+    const local = listed.get('local');
+    const entries = hosts ?? (local ? [{ ...local.name, status: 'local' as const, stale: false }] : []);
+    paneHostNotice.hidden = !transport.listHosts || hosts !== undefined;
+    paneHostNotice.textContent = paneHostNotice.hidden ? '' : '머신 목록을 확인하지 못해 원격 pane을 표시하지 않습니다.';
     paneButtons.clear();
     for (const machine of entries) {
       const section = document.createElement('li');
@@ -785,8 +791,15 @@ export async function start(transport: Transport, options: { demo?: boolean; che
       const head = document.createElement('div');
       head.className = 'host-row';
       head.append(span('host-name', displayText(machine.label, 80) || machine.id));
+      const enabled = hostAllowsPane(machine.id, hosts);
       const state = [hostState[machine.status], machine.stale ? '이전 목록' : ''].filter(Boolean).join(' · ');
-      if (state) head.append(span('host-state', state));
+      const stateId = `pane-host-state-${paneIds++}`;
+      if (state || !enabled) {
+        const description = span('host-state', state || '연결할 수 없음');
+        description.id = stateId;
+        head.append(description);
+      }
+      const disabledReasonId = enabled ? undefined : stateId;
       const spaces = document.createElement('ul');
       section.append(head, spaces);
       tree.append(section);
@@ -812,7 +825,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
           const name = tabName(tab.name);
           if (name) item.append(span('tab-row', name));
           const choices = document.createElement('ul');
-          for (const pane of tab.items) choices.append(paneChoice(pane, machine.stale, selected));
+          for (const pane of tab.items) choices.append(paneChoice(pane, disabledReasonId, selected));
           item.append(choices);
           list.append(item);
         }
@@ -836,8 +849,10 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     if (refreshing || hidden) return;
     refreshing = true;
     try {
-      panes = await readPanes().catch(() => panes);
-      if (transport.listHosts) hosts = await transport.listHosts().catch(() => hosts);
+      const nextPanes = await readPanes().catch(() => panes);
+      const nextHosts = await transport.listHosts?.().catch(() => undefined);
+      panes = nextPanes;
+      hosts = nextHosts;
       renderPanes();
       agentPicker.update(panes, hosts, session?.pane);
       const current = session;
@@ -900,13 +915,15 @@ export async function start(transport: Transport, options: { demo?: boolean; che
   window.addEventListener('blur', () => cancelGestures.forEach(cancel => cancel()));
   window.addEventListener('pagehide', detach);
   window.addEventListener('pageshow', event => {
-    if (event.persisted && panes[0]) {
-      const selected = panes.find(pane => paneButtons.get(paneKey(pane))?.getAttribute('aria-current') === 'true');
-      selectPane(selected ?? panes[0]);
+    if (event.persisted) {
+      const choices = navigablePanes(panes, hosts);
+      const selected = choices.find(pane => paneButtons.get(paneKey(pane))?.getAttribute('aria-current') === 'true') ?? choices[0];
+      if (selected) selectPane(selected);
     }
   });
   function choosePane(pane: PaneInfo) {
-    const selected = navigablePanes(panes, hosts).find(candidate => paneKey(candidate) === paneKey(pane));
+    if (!hostAllowsPane(pane.host.id, hosts)) return;
+    const selected = panes.find(candidate => paneKey(candidate) === paneKey(pane));
     if (!selected) return;
     selectPane(selected);
     sidebar.closeDrawer();
@@ -918,7 +935,8 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     refresh: () => { void refreshPanes(); },
   });
   agentPicker.update(panes, hosts);
-  if (panes[0]) selectPane(panes[0]);
+  const firstPane = panes.find(pane => hostAllowsPane(pane.host.id, hosts));
+  if (firstPane) selectPane(firstPane);
   else setStatus('선택할 pane이 없습니다.');
   const sidebar = bindSidebar({
     onDrawerOpen: () => { void refreshPanes(); },

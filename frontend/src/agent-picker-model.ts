@@ -1,5 +1,5 @@
 import { agentStatus, displayText, workspaceName } from './pane-display.ts';
-import type { AgentStatus, HostStatus, PaneInfo } from './transport.ts';
+import { hostAllowsPane, type AgentStatus, type HostStatus, type PaneInfo } from './transport.ts';
 
 export const pickerStates = ['blocked', 'done', 'working', 'idle', 'unknown'] as const;
 export type PickerState = AgentStatus | 'unknown';
@@ -50,7 +50,7 @@ export function agentPickerRows(panes: readonly PaneInfo[], hosts: readonly Host
       state: agentStatus(pane.agentStatus) ?? 'unknown',
       sequence: typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0 ? seq : 0,
       summary: displayText(pane.summary),
-      available: !host || (!host.stale && (host.status === 'local' || host.status === 'connected')),
+      available: hostAllowsPane(pane.host.id, hosts),
     }];
   });
 }

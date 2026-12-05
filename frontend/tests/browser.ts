@@ -150,7 +150,7 @@ try {
     assert.deepEqual(await heading(), ['작업 중', 'beardr›개발', '🟧 [메인] orange-beaver', '상단 바와 pane 목록을 herdr 사이드바처럼 다시 그리는 중']);
     const bar = await desktop.locator('.topbar').boundingBox();
     assert.ok(bar && bar.height <= 49, `top bar is ${bar?.height}px`);
-    const codex = desktop.getByRole('button', { name: 'Codex', exact: true });
+    const codex = desktop.locator('#pane-tree').getByRole('button', { name: 'Codex', exact: true });
     assert.equal(await codex.getAttribute('data-state'), 'blocked');
     assert.equal(await codex.getAttribute('title'), '입력 필요');
     assert.equal(await codex.locator('.choice-line .visually-hidden').textContent(), '입력 필요');
@@ -372,7 +372,7 @@ try {
     assert.equal((await shellKeys())[0], 'Esc');
     assert.ok(!(await shellKeys()).includes('단어 지우기'));
     for (const profile of ['Claude Code', 'Codex']) {
-      await desktop.getByRole('button', { name: profile, exact: true }).click();
+      await desktop.locator('#pane-tree').getByRole('button', { name: profile, exact: true }).click();
       await key(desktop, 'Shift+Tab').waitFor();
       assert.equal(await desktop.locator('#profile').textContent(), profile);
       assert.deepEqual(await keyDescription(desktop, 'Shift+Tab'), { visible: '⇧Tab', title: 'Shift+Tab', description: '' });
