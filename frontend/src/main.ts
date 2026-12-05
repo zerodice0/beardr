@@ -28,7 +28,7 @@ const notice = byId('key-notice');
 const storageNotice = byId('storage-notice');
 const edit = byId<HTMLButtonElement>('edit-keybar');
 const openEditor = createEditor(edit);
-const narrow = window.matchMedia('(max-width: 719px)');
+const narrow = window.matchMedia('(max-width: 1023px)');
 
 function updateOverflow() {
   const { paddingLeft, paddingRight } = getComputedStyle(strip);
