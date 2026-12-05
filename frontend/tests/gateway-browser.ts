@@ -867,13 +867,27 @@ await withGateway(join(evidence, 'wrapped-url'), async ({ origin, herdr, root })
     const build = await page.locator('meta[name="beardr-build"]').getAttribute('content');
     assert.match(build ?? '', /^[0-9a-f]{64}$/);
     assert.equal(await page.evaluate(async () => (await (await fetch('/api/build')).json()).id), build);
-    const newBuild = page.locator('#connection-banner').getByText('새 버전이 있습니다', { exact: true });
-    const reload = page.locator('#connection-banner').getByRole('button', { name: '새로 고침', exact: true });
+    const banner = page.locator('#connection-banner');
+    const status = banner.getByRole('status');
+    const newBuild = status.getByText('새 버전이 있습니다', { exact: true });
+    const reload = banner.getByRole('button', { name: '새로 고침', exact: true });
     assert.equal(await newBuild.isVisible(), false);
+    assert.equal(await status.count(), 1, 'The existing connection row has one live region');
+    await status.evaluate(node => {
+      node.dataset.updates = '0';
+      new MutationObserver(records => { node.dataset.updates = String(Number(node.dataset.updates) + records.length); })
+        .observe(node.querySelector('#update-status')!, { childList: true, subtree: true, characterData: true });
+    });
     await page.route('**/api/build', route => route.fulfill({ json: { id: 'f'.repeat(64) } }));
     const before = frames.sockets;
     await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
     await newBuild.waitFor();
+    const row = await banner.boundingBox();
+    const stage = await page.locator('.terminal-stage').boundingBox();
+    assert.ok(row && stage && stage.y >= row.y + row.height - 0.5, 'The update row must not cover the terminal');
+    await Promise.all([page.waitForResponse('**/api/build'), page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))]);
+    await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+    assert.equal(await status.getAttribute('data-updates'), '1', 'The same build is announced once');
     assert.equal(frames.sockets, before, 'An available update must not automatically reload the tab');
     await Promise.all([page.waitForEvent('framenavigated'), reload.click()]);
     console.log('build: deployed version mismatch appears in the connection row; only the button reloads the page');

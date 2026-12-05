@@ -211,8 +211,10 @@ export async function start(transport: Transport, options: { demo?: boolean; che
       const { id } = await response.json();
       if (generation !== checkGeneration || typeof id !== 'string') return;
       const changed = id !== loadedBuild;
+      if (changed === !reload.hidden) return;
       connectionBanner.dataset.update = String(changed);
-      updateStatus.hidden = reload.hidden = !changed;
+      reload.hidden = !changed;
+      updateStatus.textContent = changed ? '새 버전이 있습니다' : '';
     } catch { /* An unreachable gateway has no update status to report. */ }
   }
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;

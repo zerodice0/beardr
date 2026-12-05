@@ -121,9 +121,11 @@
     <main class="terminal-main" aria-labelledby="terminal-label">
       <span id="terminal-label" hidden>선택한 pane</span>
       <div id="connection-banner" class="connection-banner">
-        <p id="connection-status" role="status">불러오는 중</p>
+        <p class="connection-messages" role="status" aria-atomic="false">
+          <span id="connection-status">불러오는 중</span>
+          <span id="update-status"></span>
+        </p>
         <button id="connection-action" type="button" hidden></button>
-        <span id="update-status" role="status" hidden>새 버전이 있습니다</span>
         <button id="update-reload" type="button" hidden>새로 고침</button>
       </div>
       <div class="terminal-stage" role="region" aria-labelledby="terminal-label">
