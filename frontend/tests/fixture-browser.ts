@@ -1,5 +1,5 @@
-import { Ghostty, Terminal } from 'ghostty-web';
-import wasmUrl from 'ghostty-web/ghostty-vt.wasm?url';
+import { Ghostty, Terminal } from '@zerodice0/ghostty-web';
+import wasmUrl from '@zerodice0/ghostty-web/ghostty-vt.wasm?url';
 import reference from '../fixtures/herdr-0.9.5.json' with { type: 'json' };
 import { FakeTransport } from '../src/fake-transport.ts';
 

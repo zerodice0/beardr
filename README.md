@@ -6,33 +6,19 @@ beardr는 herdr의 pane을 원격에서 보고 입력하는 최소 클라이언�
 
 Git, Node.js 22.12 이상, npm이 필요합니다. 프런트엔드는 프레임워크 없이 TypeScript와 Vite로 구성했습니다.
 
-1. `beardr`와 같은 상위 디렉터리에 `beardr-ghostty-web`을 둡니다. 현재 데모는 포크의 `kitty-graphics` 브랜치 커밋 `5c20653`을 사용합니다. GitHub에서 포크에 접근할 수 없다면 해당 커밋을 포함한 로컬 포크나 접근 가능한 미러가 필요합니다. 대상 경로에 이미 포크가 있다면 `git clone`을 건너뜁니다.
+터미널 렌더러는 [ghostty-web 포크](https://github.com/zerodice0/ghostty-web)를 빌드해 npm에 게시한 `@zerodice0/ghostty-web`을 사용합니다. 패키지에 라이브러리와 WASM이 들어 있으므로 포크를 따로 빌드할 필요가 없습니다.
 
-   ```sh
-   # beardr 디렉터리에서 실행합니다.
-   fork_source=https://github.com/zerodice0/ghostty-web.git
-   # 로컬 포크로 복제하려면 fork_source에 해당 저장소의 절대 경로를 지정합니다.
-   git clone --branch kitty-graphics "$fork_source" ../beardr-ghostty-web
-   git -C ../beardr-ghostty-web checkout 5c2065391b032944cd997fb66babe02b41bc2c47
-   git -C ../beardr-ghostty-web submodule update --init --recursive
-   ```
+```sh
+git clone https://github.com/zerodice0/beardr
+cd beardr/frontend
+npm ci --ignore-scripts
+npm run build
+npm run dev
+```
 
-2. 포크의 `dist/`에 라이브러리와 `ghostty-vt.wasm`이 없다면 Bun과 Zig 0.17.0을 설치한 뒤 포크를 빌드합니다. WASM은 렌더러와 함께 빌드한 파일을 써야 합니다.
+브라우저에서 Vite가 표시한 주소(기본값 `http://127.0.0.1:5173`)를 엽니다. 빌드 결과는 `frontend/dist/`에 있습니다.
 
-   ```sh
-   (cd ../beardr-ghostty-web && bun install --frozen-lockfile && bun run build)
-   ```
-
-3. 프런트엔드를 빌드하고 개발 서버를 실행합니다.
-
-   ```sh
-   cd frontend
-   npm ci --ignore-scripts
-   npm run build
-   npm run dev
-   ```
-
-   브라우저에서 Vite가 표시한 주소(기본값 `http://127.0.0.1:5173`)를 엽니다. 빌드 결과는 `frontend/dist/`에 있습니다. 이 단계에서는 로컬 포크를 `file:` 의존성으로 읽으며, 공개할 때는 GitHub 커밋을 고정한 의존성으로 바꿉니다.
+포크를 직접 수정해 시험하려면 로컬에서 포크를 빌드한 뒤 `frontend/package.json`의 `@zerodice0/ghostty-web` 버전을 `file:<포크 경로>`로 잠시 바꾸고 `npm install --ignore-scripts`를 실행합니다.
 
 ## 키 바 사용
 

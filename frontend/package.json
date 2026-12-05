@@ -13,7 +13,7 @@
     "test:browser": "node --disable-warning=ExperimentalWarning --experimental-strip-types tests/browser.ts"
   },
   "dependencies": {
-    "ghostty-web": "file:../../beardr-ghostty-web"
+    "@zerodice0/ghostty-web": "0.4.0-beardr.1"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

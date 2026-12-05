@@ -1,5 +1,5 @@
-import { FitAddon, Ghostty, Terminal } from 'ghostty-web';
-import wasmUrl from 'ghostty-web/ghostty-vt.wasm?url';
+import { FitAddon, Ghostty, Terminal } from '@zerodice0/ghostty-web';
+import wasmUrl from '@zerodice0/ghostty-web/ghostty-vt.wasm?url';
 import { byId, createEditor } from './editor.ts';
 import { bindKeyGesture } from './key-gesture.ts';
 import { loadEntries, paneProfile, parseKeybindings, profileNames, resolveEntry, saveEntries,
