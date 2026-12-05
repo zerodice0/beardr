@@ -18,6 +18,8 @@ import type { PaneInfo } from '../src/transport.ts';
 const evidence = fileURLToPath(new URL('../../spike/output/images/', import.meta.url));
 const red = 'iVBORw0KGgoAAAANSUhEUgAAAAgAAAAQCAYAAAArij59AAAAFUlEQVR4nGP4z8DwHx9mGFUwkhQAAAl5/wH+h3K7AAAAAElFTkSuQmCC';
 const green = 'iVBORw0KGgoAAAANSUhEUgAAAAgAAAAQCAYAAAArij59AAAAEUlEQVR4nGNg+E8AjioYSQoAier/AdNeNK4AAAAASUVORK5CYII=';
+// This text marker stays above the renderer's minimum contrast on the terminal background.
+const textBlue = [96, 160, 255] as const;
 
 async function until(check: () => Promise<boolean>, message: string) {
   for (let i = 0; i < 45; i++) {
@@ -78,7 +80,7 @@ async function noPong(origin: string, terminalId: string) {
 }
 
 function colors(page: Page) {
-  return page.locator('#terminal canvas').first().evaluate((el: HTMLCanvasElement) => {
+  return page.locator('#terminal canvas').first().evaluate((el: HTMLCanvasElement, [markerRed, markerGreen, markerBlue]) => {
     const { data } = el.getContext('2d')!.getImageData(0, 0, el.width, el.height);
     const result = { red: 0, green: 0, blue: 0, greenBottom: -1, x: -1, y: -1, inkInRed: 0, inkInGreen: 0 };
     const bounds = Array.from({ length: 2 }, () => [Infinity, Infinity, -1, -1]);
@@ -86,7 +88,7 @@ function colors(page: Page) {
       const [r, g, b] = [data[i], data[i + 1], data[i + 2]];
       const red = r > 245 && g < 10 && b < 10;
       const green = r < 10 && g > 245 && b < 10;
-      if (r < 10 && g < 10 && b > 245) result.blue++;
+      if (Math.abs(r - markerRed) < 8 && Math.abs(g - markerGreen) < 8 && Math.abs(b - markerBlue) < 8) result.blue++;
       if (!red && !green) continue;
       const x = (i / 4) % el.width, y = Math.floor(i / 4 / el.width);
       const box = bounds[red ? 0 : 1];
@@ -103,7 +105,7 @@ function colors(page: Page) {
       }
     }
     return result;
-  });
+  }, textBlue);
 }
 
 export async function testGatewayGraphics() {
@@ -394,10 +396,11 @@ while not os.path.exists(path + '.stop'):
       await until(async () => { const c = await colors(page); return c.red === 0 && c.green === 0; }, 'Image survived pane switch');
       await choose(0);
       await until(async () => (await colors(page)).green > 50, 'Image did not return on pane switch');
-      // Draw past the original 38-row pane after the browser is made tall.
-      await page.setViewportSize({ width: 390, height: 1400 });
+      // Leave room for the pane chips and the larger cells kept from the pinch test.
+      await page.setViewportSize({ width: 390, height: 1600 });
       const dimension = page.locator('#dimensions');
-      await until(async () => Number((await dimension.textContent())?.split('×')[1]) > 45, 'Expected a tall attach PTY');
+      const gridRows = async () => Number((await dimension.textContent())?.split('×')[1]);
+      await until(async () => await gridRows() > 45, 'Expected a tall attach PTY');
       await until(async () => {
         const layout = JSON.parse(herdr('pane', 'layout', '--pane', target.paneId)).result.layout;
         return layout.area.height > 45 && (await page.locator('#inline-images-status').textContent()) === '';
@@ -407,8 +410,9 @@ while not os.path.exists(path + '.stop'):
         herdr('pane', 'run', target.paneId, `stty size > '${portraitRows}'`);
         return Number((await readFile(portraitRows, 'utf8').catch(() => '')).split(' ')[0]) > 45;
       }, 'Herdr did not resize the tall attach PTY');
+      const cellHeight = await canvas.evaluate((el: HTMLCanvasElement) => el.height) / await gridRows();
       herdr('pane', 'run', target.paneId, `printf '\\033[43;2H${kitty(3, 0, green)}\\033[1;1H'`);
-      await until(async () => (await colors(page)).greenBottom > 42 * 17, 'Kitty image below the initial pane boundary was not drawn');
+      await until(async () => (await colors(page)).greenBottom > 42 * cellHeight, 'Kitty image below the initial pane boundary was not drawn');
       await page.screenshot({ path: `${evidence}inline-images-portrait.png` });
       await page.setViewportSize({ width: 980, height: 680 });
       await until(async () => (await colors(page)).green > 50, 'Image missing after returning to landscape');
@@ -560,7 +564,8 @@ async function testRemoteGraphics(visibilityOnly = false) {
       await choose(label);
       assert.equal(await checkbox.isChecked(), false);
       assert.equal(await page.evaluate(key => localStorage.getItem(key), graphicsPreference), 'false');
-      remote('pane', 'run', remotePane.paneId, `printf '\\033[38;2;0;0;255mTEXT_WITH_GRAPHICS_OFF\\033[0m\\n'`);
+      assert.equal((await colors(page)).blue, 0, 'The text marker must not be present before remote output');
+      remote('pane', 'run', remotePane.paneId, `printf '\\033[38;2;${textBlue.join(';')}mTEXT_WITH_GRAPHICS_OFF\\033[0m\\n'`);
       await until(async () => (await colors(page)).blue > 20, 'Remote terminal text did not render with graphics off');
       await assertRemoteInput('INPUT_WITH_GRAPHICS_OFF');
       const off = await colors(page);
