@@ -74,7 +74,7 @@ def metrics(samples):
             'max_ms': round(ordered[-1], 3)}
 
 
-def compare_modes(capture, set_mode, rpc, pane_id, raw, text, received, trials):
+def compare_modes(capture, server_log, set_mode, rpc, pane_id, raw, text, received, trials):
     def scroll(offset):
         reply = rpc('pane.scroll', pane_id=pane_id, offset_from_bottom=offset)
         assert 'result' in reply, reply
@@ -87,10 +87,22 @@ def compare_modes(capture, set_mode, rpc, pane_id, raw, text, received, trials):
         scroll(0)
         return text(data)
 
+    def reset_if_scrolled():
+        if offset() != 0:
+            scroll(0)
+
+    def check_and_text(data):
+        reset_if_scrolled()
+        return text(data)
+
+    def check_and_enter(_data):
+        reset_if_scrolled()
+        return rpc('pane.send_keys', pane_id=pane_id, keys=['enter'])
+
     begin, end = b'\x1b[200~', b'\x1b[201~'
 
     def paste(data):
-        scroll(0)
+        reset_if_scrolled()
         return rpc('pane.send_input', pane_id=pane_id, text=data[len(begin):-len(end)].decode())
 
     comparisons = {}
@@ -147,19 +159,24 @@ def compare_modes(capture, set_mode, rpc, pane_id, raw, text, received, trials):
     start = capture.stat().st_size
     raw(b'x')
     received(start, 2)
-    compare('Matrix/reset-with-text', b'x', 18, (('attach', raw), ('send_text', text), ('scroll+send_text', reset_and_text)))
+    compare('Matrix/reset-with-text', b'x', 18, (('attach', raw), ('send_text', text), ('get+conditional-scroll+send_text', check_and_text)))
+    compare('Matrix/reset-with-enter', b'\r', 18, (('attach', raw), ('get+conditional-scroll+send_keys', check_and_enter)))
+    assert comparisons['Matrix/reset-with-enter']['get+conditional-scroll+send_keys'] == {'bytes': '0d', 'scroll_offset': 0}
     for mode in ('Matrix-paste', 'Matrix'):
         set_mode(mode)
         compare(f'{mode}/paste', begin + '한글\r\n🙂'.encode() + end, 18,
-                (('attach', raw), ('send_text', text), ('scroll+send_input', paste)))
+                (('attach', raw), ('send_text', text), ('get+conditional-scroll+send_input', paste)))
 
     latency = {}
-    for name, send in [('attach_local_write', raw), ('send_text_rpc', text), ('scroll_and_send_text', reset_and_text)]:
+    for name, send in [('attach_local_write', raw), ('send_text_rpc', text),
+                       ('scroll_and_send_text', reset_and_text), ('check_and_send_text', check_and_text)]:
         latency[name] = {}
         for rate in (0, 40, 80):
             expected = (b'abcdefghijklmnopqrstuvwxyz' * (1 + trials // 26))[:trials]
             start = capture.stat().st_size
             samples = []
+            assert offset() == 0
+            log_start = server_log.stat().st_size
             clock = time.perf_counter()
             for i, char in enumerate(expected):
                 target = clock + i / rate if rate else time.perf_counter()
@@ -169,7 +186,12 @@ def compare_modes(capture, set_mode, rpc, pane_id, raw, text, received, trials):
                 samples.append((time.perf_counter() - target) * 1000)
                 assert 'result' in reply, reply
             assert received(start, trials) == expected, name
-            latency[name][str(rate) if rate else 'unpaced'] = {'samples': trials, **metrics(samples)}
+            log_lines = server_log.read_bytes()[log_start:].splitlines()
+            info_requests = sum(b' INFO ' in line and b'request_id="probe"' in line for line in log_lines)
+            assert info_requests == (2 * trials if name == 'scroll_and_send_text' else 0), (name, info_requests)
+            latency[name][str(rate) if rate else 'unpaced'] = {
+                'samples': trials, **metrics(samples), 'info_request_lines': info_requests,
+            }
     return {'comparisons': comparisons, 'latency': latency}
 
 
@@ -279,7 +301,8 @@ def run(root, herdr, trials, modes=False):
 
         version = subprocess.check_output([herdr, '--version'], text=True).strip()
         if modes:
-            return {'version': version, **compare_modes(capture, set_mode, rpc, pane_id, raw, text, received, trials)}
+            return {'version': version, **compare_modes(capture, channel.with_name('herdr-server.log'),
+                                                         set_mode, rpc, pane_id, raw, text, received, trials)}
         results = {'version': version, 'ordering': {}, 'bytes': {}, 'saturation': {}}
         start = capture.stat().st_size
         key()

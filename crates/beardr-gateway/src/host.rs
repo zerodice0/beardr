@@ -330,6 +330,15 @@ impl Herdr {
         Ok(serde_json::from_value(reply["panes"].take())?)
     }
 
+    pub async fn pane_for_terminal(&self, terminal: &str) -> Result<Option<String>> {
+        Ok(self
+            .panes()
+            .await?
+            .into_iter()
+            .find(|pane| pane.terminal_id == terminal)
+            .map(|pane| pane.pane_id))
+    }
+
     pub async fn list(&self) -> Result<Value> {
         let (panes, workspaces, tabs) = tokio::try_join!(
             self.panes(),
@@ -366,13 +375,31 @@ impl Herdr {
         }).collect()))
     }
 
-    pub async fn reset_scroll(&self, pane: &str) -> Result<()> {
-        self.rpc(
-            "pane.scroll",
-            json!({"pane_id":pane,"offset_from_bottom":0}),
-        )
-        .await?;
-        Ok(())
+    // A fresh read avoids stale scroll events after PTY input or pane moves.
+    // The ID can also be stale: verify that it still names our terminal.
+    pub async fn prepare_input(&self, pane: &str, terminal: &str) -> Result<bool> {
+        let reply = self.rpc("pane.get", json!({"pane_id":pane})).await?;
+        let info = &reply["pane"];
+        if info["terminal_id"]
+            .as_str()
+            .context("missing terminal ID")?
+            != terminal
+        {
+            return Ok(false);
+        }
+        if let Some(scroll) = info.get("scroll").filter(|scroll| !scroll.is_null()) {
+            let offset = scroll["offset_from_bottom"]
+                .as_u64()
+                .context("invalid herdr scroll offset")?;
+            if offset != 0 {
+                self.rpc(
+                    "pane.scroll",
+                    json!({"pane_id":pane,"offset_from_bottom":0}),
+                )
+                .await?;
+            }
+        }
+        Ok(true)
     }
 
     pub async fn text(&self, pane: &str, text: &str, paste: bool) -> Result<()> {
@@ -386,11 +413,17 @@ impl Herdr {
         Ok(())
     }
 
-    pub async fn keys(&self, pane: &str, keys: Vec<String>) -> Result<()> {
+    pub async fn keys(&self, pane: &str, keys: &[String]) -> Result<()> {
         self.rpc("pane.send_keys", json!({"pane_id":pane,"keys":keys}))
             .await?;
         Ok(())
     }
+}
+
+pub fn pane_not_found(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<HerdrRejected>()
+        .is_some_and(|reply| reply.code == "pane_not_found")
 }
 
 #[derive(Debug)]

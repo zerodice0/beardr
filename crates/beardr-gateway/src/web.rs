@@ -27,7 +27,7 @@ use tokio::{sync::watch, time::timeout};
 use crate::{
     auth::{Auth, PairError, COOKIE_AGE, COOKIE_NAME},
     host::{self, Herdr, LocalApi, NodeIdentity, SelfCache},
-    terminal::{Chunk, End, Input, Subscription, Terminals},
+    terminal::{Chunk, End, Input, PaneNotFound, Subscription, Terminals},
 };
 
 pub struct App {
@@ -573,13 +573,14 @@ async fn close(ws: &mut WebSocket, end: End) {
         End::Flow => (4008, "flow-control"),
         End::Exited(_) => (1000, "pty-exit"),
         End::Busy => (1011, "attach_busy"),
+        End::PaneNotFound => (1011, "pane_not_found"),
         End::Error => (1011, "error"),
     };
     let msg = match end {
         End::Exited(Some(exit_code)) => {
             json!({"type":"pty-exit", "reason":reason, "exitCode":exit_code})
         }
-        End::Busy | End::Error => json!({"type":"error", "code":reason}),
+        End::Busy | End::PaneNotFound | End::Error => json!({"type":"error", "code":reason}),
         _ => json!({"type":"pty-exit", "reason":reason}),
     };
     // A blocked write should not keep holding a PTY subscription during teardown.
@@ -702,6 +703,10 @@ async fn socket(ws: &mut WebSocket, app: &App, access: &Access) -> Result<End, E
                 input = None;
                 match completed {
                     (id, Ok(())) => send(ws, json!({"type":"input-accepted", "id":id})).await?,
+                    (id, Err(error)) if error.is::<PaneNotFound>() => {
+                        send(ws, json!({"type":"error", "code":"pane_not_found", "id":id})).await?;
+                        return Err(End::PaneNotFound);
+                    }
                     (id, Err(error)) => send(ws, json!({"type":"error", "code":input_error_code(&error), "id":id})).await?,
                 }
             },

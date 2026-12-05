@@ -6,6 +6,7 @@ const errorText: Record<string, string> = {
   identity_rate_limited: '게이트웨이에 요청이 몰렸습니다. 잠시 뒤 다시 시도하세요.',
   input_failed: '호스트에서 입력을 처리하지 못했습니다.',
   pane_send_failed: 'herdr가 입력을 받지 못했습니다. 자동으로 다시 보내지 않았습니다.',
+  pane_not_found: '연결된 pane을 찾지 못해 스트림을 닫았습니다. pane 목록을 새로고침하세요.',
   input_not_ready: '호스트가 아직 입력을 받을 수 없습니다.',
   unauthenticated: '이 기기를 다시 페어링하세요.',
   owner_required: 'PC 주인만 페어링된 기기를 관리할 수 있습니다.',
@@ -115,7 +116,8 @@ export function webSocketStream(socket: WebSocket, attach: Attach): Stream {
   socket.addEventListener('close', event => {
     const reason = event.code === 4008 ? endReason('flow-control') : event.code === 4009 ? endReason('takeover')
       : event.code === 1000 ? endReason(event.reason === 'pty-exit' ? 'pty-exit' : 'normal') : undefined;
-    finish(reason ?? { kind: 'error', error: new GatewayError(event.reason === 'attach_busy' ? 'attach_busy' : 'error') });
+    const code = event.reason === 'attach_busy' || event.reason === 'pane_not_found' ? event.reason : 'error';
+    finish(reason ?? { kind: 'error', error: new GatewayError(code) });
   });
   socket.addEventListener('message', event => {
     if (closed) return;

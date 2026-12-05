@@ -106,6 +106,17 @@ test('PTY exit code, attach busy and invalid offsets are distinguished', async (
   assert.equal((await invalid.stream.ended).kind, 'error');
 });
 
+test('pane_not_found ends the stream and preserves the reason from a close frame', async () => {
+  for (const closeOnly of [false, true]) {
+    const missing = attach();
+    missing.socket.open();
+    if (closeOnly) missing.socket.disconnect(1011, 'pane_not_found');
+    else missing.socket.receive({ type: 'error', code: 'pane_not_found' });
+    const end = await missing.stream.ended;
+    assert.ok(end.kind === 'error' && end.error instanceof GatewayError && end.error.code === 'pane_not_found');
+  }
+});
+
 test('paste strips escape and C0/C1 controls and converts line breaks to returns outside bracketed mode', () => {
   const text = '가\x1b[201~나\r\n\t다\u009b\x03\x7f🙂';
   assert.equal(sanitizePaste(text, true), '가[201~나\r\n\t다🙂');
