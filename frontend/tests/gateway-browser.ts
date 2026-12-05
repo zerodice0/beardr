@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, readFile, realpath, rm, stat } from 'node:fs/promises';
+import { mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as pause } from 'node:timers/promises';
@@ -622,5 +622,52 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, killGateway, st
     assert.deepEqual(errors, []);
     console.log('revocation: owner dialog revokes the live mobile client and returns it to pairing');
   } finally { await browser.close(); }
+});
+const longUrl = `https://wrap.test/${'x'.repeat(90)}/complete`;
+await withGateway(join(evidence, 'wrapped-url'), async ({ origin }) => {
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH || undefined,
+    args: ['--no-proxy-server', '--host-resolver-rules=MAP *.beardr.test.ts.net 127.0.0.1', ...(process.platform === 'linux'
+      ? ['--use-gl=angle', '--use-angle=gl-egl', '--ignore-gpu-blocklist', '--enable-gpu-rasterization'] : [])] });
+  try {
+    const page = await browser.newPage({ ignoreHTTPSErrors: true, viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+    await page.addInitScript(() => {
+      window.openedTerminalLinks = [];
+      window.open = (...args) => { window.openedTerminalLinks.push(args); return null; };
+    });
+    const frames = observe(page);
+    await page.goto(`https://owner.${origin}/`);
+    await ready(page);
+    await until(() => frames.output().includes('BEARDR_READY$'), 'Disposable shell prompt missing');
+    const first = frames.received.length;
+    await page.locator('#terminal textarea').focus();
+    await page.keyboard.insertText('beardr-wrap-url');
+    await page.locator('#keybar').getByRole('button', { name: 'Enter', exact: true }).click();
+    await until(() => frames.output(first).includes('/complete'), 'Wrapped URL not sent through herdr');
+    // herdr places the continuation at an explicit cursor coordinate (not a VT wrap).
+    const output = frames.output(first);
+    const row = Number(output.split('\x1b[').map((chunk, index, chunks) => (
+      /^(\d+);1Hhttps:\/\/wrap\.test\//.exec(chunk)?.[1] ??
+      (/^[\d;]+mhttps:\/\/wrap\.test\//.test(chunk) ? /^(\d+);1H$/.exec(chunks[index - 1])?.[1] : undefined)
+    )).find(Boolean));
+    assert.ok(row > 0 && output.includes(`\x1b[${row + 1};1H`), 'herdr must redraw the URL onto multiple rows');
+    await page.evaluate(() => {
+      (document.activeElement as HTMLElement | null)?.blur();
+      return new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+    });
+    for (const y of [row, row + 1]) {
+      const point = await page.locator('#terminal canvas').evaluate((canvas, y) => {
+        const [cols, rows] = document.getElementById('dimensions')!.textContent!.split('×').map(Number);
+        const box = canvas.getBoundingClientRect();
+        return { x: box.left + 2.5 * box.width / cols, y: box.top + (y - 0.5) * box.height / rows };
+      }, y);
+      await page.touchscreen.tap(point.x, point.y);
+    }
+    assert.deepEqual(await page.evaluate(() => window.openedTerminalLinks),
+      Array.from({ length: 2 }, () => [longUrl, '_blank', 'noopener,noreferrer']));
+    assert.equal(await page.locator('#terminal textarea').evaluate(el => document.activeElement === el), false);
+    console.log('links: both rows open the whole URL after real herdr cursor-addressed redraw');
+  } finally { await browser.close(); }
+}, async ({ root }) => {
+  await writeFile(join(root, 'beardr-wrap-url'), `#!/bin/sh\nprintf '%s\\n' '${longUrl}'\n`, { mode: 0o700 });
 });
 await testGatewayGraphics();

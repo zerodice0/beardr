@@ -15,6 +15,76 @@ export function terminalBufferStart(terminal: Terminal) {
   return Math.max(0, terminal.buffer.active.length - terminal.rows - Math.floor(terminal.getViewportY()));
 }
 
+type BufferLine = NonNullable<ReturnType<Terminal['buffer']['active']['getLine']>>;
+const tailUrl = /https?:\/\/[\w.~-]+(?::\d+)?[/?#][\w.\-~:/?#@!$&*+,;=%]*$/i;
+const fragment = /^[\w.\-~:/?#@!$&*+,;=%]+$/;
+const listMarker = /^(?:[-+*]|\d{1,9}[.)])\s+(?:\[[ xX]\]\s+)?/;
+const distinctScheme = /^[a-z][\w+.-]*:(?:\/\/|[^/]|$)/i;
+const pathEvidence = /(?:\/[\w~%-]|[?&][\w%-]+=|#[\w%-]|%[0-9a-f]{2})/i;
+const maxLinkRows = 24;
+
+function inferredLink(terminal: Terminal, hitRow: number, hitCol: number): LinkHit | undefined {
+  const buffer = terminal.buffer.active;
+  const cache = new Map<number, { line: BufferLine; text: string; end: number } | undefined>();
+  function read(y: number) {
+    if (!cache.has(y)) {
+      const line = buffer.getLine(y);
+      // translateToString omits unprinted cells; retain their columns when
+      // checking the right edge and the next line's left padding.
+      const row = line && Array.from({ length: line.length }, (_, x) => line.getCell(x)?.getChars() || ' ').join('');
+      const text = row?.trimEnd();
+      cache.set(y, line && row && text ? { line, text, end: line.length - (row.length - text.length) } : undefined);
+    }
+    return cache.get(y);
+  }
+  // A redraw (herdr) or a TUI's own wrapping (pi) can erase the VT wrap flag.
+  // Only infer joins at the terminal edge or pi's default one-cell right margin.
+  for (let y = hitRow; y >= Math.max(0, hitRow - maxLinkRows + 1); y--) {
+    const first = read(y);
+    if (!first) break;
+    const margin = terminal.cols - first.end;
+    if (margin < 0 || margin > 1 || first.line.isWrapped) {
+      if (y === hitRow) continue;
+      break;
+    }
+    const url = tailUrl.exec(first.text);
+    if (!url) continue;
+    const prefix = first.text.slice(0, url.index);
+    const indent = prefix.length - prefix.trimStart().length;
+    const marker = listMarker.exec(prefix.trimStart());
+    const urlCol = first.end - url[0].length;
+    const last = first.line.getCell(first.end - 1);
+    if (!last || first.line.getCell(urlCol)?.getHyperlinkId() || last.getHyperlinkId()) continue;
+    const sameStyle = (cell: ReturnType<BufferLine['getCell']>) => cell && !cell.getHyperlinkId() &&
+      cell.getFgColor() === last.getFgColor() && cell.getBgColor() === last.getBgColor() &&
+      cell.isUnderline() === last.isUnderline() && cell.isBold() === last.isBold() && cell.isItalic() === last.isItalic();
+    let link = url[0];
+    let containsHit = y === hitRow && hitCol >= urlCol && hitCol < first.end;
+    let added = false;
+    for (let next = y + 1; next < Math.min(buffer.length, y + maxLinkRows); next++) {
+      const part = read(next);
+      if (!part || part.line.isWrapped || part.end > first.end) break;
+      const token = part.text.trimStart();
+      const leading = part.text.length - token.length;
+      // Lists replace the marker with spaces; wrapped code drops the two-cell
+      // prefix added to the original line, but retains the outer margin.
+      const expected = indent + (marker?.[0].length ?? 0);
+      const codeContinuation = indent === margin + 2 && leading === margin && !prefix.trim();
+      if ((leading !== expected && !codeContinuation) || !fragment.test(token) || distinctScheme.test(token) ||
+        !sameStyle(part.line.getCell(leading)) || !sameStyle(part.line.getCell(part.end - 1))) break;
+      // Without styling or URL syntax, a short bare word could be a new line.
+      if (!last.isUnderline() && !pathEvidence.test(token) && token.length < Math.max(20, first.end - leading - 1)) break;
+      containsHit ||= next === hitRow && hitCol >= leading && hitCol < part.end;
+      link += token;
+      added = true;
+      if (part.end < first.end) break;
+    }
+    if (added && containsHit) {
+      return { link: link.replace(/[.,;!?)\]]+$/, ''), key: `${buffer.type}:url:${y}:${urlCol}` };
+    }
+  }
+}
+
 export function terminalLinkHit(terminal: Terminal, canvas: HTMLCanvasElement) {
   // Use the renderer's own URL rules on one logical line, with soft-wrapped
   // physical rows presented as a single row to the provider.
@@ -42,11 +112,16 @@ export function terminalLinkHit(terminal: Terminal, canvas: HTMLCanvasElement) {
         link: activeRow < 0 ? wasm.getScrollbackHyperlinkUri(bufferRow, col) : wasm.getHyperlinkUri(activeRow, col) };
     }
 
-    // isWrapped is set on the continuation row. A hard newline must never join URLs.
+    // Prefer real VT wrap metadata; otherwise check whether a redraw left a
+    // URL at the edge with a plausible continuation on the next physical row.
     let start = bufferRow;
     let end = bufferRow;
     while (start > 0 && buffer.getLine(start)?.isWrapped) start--;
     while (end + 1 < buffer.length && buffer.getLine(end + 1)?.isWrapped) end++;
+    if (start === end) {
+      const inferred = inferredLink(terminal, bufferRow, col);
+      if (inferred) return inferred;
+    }
     codepoints = [];
     let offset = 0;
     let extraUtf16 = 0;

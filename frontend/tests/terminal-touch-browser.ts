@@ -101,6 +101,30 @@ export async function checkMobileLinks(browser: Browser, origin: string) {
       assert.deepEqual(await openedLinks(page), expected, `Link at ${col},${row}`);
       await noEditor(page);
     }
+    const pad = (prefix: string, host: string) => {
+      const start = `https://${host}/`;
+      return start + 'a'.repeat(cols - 1 - prefix.length - start.length);
+    };
+    const paragraph = pad(' ', 'paragraph.test');
+    const code = pad('   ', 'code.test');
+    const list = pad(' - ', 'list.test');
+    const hard = pad(' ', 'hard-break.test');
+    await write(page, `\x1b[15;1H ${paragraph}\r\n /paragraph-path` +
+      `\x1b[18;1H   ${code}\r\n /code-path` +
+      `\x1b[21;1H - ${list}\r\n   /list-path` +
+      `\x1b[24;1H ${hard}\r\n Next sentence.` +
+      `\x1b[27;1H - ${list}\r\n - /new-item` +
+      `\x1b[30;1H ${hard}\r\n Anotherword` +
+      `\x1b[33;1H ${hard}\r\n https://single.test/path`);
+    for (const [col, row, url] of [[3, 15, `${paragraph}/paragraph-path`], [5, 16, `${paragraph}/paragraph-path`],
+      [5, 18, `${code}/code-path`], [5, 19, `${code}/code-path`],
+      [5, 21, `${list}/list-path`], [5, 22, `${list}/list-path`], [3, 24, hard], [5, 27, list],
+      [3, 30, hard], [3, 33, hard], [3, 34, 'https://single.test/path']] as const) {
+      await tap(col, row);
+      expected.push(openArgs(url));
+      assert.deepEqual(await openedLinks(page), expected, `Redrawn link at ${col},${row}`);
+      await noEditor(page);
+    }
     await tap(2, 7);
     const link = await position(10, 5);
     for (const moved of [{ ...link, y: link.y + 100 }, { ...link, x: link.x + 40 }]) {
@@ -121,15 +145,17 @@ export async function checkMobileLinks(browser: Browser, origin: string) {
     await noEditor(page);
     await tap(10, 2); // Dismiss the selection from holding the OSC 8 label.
     await noEditor(page);
-    await page.context().route(autoUrl, route => route.fulfill({ body: 'Link destination', contentType: 'text/plain' }));
+    const popupUrl = new URL('/terminal-popup', origin).href;
+    await write(page, `\x1b[6;1H\x1b[2K${linkText(popupUrl, 'Open popup')}`);
+    await page.context().route(popupUrl, route => route.fulfill({ body: 'Link destination', contentType: 'text/plain' }));
     await page.evaluate(() => { window.allowTerminalPopup = true; });
     const [popup] = await Promise.all([page.waitForEvent('popup'), tap(4, 6)]);
     try {
       await popup.waitForLoadState();
-      assert.equal(popup.url(), autoUrl);
+      assert.equal(popup.url(), popupUrl);
       assert.equal(await popup.evaluate(() => window.opener), null);
     } finally { await popup.close(); }
-    assert.deepEqual(await openedLinks(page), [...expected, openArgs(autoUrl)]);
+    assert.deepEqual(await openedLinks(page), [...expected, openArgs(popupUrl)]);
     await noEditor(page);
     await tap(10, 2);
     assert.equal(await page.locator('#terminal textarea').evaluate(el => document.activeElement === el), true,
