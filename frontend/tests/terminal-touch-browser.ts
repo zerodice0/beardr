@@ -93,7 +93,7 @@ export async function checkMobileLinks(browser: Browser, origin: string) {
       '\x1b[12;1Hhttps://hard.test/a\r\nnot-part-of-url');
     // Ghostty focuses on attach independently of touches; start with the keyboard closed.
     await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
-    const expected = [];
+    const expected: string[][] = [];
     for (const [col, row, url] of [[10, 5, oscUrl], [4, 6, autoUrl], [wrapStart + 1, 9, wrapped],
       [2, 10, wrapped], [3, 12, 'https://hard.test/a']] as const) {
       await tap(col, row);
@@ -109,22 +109,79 @@ export async function checkMobileLinks(browser: Browser, origin: string) {
     const code = pad('   ', 'code.test');
     const list = pad(' - ', 'list.test');
     const hard = pad(' ', 'hard-break.test');
-    await write(page, `\x1b[15;1H ${paragraph}\r\n /paragraph-path` +
-      `\x1b[18;1H   ${code}\r\n /code-path` +
-      `\x1b[21;1H - ${list}\r\n   /list-path` +
+    await write(page, `\x1b[15;1H ${paragraph}\r\n a/paragraph-path` +
+      `\x1b[18;1H   ${code}\r\n a/code-path` +
+      `\x1b[21;1H - ${list}\r\n   a/list-path` +
       `\x1b[24;1H ${hard}\r\n Next sentence.` +
       `\x1b[27;1H - ${list}\r\n - /new-item` +
       `\x1b[30;1H ${hard}\r\n Anotherword` +
       `\x1b[33;1H ${hard}\r\n https://single.test/path`);
-    for (const [col, row, url] of [[3, 15, `${paragraph}/paragraph-path`], [5, 16, `${paragraph}/paragraph-path`],
-      [5, 18, `${code}/code-path`], [5, 19, `${code}/code-path`],
-      [5, 21, `${list}/list-path`], [5, 22, `${list}/list-path`], [3, 24, hard], [5, 27, list],
+    for (const [col, row, url] of [[3, 15, `${paragraph}a/paragraph-path`], [5, 16, `${paragraph}a/paragraph-path`],
+      [5, 18, `${code}a/code-path`], [5, 19, `${code}a/code-path`],
+      [5, 21, `${list}a/list-path`], [5, 22, `${list}a/list-path`], [3, 24, hard], [5, 27, list],
       [3, 30, hard], [3, 33, hard], [3, 34, 'https://single.test/path']] as const) {
       await tap(col, row);
       expected.push(openArgs(url));
       assert.deepEqual(await openedLinks(page), expected, `Redrawn link at ${col},${row}`);
       await noEditor(page);
     }
+    const setRows = (rows: string[]) => write(page, rows.map((text, i) => `\x1b[${15 + i};1H\x1b[2K${text}`).join(''));
+    const expectLink = async (col: number, row: number, url: string) => {
+      await tap(col, row);
+      expected.push(openArgs(url));
+      assert.deepEqual(await openedLinks(page), expected, `Inferred link at ${col},${row}`);
+      await noEditor(page);
+    };
+    const expectPlain = async (col: number, row: number) => {
+      await tap(col, row);
+      assert.deepEqual(await openedLinks(page), expected, `Not part of an inferred URL at ${col},${row}`);
+      assert.equal(await page.locator('#terminal textarea').evaluate(el => document.activeElement === el), true);
+      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+    };
+    const parenthesized = pad(' (', 'inline.test');
+    for (const [first, url, tail, suffix] of [
+      [` ${paragraph}`, paragraph, 'a/end', ' 를 참고하세요'],
+      [` ${paragraph}`, paragraph, 'end', ' for details.'],
+      [` (${parenthesized}`, parenthesized, 'end', ')'],
+      [` ${paragraph}`, paragraph, 'path', '에서'],
+      [` ${paragraph}`, paragraph, 'a/end', '. See details.'],
+    ]) {
+      await setRows([first, ` ${tail}${suffix}`, '']);
+      await expectLink(4, 15, url + tail);
+      await expectLink(2, 16, url + tail);
+      await expectLink(1 + tail.length, 16, url + tail);
+      await expectPlain(2 + tail.length, 16); // Space, closing punctuation, or Hangul is not part of the link.
+    }
+    const archive = pad(' ', 'archive.test');
+    const nestedStart = 'web/https://inner.test/';
+    const nested = nestedStart.padEnd(cols - 2, 'a');
+    await setRows([` ${archive}`, ` ${nested}`, ' xy']);
+    for (const [col, row] of [[3, 15], [3, 16], [nestedStart.length, 16], [3, 17]]) {
+      await expectLink(col, row, `${archive}${nested}xy`);
+    }
+    const query = `${paragraph.slice(0, -9)}?key=abcd`;
+    await setRows([` ${query}`, ' xyz', '']);
+    await expectLink(3, 15, query + 'xyz');
+    await expectLink(4, 16, query + 'xyz');
+    const redirect = `${paragraph.slice(0, -5)}?url=`;
+    const destination = `${pad(' ', 'inner.test').slice(0, -5)}?key=`;
+    await setRows([` ${redirect}`, ` ${destination}`, ' abc']);
+    for (const [col, row] of [[3, 15], [3, 16], [3, 17]]) {
+      await expectLink(col, row, `${redirect}${destination}abc`);
+    }
+    for (const following of ['-'.repeat(cols - 2), '='.repeat(cols - 2), '/home/fixture', '../local/file', 'brief']) {
+      await setRows([` ${hard}`, ` ${following}`, '']);
+      await expectLink(3, 15, hard);
+      await expectPlain(3, 16);
+    }
+    await setRows([` ${query}`, ' 1. New item', '']);
+    await expectLink(3, 15, query);
+    await expectPlain(3, 16);
+    const afterWords = pad(' See ', 'prose.test');
+    await setRows([` See ${afterWords}`, ' end/path', '']);
+    await expectLink(7, 15, afterWords);
+    await expectPlain(3, 16);
+
     await write(page, `\x1b[8;1H${linkText('file:///tmp/fixture', 'Local file')}` +
       '\x1b[35;1Htel:123456789\x1b[36;1Hssh://host.test/path');
     for (const row of [7, 8, 35, 36]) {

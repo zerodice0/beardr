@@ -25,10 +25,17 @@ export function terminalBufferStart(terminal: Terminal) {
 
 type BufferLine = NonNullable<ReturnType<Terminal['buffer']['active']['getLine']>>;
 const tailUrl = /https?:\/\/[\w.~-]+(?::\d+)?[/?#][\w.\-~:/?#@!$&*+,;=%]*$/i;
-const fragment = /^[\w.\-~:/?#@!$&*+,;=%]+$/;
-const listMarker = /^(?:[-+*]|\d{1,9}[.)])\s+(?:\[[ xX]\]\s+)?/;
+// Match the renderer's URL alphabet and trailing punctuation rules.
+const leadingFragment = /^[\w.\-~:/?#@!$&*+,;=%]+/;
+const trailingPunctuation = /[.,;!?)\]]+$/;
+const listMarker = /^(?:[-+*]|\d{1,9}[.)]) +(?:\[[ xX]\] +)?/;
 const distinctScheme = /^[a-z][\w+.-]*:(?:\/\/|[^/]|$)/i;
+const standalonePath = /^(?:\.{1,2}|~)?\//;
+const separator = /^([-=_*~.])\1+$/;
 const pathEvidence = /(?:\/[\w~%-]|[?&][\w%-]+=|#[\w%-]|%[0-9a-f]{2})/i;
+const queryValue = /[?&][\w%-]+=[^?#&]*$/;
+const queryValueStart = /[?&][\w%-]+=$/;
+const nestedHttp = /^https?:\/\//i;
 const maxLinkRows = 24;
 
 function inferredLink(terminal: Terminal, hitRow: number, hitCol: number): LinkHit | undefined {
@@ -47,6 +54,7 @@ function inferredLink(terminal: Terminal, hitRow: number, hitCol: number): LinkH
   }
   // A redraw (herdr) or a TUI's own wrapping (pi) can erase the VT wrap flag.
   // Only infer joins at the terminal edge or pi's default one-cell right margin.
+  let result: LinkHit | undefined;
   for (let y = hitRow; y >= Math.max(0, hitRow - maxLinkRows + 1); y--) {
     const first = read(y);
     if (!first) break;
@@ -59,7 +67,11 @@ function inferredLink(terminal: Terminal, hitRow: number, hitCol: number): LinkH
     if (!url) continue;
     const prefix = first.text.slice(0, url.index);
     const indent = prefix.length - prefix.trimStart().length;
-    const marker = listMarker.exec(prefix.trimStart());
+    const marker = listMarker.exec(prefix.slice(indent));
+    const opening = prefix.slice(indent + (marker?.[0].length ?? 0));
+    // pi emits any preceding words on a separate row before breaking a long
+    // token. The URL may follow indentation, a bullet, or a tight opening paren.
+    if (indent < margin || (opening && opening !== '(')) continue;
     const urlCol = first.end - url[0].length;
     const last = first.line.getCell(first.end - 1);
     if (!last || first.line.getCell(urlCol)?.getHyperlinkId() || last.getHyperlinkId()) continue;
@@ -67,31 +79,44 @@ function inferredLink(terminal: Terminal, hitRow: number, hitCol: number): LinkH
       cell.getFgColor() === last.getFgColor() && cell.getBgColor() === last.getBgColor() &&
       cell.isUnderline() === last.isUnderline() && cell.isBold() === last.isBold() && cell.isItalic() === last.isItalic();
     let link = url[0];
-    let containsHit = y === hitRow && hitCol >= urlCol && hitCol < first.end;
+    let hitOffset = y === hitRow && hitCol >= urlCol && hitCol < first.end ? hitCol - urlCol : -1;
     let added = false;
     for (let next = y + 1; next < Math.min(buffer.length, y + maxLinkRows); next++) {
       const part = read(next);
-      if (!part || part.line.isWrapped || part.end > first.end) break;
-      const token = part.text.trimStart();
-      const leading = part.text.length - token.length;
+      if (!part || part.line.isWrapped) break;
+      const content = part.text.trimStart();
+      const leading = part.text.length - content.length;
+      const token = leadingFragment.exec(content)?.[0];
+      if (!token || listMarker.test(content) || separator.test(token)) break;
+      if (distinctScheme.test(token) && !(queryValueStart.test(link) && nestedHttp.test(token))) break;
+      const suffix = content.slice(token.length);
+      const tokenEnd = leading + token.length;
+      const full = !suffix && tokenEnd === first.end;
       // Lists replace the marker with spaces; wrapped code drops the two-cell
       // prefix added to the original line, but retains the outer margin.
       const expected = indent + (marker?.[0].length ?? 0);
-      const codeContinuation = indent === margin + 2 && leading === margin && !prefix.trim();
-      if ((leading !== expected && !codeContinuation) || !fragment.test(token) || distinctScheme.test(token) ||
-        !sameStyle(part.line.getCell(leading)) || !sameStyle(part.line.getCell(part.end - 1))) break;
-      // Without styling or URL syntax, a short bare word could be a new line.
-      if (!last.isUnderline() && !pathEvidence.test(token) && token.length < Math.max(20, first.end - leading - 1)) break;
-      containsHit ||= next === hitRow && hitCol >= leading && hitCol < part.end;
+      const codeContinuation = !marker && indent === margin + 2 && leading === margin;
+      if ((leading !== expected && !codeContinuation) || tokenEnd > first.end ||
+        (!suffix && standalonePath.test(token)) || !sameStyle(part.line.getCell(leading)) ||
+        !sameStyle(part.line.getCell(tokenEnd - 1))) break;
+      // An edge-to-edge fragment can establish continuity. For a short final
+      // fragment require that continuity, URL syntax, style, or an inline end.
+      const inlineEnd = /^[a-z][\w.-]*$/.test(token) &&
+        (/^\s+\S/.test(suffix) || (suffix.codePointAt(0) ?? 0) > 127 || (opening === '(' && suffix.startsWith(')')));
+      if (!full && !added && !last.isUnderline() && !pathEvidence.test(token) && !queryValue.test(link) && !inlineEnd) break;
+      if (next === hitRow && hitCol >= leading && hitCol < tokenEnd) hitOffset = link.length + hitCol - leading;
       link += token;
       added = true;
-      if (part.end < first.end) break;
+      if (!full) break;
     }
-    if (added && containsHit) {
-      const href = httpUrl(link.replace(/[.,;!?)\]]+$/, ''));
-      if (href) return { link: href, key: `${buffer.type}:url:${y}:${urlCol}` };
+    const trimmed = link.replace(trailingPunctuation, '');
+    if (added && hitOffset >= 0 && hitOffset < trimmed.length) {
+      const href = httpUrl(trimmed);
+      // Keep looking up: a scheme inside a continuation is not a new start.
+      if (href) result = { link: href, key: `${buffer.type}:url:${y}:${urlCol}` };
     }
   }
+  return result;
 }
 
 export function terminalLinkHit(terminal: Terminal, canvas: HTMLCanvasElement) {

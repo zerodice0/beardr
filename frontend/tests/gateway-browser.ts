@@ -639,10 +639,14 @@ await withGateway(join(evidence, 'wrapped-url'), async ({ origin }) => {
     await ready(page);
     await until(() => frames.output().includes('BEARDR_READY$'), 'Disposable shell prompt missing');
     const first = frames.received.length;
-    await page.locator('#terminal textarea').focus();
+    const inputAt = frames.sent.length;
+    const input = page.locator('#terminal textarea');
+    await input.focus();
     await page.keyboard.insertText('beardr-wrap-url');
-    await page.locator('#keybar').getByRole('button', { name: 'Enter', exact: true }).click();
-    await until(() => frames.output(first).includes('/complete'), 'Wrapped URL not sent through herdr');
+    await until(() => frames.sent.slice(inputAt).some(frame => frame.type === 'input' && frame.data === 'beardr-wrap-url'),
+      'Wrapped URL fixture command was not sent');
+    await input.press('Enter');
+    await until(() => frames.output(first).includes('details.'), 'Wrapped URL fixture did not send its final word');
     // herdr places the continuation at an explicit cursor coordinate (not a VT wrap).
     const output = frames.output(first);
     const row = Number(output.split('\x1b[').map((chunk, index, chunks) => (
@@ -654,20 +658,28 @@ await withGateway(join(evidence, 'wrapped-url'), async ({ origin }) => {
       (document.activeElement as HTMLElement | null)?.blur();
       return new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
     });
-    for (const y of [row, row + 1]) {
-      const point = await page.locator('#terminal canvas').evaluate((canvas, y) => {
+    const cols = Number((await page.locator('#dimensions').textContent())?.split('×')[0]);
+    const finalRow = row + Math.floor((longUrl.length - 1) / cols);
+    const finalLength = (longUrl.length - 1) % cols + 1;
+    const tapCell = async (x: number, y: number) => {
+      const point = await page.locator('#terminal canvas').evaluate((canvas, [x, y]) => {
         const [cols, rows] = document.getElementById('dimensions')!.textContent!.split('×').map(Number);
         const box = canvas.getBoundingClientRect();
-        return { x: box.left + 2.5 * box.width / cols, y: box.top + (y - 0.5) * box.height / rows };
-      }, y);
+        return { x: box.left + (x - 0.5) * box.width / cols, y: box.top + (y - 0.5) * box.height / rows };
+      }, [x, y]);
       await page.touchscreen.tap(point.x, point.y);
-    }
-    assert.deepEqual(await page.evaluate(() => window.openedTerminalLinks),
-      Array.from({ length: 2 }, () => [longUrl, '_blank', 'noopener,noreferrer']));
+    };
+    assert.ok(finalRow > row + 1 && finalLength + 2 <= cols);
+    for (let y = row; y <= finalRow; y++) await tapCell(3, y);
+    const expected = Array.from({ length: finalRow - row + 1 }, () => [longUrl, '_blank', 'noopener,noreferrer']);
+    assert.deepEqual(await page.evaluate(() => window.openedTerminalLinks), expected);
     assert.equal(await page.locator('#terminal textarea').evaluate(el => document.activeElement === el), false);
-    console.log('links: both rows open the whole URL after real herdr cursor-addressed redraw');
+    await tapCell(finalLength + 2, finalRow);
+    assert.deepEqual(await page.evaluate(() => window.openedTerminalLinks), expected);
+    assert.equal(await page.locator('#terminal textarea').evaluate(el => document.activeElement === el), true);
+    console.log('links: every redrawn URL row opens the whole address, but trailing prose does not');
   } finally { await browser.close(); }
 }, async ({ root }) => {
-  await writeFile(join(root, 'beardr-wrap-url'), `#!/bin/sh\nprintf '%s\\n' '${longUrl}'\n`, { mode: 0o700 });
+  await writeFile(join(root, 'beardr-wrap-url'), `#!/bin/sh\nprintf '%s\\n' '${longUrl} for details.'\n`, { mode: 0o700 });
 });
 await testGatewayGraphics();
