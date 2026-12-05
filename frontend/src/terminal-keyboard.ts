@@ -1,4 +1,5 @@
 import type { Terminal } from '@zerodice0/ghostty-web';
+import { openTerminalLink } from './terminal-links.ts';
 
 const TAP_TIME = 300;
 const TAP_SLOP = 8;
@@ -27,9 +28,11 @@ export function visibleCursorHit(terminal: Terminal, canvas: HTMLCanvasElement, 
     (x, y) => document.elementFromPoint(x, y) === canvas && document.elementFromPoint(point.clientX, point.clientY) === canvas);
 }
 
-export function bindTerminalKeyboardTouch(element: HTMLElement, canvas: HTMLCanvasElement, signal: AbortSignal,
-  canOpenAt: (point: Point) => boolean, open: () => void) {
-  let tap: { start: Touch; time: number } | undefined;
+type TapTarget = { link: string | null } | 'cursor';
+
+export function bindTerminalTouch(element: HTMLElement, canvas: HTMLCanvasElement, signal: AbortSignal,
+  targetAt: (point: Point) => TapTarget | undefined, openKeyboard: () => void) {
+  let tap: { start: Touch; time: number; target: TapTarget } | undefined;
   let lastPointerType = '';
   let lastTouchEnd = -Infinity;
   let touching = false;
@@ -47,8 +50,8 @@ export function bindTerminalKeyboardTouch(element: HTMLElement, canvas: HTMLCanv
     const start = event.touches[0];
     touching = Array.from(event.touches).some(touch => touch.target instanceof Node && element.contains(touch.target));
     if (touching) lastPointerType = 'touch';
-    tap = event.target === canvas && event.touches.length === 1 && start && canOpenAt(start)
-      ? { start, time: event.timeStamp } : undefined;
+    const target = event.target === canvas && event.touches.length === 1 && start ? targetAt(start) : undefined;
+    tap = target ? { start, time: event.timeStamp, target } : undefined;
   }, capture);
   element.addEventListener('touchmove', event => {
     const point = event.touches[0];
@@ -74,13 +77,22 @@ export function bindTerminalKeyboardTouch(element: HTMLElement, canvas: HTMLCanv
     event.stopPropagation();
     if (cancelled || !candidate || event.touches.length || event.timeStamp - candidate.time > TAP_TIME) return;
     const end = Array.from(event.changedTouches).find(touch => touch.identifier === candidate.start.identifier);
-    if (end && !moved(candidate.start, end) && canOpenAt(end)) open();
+    if (!end || moved(candidate.start, end)) return;
+    const target = targetAt(end);
+    if (target === 'cursor' && candidate.target === 'cursor') openKeyboard();
+    // Resolve both endpoints to the same destination and open it in the native
+    // touchend handler, without awaiting work or changing editor focus.
+    if (typeof target === 'object' && typeof candidate.target === 'object' && target.link === candidate.target.link) {
+      openTerminalLink(target.link);
+    }
   }, cancellable);
-  element.addEventListener('mousedown', event => {
+  const suppressTouchMouse = (event: MouseEvent) => {
     if (!touchMouse(event)) return;
     event.preventDefault();
     event.stopImmediatePropagation();
-  }, cancellable);
+  };
+  element.addEventListener('mousedown', suppressTouchMouse, cancellable);
+  element.addEventListener('click', suppressTouchMouse, cancellable);
   element.addEventListener('contextmenu', event => {
     if (!touching && !touchMouse(event)) return;
     tap = undefined;

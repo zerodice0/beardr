@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import type { Browser } from 'playwright';
+import type { Browser, Page } from 'playwright';
 import type { DemoInput } from '../src/fake-transport.ts';
 import type { TerminalScroll } from '../src/transport.ts';
 
@@ -9,14 +9,21 @@ declare global {
       ready: (allowed: boolean) => void; write: (data: string) => void; end: () => void; historyOffset: number;
       inputs: DemoInput[]; scrolls: TerminalScroll[];
     };
+    openedTerminalLinks: unknown[][];
+    allowTerminalPopup: boolean;
   }
 }
 
-export async function checkKeyboardOpen(browser: Browser, origin: string) {
-  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
-  const cdp = await page.context().newCDPSession(page);
-  try {
-    await page.route('**/src/bootstrap.ts', route => route.fulfill({ contentType: 'application/javascript', body: `
+async function setupFixture(page: Page) {
+  await page.addInitScript(() => {
+    window.openedTerminalLinks = [];
+    const open = window.open.bind(window);
+    window.open = (...args) => {
+      window.openedTerminalLinks.push(args);
+      return window.allowTerminalPopup ? open(...args) : null;
+    };
+  });
+  await page.route('**/src/bootstrap.ts', route => route.fulfill({ contentType: 'application/javascript', body: `
       import { FakeTransport } from '/src/fake-transport.ts';
       import { start, showStartupError } from '/src/main.ts';
       class KeyboardTransport extends FakeTransport {
@@ -48,6 +55,27 @@ export async function checkKeyboardOpen(browser: Browser, origin: string) {
       for (const id of ['workbench', 'pane-toggle']) document.getElementById(id).hidden = false;
       document.getElementById('access-screen').hidden = true;
       start(new KeyboardTransport()).catch(showStartupError);` }));
+}
+
+const oscUrl = 'https://osc.test/destination';
+const autoUrl = 'http://auto.test/m';
+const openArgs = (url: string) => [url, '_blank', 'noopener,noreferrer'];
+const openedLinks = (page: Page) => page.evaluate(() => window.openedTerminalLinks);
+const linkText = (url: string, label: string) => `\x1b]8;;${url}\x07${label}\x1b]8;;\x07`;
+
+function cellPosition(page: Page, col: number, row: number) {
+  return page.locator('#terminal canvas').evaluate((element, [col, row]) => {
+    const [cols, rows] = document.getElementById('dimensions')!.textContent!.split('×').map(Number);
+    const { left, top, width, height } = element.getBoundingClientRect();
+    return { x: left + (col - 0.5) * width / cols, y: top + (row - 0.5) * height / rows };
+  }, [col, row]);
+}
+
+export async function checkKeyboardOpen(browser: Browser, origin: string) {
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    await setupFixture(page);
     const canvas = page.locator('#terminal canvas');
     const editor = page.locator('#terminal textarea');
     const open = page.getByRole('button', { name: '키보드 열기', exact: true });
@@ -55,11 +83,7 @@ export async function checkKeyboardOpen(browser: Browser, origin: string) {
     const bottom = page.locator('#terminal-bottom');
     const ready = () => page.locator('#connection-indicator[data-ready="true"]').waitFor();
     const settle = () => page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
-    const position = (col: number, row: number) => canvas.evaluate((element, [col, row]) => {
-      const [cols, rows] = document.getElementById('dimensions')!.textContent!.split('×').map(Number);
-      const { left, top, width, height } = element.getBoundingClientRect();
-      return { x: left + (col - 0.5) * width / cols, y: top + (row - 0.5) * height / rows };
-    }, [col, row]);
+    const position = (col: number, row: number) => cellPosition(page, col, row);
     const tap = async (col: number, row: number) => {
       const { x, y } = await position(col, row);
       await page.touchscreen.tap(x, y);
@@ -92,9 +116,42 @@ export async function checkKeyboardOpen(browser: Browser, origin: string) {
     await noEditor('A normal key bar action should send a key without focusing the editor');
     await page.waitForFunction(() => window.keyboardFixture.inputs.length === 1);
 
-    const start = await position(10, 5);
     const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd', points: { x: number; y: number }[]) =>
       cdp.send('Input.dispatchTouchEvent', { type, touchPoints: points.map((point, id) => ({ ...point, id })) });
+    await page.evaluate(text => window.keyboardFixture.write(text),
+      `\x1b[5;10H${linkText(oscUrl, 'Open docs')}\x1b[6;1H😀 ${autoUrl}\x1b[7;1H${linkText('mailto:a@example.test', 'https://cover.test/label')}\x1b[5;10H`);
+    await settle();
+    await tap(10, 5);
+    await noEditor('An OSC 8 link on the cursor cell must not open the keyboard');
+    assert.deepEqual(await openedLinks(page), [openArgs(oscUrl)]);
+    await tap(4, 6);
+    await noEditor('The first URL cell after a wide emoji must not open the keyboard');
+    assert.deepEqual(await openedLinks(page), [openArgs(oscUrl), openArgs(autoUrl)]);
+    await tap(2, 7);
+    await noEditor('A blocked OSC 8 link must not focus the editor');
+    const link = await position(10, 5);
+    // Return to the original link before releasing; movement still disqualifies the tap.
+    for (const moved of [{ ...link, y: link.y + 100 }, { ...link, x: link.x + 40 }]) {
+      await touch('touchStart', [link]);
+      await touch('touchMove', [moved]);
+      await touch('touchMove', [link]);
+      await touch('touchEnd', []);
+    }
+    const other = { x: link.x + 80, y: link.y + 30 };
+    await touch('touchStart', [link]);
+    await touch('touchStart', [link, other]);
+    await touch('touchMove', [link, { ...other, x: other.x + 20 }]);
+    await touch('touchEnd', []);
+    await touch('touchStart', [await position(10, 5)]);
+    await page.waitForTimeout(650);
+    await touch('touchEnd', []);
+    assert.deepEqual(await openedLinks(page), [openArgs(oscUrl), openArgs(autoUrl)],
+      'Blocked OSC 8, scroll, drag, pinch and long press must not open a link');
+    await noEditor('Link gestures must not open the keyboard');
+
+    await page.evaluate(() => window.keyboardFixture.write('\x1b[5;1H\x1b[2K\x1b[5;10H'));
+    await settle();
+    const start = await position(10, 5);
     await page.evaluate(() => { window.keyboardFixture.historyOffset = 3; });
     await touch('touchStart', [start]);
     await touch('touchMove', [{ x: start.x, y: start.y + 100 }]);
@@ -134,20 +191,21 @@ export async function checkKeyboardOpen(browser: Browser, origin: string) {
     await preedit.waitFor();
     assert.equal(await preedit.textContent(), '한');
     const beforeTap = await inputs();
-    await tap(19, 5);
+    await tap(4, 6);
+    assert.deepEqual(await openedLinks(page), [openArgs(oscUrl), openArgs(autoUrl), openArgs(autoUrl)]);
     await editorFocused();
     assert.equal(await preedit.textContent(), '한');
-    assert.deepEqual(await inputs(), beforeTap, 'A body tap must not send or discard an in-progress composition');
+    assert.deepEqual(await inputs(), beforeTap, 'A link tap must not send or discard an in-progress composition');
     await cdp.send('Input.insertText', { text: '한글' });
     await preedit.waitFor({ state: 'hidden' });
     await page.waitForFunction(() => window.keyboardFixture.inputs.some(input => input.kind === 'raw' && input.data === '한글'));
     assert.deepEqual((await inputs()).slice(beforeTap.length), [{ kind: 'raw', data: '한글' }]);
 
     await editor.blur();
-    await page.evaluate(() => window.keyboardFixture.write('\x1b[6;12H\x1b[?25l'));
+    await page.evaluate(() => window.keyboardFixture.write('\x1b[8;12H\x1b[?25l'));
     await settle();
     await tap(10, 5);
-    await tap(12, 6);
+    await tap(12, 8);
     await noEditor('Neither the old cursor cell nor a hidden cursor cell is a target');
     await toggle.tap();
     await open.tap();
@@ -160,16 +218,56 @@ export async function checkKeyboardOpen(browser: Browser, origin: string) {
     await settle();
     await tap(10, 5);
     await noEditor('Moving the cursor must remove the old hit target');
-    await tap(12, 6);
+    await tap(12, 8);
     await editorFocused();
     await editor.blur();
     await page.evaluate(() => window.keyboardFixture.end());
     await open.locator('xpath=self::*[@disabled]').waitFor();
-    await tap(12, 6);
+    await tap(12, 8);
     await noEditor('An ended stream cannot open the keyboard');
-    console.log('Mobile keyboard triggers: button and visible cursor, observer and disconnected gating, gestures, ordered native-editor IME commit');
+    await page.context().route(autoUrl, route => route.fulfill({ body: 'Link destination', contentType: 'text/plain' }));
+    await page.evaluate(() => { window.allowTerminalPopup = true; });
+    const [popup] = await Promise.all([page.waitForEvent('popup'), tap(4, 6)]);
+    try {
+      await popup.waitForLoadState();
+      assert.equal(popup.url(), autoUrl);
+      assert.equal(await popup.evaluate(() => window.opener === null), true);
+    } finally { await popup.close(); }
+    console.log('Mobile terminal taps: HTTP(S), OSC 8, real popup, gestures, keyboard focus and native-editor IME');
   } finally {
     await cdp.detach();
     await page.close();
   }
+}
+
+export async function checkDesktopLinks(browser: Browser, origin: string) {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  try {
+    await setupFixture(page);
+    await page.goto(origin);
+    await page.locator('#terminal canvas').waitFor();
+    await page.evaluate(text => {
+      window.keyboardFixture.ready(true);
+      window.keyboardFixture.write(text);
+    }, `\x1b[5;1H${linkText(oscUrl, 'Open docs')}\x1b[6;1H${autoUrl}`);
+    await page.locator('#connection-indicator[data-ready="true"]').waitFor();
+    const settle = () => page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => done())));
+    await settle();
+    const osc = await cellPosition(page, 3, 5);
+    const auto = await cellPosition(page, 3, 6);
+    const click = (point: { x: number; y: number }) => page.mouse.click(point.x, point.y);
+    await click(osc);
+    await click(auto);
+    await settle();
+    assert.deepEqual(await openedLinks(page), [], 'Plain desktop clicks must not open links');
+    await page.keyboard.down('Control');
+    await click(osc);
+    await page.keyboard.up('Control');
+    await page.keyboard.down('Meta');
+    await click(auto);
+    await page.keyboard.up('Meta');
+    await settle();
+    assert.deepEqual(await openedLinks(page), [openArgs(oscUrl), openArgs(autoUrl)]);
+    console.log('Desktop terminal links: no navigation on plain click; Ctrl and Cmd still open links');
+  } finally { await page.close(); }
 }

@@ -8,7 +8,7 @@ import { defaultEntries } from '../src/keybar-model.ts';
 import { checkKeyboardViewport } from './keyboard-viewport-browser.ts';
 import { checkSidebar, closeSettings, openSettings } from './sidebar-browser.ts';
 import { checkTerminalControls } from './terminal-controls-browser.ts';
-import { checkKeyboardOpen } from './terminal-keyboard-browser.ts';
+import { checkDesktopLinks, checkKeyboardOpen } from './terminal-keyboard-browser.ts';
 import { checkTerminalFontFallback } from './terminal-font-browser.ts';
 
 declare global { interface Window { demoInputs: DemoInput[]; endDemoPane: () => void } }
@@ -264,6 +264,7 @@ try {
   const origin = `http://127.0.0.1:${address.port}`;
   await mkdir(evidence, { recursive: true });
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || undefined, headless: true,
+    ignoreDefaultArgs: ['--disable-popup-blocking'],
     args: process.platform === 'linux'
       ? ['--use-gl=angle', '--use-angle=gl-egl', '--ignore-gpu-blocklist', '--enable-gpu-rasterization'] : [],
   });
@@ -616,6 +617,7 @@ try {
       await checkMobileIme(imePhone);
     } finally { await imePhone.close(); }
     await checkKeyboardOpen(browser, origin);
+    await checkDesktopLinks(browser, origin);
     await checkTerminalControls(browser, origin);
     await checkTerminalFontFallback(browser, origin);
     await checkKeyboardViewport(browser, origin);
