@@ -19,6 +19,7 @@
 
 :root {
   color-scheme: dark;
+  overscroll-behavior: none;
   /* Must match the terminal theme background in main.ts. */
   --screen: #101a21;
   --bezel: #0b1318;
@@ -48,7 +49,7 @@
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
-body { margin: 0; height: 100vh; height: 100dvh; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
+body { margin: 0; height: 100vh; height: 100dvh; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); overscroll-behavior: none; }
 h1, h2, h3, p, ul, ol { margin: 0; }
 button, input, select { font: inherit; color: inherit; }
 button, input, select { border: 1px solid var(--seam-strong); border-radius: 6px; background: var(--key); }
@@ -215,7 +216,8 @@ button:not(:disabled):hover { border-color: rgba(255, 255, 255, .24); }
 .connection-banner[data-ready='true'] { padding-block: 0; border: 0; }
 .connection-banner[data-ready='true'] #connection-status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; padding: 0; }
 .terminal-stage { position: relative; min-height: 0; min-width: 0; padding: 6px 4px 2px max(8px, env(safe-area-inset-left)); overflow: hidden; background: var(--screen); }
-#terminal { height: 100%; width: 100%; position: relative; overflow: hidden; touch-action: pan-x pan-y; }
+#terminal { height: 100%; width: 100%; position: relative; overflow: hidden; touch-action: none; }
+#terminal-bottom { position: absolute; z-index: 1; inset: auto max(8px, env(safe-area-inset-right)) 6px auto; min-height: var(--touch); padding-inline: 10px; background: var(--bezel); border-color: var(--seam-strong); color: var(--mint); font-size: var(--text-meta); }
 /* The key bar is an aid, so it shares the terminal background and stays quieter
    than the text above it. Rows keep 44px touch targets; the drawn caps are 28px. */
 .key-deck { --cap-height: 28px; --cap-fill: rgba(255, 255, 255, .045); position: relative; min-width: 0; border-top: 1px solid var(--seam); background: var(--screen); padding-bottom: env(safe-area-inset-bottom); }

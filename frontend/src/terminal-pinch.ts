@@ -1,7 +1,8 @@
 import { clampFontSize } from './terminal-preferences.ts';
 
 export function bindTerminalPinch(element: HTMLElement, canvas: HTMLCanvasElement, readFontSize: () => number,
-  settle: (size?: number) => void, signal: AbortSignal, preview?: (size: number) => void) {
+  settle: (size?: number) => void, signal: AbortSignal,
+  callbacks: { preview?: (size: number) => void; onPinchStart?: () => void } = {}) {
   let pinch: { ids: readonly [number, number]; distance: number; base: number; preview: number; cancelled: boolean; released: boolean } | undefined;
   const distance = (a: Touch, b: Touch) => Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
 
@@ -19,6 +20,7 @@ export function bindTerminalPinch(element: HTMLElement, canvas: HTMLCanvasElemen
     if (!pinch) {
       if (event.type !== 'touchstart' || touches.length < 2) return;
       const [first, second] = touches;
+      callbacks.onPinchStart?.();
       const base = readFontSize();
       pinch = { ids: [first.identifier, second.identifier], distance: Math.max(1, distance(first, second)),
         base, preview: base, cancelled: false, released: false };
@@ -36,7 +38,7 @@ export function bindTerminalPinch(element: HTMLElement, canvas: HTMLCanvasElemen
       pinch.preview = clampFontSize(pinch.base * distance(first, second) / pinch.distance);
       // Scale the existing frame only; leave cell metrics and PTY size alone.
       canvas.style.transform = `scale(${pinch.preview / pinch.base})`;
-      preview?.(pinch.preview);
+      callbacks.preview?.(pinch.preview);
     }
     if (touches.length === 0) {
       const size = pinch.cancelled ? undefined : pinch.preview;

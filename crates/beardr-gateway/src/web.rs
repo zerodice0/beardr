@@ -33,7 +33,7 @@ use crate::{
     host::{self, Herdr, LocalApi, NodeIdentity, SelfCache},
     image::{self, ImageError},
     machines::{MachineError, Machines},
-    terminal::{Chunk, End, Input, PaneNotFound, Subscription, Terminals},
+    terminal::{Chunk, End, Input, PaneNotFound, Scroll, Subscription, Terminals},
 };
 
 mod graphics_ws;
@@ -668,6 +668,10 @@ enum ClientMessage {
         id: u32,
         keys: Vec<String>,
     },
+    Scroll {
+        id: u32,
+        scroll: Scroll,
+    },
     Resize {
         cols: u16,
         rows: u16,
@@ -867,7 +871,7 @@ async fn socket(ws: &mut WebSocket, app: &App, access: &Access) -> Result<End, E
     let mut expiry = tokio::time::interval(Duration::from_secs(1));
     type Pending<'a> = (
         u32,
-        Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>,
+        Pin<Box<dyn Future<Output = anyhow::Result<Option<u64>>> + Send + 'a>>,
     );
     let mut input: Option<Pending<'_>> = None;
     loop {
@@ -883,7 +887,11 @@ async fn socket(ws: &mut WebSocket, app: &App, access: &Access) -> Result<End, E
             completed = async { match &mut input { Some((id, future)) => (*id, future.await), None => pending().await } } => {
                 input = None;
                 match completed {
-                    (id, Ok(())) => send(ws, json!({"type":"input-accepted", "id":id})).await?,
+                    (id, Ok(offset)) => {
+                        let mut reply = json!({"type":"input-accepted", "id":id});
+                        if let Some(offset) = offset { reply["offsetFromBottom"] = offset.into(); }
+                        send(ws, reply).await?;
+                    },
                     (_, Err(error)) if error.is::<MachineError>() => return Err(End::Machine(error.downcast::<MachineError>().unwrap())),
                     (id, Err(error)) if error.is::<PaneNotFound>() => {
                         send(ws, json!({"type":"error", "code":"pane_not_found", "id":id})).await?;
@@ -904,6 +912,10 @@ async fn socket(ws: &mut WebSocket, app: &App, access: &Access) -> Result<End, E
                     C::SendKeys { id, keys } => {
                         let valid = !keys.is_empty() && keys.len() <= 64 && keys.iter().all(|key| !key.is_empty() && key.len() <= 64);
                         Some((id, Input::Keys(keys), ready && valid))
+                    },
+                    C::Scroll { id, scroll } => {
+                        let valid = ready && scroll.valid();
+                        Some((id, Input::Scroll(scroll), valid))
                     },
                     C::Resize { cols, rows } => {
                         // Do not displace an in-flight write; apply resize independently.

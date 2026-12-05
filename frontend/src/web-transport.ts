@@ -1,4 +1,4 @@
-import { orderedInput, type HostStatus, type OutputChunk, type PaneInfo, type Stream, type StreamEnd, type Transport } from './transport.ts';
+import { orderedInput, type HostStatus, type OutputChunk, type PaneInfo, type Stream, type StreamEnd, type TerminalScroll, type Transport } from './transport.ts';
 
 export const MAX_IMAGE_BYTES = 32 * 1024 * 1024;
 
@@ -83,8 +83,8 @@ export class WebSocketTransport implements Transport {
 
 type Attach = { type: 'attach' | 'take-over'; hostId: string; terminalId: string; cols: number; rows: number };
 
-type Input = { type: 'input'; data: string } | { type: 'send-keys'; keys: string[] };
-type PendingInput = { id: number; resolve: () => void; reject: (error: unknown) => void };
+type Input = { type: 'input'; data: string } | { type: 'send-keys'; keys: string[] } | { type: 'scroll'; scroll: TerminalScroll };
+type PendingInput = { id: number; expectOffset: boolean; resolve: (offset?: number) => void; reject: (error: unknown) => void };
 
 function dimensions(cols: number, rows: number) {
   const clamp = (value: number, max: number) => Number.isFinite(value) ? Math.min(max, Math.max(1, Math.trunc(value))) : 1;
@@ -195,8 +195,11 @@ export function webSocketStream(socket: WebSocket, attach: Attach): Stream {
           }
           const input = pending;
           if (!input || msg.id !== input.id) throw invalid();
+          const offset = msg.offsetFromBottom;
+          if (msg.type === 'input-accepted' && input.expectOffset &&
+            (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0)) throw invalid();
           pending = undefined;
-          if (msg.type === 'input-accepted') input.resolve();
+          if (msg.type === 'input-accepted') input.resolve(input.expectOffset ? offset as number : undefined);
           else input.reject(new GatewayError(typeof msg.code === 'string' ? msg.code : 'error'));
           break;
         }
@@ -216,7 +219,7 @@ export function webSocketStream(socket: WebSocket, attach: Attach): Stream {
   // a failed RPC or disconnected socket may have already queued part of it.
   const enqueue = orderedInput(() => ready && !closed && socket.readyState === WebSocket.OPEN);
   const encoder = new TextEncoder();
-  const input = (data: Input) => enqueue(() => new Promise<void>((resolve, reject) => {
+  const input = (data: Input) => enqueue(() => new Promise<number | undefined>((resolve, reject) => {
     const id = nextId = (nextId + 1) >>> 0;
     const frame = JSON.stringify({ ...data, id });
     // Count the JSON envelope, escapes and UTF-8, not UTF-16 code units.
@@ -224,7 +227,7 @@ export function webSocketStream(socket: WebSocket, attach: Attach): Stream {
       reject(new GatewayError('input_too_large'));
       return;
     }
-    pending = { id, resolve, reject };
+    pending = { id, resolve, reject, expectOffset: data.type === 'scroll' && data.scroll.action !== 'wheel' };
     try { socket.send(frame); } catch (error) { fail(error); }
   }));
 
@@ -242,8 +245,9 @@ export function webSocketStream(socket: WebSocket, attach: Attach): Stream {
       },
     },
     inputReady, ended,
-    write: data => input({ type: 'input', data }),
-    sendKeys: keys => input({ type: 'send-keys', keys: [...keys] }),
+    write: data => input({ type: 'input', data }).then(() => {}),
+    sendKeys: keys => input({ type: 'send-keys', keys: [...keys] }).then(() => {}),
+    scroll: scroll => input({ type: 'scroll', scroll }),
     attachImage: attach.hostId !== 'local' ? undefined : file => enqueue(async () => {
       if (!imageToken) throw new GatewayError('input_not_ready');
       if (file.size > MAX_IMAGE_BYTES) throw new GatewayError('image_too_large');

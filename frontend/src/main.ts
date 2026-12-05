@@ -11,6 +11,7 @@ import { agentStatus, displayText, headingStateNames, paneColor, paneHeading, st
 import { bindTerminalPaste } from './terminal-paste.ts';
 import { bindTerminalPinch } from './terminal-pinch.ts';
 import { clampFontSize, loadTerminalPreferences, MAX_FONT_SIZE, MIN_FONT_SIZE, saveTerminalPreferences } from './terminal-preferences.ts';
+import { bindTerminalScroll } from './terminal-scroll.ts';
 import { bindTerminalViewport } from './terminal-viewport.ts';
 import type { HostStatus, NamedId, PaneInfo, Stream, StreamEnd, Transport } from './transport.ts';
 import { GatewayError } from './web-transport.ts';
@@ -31,6 +32,7 @@ const gridReadout = byId('grid-readout');
 const readoutFont = byId('readout-font');
 const connectionAction = byId<HTMLButtonElement>('connection-action');
 const container = byId('terminal');
+const terminalBottom = byId<HTMLButtonElement>('terminal-bottom');
 const pasteDialog = byId<HTMLDialogElement>('paste-dialog');
 const bar = byId('keybar');
 const strip = byId('key-strip');
@@ -171,6 +173,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
   try { graphicsCheckbox.checked = storage?.getItem(graphicsPreference) === 'true'; } catch { /* Storage is optional. */ }
   let session: { pane: PaneInfo; terminal: Terminal; events: AbortController; stream?: Stream; cancelPaste?: () => void;
     graphics?: ReturnType<typeof connectTerminalGraphics>; graphicsViewer?: GraphicsViewer; connected?: boolean;
+    scroll?: ReturnType<typeof bindTerminalScroll>;
     observer?: ResizeObserver; fitToContainer?: () => void; finished?: boolean; attempt: number } | undefined;
   function syncGraphics() {
     if (options.demo) return;
@@ -362,10 +365,14 @@ export async function start(transport: Transport, options: { demo?: boolean; che
       return;
     }
     if (!current.stream || !ready) return;
+    const pointerReport = resolved.kind === 'raw' && resolved.value.startsWith('\x1b[') &&
+      'IOM<'.includes(resolved.value[2] ?? ' ');
+    if (!pointerReport) current.scroll?.reset();
     showNotice();
     try {
       if (resolved.kind === 'raw') await current.stream.write(resolved.value);
       else await current.stream.sendKeys([resolved.value]);
+      if (!pointerReport) current.scroll?.readPosition();
     } catch (error) {
       if (session === current && ready) showNotice(`키를 보내지 못했습니다. ${message(error)}`);
     }
@@ -514,6 +521,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     current.finished = true;
     syncGraphics();
     ready = false;
+    current.scroll?.close();
     current.cancelPaste?.();
     imageAttachment.setTarget(current.stream, current.pane.host.id !== 'local');
     held.clear();
@@ -555,7 +563,10 @@ export async function start(transport: Transport, options: { demo?: boolean; che
         if (session !== current) return;
         // @zerodice0/ghostty-web 0.4.0-beardr.1 parses bytes in WASM synchronously in write().
         // Its optional callback waits for animation frames, which pause in hidden tabs.
-        if (chunk.data.byteLength) current.terminal.write(chunk.data);
+        if (chunk.data.byteLength) {
+          current.terminal.write(chunk.data);
+          current.scroll?.rendered();
+        }
         stream.ack(chunk.offset);
         if (chunk.snapshotRole === 'observer' && !ready && !current.finished && !options.demo) {
           current.attempt = 0;
@@ -614,7 +625,10 @@ export async function start(transport: Transport, options: { demo?: boolean; che
           if (session !== current) return;
           changeFontSize(size);
           flashReadout('grid');
-        }, current.events.signal, size => flashReadout('pinch', size)) : () => false;
+        }, current.events.signal, {
+          onPinchStart: () => current.scroll?.reset(),
+          preview: size => flashReadout('pinch', size),
+        }) : () => false;
       const fitTerminal = () => {
         if (terminal.options.fontSize !== preferences.fontSize) terminal.options.fontSize = preferences.fontSize;
         // Measure once at the final size; Terminal ignores an unchanged grid.
@@ -627,6 +641,13 @@ export async function start(transport: Transport, options: { demo?: boolean; che
       };
       fitTerminal();
       const stream = current.stream = transport.attach(pane.host.id, pane.terminalId, terminal.cols, terminal.rows, { takeover });
+      if (stream.scroll) current.scroll = bindTerminalScroll(container, terminalBottom, {
+        grid: () => ({ rect: (canvas ?? container).getBoundingClientRect(), cols: terminal.cols, rows: terminal.rows }),
+        active: () => session === current && ready,
+        pinching, send: stream.scroll, signal: current.events.signal,
+        reportError: error => showNotice(`터미널을 스크롤하지 못했습니다. ${message(error)}`),
+        focusInput: () => terminal.focus(),
+      });
       syncGraphics();
       imageAttachment.setTarget(stream, pane.host.id !== 'local');
       let pasting = false;
@@ -684,6 +705,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
       void stream.inputReady.then(allowed => {
         if (!allowed || session !== current || current.finished) return;
         ready = true;
+        current.scroll?.readPosition();
         current.attempt = 0;
         current.connected = true;
         syncGraphics();

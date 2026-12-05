@@ -52,6 +52,9 @@ export interface OutputChunk {
   snapshotRole?: 'writer' | 'observer';
 }
 
+export type TerminalWheel = { steps: number; column: number; row: number; modifiers: number };
+export type TerminalScroll = TerminalWheel & { action: 'wheel' } | { action: 'bottom' | 'position' };
+
 /** All operations address this exact attachment, never a replacement. */
 export interface Stream {
   /** Ordered output with cumulative byte offsets. Ends after the final chunk; use ended for the reason. */
@@ -71,6 +74,8 @@ export interface Stream {
    */
   write(data: string): Promise<void>;
   sendKeys(keys: readonly string[]): Promise<void>;
+  /** Shares the input FIFO. Only position/bottom requests return an offset. */
+  scroll?(request: TerminalScroll): Promise<number | undefined>;
   /** Local web panes only. Saves an image and inserts its path, without submitting. */
   attachImage?(file: Blob): Promise<{ usedFallback: boolean }>;
   resize(cols: number, rows: number): void;

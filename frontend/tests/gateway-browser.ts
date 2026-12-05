@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, readFile, realpath, rm } from 'node:fs/promises';
+import { mkdir, readFile, realpath, rm, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as pause } from 'node:timers/promises';
@@ -13,7 +13,7 @@ const reconnectEvidence = fileURLToPath(new URL('../../spike/output/reconnect/',
 const fontEvidence = fileURLToPath(new URL('../../spike/output/font/', import.meta.url));
 const pasteEvidence = fileURLToPath(new URL('../../spike/output/paste/', import.meta.url));
 const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jaxsAAAAASUVORK5CYII=', 'base64');
-type Frame = { type: string; id?: number; offset?: number; data?: string; keys?: string[]; cols?: number; rows?: number; role?: string };
+type Frame = { type: string; id?: number; offset?: number; data?: string; keys?: string[]; cols?: number; rows?: number; role?: string; scroll?: { action: string; steps?: number } };
 const ready = (page: Page) => page.locator('#connection-indicator[data-ready="true"]').waitFor();
 const observe = (page: Page) => {
   const sent: Frame[] = [], received: Frame[] = [];
@@ -30,7 +30,7 @@ const observe = (page: Page) => {
 };
 async function until(condition: () => unknown, message: string, timeout = 8500) {
   const end = Date.now() + timeout;
-  do { if (condition()) return; await pause(25); } while (Date.now() < end);
+  do { if (await condition()) return; await pause(25); } while (Date.now() < end);
   assert.fail(message);
 }
 async function installPasteModeFixture(page: Page, marker = 'BEARDR_PASTE_OFF') {
@@ -304,10 +304,99 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, killGateway, st
     assert.equal(await mobile.locator('.pane-choice').first().isVisible(), true);
     await mobile.getByRole('button', { name: 'pane 목록' }).click();
     assert.ok(deviceFrames.received.some(frame => frame.type === 'snapshot' && frame.role === 'observer' && (frame.offset ?? 0) > 0));
+    const cdp = await mobile.context().newCDPSession(mobile);
+    const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd', ...points: { x: number; y: number; id: number }[]) =>
+      cdp.send('Input.dispatchTouchEvent', { type, touchPoints: points });
+    const terminalBox = await mobile.locator('#terminal').boundingBox();
+    assert.ok(terminalBox && terminalBox.height > 250);
+    const x = terminalBox.x + terminalBox.width / 2, top = terminalBox.y + 40, bottom = terminalBox.y + terminalBox.height - 60;
+    async function swipe(from: number, to: number, dx = 0) {
+      await touch('touchStart', { x, y: from, id: 1 });
+      for (let i = 1; i <= 8; i++) await touch('touchMove', { x: x + dx * i / 8, y: from + (to - from) * i / 8, id: 1 });
+      await touch('touchEnd');
+    }
+    const button = mobile.getByRole('button', { name: '맨 아래로', exact: true });
+    const observerAt = deviceFrames.sent.length;
+    await swipe(bottom, top);
+    assert.ok(!deviceFrames.sent.slice(observerAt).some(frame => frame.type === 'scroll'));
+    assert.equal(await button.isHidden(), true);
     await mobile.getByRole('button', { name: '연결 가져오기' }).click();
     await ready(mobile);
     await owner.getByText('다른 클라이언트가 연결을 가져갔습니다.').waitFor();
     await mobile.screenshot({ path: `${evidence}device-390x844.png` });
+
+    const beforeScrollLoad = deviceFrames.sockets;
+    const scrollNav = await mobile.evaluate(() => performance.timeOrigin);
+    const historyAt = deviceFrames.received.length;
+    const scrollInput = mobile.locator('#terminal textarea');
+    await scrollInput.press('Control+U');
+    await mobile.keyboard.insertText('beardr-history');
+    await scrollInput.press('Enter');
+    await until(() => deviceFrames.output(historyAt).includes('SCROLLBACK_FIXTURE_READY'), 'Fixture did not print scrollback');
+    const screen = mobile.locator('#terminal canvas');
+    const livePixels = await screen.screenshot();
+    const printAt = deviceFrames.received.length;
+    await swipe(bottom, top);
+    await button.waitFor();
+    const [buttonBox, topbar, keyDeck, banner] = await Promise.all([
+      button.boundingBox(), mobile.locator('.topbar').boundingBox(), mobile.locator('.key-deck').boundingBox(),
+      mobile.locator('#connection-banner').boundingBox(),
+    ]);
+    assert.ok(buttonBox && topbar && keyDeck);
+    assert.ok(buttonBox.y >= topbar.y + topbar.height && buttonBox.y + buttonBox.height <= keyDeck.y);
+    assert.ok(!banner || buttonBox.y >= banner.y + banner.height);
+    // Different prefixes identify changed history cells in differential ANSI frames.
+    await until(() => deviceFrames.output(printAt).includes('AAAAAAAAAA'), 'Upward touch did not render earlier output');
+    assert.notDeepEqual(await screen.screenshot({ path: `${evidence}touch-scrollback.png` }), livePixels);
+    await button.tap();
+    await button.waitFor({ state: 'hidden' });
+    const wheelAt = deviceFrames.sent.length;
+    await mobile.mouse.move(x, top + 50);
+    await mobile.mouse.wheel(0, -180);
+    await button.waitFor();
+    assert.ok(deviceFrames.sent.slice(wheelAt).some(frame => frame.scroll?.action === 'wheel' && (frame.scroll.steps ?? 0) > 0));
+    await scrollInput.press('Control+U');
+    await button.waitFor({ state: 'hidden' });
+    await swipe(top, bottom);
+    assert.equal(deviceFrames.sockets, beforeScrollLoad);
+    assert.equal(await mobile.evaluate(() => performance.timeOrigin), scrollNav);
+    assert.equal(await mobile.evaluate(() => scrollY), 0);
+
+    const horizontalAt = deviceFrames.sent.length;
+    await swipe(top + 80, top + 85, 100);
+    assert.ok(!deviceFrames.sent.slice(horizontalAt).some(frame => frame.scroll?.action === 'wheel'));
+    const pinchAt = deviceFrames.sent.length;
+    const pinchSize = await mobile.locator('#dimensions').textContent();
+    const center = top + 125;
+    await touch('touchStart', { x: x - 30, y: center, id: 1 }, { x: x + 30, y: center, id: 2 });
+    await touch('touchMove', { x: x - 60, y: center, id: 1 }, { x: x + 60, y: center, id: 2 });
+    const readout = mobile.locator('#grid-readout.show');
+    assert.equal(await readout.getAttribute('data-mode'), 'pinch');
+    assert.equal(await mobile.locator('#dimensions').isHidden(), true);
+    await touch('touchEnd');
+    assert.equal(await readout.getAttribute('data-mode'), 'grid');
+    assert.equal(await mobile.locator('#dimensions').isVisible(), true);
+    await until(() => deviceFrames.sent.slice(pinchAt).some(frame => frame.type === 'resize'), 'Pinch did not change terminal dimensions');
+    assert.notEqual(await mobile.locator('#dimensions').textContent(), pinchSize);
+    assert.ok(!deviceFrames.sent.slice(pinchAt).some(frame => frame.scroll?.action === 'wheel'));
+    const restoreAt = deviceFrames.sent.length;
+    await touch('touchStart', { x: x - 60, y: center, id: 1 }, { x: x + 60, y: center, id: 2 });
+    await touch('touchMove', { x: x - 30, y: center, id: 1 }, { x: x + 30, y: center, id: 2 });
+    await touch('touchEnd');
+    await until(() => deviceFrames.sent.slice(restoreAt).some(frame => frame.type === 'resize'), 'Reverse pinch did not change terminal dimensions');
+    const appAt = deviceFrames.received.length;
+    await mobile.keyboard.insertText('beardr-scroll-app');
+    await scrollInput.press('Enter');
+    await until(() => deviceFrames.output(appAt).includes('WHEEL_APP_READY'), 'Alternate-screen fixture did not start');
+    await mobile.mouse.move(x, top + 50);
+    await mobile.mouse.wheel(0, -140);
+    const capture = join(paneCwd, 'wheel-app-input');
+    await until(() => stat(capture).then(() => true, () => false), 'Alternate-screen fixture did not report the result');
+    const appInput = await readFile(capture, 'utf8');
+    assert.ok(/\[<64;\d+;\d+M/u.test(appInput), `Wheel did not reach the app as an SGR mouse report: ${JSON.stringify(appInput)}`);
+    assert.equal(await button.isHidden(), true);
+    await cdp.detach();
+    console.log('scroll: observer blocked, vertical touch and wheel showed history, bottom and typing reset, no reload, horizontal ignored, pinch resized, alternate-screen app received wheel');
 
     await mobile.locator('#terminal textarea').press('Control+U');
     const phoneClipboardPath = await uploaded(mobile, () => pasteImage(mobile, 'beforeinput'));

@@ -59,6 +59,37 @@ test('attachment waits for input-ready; raw and logical input share a host-confi
   assert.deepEqual(await stream.ended, { kind: 'normal' });
 });
 
+test('scroll requests share the input FIFO, and bottom/position return the acknowledged offset', async () => {
+  const { socket, stream } = attach();
+  const scroll = stream.scroll!;
+  socket.open();
+  socket.receive({ ...snapshot, role: 'observer' });
+  await assert.rejects(scroll({ action: 'bottom' }));
+  socket.receive(ready);
+  const wheel = { action: 'wheel', steps: 2, row: 10, column: 4, modifiers: 0 } as const;
+  const moved = scroll(wheel);
+  const position = scroll({ action: 'position' });
+  const bottom = scroll({ action: 'bottom' });
+  const raw = stream.write('x');
+  await setImmediate();
+  assert.deepEqual(socket.sent.at(-1), { type: 'scroll', id: 1, scroll: wheel });
+  socket.receive({ type: 'input-accepted', id: 1 });
+  assert.equal(await moved, undefined);
+  await setImmediate();
+  assert.deepEqual(socket.sent.at(-1), { type: 'scroll', id: 2, scroll: { action: 'position' } });
+  socket.receive({ type: 'input-accepted', id: 2, offsetFromBottom: 6 });
+  assert.equal(await position, 6);
+  await setImmediate();
+  assert.deepEqual(socket.sent.at(-1), { type: 'scroll', id: 3, scroll: { action: 'bottom' } });
+  socket.receive({ type: 'input-accepted', id: 3, offsetFromBottom: 0 });
+  assert.equal(await bottom, 0);
+  await setImmediate();
+  assert.deepEqual(socket.sent.at(-1), { type: 'input', id: 4, data: 'x' });
+  socket.receive({ type: 'input-accepted', id: 4 });
+  await raw;
+  stream.close();
+});
+
 test('takeover rejects outstanding input; reconnect has its own replay offset and no old inputs', async () => {
   const first = attach();
   first.socket.open();
