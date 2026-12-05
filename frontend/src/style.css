@@ -97,7 +97,7 @@ button:not(:disabled):hover { border-color: rgba(255, 255, 255, .24); }
 .workbench { display: grid; position: relative; isolation: isolate; grid-template: auto minmax(0, 1fr) / minmax(0, 1fr); min-height: 0; min-width: 0; }
 /* A keyboard can shrink and pan the visual viewport without resizing the layout viewport. */
 .workbench.visual-viewport-inset { position: fixed; inset: var(--visual-top) 0 auto; height: var(--visual-height); }
-.topbar { grid-row: 1; grid-column: -2; display: grid; grid-template-columns: auto minmax(0, 1fr) minmax(0, auto) auto auto; align-items: center; column-gap: 4px; min-height: 48px; padding: max(2px, env(safe-area-inset-top)) max(2px, env(safe-area-inset-right)) 2px max(2px, env(safe-area-inset-left)); border-bottom: 1px solid var(--seam); }
+.topbar { grid-row: 1; grid-column: -2; display: grid; grid-template-columns: auto minmax(0, 1fr) minmax(0, auto); align-items: center; column-gap: 4px; min-height: 48px; padding: max(2px, env(safe-area-inset-top)) max(2px, env(safe-area-inset-right)) 2px max(2px, env(safe-area-inset-left)); border-bottom: 1px solid var(--seam); }
 .pane-heading { grid-row: 1; grid-column: 2; min-width: 0; padding-left: 4px; }
 #pane-title { font-size: var(--text-title); font-weight: 600; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pane-meta { display: flex; gap: 6px; min-width: 0; color: var(--faint); font: var(--text-caption)/1.35 var(--mono); white-space: nowrap; }
@@ -156,14 +156,18 @@ button:not(:disabled):hover { border-color: rgba(255, 255, 255, .24); }
 .key-deck { min-width: 0; border-top: 1px solid var(--seam); background: var(--bezel); padding-bottom: env(safe-area-inset-bottom); }
 .key-deck:has(.key-strip[hidden]):not(:has(.key-notice:not([hidden]))) { border: 0; background: var(--screen); }
 .key-notice { padding: 6px 12px 0; overflow-wrap: anywhere; color: var(--amber); font-size: var(--text-meta); }
-.key-strip { display: flex; align-items: center; gap: 2px; padding: 4px max(4px, env(safe-area-inset-right)) 4px max(4px, env(safe-area-inset-left)); }
+.key-controls { --key-edge: 4px; position: relative; display: flex; align-items: center; gap: 2px; padding: 4px max(var(--key-edge), env(safe-area-inset-right)) 4px max(var(--key-edge), env(safe-area-inset-left)); }
+.key-controls:has(.key-strip[hidden]) { padding-block: 0; min-height: 24px; }
+.key-strip { display: flex; flex: 1; min-width: 0; align-items: center; gap: 2px; }
+.key-actions { display: flex; flex: none; align-items: center; border-inline-start: 1px solid var(--seam-strong); padding-inline-start: 2px; }
+.key-controls:has(.key-strip[hidden]) .key-actions { border: 0; padding: 0; }
 .scroll-keys { flex: 0 0 var(--touch); min-height: var(--touch); padding: 0; border-color: transparent; background: transparent; color: var(--dim); font: 20px var(--mono); }
 .scroll-keys[aria-disabled='true'] { color: var(--faint); opacity: .5; cursor: default; }
 #keybar { flex: 1; min-width: 0; display: flex; gap: 4px; margin: 0; padding: 0 2px; list-style: none; overflow-x: auto; scrollbar-width: none; }
 #keybar::-webkit-scrollbar { display: none; }
 #keybar > li { flex: none; position: relative; }
 #keybar > li:only-child:not(:has(button)) { padding: 12px 8px; color: var(--faint); font-size: var(--text-meta); }
-.keycap { display: grid; align-content: center; justify-items: center; min-width: var(--touch); /* The thicker keycap base sits outside the 44px target. */ min-height: calc(var(--touch) + 1px); max-width: min(16rem, calc(100vw - 132px)); padding: 2px 10px; line-height: 1.15; white-space: nowrap; background: var(--key); border-color: var(--seam); border-bottom: 2px solid rgba(0, 0, 0, .45); touch-action: pan-x; -webkit-touch-callout: none; user-select: none; }
+.keycap { display: grid; align-content: center; justify-items: center; min-width: var(--touch); /* The thicker keycap base sits outside the 44px target. */ min-height: calc(var(--touch) + 1px); max-width: min(16rem, calc(100vw - 132px - 2 * var(--touch))); padding: 2px 10px; line-height: 1.15; white-space: nowrap; background: var(--key); border-color: var(--seam); border-bottom: 2px solid rgba(0, 0, 0, .45); touch-action: pan-x; -webkit-touch-callout: none; user-select: none; }
 .keycap > * { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .keycap small { color: var(--dim); font: var(--text-caption)/1.2 var(--mono); }
 .keycap:active, .keycap[aria-pressed='true'] { background: var(--key-pressed); color: var(--mint); border-color: rgba(145, 221, 203, .45); }
@@ -171,10 +175,14 @@ button:not(:disabled):hover { border-color: rgba(255, 255, 255, .24); }
 .keycap[aria-disabled='true'] { background: transparent; color: var(--faint); border-style: dashed; border-color: var(--seam-strong); cursor: help; }
 /* The caption is then Korean prose, which a monospace fallback spaces out. */
 .keycap[aria-disabled='true'] small { color: var(--faint); font-family: inherit; }
-#edit-keybar { grid-row: 1; grid-column: 4; }
 #edit-keybar:disabled { opacity: .45; }
-#toggle-keybar { grid-row: 1; grid-column: 5; -webkit-tap-highlight-color: transparent; }
-#toggle-keybar[aria-expanded='false'] svg { transform: rotate(180deg); }
+.key-controls:has(.key-strip[hidden]) #edit-keybar { display: none; }
+#toggle-keybar { color: var(--dim); background: transparent; outline-offset: -2px; -webkit-tap-highlight-color: transparent; }
+#toggle-keybar svg { box-sizing: content-box; border: 1px solid var(--seam-strong); border-radius: 6px; padding: 8px 10px; background: var(--key); }
+#toggle-keybar:hover svg, #toggle-keybar:focus-visible svg { color: var(--glyph); }
+/* Keep the full touch target; only the small handle takes up space below the terminal. */
+#toggle-keybar[aria-expanded='false'] { position: absolute; right: max(var(--key-edge), env(safe-area-inset-right)); bottom: 0; align-items: end; }
+#toggle-keybar[aria-expanded='false'] svg { padding-block: 1px; transform: rotate(180deg); }
 
 /* Key bar editor */
 #key-editor {
@@ -238,7 +246,7 @@ input, select { min-height: 36px; padding: 6px 8px; width: 100%; min-width: 0; b
   .pane-heading { display: flex; align-items: baseline; gap: 12px; }
   #pane-title { flex: none; max-width: 50%; }
   .terminal-stage { padding: 12px 12px 4px max(16px, env(safe-area-inset-left)); }
-  .key-strip { padding-inline: 8px; }
+  .key-controls { --key-edge: 8px; }
 }
 @media (min-width: 1024px) {
   .workbench { grid-template-columns: 232px minmax(0, 1fr); }

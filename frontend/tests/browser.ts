@@ -286,6 +286,7 @@ try {
     assert.equal(await phone.evaluate(() => document.documentElement.scrollWidth), 390);
     const next = phone.getByRole('button', { name: '다음 키 보기' });
     assert.equal(await next.isVisible(), true);
+    await key(phone, '줄바꿈').scrollIntoViewIfNeeded();
     assert.deepEqual(await key(phone, '줄바꿈').evaluate(button => {
       const bar = button.closest('ul')!.getBoundingClientRect();
       const right = document.querySelector('#next-keys')!.getBoundingClientRect();
@@ -297,9 +298,11 @@ try {
         }),
       };
     }), { separated: true, labels: [['줄바꿈', true], ['Shift+Enter', true]] });
-    const sizes = await phone.locator('.key-strip button').evaluateAll(items => items.map(button => [button.clientWidth, button.clientHeight]));
-    // Border-box target includes the two 1px border edges.
-    assert.ok(sizes.every(([width, height]) => width + 2 >= 44 && height + 2 >= 44));
+    const sizes = await phone.locator('.key-controls button').evaluateAll(items => items.map(button => {
+      const { width, height } = button.getBoundingClientRect();
+      return [width, height];
+    }));
+    assert.ok(sizes.every(([width, height]) => width >= 44 && height >= 44));
     await reachLastKey(phone);
     const waitForNext = (disabled: boolean) => phone.waitForFunction(state =>
       document.querySelector('#next-keys')?.getAttribute('aria-disabled') === String(state), disabled);

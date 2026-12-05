@@ -5,6 +5,7 @@ import type { Browser, Page } from 'playwright';
 
 declare global { interface Window { terminalResizes: number[][] } }
 const evidence = fileURLToPath(new URL('../../spike/output/terminal-controls/', import.meta.url));
+const keybarEvidence = fileURLToPath(new URL('../../spike/output/keybar-toggle/', import.meta.url));
 
 async function settle(page: Page) {
   await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
@@ -85,10 +86,80 @@ async function checkPinch(page: Page, grid: () => Promise<number[]>) {
   assert.deepEqual(await page.evaluate(from => window.terminalResizes.slice(from), start + 1), [smallerGrid]);
 }
 
+async function checkKeybarControls(page: Page, ready: () => Promise<void>, grid: () => Promise<number[]>, touch: boolean) {
+  const viewport = page.viewportSize()!;
+  const initialGrid = await grid();
+  const deck = page.locator('.key-deck');
+  const strip = page.locator('#key-strip');
+  const editor = deck.getByRole('button', { name: '키 바 편집' });
+  const collapse = deck.getByRole('button', { name: '키 바 접기' });
+  const expand = deck.getByRole('button', { name: '키 바 펼치기' });
+  const terminalInput = page.locator('#terminal textarea');
+  const capture = (state: 'expanded' | 'collapsed') => viewport.width !== 882 &&
+    page.screenshot({ path: `${keybarEvidence}${viewport.width}x${viewport.height}-${state}.png` });
+
+  assert.equal(await page.locator('.topbar #edit-keybar, .topbar #toggle-keybar').count(), 0);
+  assert.equal(await collapse.getAttribute('aria-expanded'), 'true');
+  assert.equal(await collapse.getAttribute('aria-controls'), 'key-strip');
+  assert.equal(await collapse.getAttribute('title'), '키 바 접기');
+  assert.equal(await editor.getAttribute('title'), '키 바 편집');
+  const collapseBox = (await collapse.boundingBox())!;
+  const editorBox = (await editor.boundingBox())!;
+  const stripBox = (await strip.boundingBox())!;
+  const expandedDeck = (await deck.boundingBox())!;
+  assert.ok(collapseBox.width >= 44 && collapseBox.height >= 44);
+  assert.ok(editorBox.width >= 44 && editorBox.height >= 44);
+  assert.ok(stripBox.x + stripBox.width <= editorBox.x && editorBox.x + editorBox.width <= collapseBox.x);
+  assert.equal(editorBox.y, collapseBox.y);
+  assert.equal(expandedDeck.y + expandedDeck.height, viewport.height);
+  if (viewport.width === 390) {
+    const bar = strip.locator('#keybar');
+    assert.ok(await bar.evaluate(el => { el.scrollLeft = el.scrollWidth; return el.scrollLeft; }) > 0);
+    assert.deepEqual(await collapse.boundingBox(), collapseBox);
+    assert.deepEqual(await editor.boundingBox(), editorBox);
+    await bar.evaluate(el => { el.scrollLeft = 0; });
+  }
+  await capture('expanded');
+
+  await terminalInput.focus();
+  await (touch ? collapse.tap() : collapse.click());
+  await settle(page);
+  assert.equal(await terminalInput.evaluate(el => document.activeElement === el), true);
+  assert.equal(await strip.isVisible(), false);
+  assert.equal(await editor.count(), 0);
+  assert.equal(await expand.getAttribute('aria-expanded'), 'false');
+  assert.equal(await expand.getAttribute('title'), '키 바 펼치기');
+  const expandBox = (await expand.boundingBox())!;
+  const collapsedDeck = (await deck.boundingBox())!;
+  assert.equal(expandBox.x, collapseBox.x);
+  assert.equal(expandBox.y + expandBox.height, viewport.height);
+  assert.ok(expandBox.width >= 44 && expandBox.height >= 44);
+  assert.ok(collapsedDeck.height < expandBox.height);
+  const collapsedGrid = await grid();
+  assert.equal(collapsedGrid[0], initialGrid[0]);
+  assert.ok(collapsedGrid[1] > initialGrid[1]);
+  await capture('collapsed');
+  if (touch) await page.screenshot({ path: `${evidence}${viewport.width}x${viewport.height}-keybar-collapsed.png` });
+
+  await page.reload();
+  await ready();
+  assert.deepEqual(await grid(), collapsedGrid);
+  assert.equal(await page.locator('#font-size').textContent(), '15 px');
+  assert.equal(await strip.isVisible(), false);
+  await expand.press('Enter');
+  await settle(page);
+  assert.equal(await collapse.getAttribute('aria-expanded'), 'true');
+  assert.equal(await collapse.evaluate(el => document.activeElement === el), true);
+  assert.equal(await editor.isVisible(), true);
+  assert.deepEqual(await grid(), initialGrid);
+}
+
 export async function checkTerminalControls(browser: Browser, origin: string) {
   await mkdir(evidence, { recursive: true });
-  for (const viewport of [{ width: 390, height: 844 }, { width: 882, height: 1104 }]) {
-    const page = await browser.newPage({ viewport, deviceScaleFactor: 1, isMobile: true, hasTouch: true });
+  await mkdir(keybarEvidence, { recursive: true });
+  for (const viewport of [{ width: 390, height: 844 }, { width: 882, height: 1104 }, { width: 1440, height: 900 }]) {
+    const touch = viewport.width < 1024;
+    const page = await browser.newPage({ viewport, deviceScaleFactor: 1, isMobile: touch, hasTouch: touch });
     const errors: string[] = [];
     page.on('pageerror', error => errors.push(error.message));
     const capture = (name: string) => page.screenshot({ path: `${evidence}${viewport.width}x${viewport.height}-${name}.png` });
@@ -98,7 +169,6 @@ export async function checkTerminalControls(browser: Browser, origin: string) {
     const smaller = page.getByRole('button', { name: '터미널 글꼴 줄이기' });
     const larger = page.getByRole('button', { name: '터미널 글꼴 키우기' });
     const size = page.locator('#font-size');
-    const terminalInput = page.locator('#terminal textarea');
     await page.route('**/src/bootstrap.ts', route => route.fulfill({ contentType: 'application/javascript', body: `
       import { FakeTransport } from '/src/fake-transport.ts';
       import { start, showStartupError } from '/src/main.ts';
@@ -120,6 +190,11 @@ export async function checkTerminalControls(browser: Browser, origin: string) {
       const initial = await grid();
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), viewport.width);
       assert.equal(await size.textContent(), '15 px');
+      if (!touch) {
+        await checkKeybarControls(page, ready, grid, touch);
+        assert.deepEqual(errors, []);
+        continue;
+      }
       await capture('default');
       await chooser.tap();
       await larger.focus();
@@ -139,28 +214,7 @@ export async function checkTerminalControls(browser: Browser, origin: string) {
       for (let i = 0; i < 3; i++) await larger.press('Enter');
       await chooser.tap();
       assert.deepEqual(await grid(), initial);
-      await terminalInput.focus();
-      await page.getByRole('button', { name: '키 바 접기' }).tap();
-      await settle(page);
-      assert.equal(await terminalInput.evaluate(el => document.activeElement === el), true);
-      assert.equal(await page.locator('#key-strip').isVisible(), false);
-      assert.equal(await page.getByRole('button', { name: '키 바 펼치기' }).getAttribute('aria-expanded'), 'false');
-      const collapsedGrid = await grid();
-      assert.equal(collapsedGrid[0], initial[0]);
-      assert.ok(collapsedGrid[1] > initial[1]);
-      await capture('keybar-collapsed');
-
-      await page.reload();
-      await ready();
-      assert.deepEqual(await grid(), collapsedGrid);
-      assert.equal(await size.textContent(), '15 px');
-      assert.equal(await page.locator('#key-strip').isVisible(), false);
-      const expand = page.getByRole('button', { name: '키 바 펼치기' });
-      await expand.focus();
-      await expand.press('Enter');
-      await settle(page);
-      assert.equal(await page.getByRole('button', { name: '키 바 접기' }).getAttribute('aria-expanded'), 'true');
-      assert.deepEqual(await grid(), initial);
+      await checkKeybarControls(page, ready, grid, touch);
       if (viewport.width === 390) {
         await checkPinch(page, grid);
         await chooser.tap();

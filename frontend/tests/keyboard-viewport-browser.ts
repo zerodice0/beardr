@@ -142,9 +142,27 @@ export async function checkKeyboardViewport(browser: Browser, origin: string) {
         await page.screenshot({ path: `${evidence}390x844-open.png` });
         await page.locator('#simulated-keyboard').evaluate(el => el.remove());
       }
-      await transition([588, 680, 796, phone.height], 1);
+      const collapse = deck.getByRole('button', { name: '키 바 접기' });
+      const expand = deck.getByRole('button', { name: '키 바 펼치기' });
+      const collapseBox = (await collapse.boundingBox())!;
+      await page.touchscreen.tap(collapseBox.x + collapseBox.width / 2, collapseBox.y + collapseBox.height / 2);
+      await page.clock.runFor(64);
+      assert.equal(await input.evaluate(el => document.activeElement === el), true);
+      const expandBox = (await expand.boundingBox())!;
+      assert.equal(expandBox.x, collapseBox.x);
+      assert.equal(expandBox.y + expandBox.height, 514, 'collapsed handle stays above the screen keyboard');
+      const collapsed = await grid();
+      assert.equal(collapsed[0], opened[0]);
+      assert.ok(collapsed[1] > opened[1]);
+      await page.touchscreen.tap(expandBox.x + expandBox.width / 2, expandBox.y + expandBox.height / 2);
+      await page.clock.runFor(64);
+      assert.equal(await input.evaluate(el => document.activeElement === el), true);
+      assert.deepEqual(await grid(), opened);
+      assert.deepEqual(await resizes(), [opened, collapsed, opened]);
+
+      await transition([588, 680, 796, phone.height], 3);
       assert.deepEqual(await grid(), initialGrid);
-      assert.deepEqual(await resizes(), [opened, initialGrid]);
+      assert.deepEqual(await resizes(), [opened, collapsed, opened, initialGrid]);
       assert.ok(await cursorInLastRow(initialGrid[1]) <= (await deck.boundingBox())!.y);
       assert.deepEqual(errors, []);
     } finally { await page.close(); }
