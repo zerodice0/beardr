@@ -50,7 +50,6 @@ const prevKeys = byId<HTMLButtonElement>('prev-keys');
 const nextKeys = byId<HTMLButtonElement>('next-keys');
 const notice = byId('key-notice');
 const storageNotice = byId('storage-notice');
-const edit = byId<HTMLButtonElement>('edit-keybar');
 const openKeyboard = byId<HTMLButtonElement>('open-keyboard');
 const keybarToggle = byId<HTMLButtonElement>('toggle-keybar');
 const fontPanel = byId('terminal-font');
@@ -540,7 +539,6 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     current.cancelPaste?.();
     imageAttachment.setTarget(current.stream, current.pane.host.id !== 'local');
     held.clear();
-    edit.disabled = true;
     enableConnectionAction('다시 연결', current);
     switch (reason.kind) {
       case 'normal': setStatus('연결 종료'); break;
@@ -617,7 +615,6 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     bindings = new Map();
     bindingError = undefined;
     bindingPending = profile === 'pi';
-    edit.disabled = true;
     const terminal = new Terminal({
       ghostty, fontFamily, fontSize: preferences.fontSize, lineHeight: 1.2, minimumContrastRatio: 4.5, cursorBlink: false,
       theme: {
@@ -746,7 +743,6 @@ export async function start(transport: Transport, options: { demo?: boolean; che
         current.connected = true;
         syncGraphics();
         imageAttachment.setTarget(stream, pane.host.id !== 'local', true);
-        edit.disabled = false;
         setStatus(options.demo ? '재생 중' : '연결됨', true);
         connectionAction.hidden = true;
         renderBar();
@@ -918,10 +914,10 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     scheduleRefresh();
     void refreshPanes();
   });
-  function editProfile(profile: Profile, trigger: HTMLButtonElement) {
+  function editProfile(profile: Profile) {
     const hostId = session?.pane.host.id;
     cancelGestures.forEach(cancel => cancel());
-    openEditor({ profile, trigger, items: profileEntries(profile), bindingPath: hostId ? readPath(hostId) : '', save(items) {
+    openEditor({ profile, trigger: settingsEdit, items: profileEntries(profile), bindingPath: hostId ? readPath(hostId) : '', save(items) {
       memory.set(profile, items);
       const stored = saveEntries(storage, profile, items);
       const recovered = stored && damagedProfiles.delete(profile);
@@ -955,10 +951,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
       return saved ? refreshed : `${refreshed} 경로는 이 페이지에서만 유지됩니다.`;
     } : undefined });
   }
-  edit.addEventListener('click', () => {
-    if (session) editProfile(paneProfile(session.pane.agent), edit);
-  });
-  settingsEdit.addEventListener('click', () => editProfile(settingsProfile.value as Profile, settingsEdit));
+  settingsEdit.addEventListener('click', () => editProfile(settingsProfile.value as Profile));
   window.addEventListener('blur', () => cancelGestures.forEach(cancel => cancel()));
   window.addEventListener('pagehide', detach);
   window.addEventListener('pageshow', event => {

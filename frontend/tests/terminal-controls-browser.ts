@@ -93,32 +93,35 @@ async function checkKeybarControls(page: Page, ready: () => Promise<void>, grid:
   const initialGrid = await grid();
   const deck = page.locator('.key-deck');
   const strip = page.locator('#key-strip');
-  const editor = deck.getByRole('button', { name: '키 바 편집' });
+  const keyboard = deck.getByRole('button', { name: '키보드 열기' });
   const collapse = deck.getByRole('button', { name: '키 바 접기' });
   const expand = deck.getByRole('button', { name: '키 바 펼치기' });
   const terminalInput = page.locator('#terminal textarea');
   const capture = (state: 'expanded' | 'collapsed') => viewport.width !== 882 &&
     page.screenshot({ path: `${keybarEvidence}${viewport.width}x${viewport.height}-${state}.png` });
 
-  assert.equal(await page.locator('.topbar #edit-keybar, .topbar #toggle-keybar').count(), 0);
+  assert.equal(await page.locator('.topbar #toggle-keybar, #edit-keybar').count(), 0);
   assert.equal(await collapse.getAttribute('aria-expanded'), 'true');
   assert.equal(await collapse.getAttribute('aria-controls'), 'key-strip');
   assert.equal(await collapse.getAttribute('title'), '키 바 접기');
-  assert.equal(await editor.getAttribute('title'), '키 바 편집');
   const collapseBox = (await collapse.boundingBox())!;
-  const editorBox = (await editor.boundingBox())!;
   const stripBox = (await strip.boundingBox())!;
   const expandedDeck = (await deck.boundingBox())!;
   assert.ok(collapseBox.width >= 44 && collapseBox.height >= 44);
-  assert.ok(editorBox.width >= 44 && editorBox.height >= 44);
-  assert.ok(stripBox.x + stripBox.width <= editorBox.x && editorBox.x + editorBox.width <= collapseBox.x);
-  assert.equal(editorBox.y, collapseBox.y);
+  assert.ok(stripBox.x + stripBox.width <= collapseBox.x);
+  assert.equal(await keyboard.isVisible(), touch);
+  const keyboardBox = touch ? (await keyboard.boundingBox())! : undefined;
+  if (keyboardBox) {
+    assert.ok(keyboardBox.width >= 44 && keyboardBox.height >= 44);
+    assert.ok(stripBox.x + stripBox.width <= keyboardBox.x && keyboardBox.x + keyboardBox.width <= collapseBox.x);
+    assert.equal(keyboardBox.y, collapseBox.y);
+  }
   assert.equal(expandedDeck.y + expandedDeck.height, viewport.height);
   if (viewport.width === 390) {
     const bar = strip.locator('#keybar');
     assert.ok(await bar.evaluate(el => { el.scrollLeft = el.scrollWidth; return el.scrollLeft; }) > 0);
     assert.deepEqual(await collapse.boundingBox(), collapseBox);
-    assert.deepEqual(await editor.boundingBox(), editorBox);
+    assert.deepEqual(await keyboard.boundingBox(), keyboardBox);
     await bar.evaluate(el => { el.scrollLeft = 0; });
   }
   await capture('expanded');
@@ -128,7 +131,7 @@ async function checkKeybarControls(page: Page, ready: () => Promise<void>, grid:
   await settle(page);
   assert.equal(await terminalInput.evaluate(el => document.activeElement === el), true);
   assert.equal(await strip.isVisible(), false);
-  assert.equal(await editor.count(), 0);
+  assert.equal(await keyboard.isVisible(), false);
   assert.equal(await expand.getAttribute('aria-expanded'), 'false');
   assert.equal(await expand.getAttribute('title'), '키 바 펼치기');
   const expandBox = (await expand.boundingBox())!;
@@ -152,7 +155,7 @@ async function checkKeybarControls(page: Page, ready: () => Promise<void>, grid:
   await settle(page);
   assert.equal(await collapse.getAttribute('aria-expanded'), 'true');
   assert.equal(await collapse.evaluate(el => document.activeElement === el), true);
-  assert.equal(await editor.isVisible(), true);
+  assert.equal(await keyboard.isVisible(), touch);
   assert.deepEqual(await grid(), initialGrid);
 }
 

@@ -304,8 +304,9 @@ try {
     assert.equal(await desktop.locator('.ws-num').count(), 0);
     assert.deepEqual(await desktop.locator('.space').first().locator('.tab > ul').evaluateAll(
       groups => groups.map(group => group.children.length)), [2, 2]);
-    // Image attachment and editor stay with the input controls; the additional keyboard button is for touch.
-    assert.equal(await desktop.locator('.key-actions > #attach-image + #image-picker ~ #edit-keybar').count(), 1);
+    // Image attachment stays with the input controls; key bar editing is in settings only.
+    assert.equal(await desktop.locator('.key-actions > #attach-image + #image-picker').count(), 1);
+    assert.equal(await desktop.getByRole('button', { name: '키 바 편집', exact: true }).count(), 0);
     assert.equal(await desktop.locator('#open-keyboard').isVisible(), false);
     // The grid size is not chrome: it appears mid-terminal only while the font size changes.
     const readout = desktop.locator('#grid-readout');
@@ -356,11 +357,16 @@ try {
     await ready(desktop);
     await key(desktop, '후속 메시지').click();
     assert.equal((await logical()).at(-1), 'ctrl+q');
-    const opener = desktop.getByRole('button', { name: '키 바 편집', exact: true });
+    const opener = desktop.locator('#settings-edit-keybar');
     const dialog = desktop.getByRole('dialog');
-    await opener.click();
+    const showEditor = async () => {
+      await openSettings(desktop);
+      await opener.click();
+    };
+    await showEditor();
     await dialog.getByRole('button', { name: '기본값으로 되돌리기' }).click();
     await dialog.getByRole('button', { name: '닫기', exact: true }).click();
+    await closeSettings(desktop);
     assert.deepEqual(await keyLabels(desktop), piPresetLabels);
     assert.deepEqual(JSON.parse((await desktop.evaluate(name => localStorage.getItem(name), piStorage))!), defaultEntries('pi'));
 
@@ -443,7 +449,7 @@ try {
       return input?.kind === 'raw' && input.data;
     }), '\x1b[17~');
     await desktop.evaluate(() => Object.defineProperty(crypto, 'randomUUID', { value: undefined, configurable: true }));
-    await opener.click();
+    await showEditor();
     await dialog.waitFor();
     const character = dialog.getByRole('textbox', { name: '글자 한 개' });
     const modifier = (name: string) => dialog.getByRole('button', { name, exact: true });
@@ -461,6 +467,7 @@ try {
     await desktop.keyboard.press('Escape');
     await dialog.waitFor({ state: 'hidden' });
     assert.equal(await opener.evaluate(el => document.activeElement === el), true);
+    await closeSettings(desktop);
     const shellKeys = () => desktop.locator('#keybar button').evaluateAll(elements => elements.map(item => item.getAttribute('aria-label')));
     const saved = await shellKeys();
     assert.equal(saved[0], '탭 이름');
@@ -470,7 +477,7 @@ try {
     await ready(desktop);
     await shell.click();
     assert.deepEqual(await shellKeys(), saved);
-    await opener.click();
+    await showEditor();
     const special = dialog.getByRole('combobox', { name: '특수키' });
     const addKey = dialog.getByRole('button', { name: '키 추가', exact: true });
     await character.fill('unknown+t');
@@ -492,6 +499,7 @@ try {
     await dialog.getByText('ctrl+shift+super+t', { exact: true }).waitFor();
     assert.equal(await dialog.getByRole('alert').isVisible(), false);
     await dialog.getByRole('button', { name: '닫기', exact: true }).click();
+    await closeSettings(desktop);
     assert.deepEqual(await keyDescription(desktop, '팀패널'),
       { visible: '팀패널', title: 'Ctrl+Shift+Super+T', description: 'Ctrl+Shift+Super+T' });
     await key(desktop, '팀패널').click();
@@ -500,10 +508,11 @@ try {
     await ready(desktop);
     await shell.click();
     await key(desktop, '팀패널').waitFor();
-    await opener.click();
+    await showEditor();
     await dialog.getByText('ctrl+shift+super+t', { exact: true }).waitFor();
     await dialog.getByRole('button', { name: '기본값으로 되돌리기' }).click();
     await dialog.getByRole('button', { name: '닫기', exact: true }).click();
+    await closeSettings(desktop);
     assert.equal((await shellKeys())[0], 'Esc');
     assert.ok(!(await shellKeys()).includes('단어 지우기'));
     for (const profile of ['Claude Code', 'Codex']) {
@@ -590,6 +599,7 @@ try {
     assert.equal(await phone.locator('#profile').textContent(), '셸과 기타');
     await key(phone, '보존 키').waitFor();
     await phone.locator('#storage-notice').filter({ hasText: '원본을 따로 보관합니다.' }).waitFor();
+    await openSettings(phone);
     await phone.getByRole('button', { name: '키 바 편집' }).tap();
     const phoneEditor = phone.getByRole('dialog');
     assert.equal(await phoneEditor.evaluate(el => el.scrollWidth <= el.clientWidth), true);
