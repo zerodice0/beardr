@@ -8,7 +8,12 @@ function currentView(): View | undefined {
   return view === 'panes' || view === 'settings' ? view : undefined;
 }
 
-export function bindSidebar(options: { onDrawerOpen(): void; onSettingsOpen(): void }) {
+export function bindSidebar(options: {
+  onTriggerPointerDown(event: PointerEvent): void;
+  beforeViewOpen(): void;
+  onDrawerOpen(): void;
+  onSettingsOpen(): void;
+}) {
   const workbench = byId('workbench');
   const drawer = byId<HTMLDialogElement>('pane-drawer');
   const rail = byId('pane-rail');
@@ -29,6 +34,7 @@ export function bindSidebar(options: { onDrawerOpen(): void; onSettingsOpen(): v
     const showSettings = view === 'settings';
     const showDrawer = narrow.matches && view === 'panes';
 
+    if ((showDrawer && !wasDrawer) || (showSettings && !wasSettings)) options.beforeViewOpen();
     if (wasDrawer && !showDrawer) drawer.close();
     const parent = narrow.matches ? drawer : rail;
     if (panel.parentElement !== parent) parent.append(panel);
@@ -68,6 +74,7 @@ export function bindSidebar(options: { onDrawerOpen(): void; onSettingsOpen(): v
   }
 
   for (const trigger of [menu, heading]) {
+    trigger.addEventListener('pointerdown', event => { if (narrow.matches) options.onTriggerPointerDown(event); });
     trigger.addEventListener('click', () => { if (narrow.matches) enter('panes'); });
   }
   byId('close-drawer').addEventListener('click', back);
@@ -75,6 +82,7 @@ export function bindSidebar(options: { onDrawerOpen(): void; onSettingsOpen(): v
   let pointerOnBackdrop = false;
   drawer.addEventListener('pointerdown', event => { pointerOnBackdrop = event.target === drawer; });
   drawer.addEventListener('click', event => { if (event.target === drawer && pointerOnBackdrop) back(); });
+  openSettings.addEventListener('pointerdown', options.onTriggerPointerDown);
   openSettings.addEventListener('click', () => enter('settings'));
   closeSettings.addEventListener('click', back);
   document.addEventListener('keydown', event => {

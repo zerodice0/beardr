@@ -116,6 +116,145 @@ async function checkPaneRefresh(page: Page, origin: string) {
   assert.equal(await page.locator('#pane-status').textContent(), 'summary 4');
 }
 
+// Use the same application with a recording FakeTransport; the production
+// entry does not expose a global or add test events to the application.
+function recordDemoInput(page: Page) {
+  return page.route('**/src/bootstrap.ts', route => route.fulfill({ contentType: 'application/javascript', body: `
+    import { FakeTransport } from '/src/fake-transport.ts';
+    import { start, showStartupError } from '/src/main.ts';
+    window.demoInputs = [];
+    for (const id of ['workbench', 'pane-toggle', 'demo-badge']) document.getElementById(id).hidden = false;
+    document.getElementById('access-screen').hidden = true;
+    start(new FakeTransport(async input => {
+      window.demoInputs.push(input);
+      if (window.holdDemoSend) await window.holdDemoSend;
+    }), { demo: true }).catch(showStartupError);` }));
+}
+
+async function checkMobileIme(page: Page) {
+  const editor = page.locator('#terminal textarea');
+  const inputState = () => editor.evaluate(el => {
+    const active = document.activeElement;
+    return {
+      editor: active === el,
+      editable: active instanceof HTMLElement && (active.isContentEditable || active.matches('textarea, input')),
+      mode: active?.getAttribute('inputmode') ?? '',
+    };
+  });
+  const closed = { editor: false, editable: false, mode: '' };
+  assert.deepEqual(await inputState(), closed, 'Mobile attach must not focus a text editor');
+  const button = key(page, 'Esc');
+  await button.tap({ timeout: 5_000 });
+  assert.deepEqual(await inputState(), closed, 'A key bar tap must not focus an editor');
+  await page.locator('#terminal canvas').first().tap();
+  assert.deepEqual(await inputState(), { editor: true, editable: true, mode: '' }, 'The canvas tap must enable text input');
+
+  // Android Back can dismiss the keyboard without blurring. Chromium's mobile
+  // emulation has no OS keyboard, so observe the cancellation at the DOM edge.
+  const bar = page.locator('#keybar');
+  const logical = () => page.evaluate(() => window.demoInputs.flatMap(input => input.kind === 'logical' ? input.keys : []));
+  const tapState = () => bar.getAttribute('data-test-touchend');
+  await bar.evaluate(el => el.addEventListener('touchend', event => {
+    el.setAttribute('data-test-touchend', String(event.defaultPrevented));
+  }));
+  const beforeTap = (await logical()).length;
+  await button.tap({ timeout: 5_000 });
+  assert.equal(await tapState(), 'true', 'Key bar touchend must not reactivate the focused editor');
+  assert.deepEqual((await logical()).slice(beforeTap), ['esc'], 'One touch tap must send exactly one key');
+  assert.equal((await inputState()).editor, true, 'Touch cancellation must not steal editor focus');
+  await editor.blur();
+  await button.tap({ timeout: 5_000 });
+  assert.deepEqual(await inputState(), closed, 'A tap after editor blur must not refocus it');
+
+  const cdp = await page.context().newCDPSession(page);
+  const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd', x?: number, y?: number) =>
+    cdp.send('Input.dispatchTouchEvent', { type, touchPoints: x === undefined || y === undefined ? [] : [{ x, y }] });
+  try {
+    const beforeSwipe = await logical();
+    const strip = await bar.boundingBox();
+    assert.ok(strip);
+    const x = strip.x + strip.width * 0.8, y = strip.y + strip.height / 2;
+    assert.equal(await page.evaluate(({ x, y }) => !!document.elementFromPoint(x, y)?.closest('#keybar button'), { x, y }), true);
+    await touch('touchStart', x, y);
+    try {
+      for (let step = 1; step <= 8; step++) await touch('touchMove', x - strip.width * 0.6 * step / 8, y);
+    } finally { await touch('touchEnd'); }
+    await page.waitForFunction(() => document.getElementById('keybar')!.scrollLeft > 20);
+    assert.deepEqual(await logical(), beforeSwipe, 'A horizontal swipe over a key must scroll without sending it');
+
+    const arrow = key(page, '위');
+    await arrow.scrollIntoViewIfNeeded();
+    const box = await arrow.boundingBox();
+    assert.ok(box);
+    const beforeHold = (await logical()).length;
+    await touch('touchStart', box.x + box.width / 2, box.y + box.height / 2);
+    try {
+      await page.waitForFunction(count => window.demoInputs.filter(input => input.kind === 'logical').length >= count + 2,
+        beforeHold, { timeout: 3_000 });
+    } finally { await touch('touchEnd'); }
+    assert.equal(await tapState(), 'true', 'Releasing a held key must also cancel touchend');
+    const held = (await logical()).slice(beforeHold);
+    assert.ok(held.length >= 2 && held.every(item => item === 'up'), 'Holding a key must repeat only that key');
+    // Check that release stops the timer across multiple repeat periods.
+    await page.waitForTimeout(150);
+    assert.deepEqual((await logical()).slice(beforeHold), held, 'Release must stop touch repeat');
+
+    const composition = page.locator('.ghostty-composition-view');
+    const setComposition = async (text: string) => {
+      await cdp.send('Input.imeSetComposition', { text, selectionStart: text.length, selectionEnd: text.length });
+      await composition.waitFor({ state: text ? 'visible' : 'hidden' });
+      if (text) assert.equal(await composition.textContent(), text);
+    };
+    const assertNoPreeditSent = async (text: string) => {
+      assert.equal(await page.evaluate(text => window.demoInputs.some(input => input.kind === 'raw' && input.data.includes(text)), text),
+        false, 'Navigation must not send the unfinished syllable to either pane');
+    };
+    const drawer = page.locator('#pane-drawer');
+    const toggle = page.locator('#toggle-keybar');
+    await page.locator('#terminal canvas').first().tap();
+    await setComposition('간');
+    const latch = key(page, 'Ctrl');
+    await latch.tap();
+    assert.equal(await latch.getAttribute('aria-pressed'), 'true');
+    for (const expanded of [false, true]) {
+      await toggle.tap();
+      assert.equal(await toggle.getAttribute('aria-expanded'), String(expanded));
+      assert.equal((await inputState()).editor, true, 'Toggling the key bar must keep the active editor focused');
+      assert.equal(await composition.textContent(), '간');
+      await assertNoPreeditSent('간');
+    }
+    assert.equal(await latch.getAttribute('aria-pressed'), 'false');
+    for (const [trigger, target, text] of [['#pane-menu', '셸', '간'], ['#pane-toggle', 'Codex', '닭']] as const) {
+      if (text !== '간') {
+        await page.locator('#terminal canvas').first().tap();
+        await setComposition(text);
+      }
+      await page.locator(trigger).tap();
+      await drawer.waitFor();
+      assert.equal(await drawer.evaluate(el => el.contains(document.activeElement)), true);
+      await composition.waitFor({ state: 'hidden' });
+      await assertNoPreeditSent(text);
+      await drawer.getByRole('button', { name: target, exact: true }).tap();
+      await drawer.waitFor({ state: 'hidden' });
+      await page.getByRole('main', { name: target, exact: true }).waitFor();
+      await ready(page);
+      await setComposition('');
+      await assertNoPreeditSent(text);
+    }
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.locator('#open-settings').waitFor();
+    await page.locator('#terminal canvas').first().tap();
+    await setComposition('값');
+    await page.locator('#open-settings').click();
+    await page.locator('#settings-screen').waitFor();
+    await setComposition('');
+    await closeSettings(page);
+    await assertNoPreeditSent('값');
+    console.log('IME and key bar: tap, swipe, repeat, collapse preserved focus and preedit; drawer and settings discarded preedit');
+  } finally { await cdp.detach(); }
+}
+
 try {
   await server.listen();
   const address = server.httpServer?.address();
@@ -174,18 +313,7 @@ try {
     await desktop.screenshot({ path: `${evidence}desktop-1440x900.png` });
     await reachLastKey(desktop);
 
-    // Use the same application with a recording FakeTransport; the production
-    // entry does not expose a global or add test events to the application.
-    await desktop.route('**/src/bootstrap.ts', route => route.fulfill({ contentType: 'application/javascript', body: `
-      import { FakeTransport } from '/src/fake-transport.ts';
-      import { start, showStartupError } from '/src/main.ts';
-      window.demoInputs = [];
-      for (const id of ['workbench', 'pane-toggle', 'demo-badge']) document.getElementById(id).hidden = false;
-      document.getElementById('access-screen').hidden = true;
-      start(new FakeTransport(async input => {
-        window.demoInputs.push(input);
-        if (window.holdDemoSend) await window.holdDemoSend;
-      }), { demo: true }).catch(showStartupError);` }));
+    await recordDemoInput(desktop);
     await desktop.evaluate(([name, value]) => localStorage.setItem(name, value), [piStorage, customizedPiBar]);
     await desktop.reload();
     await ready(desktop);
@@ -198,7 +326,9 @@ try {
     await desktop.locator('#terminal textarea').focus();
     await desktop.keyboard.press('Control+PageUp');
     await desktop.keyboard.press('Shift+Delete');
-    assert.deepEqual(await desktop.evaluate(() => window.demoInputs.filter(input => input.kind === 'raw').map(input => input.data).slice(-3)),
+    // Mode and device-attribute replies from the fixture can arrive during key input.
+    assert.deepEqual(await desktop.evaluate(() => window.demoInputs.flatMap(input =>
+      input.kind === 'raw' && !input.data.startsWith('\x1b[?') ? [input.data] : [])),
       ['\x1b[5~', '\x1b[5;5~', '\x1b[3;2~']);
     await desktop.getByRole('button', { name: 'pi · 키 변경', exact: true }).click();
     await ready(desktop);
@@ -475,6 +605,13 @@ try {
     const refreshPage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     try { await checkPaneRefresh(refreshPage, origin); } finally { await refreshPage.close(); }
     await checkSidebar(browser, origin);
+    const imePhone = await browser.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 1, isMobile: true, hasTouch: true });
+    try {
+      await recordDemoInput(imePhone);
+      await imePhone.goto(origin);
+      await ready(imePhone);
+      await checkMobileIme(imePhone);
+    } finally { await imePhone.close(); }
     await checkTerminalControls(browser, origin);
     await checkTerminalFontFallback(browser, origin);
     await checkKeyboardViewport(browser, origin);
