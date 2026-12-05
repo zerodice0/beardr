@@ -43,7 +43,9 @@ Ovis에 있는 아래 기능은 넣지 않는다. 필요해지면 사용자 승�
 | 화면 | pane 목록 + `herdr terminal attach` (herdr TUI 전체를 띄우지 않는다) |
 | 앱 페어링 | herdr-terminal-android의 `herdr-mobile pair`와 `herdrpair:v1` 형식을 재사용한다 |
 | 웹 | 호스트에 최소 WebSocket 게이트웨이를 새로 작성한다. 인증과 흐름 제어는 Ovis 설계를 따른다 |
-| 게이트웨이 런타임 | Rust. 앱과 SSH·페어링 코드를 공유하고 실행 파일 하나로 배포한다 |
+| 게이트웨이 런타임 | Rust. 앱과 SSH·페어링 코드를 공유하고 실행 파일 하나로 만든다 |
+| 호스트 배포 (2026-12-05) | Ovis처럼 herdr 플러그인으로 묶는다. 저장소에 `herdr-plugin.toml`을 두고, herdr가 켜질 때 게이트웨이를 띄우며, start·stop·status 동작과 "Phone setup" pane(페어링 코드·QR)을 둔다. 설치할 때 호스트에서 소스를 빌드한다(Rust cargo와 Node 필요) |
+| 단계 순서 (2026-12-05) | 4단계(웹 게이트웨이)를 2단계(Android 앱)보다 먼저 하고, 계획의 4단계 범위를 처음부터 모두 만든다 |
 | 호스트 도우미 | 이 저장소에 `herdr-mobile pair`와 같은 형식의 명령을 두고, 웹 페어링 코드·QR도 함께 맡긴다 |
 | 에이전트 | pi 우선. Claude Code와 Codex는 기본 동작을 보장한다 |
 | 이름 | beardr (bear + herdr) |
@@ -118,7 +120,7 @@ Ovis 설계에서 터미널에 필요한 부분만 가져온다.
 
 - 기본은 `127.0.0.1` 바인드. 밖에서는 `tailscale serve`를 거쳐 들어온다.
 - 인증
-  - `Tailscale-User-Login`이 PC 주인과 같으면 통과
+  - PC 주인의 기기면 코드 없이 통과한다. 신원은 `Tailscale-User-Login` 헤더만 믿지 않고 tailscaled LocalAPI `whois`로 확인하며, 요청은 tailscale serve만 보낼 수 있는 경로로 받는다(2026-12-05 보안 검토)
   - 그 밖의 기기는 10분 유효 6자리 코드(5회 틀리면 폐기)로 페어링, HttpOnly 쿠키 유지, 해지 가능
   - QR에는 serve HTTPS 주소와 페어링 코드를 담는다
 - 터미널
@@ -230,8 +232,10 @@ pi의 주요 단축키는 수식키가 붙은 Enter·Tab·화살표다(Shift+Ent
 - Ovis의 재생 시험 3종(`terminal-safari-ime-regression.ts`, `terminal-ipad-ime-regression.ts`, `android-ime-regression.ts`)을 옮겨 통과한다.
 - Gboard와 삼성 키보드 실기기에서 `한글`, `갑사`(받침 이동), 조합 중 Backspace, `가나다 ` → Backspace 2번 → `한글` → Enter가 정확한 바이트로 도착한다.
 
-### 4. 웹 게이트웨이
+### 4. 웹 게이트웨이 (2026-12-05 사용자 결정으로 2단계보다 먼저)
 
+- herdr 플러그인으로 설치하면 herdr와 함께 게이트웨이가 뜨고, "Phone setup" pane에 페어링 코드와 QR이 보인다.
+- 프런트엔드에 WebSocket Transport를 넣고, '보안 후속 과제'의 붙여넣기 제어 문자 처리와 4단계 항목, 백그라운드 ACK 문제를 해결한다.
 - `tailscale serve` 뒤에서 본인 기기는 코드 없이, 다른 기기는 코드·QR 페어링으로 들어온다. 직접 `/api/session`을 열면 401이다.
 - 흐름 제어 기준(256/64 KiB, 4008, 128 KiB 재전송)을 시험으로 확인한다.
 
