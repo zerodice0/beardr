@@ -20,9 +20,20 @@ const OWNER: &str = "100.64.0.1";
 const GUEST: &str = "100.64.0.2";
 
 async fn fake_local(path: &Path) -> JoinHandle<()> {
+    fake_local_with_status(path, || {
+        Json(
+            json!({"BackendState":"Running", "Self":{"ID":"self","TailscaleIPs":["100.64.0.6","fd7a:115c:a1e0::7"],"UserID":1,"DNSName":"pc.tail.ts.net."}}),
+        )
+    })
+}
+
+fn fake_local_with_status(
+    path: &Path,
+    status: impl Fn() -> Json<Value> + Clone + Send + Sync + 'static,
+) -> JoinHandle<()> {
     let listener = UnixListener::bind(path).unwrap();
     let routes = Router::new()
-        .route("/localapi/v0/status", get(|| async { Json(json!({"BackendState":"Running", "Self":{"ID":"self","TailscaleIPs":["100.64.0.6","fd7a:115c:a1e0::7"],"UserID":1,"DNSName":"pc.tail.ts.net."}})) }))
+        .route("/localapi/v0/status", get(move || { let status = status.clone(); async move { status() } }))
         .route("/localapi/v0/whois", get(|Query(query): Query<std::collections::HashMap<String, String>>| async move {
             let response = match query.get("addr").map(String::as_str) {
                 Some("100.64.0.1:0") => json!({"Node":{"StableID":"owner","User":1}, "UserProfile":{"ID":1}}),
@@ -47,6 +58,7 @@ fn app(dir: &Path, socket: PathBuf) -> Arc<App> {
         auth: Mutex::new(Auth::load(dir.join("devices.json")).unwrap()),
         local: LocalApi(dir.join("local.sock")),
         identity_limit: Default::default(),
+        self_cache: Default::default(),
         herdr: Herdr {
             socket,
             binary: "herdr".into(),
@@ -485,8 +497,9 @@ async fn rejects_overload_before_opening_localapi_socket() {
     let app = app(dir.path(), dir.path().join("missing.sock"));
     let listener = UnixListener::bind(&app.local.0).unwrap();
     let now = Instant::now();
-    let permits: Vec<_> = (0..IDENTITY_CONCURRENT)
-        .map(|_| app.identity_limit.admit(now).unwrap())
+    let ip = OWNER.parse().unwrap();
+    let permits: Vec<_> = (0..IP_CONCURRENT)
+        .map(|_| app.identity_limit.admit(ip, now).unwrap())
         .collect();
     let response = router(app.clone())
         .oneshot(req("GET", "/api/session", OWNER).body(body()).unwrap())
@@ -498,12 +511,257 @@ async fn rejects_overload_before_opening_localapi_socket() {
         .await
         .is_err());
     drop(permits);
-    for _ in IDENTITY_CONCURRENT..IDENTITY_BURST as usize {
-        assert!(app.identity_limit.admit(now).is_some());
+    for _ in IP_CONCURRENT..IP_BURST as usize {
+        assert!(app.identity_limit.admit(ip, now).is_some());
     }
-    assert!(app.identity_limit.admit(now).is_none());
+    assert!(app.identity_limit.admit(ip, now).is_none());
     assert!(app
         .identity_limit
-        .admit(now + Duration::from_millis(65))
+        .admit(ip, now + Duration::from_millis(125))
         .is_some());
+}
+
+#[tokio::test]
+async fn one_peer_cannot_exhaust_other_peers_identity_budget_or_pairing() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(dir.path(), dir.path().join("missing.sock"));
+    let local = fake_local(&app.local.0).await;
+    let flood = "100.64.0.3";
+    let ip = flood.parse().unwrap();
+    let now = Instant::now();
+    let code = app.auth.lock().unwrap().issue(now);
+    let router = router(app.clone());
+    let session = |ip| {
+        router
+            .clone()
+            .oneshot(req("GET", "/api/session", ip).body(body()).unwrap())
+    };
+    for _ in 0..(IP_BURST as usize - IP_CONCURRENT) {
+        assert!(app.identity_limit.admit(ip, now).is_some());
+    }
+    let permits: Vec<_> = (0..IP_CONCURRENT)
+        .map(|_| app.identity_limit.admit(ip, now).unwrap())
+        .collect();
+    assert_eq!(
+        session(flood).await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(session(OWNER).await.unwrap().status(), StatusCode::OK);
+    let response = router
+        .clone()
+        .oneshot(
+            req("POST", "/api/devices/pair", GUEST)
+                .header("origin", ORIGIN)
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"code":code}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let cookie = response.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let paired = router
+        .oneshot(
+            req("GET", "/api/session", GUEST)
+                .header("cookie", cookie)
+                .body(body())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(paired.status(), StatusCode::OK);
+    drop(permits);
+    local.abort();
+}
+
+#[test]
+fn identity_keeps_global_caps_and_prunes_only_idle_peers() {
+    let limit = IdentityLimit::default();
+    let now = Instant::now();
+    let address = |i| IpAddr::V4(Ipv4Addr::from(i));
+    let permits: Vec<_> = (0..IDENTITY_CONCURRENT)
+        .map(|i| limit.admit(address(i as u32), now).unwrap())
+        .collect();
+    assert!(limit.admit(address(300), now).is_none());
+    drop(permits);
+    for i in IDENTITY_CONCURRENT..IDENTITY_BURST as usize {
+        assert!(limit.admit(address(i as u32), now).is_some());
+    }
+    assert!(limit.admit(address(300), now).is_none());
+    let later = now + IP_IDLE;
+    let active = limit
+        .admit(address(400), now + Duration::from_millis(10))
+        .unwrap();
+    let fresh = limit.admit(address(500), later).unwrap();
+    assert_eq!(limit.0.lock().unwrap().peers.len(), 2);
+    drop((active, fresh));
+}
+
+#[tokio::test]
+async fn cached_self_cannot_grant_owner_after_identity_change() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(dir.path(), dir.path().join("missing.sock"));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let phase = Arc::new(AtomicUsize::new(0));
+    let local = fake_local_with_status(&app.local.0, {
+        let calls = calls.clone();
+        let phase = phase.clone();
+        move || {
+            calls.fetch_add(1, SeqCst);
+            let (id, ip) = match phase.load(SeqCst) {
+                0 => ("self", "100.64.0.6"),
+                1 => ("owner", "100.64.0.6"),
+                _ => ("self", OWNER),
+            };
+            Json(
+                json!({"BackendState":"Running", "Self":{"ID":id,"TailscaleIPs":[ip],"UserID":1,"DNSName":HOST}}),
+            )
+        }
+    });
+    let curl = router(app);
+    let session = |ip| {
+        curl.clone()
+            .oneshot(req("GET", "/api/session", ip).body(body()).unwrap())
+    };
+    for _ in 0..3 {
+        assert_eq!(
+            session(GUEST).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(calls.load(SeqCst), 1, "non-owner lookups should reuse Self");
+    assert_eq!(session(OWNER).await.unwrap().status(), StatusCode::OK);
+    phase.store(1, SeqCst);
+    assert_eq!(
+        session(OWNER).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        calls.load(SeqCst),
+        3,
+        "a candidate owner must check the new Self ID"
+    );
+    // Refill the cache with the old identity before testing an IP-only change.
+    let phase_time = Duration::from_millis(2050);
+    tokio::time::sleep(phase_time).await;
+    phase.store(0, SeqCst);
+    assert_eq!(session(OWNER).await.unwrap().status(), StatusCode::OK);
+    phase.store(2, SeqCst);
+    assert_eq!(
+        session(OWNER).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        calls.load(SeqCst),
+        5,
+        "a candidate owner must check the new Self IP"
+    );
+    local.abort();
+}
+
+#[tokio::test]
+async fn advancing_slow_observer_is_closed_after_ten_seconds_and_writer_resumes() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("herdr.sock");
+    let mut app = app(dir.path(), socket.clone());
+    let script = dir.path().join("attach");
+    // The writer starts output after both subscribers join. Hold the PTY open after the flood.
+    std::fs::write(&script, "#!/bin/sh\nstty raw -echo\nprintf '\\033[?2026h'\ndd bs=1 count=1 of=/dev/null 2>/dev/null\ndd if=/dev/zero bs=8192 count=40 2>/dev/null\nexec cat\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    Arc::get_mut(&mut app).unwrap().herdr.binary = script.into();
+    let local = fake_local(&app.local.0).await;
+    let fake = UnixListener::bind(socket).unwrap();
+    let api = tokio::spawn(async move {
+        let (mut conn, _) = fake.accept().await.unwrap();
+        let mut request = String::new();
+        BufReader::new(&mut conn)
+            .read_line(&mut request)
+            .await
+            .unwrap();
+        conn.write_all(b"{\"id\":\"beardr\",\"result\":{\"panes\":[{\"pane_id\":\"p1\",\"terminal_id\":\"t1\",\"workspace_id\":\"w1\",\"tab_id\":\"tab1\"}]}}\n").await.unwrap();
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let web = tokio::spawn(axum::serve(listener, router(app.clone())).into_future());
+    let attach = json!({"type":"attach","hostId":"local","terminalId":"t1","cols":80,"rows":24});
+    let (mut writer, _) = tokio_tungstenite::connect_async(ws_request(addr, ORIGIN))
+        .await
+        .unwrap();
+    write(&mut writer, attach.clone()).await;
+    ready(&mut writer).await;
+    let (mut observer, _) = tokio_tungstenite::connect_async(ws_request(addr, ORIGIN))
+        .await
+        .unwrap();
+    write(&mut observer, attach).await;
+    let snapshot = read(&mut observer).await;
+    assert_eq!(snapshot["role"], "observer");
+    write(&mut writer, json!({"type":"input","id":1,"data":"x"})).await;
+
+    let writer = async {
+        let mut offset = 0;
+        let mut accepted = false;
+        while offset < 320 * 1024 || !accepted {
+            let msg = writer.next().await.unwrap().unwrap().into_text().unwrap();
+            let msg: Value = serde_json::from_str(&msg).unwrap();
+            match msg["type"].as_str() {
+                Some("pty-data") => {
+                    offset = msg["offset"].as_u64().unwrap();
+                    write(&mut writer, json!({"type":"pty-ack","offset":offset})).await;
+                }
+                Some("input-accepted") => accepted = true,
+                _ => panic!("unexpected writer message: {msg}"),
+            }
+        }
+    };
+    let observer = async {
+        let mut offset = snapshot["offset"].as_u64().unwrap();
+        while offset < 256 * 1024 {
+            let msg = read(&mut observer).await;
+            assert_eq!(msg["type"], "pty-data");
+            offset = msg["offset"].as_u64().unwrap();
+        }
+        let blocked_at = Instant::now();
+        let mut ack = 0;
+        let mut trickle = tokio::time::interval(Duration::from_millis(500));
+        loop {
+            tokio::select! {
+                _ = trickle.tick() => {
+                    ack += 1;
+                    write(&mut observer, json!({"type":"pty-ack","offset":ack})).await;
+                }
+                msg = observer.next() => {
+                    let msg: Value = serde_json::from_str(&msg.unwrap().unwrap().into_text().unwrap()).unwrap();
+                    assert_eq!(msg["reason"], "flow-control");
+                    break;
+                }
+            }
+        }
+        assert!(ack >= 10, "ACKs had to keep advancing through the pause");
+        assert!(
+            blocked_at.elapsed() >= Duration::from_millis(9500),
+            "observer hit the idle limit, not the hard limit"
+        );
+        let close = observer.next().await.unwrap().unwrap();
+        assert!(matches!(close, WsMessage::Close(Some(frame)) if u16::from(frame.code) == 4008));
+    };
+    let outcome = timeout(Duration::from_secs(13), async {
+        tokio::join!(writer, observer);
+    })
+    .await;
+    app.stop.send_replace(true);
+    app.terminals.wait_for_exit().await;
+    web.abort();
+    local.abort();
+    api.await.unwrap();
+    outcome.expect("advancing ACKs must not keep the writer blocked indefinitely");
 }

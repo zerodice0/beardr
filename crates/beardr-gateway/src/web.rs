@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     future::{pending, Future},
     net::{IpAddr, Ipv4Addr},
     path::{Component, PathBuf},
@@ -21,14 +22,11 @@ use axum::{
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::{
-    sync::{watch, Semaphore, SemaphorePermit},
-    time::timeout,
-};
+use tokio::{sync::watch, time::timeout};
 
 use crate::{
     auth::{Auth, PairError, COOKIE_AGE, COOKIE_NAME},
-    host::{self, Herdr, LocalApi, NodeIdentity},
+    host::{self, Herdr, LocalApi, NodeIdentity, SelfCache},
     terminal::{Chunk, End, Input, Subscription, Terminals},
 };
 
@@ -36,6 +34,7 @@ pub struct App {
     pub auth: Mutex<Auth>,
     pub local: LocalApi,
     pub identity_limit: IdentityLimit,
+    pub self_cache: SelfCache,
     pub herdr: Herdr,
     pub home: PathBuf,
     pub pi_dir: PathBuf,
@@ -53,36 +52,106 @@ enum Access {
     Device(String),
 }
 
-const IDENTITY_BURST: f64 = 32.0;
-const IDENTITY_PER_SECOND: f64 = 16.0;
-const IDENTITY_CONCURRENT: usize = 8;
+const IP_BURST: f64 = 16.0;
+const IP_PER_SECOND: f64 = 8.0;
+const IP_CONCURRENT: usize = 4;
+const IDENTITY_BURST: f64 = 256.0;
+const IDENTITY_PER_SECOND: f64 = 128.0;
+const IDENTITY_CONCURRENT: usize = 64;
+const IP_BUCKETS: usize = 4096;
+const IP_IDLE: Duration = Duration::from_secs(10);
 
-pub struct IdentityLimit {
-    concurrent: Semaphore,
-    budget: Mutex<(Instant, f64)>,
+struct Bucket {
+    last: Instant,
+    tokens: f64,
+    in_flight: usize,
+}
+
+impl Bucket {
+    fn new(now: Instant, burst: f64) -> Self {
+        Self {
+            last: now,
+            tokens: burst,
+            in_flight: 0,
+        }
+    }
+
+    fn available(&mut self, now: Instant, burst: f64, rate: f64, concurrency: usize) -> bool {
+        let elapsed = now.saturating_duration_since(self.last);
+        self.last = self.last.max(now);
+        self.tokens = (self.tokens + elapsed.as_secs_f64() * rate).min(burst);
+        self.tokens >= 1.0 && self.in_flight < concurrency
+    }
+
+    fn acquire(&mut self) {
+        self.tokens -= 1.0;
+        self.in_flight += 1;
+    }
+}
+
+pub struct IdentityLimit(Mutex<IdentityBuckets>);
+
+struct IdentityBuckets {
+    global: Bucket,
+    peers: HashMap<IpAddr, Bucket>,
+    next_sweep: Instant,
 }
 
 impl Default for IdentityLimit {
     fn default() -> Self {
-        Self {
-            concurrent: Semaphore::new(IDENTITY_CONCURRENT),
-            budget: Mutex::new((Instant::now(), IDENTITY_BURST)),
-        }
+        let now = Instant::now();
+        Self(Mutex::new(IdentityBuckets {
+            global: Bucket::new(now, IDENTITY_BURST),
+            peers: HashMap::new(),
+            next_sweep: now + IP_IDLE,
+        }))
+    }
+}
+
+struct IdentityPermit<'a>(&'a IdentityLimit, IpAddr);
+
+impl Drop for IdentityPermit<'_> {
+    fn drop(&mut self) {
+        let mut buckets = self.0 .0.lock().unwrap();
+        buckets.global.in_flight -= 1;
+        buckets.peers.get_mut(&self.1).unwrap().in_flight -= 1;
     }
 }
 
 impl IdentityLimit {
-    fn admit(&self, now: Instant) -> Option<SemaphorePermit<'_>> {
-        let permit = self.concurrent.try_acquire().ok()?;
-        let mut budget = self.budget.lock().unwrap();
-        let elapsed = now.saturating_duration_since(budget.0);
-        budget.0 = budget.0.max(now);
-        budget.1 = (budget.1 + elapsed.as_secs_f64() * IDENTITY_PER_SECOND).min(IDENTITY_BURST);
-        if budget.1 < 1.0 {
+    fn admit(&self, ip: IpAddr, now: Instant) -> Option<IdentityPermit<'_>> {
+        let mut state = self.0.lock().unwrap();
+        let IdentityBuckets {
+            global,
+            peers,
+            next_sweep,
+        } = &mut *state;
+        if !global.available(
+            now,
+            IDENTITY_BURST,
+            IDENTITY_PER_SECOND,
+            IDENTITY_CONCURRENT,
+        ) {
             return None;
         }
-        budget.1 -= 1.0;
-        Some(permit)
+        if now >= *next_sweep {
+            peers.retain(|_, bucket| {
+                bucket.in_flight != 0 || now.saturating_duration_since(bucket.last) < IP_IDLE
+            });
+            *next_sweep = now + IP_IDLE;
+        }
+        if peers.len() >= IP_BUCKETS && !peers.contains_key(&ip) {
+            return None;
+        }
+        let peer = peers
+            .entry(ip)
+            .or_insert_with(|| Bucket::new(now, IP_BURST));
+        if !peer.available(now, IP_BURST, IP_PER_SECOND, IP_CONCURRENT) {
+            return None;
+        }
+        peer.acquire();
+        global.acquire();
+        Some(IdentityPermit(self, ip))
     }
 }
 
@@ -114,11 +183,11 @@ impl App {
         let address = ingress(headers).ok_or(IdentityError::Unknown)?;
         let _permit = self
             .identity_limit
-            .admit(Instant::now())
+            .admit(address, Instant::now())
             .ok_or(IdentityError::Busy)?;
         let (node, owner) = self
             .local
-            .identify(address)
+            .identify(address, &self.self_cache)
             .await
             .map_err(|_| IdentityError::Unknown)?;
         let token = headers

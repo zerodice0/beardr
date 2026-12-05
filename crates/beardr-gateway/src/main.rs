@@ -9,7 +9,7 @@ use std::{
     env,
     fs::{self, DirBuilder},
     io::{self, Read},
-    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -69,37 +69,19 @@ impl Config {
             .clone()
             .or_else(|| herdr_path.clone())
             .unwrap_or_else(|| root.clone().into());
-        let hash = <sha2::Sha256 as sha2::Digest>::digest(key.as_encoded_bytes());
-        let name = format!(".beardr-{}", hex::encode(&hash[..6]));
-        let persistent = secure_child(&home.join(&name))?;
-        let (state, devices_dir) = if let Some(state) = get("BEARDR_STATE_DIR") {
-            let state = secure_child(&absolute(state, "BEARDR_STATE_DIR")?)?;
-            (state.clone(), state)
+        let override_path = get("BEARDR_STATE_DIR")
+            .map(|value| absolute(value, "BEARDR_STATE_DIR"))
+            .transpose()?;
+        let state = state_path(&home, &key, override_path.as_deref())?;
+        let devices_dir = if let Some(path) = plugin_dir.filter(|_| override_path.is_none()) {
+            let dir = absolute(path, "herdr plugin state directory")?;
+            // herdr's state directory may not yet exist on first start.
+            protected_ancestor(&dir)?;
+            fs::create_dir_all(&dir)?;
+            secure_child(&dir.join("beardr-private"))?
         } else {
-            let runtime = if cfg!(target_os = "macos") {
-                "TMPDIR"
-            } else {
-                "XDG_RUNTIME_DIR"
-            };
-            let state = env::var_os(runtime)
-                .map(PathBuf::from)
-                .filter(|dir| socket_runtime(dir, &name).is_ok())
-                .and_then(|dir| secure_child(&dir.join(&name)).ok())
-                .unwrap_or_else(|| persistent.clone());
-            let devices_dir = if let Some(path) = plugin_dir {
-                let dir = absolute(path, "herdr plugin state directory")?;
-                // herdr's state directory may not yet exist on first start.
-                protected_ancestor(&dir)?;
-                fs::create_dir_all(&dir)?;
-                secure_child(&dir.join("beardr-private"))?
-            } else {
-                persistent
-            };
-            (state, devices_dir)
+            state.clone()
         };
-        std::os::unix::net::SocketAddr::from_pathname(state.join("http.sock")).context(
-            "gateway socket path is too long; set BEARDR_STATE_DIR to a shorter protected path",
-        )?;
         let devices = devices_dir.join("devices.json");
         let default_local = if cfg!(target_os = "macos") {
             "/var/run/tailscaled.socket"
@@ -198,16 +180,39 @@ fn secure_child(path: &Path) -> Result<PathBuf> {
     Ok(parent.join(path.file_name().context("missing gateway state name")?))
 }
 
-fn socket_runtime(dir: &Path, name: &str) -> Result<()> {
-    ensure!(dir.is_absolute(), "runtime directory must be absolute");
-    let stat = fs::metadata(dir)?;
+fn state_path(home: &Path, key: &std::ffi::OsStr, override_path: Option<&Path>) -> Result<PathBuf> {
+    let hash = <sha2::Sha256 as sha2::Digest>::digest(key.as_encoded_bytes());
+    let default = home.join(format!(".beardr-{}", hex::encode(&hash[..6])));
+    let state = secure_child(override_path.unwrap_or(&default))?;
+    std::os::unix::net::SocketAddr::from_pathname(state.join("http.sock")).context(
+        "gateway socket path is too long; set BEARDR_STATE_DIR to a shorter protected path",
+    )?;
+    Ok(state)
+}
+
+fn gateway_lock(home: &Path, state: &Path) -> Result<Flock<fs::File>> {
+    // Keep the lock anchor out of the socket directory, even for a volatile override.
+    // Lock a directory inode so there is no stale lock file for socket cleanup to unlink.
+    let root = secure_child(&home.join(".beardr-locks"))?;
     ensure!(
-        stat.uid() == geteuid().as_raw() && stat.mode() & 0o077 == 0,
-        "runtime directory must be private to the current user"
+        !root.starts_with(state),
+        "gateway state must not contain its lock directory"
     );
-    let state = secure_child(&dir.join(name))?;
-    std::os::unix::net::SocketAddr::from_pathname(state.join("http.sock"))?;
-    Ok(())
+    ensure!(
+        !state.starts_with(&root),
+        "gateway state must not be in its lock directory"
+    );
+    private_directory(&root)?;
+    let hash = <sha2::Sha256 as sha2::Digest>::digest(state.as_os_str().as_encoded_bytes());
+    let path = root.join(hex::encode(hash));
+    private_directory(&path)?;
+    let anchor = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_DIRECTORY)
+        .open(path)?;
+    Flock::lock(anchor, FlockArg::LockExclusiveNonblock)
+        .map_err(|(_, err)| err)
+        .context("gateway already running or lock unavailable")
 }
 
 fn executable_fingerprint() -> Result<String> {
@@ -250,15 +255,59 @@ fn private_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn bind(path: PathBuf) -> Result<UnixListener> {
-    match fs::remove_file(&path) {
-        Ok(()) => {}
+struct BoundPath {
+    path: PathBuf,
+    inode: (u64, u64),
+}
+
+impl BoundPath {
+    fn inode(path: &Path) -> io::Result<(u64, u64)> {
+        let stat = fs::symlink_metadata(path)?;
+        if !stat.file_type().is_socket() || stat.uid() != geteuid().as_raw() {
+            return Err(io::Error::other("not an owned Unix socket"));
+        }
+        Ok((stat.dev(), stat.ino()))
+    }
+
+    fn unchanged(&self) -> bool {
+        Self::inode(&self.path).is_ok_and(|inode| inode == self.inode)
+    }
+}
+
+impl Drop for BoundPath {
+    fn drop(&mut self) {
+        if self.unchanged() {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn bind(path: PathBuf) -> Result<(UnixListener, BoundPath)> {
+    match BoundPath::inode(&path) {
+        Ok(_) => fs::remove_file(&path).context("remove stale gateway socket")?,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err).context("remove stale gateway socket"),
+        Err(err) => return Err(err).context("refusing to replace gateway socket path"),
     }
     let listener = UnixListener::bind(&path).with_context(|| format!("bind {}", path.display()))?;
-    std::fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-    Ok(listener)
+    let bound = BoundPath {
+        inode: BoundPath::inode(&path)?,
+        path,
+    };
+    fs::set_permissions(&bound.path, fs::Permissions::from_mode(0o600))?;
+    Ok((listener, bound))
+}
+
+async fn check_bindings(bindings: [&BoundPath; 2]) -> Result<()> {
+    loop {
+        for binding in bindings {
+            ensure!(
+                binding.unchanged(),
+                "gateway socket removed or replaced: {}",
+                binding.path.display()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
 }
 
 struct TrustedListener {
@@ -329,35 +378,39 @@ async fn control(listener: UnixListener, app: Arc<App>, status: String) {
 
 async fn run(config: Config) -> Result<()> {
     config.herdr.check_socket()?;
-    let status = format!("running {}", fingerprint().await?);
+    let _lock = gateway_lock(&config.home, &config.state)?;
+    let build = fingerprint().await;
+    if let Err(err) = &build {
+        eprintln!("Warning: could not determine gateway build: {err:#}");
+    }
+    let mut status = format!("running {}", build.as_deref().unwrap_or("-"));
+    if let Some(warning) = config.herdr.version_warning().await {
+        eprintln!("{warning}");
+        status.push(' ');
+        status.push_str(&warning);
+    }
     private_directory(&config.state)?;
-    let lock = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(config.state.join("gateway.lock"))?;
-    let _lock = Flock::lock(lock, FlockArg::LockExclusiveNonblock)
-        .map_err(|(_, err)| err)
-        .context("gateway already running or lock unavailable")?;
-    let backend_path = config.backend();
-    let control_path = config.control();
     let device_dir = config
         .devices
         .parent()
         .context("missing device storage directory")?;
     private_directory(device_dir)?;
+    let backend_path = config.backend();
+    let control_path = config.control();
     let auth = Auth::load(config.devices)?;
+    let (backend, backend_path) = bind(backend_path)?;
+    let (ctl, control_path) = bind(control_path)?;
     let listener = TrustedListener {
-        listener: bind(backend_path.clone())?,
+        listener: backend,
         uid: config.daemon_uid,
     };
-    let ctl = bind(control_path.clone())?;
     let (stop, mut shutdown) = watch::channel(false);
     let (revocations, _) = watch::channel(0);
     let app = Arc::new(App {
         auth: Mutex::new(auth),
         local: config.local,
         identity_limit: Default::default(),
+        self_cache: Default::default(),
         herdr: config.herdr,
         home: config.home,
         pi_dir: config.pi_dir,
@@ -377,14 +430,15 @@ async fn run(config: Config) -> Result<()> {
         _ = sigterm.recv() => Ok(()),
         _ = tokio::signal::ctrl_c() => Ok(()),
         _ = shutdown.changed() => Ok(()),
+        result = check_bindings([&backend_path, &control_path]) => result,
     };
     request_stop.send_replace(true);
     server.abort();
     ctl_task.abort();
     // The terminal workers observe stop, close their PTYs and reap all attach children.
     app.terminals.wait_for_exit().await;
-    let _ = fs::remove_file(control_path);
-    let _ = fs::remove_file(backend_path);
+    drop(backend_path);
+    drop(control_path);
     outcome
 }
 
@@ -439,7 +493,8 @@ async fn main() -> Result<()> {
         "status" => {
             let status = ask(&config, "status").await?;
             ensure!(plugin::is_running(&status), "gateway not running");
-            plugin::report_running(&status, "beardr gateway running").await
+            plugin::report_running(&status, "beardr gateway running").await;
+            Ok(())
         }
         "phone-setup" => plugin::phone_setup(&config).await,
         _ => bail!("usage: beardr-gateway [run|start|stop|status|phone-setup]"),
@@ -460,18 +515,39 @@ mod tests {
         fs::create_dir(&shared).unwrap();
         fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
         assert!(secure_child(&shared.join("beardr")).is_err());
-        assert!(socket_runtime(&shared, "beardr").is_err());
         assert_eq!(
             secure_child(&safe.join("beardr")).unwrap(),
             safe.canonicalize().unwrap().join("beardr")
         );
-        socket_runtime(&safe, "beardr").unwrap();
         let alias = dir.path().join("alias");
         symlink(&safe, &alias).unwrap();
         assert_eq!(
             secure_child(&alias.join("beardr")).unwrap(),
             safe.canonicalize().unwrap().join("beardr")
         );
+    }
+
+    #[test]
+    fn default_state_is_short_and_home_based_or_requires_an_explicit_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = std::ffi::OsStr::new("/long/herdr/config/path/session.sock");
+        let state = state_path(dir.path(), key, None).unwrap();
+        assert_eq!(
+            state.parent(),
+            Some(dir.path().canonicalize().unwrap().as_path())
+        );
+        assert_eq!(state.file_name().unwrap().len(), ".beardr-".len() + 12);
+        assert_ne!(
+            state,
+            state_path(dir.path(), std::ffi::OsStr::new("other"), None).unwrap()
+        );
+        let long_home = dir.path().join("a".repeat(108));
+        private_directory(&long_home).unwrap();
+        assert!(state_path(&long_home, key, None)
+            .unwrap_err()
+            .to_string()
+            .contains("BEARDR_STATE_DIR"));
+        assert_eq!(state_path(&long_home, key, Some(&state)).unwrap(), state);
     }
 
     #[tokio::test]

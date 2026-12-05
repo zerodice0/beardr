@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
-import { fitsPaste, sanitizePaste } from '../src/terminal-paste.ts';
+import { fitsPaste, needsPasteConfirmation, sanitizePaste } from '../src/terminal-paste.ts';
 import { GatewayError, webSocketStream } from '../src/web-transport.ts';
 
 class TestSocket extends EventTarget {
@@ -112,6 +112,13 @@ test('paste strips escape and C0/C1 controls and converts line breaks to returns
   assert.equal(sanitizePaste(text, false), '가[201~나\r 다🙂');
 });
 
+test('only an unbracketed paste containing a line break needs confirmation', () => {
+  for (const newline of ['\r', '\n', '\r\n']) {
+    assert.equal(needsPasteConfirmation(`가${newline}`, false), true);
+    assert.equal(needsPasteConfirmation(`가${newline}`, true), false);
+  }
+  assert.equal(needsPasteConfirmation('한 줄\t', false), false);
+});
 
 test('paste limit counts UTF-8 bytes and oversized input does not close or block the socket', async () => {
   assert.equal(fitsPaste('a'.repeat(32768)), true);

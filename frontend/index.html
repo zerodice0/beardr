@@ -113,6 +113,14 @@
       <button id="confirm-revoke" type="submit" value="confirm">기기 해지</button>
     </form>
   </dialog>
+  <dialog id="paste-dialog" class="access-dialog" role="alertdialog" aria-labelledby="paste-title" aria-describedby="paste-info">
+    <h2 id="paste-title">줄바꿈이 있는 텍스트 붙여넣기</h2>
+    <p id="paste-info">줄바꿈을 Enter 키 입력으로 보냅니다. 붙여넣으면 명령이 바로 실행될 수 있습니다.</p>
+    <footer class="editor-footer">
+      <button type="button" data-cancel autofocus>취소</button>
+      <button type="button" data-confirm>붙여넣기</button>
+    </footer>
+  </dialog>
   <script type="module" src="/src/bootstrap.ts"></script>
 </body>
 </html>

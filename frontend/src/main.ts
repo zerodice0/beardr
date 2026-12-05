@@ -19,6 +19,7 @@ const status = byId('connection-status');
 const dimensions = byId('dimensions');
 const connectionAction = byId<HTMLButtonElement>('connection-action');
 const container = byId('terminal');
+const pasteDialog = byId<HTMLDialogElement>('paste-dialog');
 const bar = byId('keybar');
 const strip = byId('key-strip');
 const prevKeys = byId<HTMLButtonElement>('prev-keys');
@@ -80,7 +81,7 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
   const paths = new Map<string, string>();
   let storage: Storage | undefined;
   try { storage = localStorage; } catch { /* Storage may be blocked by the browser. */ }
-  let session: { pane: PaneInfo; terminal: Terminal; events: AbortController; stream?: Stream;
+  let session: { pane: PaneInfo; terminal: Terminal; events: AbortController; stream?: Stream; cancelPaste?: () => void;
     observer?: ResizeObserver; finished?: boolean } | undefined;
   let hidden = document.visibilityState === 'hidden';
   let visibilityCycle = Number(hidden);
@@ -273,6 +274,7 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
     if (session !== current || current.finished) return;
     current.finished = true;
     ready = false;
+    current.cancelPaste?.();
     held.clear();
     edit.disabled = true;
     enableConnectionAction('다시 연결', current);
@@ -369,7 +371,7 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
       input?.setAttribute('aria-label', `${pane.label} 터미널 입력`);
       fit.fit();
       const stream = current.stream = transport.attach(pane.host.id, pane.terminalId, terminal.cols, terminal.rows, { takeover });
-      bindTerminalPaste(container, terminal, () => session === current && ready,
+      current.cancelPaste = bindTerminalPaste(container, terminal, pasteDialog, () => session === current && ready,
         () => showNotice('붙여넣을 텍스트가 32 KiB를 넘어 보내지 않았습니다. 나눠서 붙여넣으세요.'), current.events.signal);
       const updateSize = ({ cols, rows }: { cols: number; rows: number }) => {
         dimensions.textContent = `${cols}×${rows}`;

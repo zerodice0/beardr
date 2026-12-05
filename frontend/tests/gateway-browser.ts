@@ -23,6 +23,31 @@ async function until(condition: () => unknown, message: string, timeout = 8500) 
   do { if (condition()) return; await pause(25); } while (Date.now() < end);
   assert.fail(message);
 }
+async function installPasteModeFixture(page: Page) {
+  // herdr 0.9.5 always enables bracketed paste on its outer attach. Replace a
+  // disposable shell marker with an equally long DEC reset on the browser side.
+  await page.addInitScript(() => {
+    const add = WebSocket.prototype.addEventListener;
+    WebSocket.prototype.addEventListener = function (this: WebSocket, type: string,
+      listener: EventListenerOrEventListenerObject, options?: boolean | AddEventListenerOptions) {
+      if (type !== 'message' || typeof listener !== 'function') return add.call(this, type, listener, options);
+      add.call(this, type, event => {
+        if (!(event instanceof MessageEvent) || typeof event.data !== 'string') return listener.call(this, event);
+        const frame = JSON.parse(event.data);
+        if (frame.type === 'snapshot' || frame.type === 'pty-data') {
+          const marker = 'BEARDR_PASTE_OFF';
+          const bytes = atob(frame.data);
+          if (bytes.includes(marker)) {
+            frame.data = btoa(bytes.replaceAll(marker, '\x1b[?2004l'.padEnd(marker.length)));
+            return listener.call(this, new MessageEvent('message', { data: JSON.stringify(frame) }));
+          }
+        }
+        return listener.call(this, event);
+      }, options);
+    };
+  });
+}
+
 async function paste(page: Page, text: string, source: 'paste' | 'beforeinput' = 'paste') {
   await page.locator('#terminal textarea').evaluate((el, { text, source }) => {
     el.focus();
@@ -41,6 +66,7 @@ await withGateway(evidence, async ({ origin, issueCode }) => {
     const errors: string[] = [];
     const owner = await browser.newPage({ ignoreHTTPSErrors: true, viewport: { width: 1440, height: 900 } });
     owner.setDefaultTimeout(9000);
+    await installPasteModeFixture(owner);
     owner.on('pageerror', error => errors.push(error.message));
     const frames = observe(owner);
     const panes = owner.waitForResponse('**/api/panes');
@@ -108,9 +134,45 @@ await withGateway(evidence, async ({ origin, issueCode }) => {
     await ready(owner);
     console.log('paste: clipboard and beforeinput strip controls; oversized paste is rejected without disconnect');
 
+    const bracketedAt = frames.sent.length;
+    await paste(owner, '  \n ');
+    await until(() => frames.sent.slice(bracketedAt).some(frame => frame.data === '\x1b[200~  \n \x1b[201~'), 'Bracketed multiline paste was not sent directly');
+    const dialogName = '줄바꿈이 있는 텍스트 붙여넣기';
+    assert.equal(await owner.getByRole('alertdialog', { name: dialogName }).isVisible(), false);
+    const clearAt = frames.received.length;
+    await owner.locator('#terminal textarea').press('Control+C');
+    await until(() => frames.output(clearAt).includes('BEARDR_READY$'), 'Shell prompt missing after clearing bracketed paste');
+    const disableAt = frames.received.length;
+    await command("printf '%s%s\\n' 'BEARDR_' 'PASTE_OFF'");
+    await until(() => frames.output(disableAt).includes('BEARDR_PASTE_OFF'), 'Paste-mode fixture marker missing');
+    const dialog = owner.getByRole('alertdialog', { name: dialogName });
+    const cancelPaste = dialog.getByRole('button', { name: '취소' });
+    const singleAt = frames.sent.length;
+    await paste(owner, ' ');
+    await until(() => frames.sent.slice(singleAt).some(frame => frame.data === ' '), 'Single-line paste needs no confirmation');
+    const statusAt = frames.sent.length;
+    await paste(owner, ':\r\n:\r:\n');
+    await dialog.waitFor();
+    assert.equal(await cancelPaste.evaluate(el => el === document.activeElement), true);
+    await owner.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'hidden' });
+    assert.ok(!frames.sent.slice(statusAt).some(frame => frame.type === 'input'));
+    await paste(owner, ':\r\n:\r:\n');
+    await dialog.waitFor();
+    await owner.keyboard.press('Tab');
+    const confirmPaste = dialog.getByRole('button', { name: '붙여넣기', exact: true });
+    assert.equal(await confirmPaste.evaluate(el => el === document.activeElement), true);
+    assert.ok(!frames.sent.slice(statusAt).some(frame => frame.type === 'input'));
+    await owner.keyboard.press('Enter');
+    await dialog.waitFor({ state: 'hidden' });
+    await until(() => frames.sent.slice(statusAt).some(frame => frame.data === ':\r:\r:\r'), 'Confirmed paste must send CR for each line break');
+    assert.deepEqual(frames.sent.slice(statusAt).filter(frame => frame.type === 'input').map(frame => frame.data), [':\r:\r:\r']);
+    console.log('paste: bracketed multiline and unbracketed single-line paste immediately; Escape cancels, Tab and Enter confirm');
+
     const mobile = await browser.newPage({ ignoreHTTPSErrors: true, viewport: { width: 390, height: 844 },
       isMobile: true, hasTouch: true });
     mobile.setDefaultTimeout(9000);
+    await installPasteModeFixture(mobile);
     mobile.on('pageerror', error => errors.push(error.message));
     const deviceFrames = observe(mobile);
     const code = await issueCode();
@@ -137,12 +199,30 @@ await withGateway(evidence, async ({ origin, issueCode }) => {
     await ready(mobile);
     await owner.getByText('다른 클라이언트가 연결을 가져갔습니다.').waitFor();
     await mobile.screenshot({ path: `${evidence}device-390x844.png` });
+    const triggerOff = deviceFrames.received.length;
+    await mobile.locator('#terminal textarea').press('Control+U');
+    await mobile.keyboard.insertText("printf '%s%s\\n' 'BEARDR_' 'PASTE_OFF'");
+    await mobile.locator('#terminal textarea').press('Enter');
+    await until(() => deviceFrames.output(triggerOff).includes('BEARDR_PASTE_OFF'), 'Mobile paste-mode marker missing');
+    const mobilePasteAt = deviceFrames.sent.length;
+    await paste(mobile, ':\n:\n', 'beforeinput');
+    const mobileDialog = mobile.getByRole('alertdialog', { name: dialogName });
+    await mobileDialog.waitFor();
+    const box = await mobileDialog.boundingBox();
+    assert.ok(box && box.x >= 0 && box.y >= 0 && box.x + box.width <= 390 && box.y + box.height <= 844);
+    await mobile.screenshot({ path: `${evidence}paste-390x844.png` });
+    await mobileDialog.getByRole('button', { name: '취소' }).tap();
+    assert.ok(!deviceFrames.sent.slice(mobilePasteAt).some(frame => frame.type === 'input'));
+    await paste(mobile, ':\r\n:\n', 'beforeinput');
+    await mobileDialog.getByRole('button', { name: '붙여넣기', exact: true }).tap();
+    await until(() => deviceFrames.sent.slice(mobilePasteAt).some(frame => frame.data === ':\r:\r'), 'Mobile confirmation did not send returns');
     await owner.getByRole('button', { name: '다시 가져오기' }).click();
     await ready(owner);
     await mobile.getByText('다른 클라이언트가 연결을 가져갔습니다.').waitFor();
     assert.ok(frames.sent.some(frame => frame.type === 'take-over'));
     assert.ok(deviceFrames.sent.some(frame => frame.type === 'take-over'));
     console.log('pairing: 401 + 4 tries, QR removed, replay, 390×844, takeover in both directions');
+    console.log('paste on 390×844: beforeinput requires confirmation; touch cancels or sends CR after confirmation');
 
     // Chromium headless does not consistently mark other tabs hidden. Deterministically simulate
     // visibilitychange and rAF suspension, while preserving WebSocket and parser execution.

@@ -77,24 +77,38 @@ pub fn frontend_build() -> Result<()> {
     Ok(())
 }
 
-pub fn is_running(status: &str) -> bool {
-    status == "running"
-        || status.strip_prefix("running ").is_some_and(|hash| {
-            hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-        })
-}
-
-fn current(status: &str, fingerprint: &str) -> bool {
-    status.strip_prefix("running ") == Some(fingerprint)
-}
-
-pub async fn report_running(status: &str, message: &str) -> Result<()> {
-    if current(status, &fingerprint().await?) {
-        println!("{message}");
-    } else {
-        println!("{message} with a different build; run stop, then start to load this build");
+fn running_status(status: &str) -> Option<(&str, Option<&str>)> {
+    if status == "running" {
+        return Some(("-", None));
     }
-    Ok(())
+    let rest = status.strip_prefix("running ")?;
+    let (hash, warning) = match rest.split_once(' ') {
+        Some((hash, warning)) if warning.starts_with("Warning: ") => (hash, Some(warning)),
+        Some(_) => return None,
+        None => (rest, None),
+    };
+    (hash == "-" || (hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())))
+        .then_some((hash, warning))
+}
+
+pub fn is_running(status: &str) -> bool {
+    running_status(status).is_some()
+}
+
+fn build_note(status: &str, fingerprint: Option<&str>) -> &'static str {
+    match (running_status(status), fingerprint) {
+        (_, None) => "; could not compare gateway builds",
+        (Some((hash, _)), Some(fingerprint)) if hash == fingerprint => "",
+        _ => " with a different or unknown build; run stop, then start to load this build",
+    }
+}
+
+pub async fn report_running(status: &str, message: &str) {
+    let build = fingerprint().await;
+    println!("{message}{}", build_note(status, build.as_deref().ok()));
+    if let Some((_, Some(warning))) = running_status(status) {
+        println!("{warning}");
+    }
 }
 
 pub fn phone_open() -> Result<()> {
@@ -126,7 +140,8 @@ fn phone_binary(path: Option<std::ffi::OsString>) -> Result<PathBuf> {
 pub async fn start(config: &Config) -> Result<()> {
     if let Ok(status) = ask(config, "status").await {
         if is_running(&status) {
-            return report_running(&status, "beardr gateway already running").await;
+            report_running(&status, "beardr gateway already running").await;
+            return Ok(());
         }
     }
     config.herdr.check_socket()?;
@@ -152,7 +167,8 @@ pub async fn start(config: &Config) -> Result<()> {
     for _ in 0..50 {
         if let Ok(status) = ask(config, "status").await {
             if is_running(&status) {
-                return report_running(&status, "beardr gateway started").await;
+                report_running(&status, "beardr gateway started").await;
+                return Ok(());
             }
         }
         if child.try_wait()?.is_some() {
@@ -160,7 +176,8 @@ pub async fn start(config: &Config) -> Result<()> {
             tokio::time::sleep(Duration::from_millis(100)).await;
             if let Ok(status) = ask(config, "status").await {
                 if is_running(&status) {
-                    return report_running(&status, "beardr gateway already running").await;
+                    report_running(&status, "beardr gateway already running").await;
+                    return Ok(());
                 }
             }
             break;
@@ -188,9 +205,15 @@ fn configure(mut value: Value, host_port: &str, port: u16, target: &str) -> Resu
         ensure!(cfg.is_object(), "unexpected Serve config");
         let tcp = cfg.pointer(&format!("/TCP/{port}"));
         let matching = cfg.pointer(&format!("/Web/{host_port}"));
-        let exact = allow_exact
-            && tcp == Some(&json!({"HTTPS":true}))
-            && matching.and_then(|web| web.pointer("/Handlers/~1/Proxy")) == Some(&json!(target));
+        let proxy = matching
+            .and_then(|web| web.pointer("/Handlers/~1/Proxy"))
+            .and_then(Value::as_str);
+        let exact = allow_exact && tcp == Some(&json!({"HTTPS":true})) && proxy == Some(target);
+        if let Some(previous) =
+            proxy.filter(|path| allow_exact && path.starts_with("unix:") && *path != target)
+        {
+            bail!("Serve port {port} points to {previous:?}, not the current gateway socket {target:?}. No settings changed. If this is an older beardr setup, stop that gateway and review or remove its old Serve handler manually before rerunning Phone setup. To keep the existing handler, set BEARDR_HTTPS_PORT to an unused port instead");
+        }
         if let Some(web) = cfg.get("Web").filter(|v| !v.is_null()) {
             let web = web.as_object().context("unexpected Serve Web map")?;
             ensure!(
@@ -254,7 +277,6 @@ async fn setup(config: &Config) -> Result<()> {
         io::stdin().is_terminal(),
         "Phone setup requires an interactive terminal"
     );
-    start(config).await?;
     let status = config.local.status().await?;
     ensure!(
         status.backend_state == "Running",
@@ -293,7 +315,9 @@ async fn setup(config: &Config) -> Result<()> {
     } else {
         serde_json::from_slice(&bytes)?
     };
-    if let Some(new) = configure(previous, &host_port, config.port, &target)? {
+    let update = configure(previous, &host_port, config.port, &target)?;
+    start(config).await?;
+    if let Some(new) = update {
         let etag = headers
             .get("etag")
             .context("Tailscale Serve supplied no ETag")?
@@ -335,9 +359,16 @@ mod tests {
         assert!(is_running(&status));
         assert!(is_running("running"));
         assert!(!is_running("running malformed"));
-        assert!(current(&status, &hash));
-        assert!(!current(&status, &"ff".repeat(32)));
-        assert!(!current("running", &hash));
+        assert_eq!(build_note(&status, Some(&hash)), "");
+        assert!(build_note(&status, Some(&"ff".repeat(32))).contains("stop"));
+        assert!(build_note("running", Some(&hash)).contains("stop"));
+        assert!(build_note(&status, None).contains("could not compare"));
+        let warning = "Warning: unsupported herdr version";
+        assert_eq!(
+            running_status(&format!("running {hash} {warning}")),
+            Some((hash.as_str(), Some(warning)))
+        );
+        assert!(is_running(&format!("running - {warning}")));
         assert!(phone_binary(None).is_err());
         assert!(phone_binary(Some("herdr".into())).is_err());
         assert_eq!(
@@ -360,7 +391,13 @@ mod tests {
         assert!(configure(next.clone(), host, 443, target)
             .unwrap()
             .is_none());
-        assert!(configure(next, host, 443, "unix:/other").is_err());
+        let err = configure(next, host, 443, "unix:/other")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(target));
+        assert!(err.contains("unix:/other"));
+        assert!(err.contains("No settings changed"));
+        assert!(err.contains("BEARDR_HTTPS_PORT"));
         for other in [
             json!({"AllowFunnel":{(host):true}}),
             json!({"Foreground":{"run":{"TCP":{"443":{"HTTPS":true}}}}}),

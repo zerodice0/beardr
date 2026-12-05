@@ -6,7 +6,8 @@ use std::{
     net::IpAddr,
     os::unix::fs::{FileTypeExt, MetadataExt},
     path::{Component, Path, PathBuf},
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use anyhow::{bail, ensure, Context, Result};
@@ -29,6 +30,7 @@ use tokio::{
 };
 
 const API_TIMEOUT: Duration = Duration::from_secs(3);
+const SELF_TTL: Duration = Duration::from_secs(2);
 const BINDINGS_MAX: u64 = 256 * 1024;
 
 #[derive(Clone)]
@@ -88,6 +90,39 @@ pub struct SelfNode {
     pub dns_name: String,
 }
 
+#[derive(Default)]
+pub struct SelfCache(Mutex<Option<(Instant, Arc<SelfNode>)>>);
+
+impl SelfCache {
+    fn get(&self) -> Option<Arc<SelfNode>> {
+        self.0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(since, _)| since.elapsed() < SELF_TTL)
+            .map(|(_, node)| node.clone())
+    }
+}
+
+impl SelfNode {
+    fn is_owner(&self, peer: &Whois, ip: IpAddr) -> bool {
+        peer.node.tags.as_ref().is_none_or(Vec::is_empty)
+            && peer.node.primary_routes.as_ref().is_none_or(Vec::is_empty)
+            && self.tags.as_ref().is_none_or(Vec::is_empty)
+            && !self.stable_id.is_empty()
+            && peer.node.stable_id != self.stable_id
+            && self
+                .ips
+                .as_ref()
+                .is_some_and(|ips| !ips.is_empty() && !ips.contains(&ip))
+            && peer.node.user == self.user
+            && peer
+                .profile
+                .as_ref()
+                .is_some_and(|profile| profile.id == self.user)
+    }
+}
+
 impl LocalApi {
     pub async fn call(
         &self,
@@ -136,34 +171,49 @@ impl LocalApi {
         Ok(serde_json::from_slice(&body)?)
     }
 
+    async fn refresh_self(&self, cache: &SelfCache) -> Result<Arc<SelfNode>> {
+        let checked_at = Instant::now();
+        let result = self.status().await.and_then(|status| {
+            ensure!(
+                status.backend_state == "Running",
+                "Tailscale is not running"
+            );
+            status.local.context("no Tailscale Self node").map(Arc::new)
+        });
+        let mut cached = cache.0.lock().unwrap();
+        match &result {
+            Ok(local)
+                if cached
+                    .as_ref()
+                    .is_none_or(|(since, _)| *since <= checked_at) =>
+            {
+                *cached = Some((checked_at, local.clone()));
+            }
+            Err(_) => *cached = None,
+            _ => {}
+        }
+        result
+    }
+
     /// The address must have been overwritten by Serve on a separately authenticated Unix peer.
-    pub async fn identify(&self, ip: IpAddr) -> Result<(NodeIdentity, bool)> {
+    pub async fn identify(&self, ip: IpAddr, cache: &SelfCache) -> Result<(NodeIdentity, bool)> {
         let addr = std::net::SocketAddr::new(ip, 0);
         let (status, _, body) = self
             .call(&format!("/localapi/v0/whois?addr={addr}"), None)
             .await?;
         ensure!(status.is_success(), "unknown Tailscale peer");
         let peer: Whois = serde_json::from_slice(&body)?;
-        let status = self.status().await?;
-        let local = status.local.context("no Tailscale Self node")?;
-        ensure!(
-            status.backend_state == "Running",
-            "Tailscale is not running"
-        );
         ensure!(
             !peer.node.stable_id.is_empty() && peer.node.user != 0,
             "missing Tailscale peer identity"
         );
-        let owner = peer.node.tags.as_ref().is_none_or(Vec::is_empty)
-            && peer.node.primary_routes.as_ref().is_none_or(Vec::is_empty)
-            && local.tags.as_ref().is_none_or(Vec::is_empty)
-            && !local.stable_id.is_empty()
-            && peer.node.stable_id != local.stable_id
-            && local
-                .ips
-                .is_some_and(|ips| !ips.is_empty() && !ips.contains(&ip))
-            && peer.node.user == local.user
-            && peer.profile.is_some_and(|profile| profile.id == local.user);
+        // Stale Self data can deny automatic authentication, but never grant it.
+        // In particular, a newly assigned Self IP or ID must not become an owner.
+        let owner = if cache.get().is_some_and(|local| !local.is_owner(&peer, ip)) {
+            false
+        } else {
+            self.refresh_self(cache).await?.is_owner(&peer, ip)
+        };
         Ok((
             NodeIdentity {
                 stable_id: peer.node.stable_id,
@@ -192,7 +242,42 @@ pub struct Pane {
     agent: Option<String>,
 }
 
+fn supported_herdr_version(version: &str) -> bool {
+    version.strip_prefix("herdr 0.9.").is_some_and(|patch| {
+        let patch = patch.split(['-', '+']).next().unwrap_or("");
+        !patch.is_empty() && patch.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
 impl Herdr {
+    pub async fn version_warning(&self) -> Option<String> {
+        let detected = timeout(
+            Duration::from_secs(1),
+            tokio::process::Command::new(&self.binary)
+                .arg("--version")
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok());
+        let version = detected
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if version.is_some_and(supported_herdr_version) {
+            return None;
+        }
+        let found = version.map_or_else(
+            || "could not detect the herdr version".to_owned(),
+            |value| format!("found {:?}", value.chars().take(100).collect::<String>()),
+        );
+        Some(format!(
+            "Warning: attach readiness and takeover diagnostics expect herdr 0.9.x; {found}"
+        ))
+    }
     pub fn check_socket(&self) -> Result<()> {
         let stat = std::fs::symlink_metadata(&self.socket).context("stat herdr socket")?;
         ensure!(
