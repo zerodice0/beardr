@@ -306,6 +306,16 @@ export async function checkMobileSelection(browser: Browser, origin: string) {
     await page.waitForFunction(() => window.touchFixture.scrolls.some(request => request.action === 'wheel'));
     assert.equal(await copy.isHidden(), true);
 
+    await touch('touchStart', [await position(7, 5)]); // Printed space after 'before'.
+    await page.waitForTimeout(650);
+    assert.equal(await highlight.count(), 0);
+    const beforeBlankDrag = await page.evaluate(() => window.touchFixture.scrolls.length);
+    await touch('touchMove', [await position(7, 15)]);
+    await touch('touchEnd', []);
+    await page.waitForFunction(from => window.touchFixture.scrolls.slice(from).some(request => request.action === 'wheel'), beforeBlankDrag);
+    assert.equal(await copy.isHidden(), true);
+    await noEditor(page);
+
     await hold(8, 5);
     await touch('touchEnd', []);
     await copy.waitFor();

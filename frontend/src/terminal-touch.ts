@@ -52,8 +52,7 @@ export function bindTerminalTouch(container: HTMLElement, canvas: HTMLCanvasElem
     tap = candidate;
     holdTimer = window.setTimeout(() => {
       if (tap !== candidate || candidate.dragged) return;
-      candidate.held = true;
-      selection.start(candidate.point);
+      candidate.held = selection.start(candidate.point);
     }, HOLD_TIME);
   }, capture);
   document.addEventListener('touchmove', event => {
