@@ -50,6 +50,7 @@ pub struct App {
     pub terminals: Terminals,
     pub stop: watch::Sender<bool>,
     pub revocations: watch::Sender<u64>,
+    pub(crate) graphics: graphics_ws::GraphicsSlot,
 }
 
 type Shared = Arc<App>;

@@ -456,6 +456,7 @@ async fn run(config: Config) -> Result<()> {
         terminals: Terminals::new(shutdown.clone()),
         stop,
         revocations,
+        graphics: Default::default(),
     });
     let ctl_task = tokio::spawn(control(ctl, app.clone(), status));
     let mut sigterm = signal(SignalKind::terminate())?;

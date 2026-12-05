@@ -111,20 +111,24 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
   graphicsSettings.hidden = !!options.demo;
   try { graphicsCheckbox.checked = storage?.getItem(graphicsPreference) === 'true'; } catch { /* Storage is optional. */ }
   let session: { pane: PaneInfo; terminal: Terminal; events: AbortController; stream?: Stream; cancelPaste?: () => void;
-    stopGraphics?: () => void; observer?: ResizeObserver; fitToContainer?: () => void; finished?: boolean } | undefined;
+    stopGraphics?: () => void; refreshGraphics?: () => void; observer?: ResizeObserver; fitToContainer?: () => void; finished?: boolean; connected?: boolean } | undefined;
   function syncGraphics() {
     if (options.demo) return;
     const current = session;
     current?.stopGraphics?.();
-    if (current) current.stopGraphics = undefined;
+    if (current) { current.stopGraphics = undefined; current.refreshGraphics = undefined; }
     if (!graphicsCheckbox.checked) {
       graphicsStatus.textContent = '이 기능을 끈 동안 pi에서는 PI_IMAGE_PROTOCOL=none으로 이미지 전송을 끌 수 있습니다.';
-    } else if (current?.pane.host.id !== 'local') {
+    } else if (!current || current.finished || !current.connected) {
+      graphicsStatus.textContent = '로컬 pane에 연결하면 인라인 이미지를 표시합니다.';
+    } else if (current.pane.host.id !== 'local') {
       graphicsStatus.textContent = '저장 머신의 pane은 아직 지원하지 않습니다.';
-    } else if (!current.finished) {
-      current.stopGraphics = connectTerminalGraphics(current.terminal, current.pane.terminalId, text => {
+    } else {
+      const graphics = connectTerminalGraphics(current.terminal, current.pane.terminalId, text => {
         if (session === current) graphicsStatus.textContent = text;
       });
+      current.stopGraphics = graphics.stop;
+      current.refreshGraphics = graphics.refresh;
     }
   }
   graphicsCheckbox.addEventListener('change', () => {
@@ -370,7 +374,7 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
   function endSession(current: NonNullable<typeof session>, reason: StreamEnd) {
     if (session !== current || current.finished) return;
     current.finished = true;
-    current.stopGraphics?.();
+    syncGraphics();
     ready = false;
     current.cancelPaste?.();
     held.clear();
@@ -423,6 +427,8 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
         if (chunk.data.byteLength) current.terminal.write(chunk.data);
         stream.ack(chunk.offset);
         if (chunk.snapshotRole === 'observer' && !ready && !current.finished && !options.demo) {
+          current.connected = true;
+          syncGraphics();
           setStatus('보기 중 · 입력권 대기');
           enableConnectionAction('연결 가져오기', current, true);
         }
@@ -479,6 +485,7 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
         // Measure once at the final size; Terminal ignores an unchanged grid.
         const size = fit.proposeDimensions();
         if (size) terminal.resize(size.cols, size.rows);
+        current.refreshGraphics?.();
       };
       current.fitToContainer = () => {
         if (!pinching() && !viewportSettling()) fitTerminal();
@@ -540,6 +547,8 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
       void stream.inputReady.then(allowed => {
         if (!allowed || session !== current || current.finished) return;
         ready = true;
+        current.connected = true;
+        syncGraphics();
         edit.disabled = false;
         setStatus(options.demo ? '재생 중' : '연결됨', true);
         connectionAction.hidden = true;

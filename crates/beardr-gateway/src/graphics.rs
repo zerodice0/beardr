@@ -6,37 +6,78 @@
 use anyhow::{bail, ensure, Context, Result};
 use serde::Serialize;
 use serde_json::json;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 use crate::host::Herdr;
 
-pub const CELL_WIDTH: u32 = 8;
-pub const CELL_HEIGHT: u32 = 16;
 const MAX_FRAME: usize = 32 * 1024 * 1024;
-const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+// herdr's transaction limit reserves 2 MiB of its 32 MiB frame for the grid.
+const MAX_IMAGE_BYTES: usize = 30 * 1024 * 1024;
+const MAX_FRAME_ASSETS: usize = 64;
+const MAX_SCENE_DECODED_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_BROWSER_FRAME: usize = 4 + MAX_IMAGE_BYTES + MAX_METADATA_BYTES;
+const MAX_COLS: u32 = 1000;
+const MAX_ROWS: u32 = 600;
 const MAX_METADATA_BYTES: usize = 3 * 1024 * 1024;
 const MAX_PLACEMENTS: usize = 4096;
 const MAX_DIMENSION: u32 = 4096;
 
-pub async fn connect(herdr: &Herdr, terminal_id: &str) -> Result<(UnixStream, String)> {
-    let pane = herdr
-        .pane_for_terminal(terminal_id)
-        .await?
-        .context("missing pane")?;
-    let reply = herdr
-        .rpc("pane.layout", json!({"pane_id":pane.pane_id}))
-        .await?;
-    let area = &reply["layout"]["area"];
-    let cols = area["width"]
-        .as_u64()
-        .filter(|n| (1..=500).contains(n))
-        .context("invalid layout width")?;
-    let rows = area["height"]
-        .as_u64()
-        .filter(|n| (1..=300).contains(n))
-        .context("invalid layout height")?;
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Geometry {
+    pub cols: u32,
+    pub rows: u32,
+    pub cell_width: u32,
+    pub cell_height: u32,
+}
 
+impl Geometry {
+    pub fn validate(self) -> Result<Self> {
+        ensure!(
+            (1..=500).contains(&self.cols)
+                && (1..=300).contains(&self.rows)
+                && (1..=256).contains(&self.cell_width)
+                && (1..=256).contains(&self.cell_height),
+            "invalid browser geometry"
+        );
+        Ok(self)
+    }
+
+    pub fn fit(self, visible_cols: u32, visible_rows: u32, browser: Self) -> Self {
+        fn grow(surface: u32, visible: u32, needed: u32, limit: u32) -> u32 {
+            if visible == 0 || visible >= needed {
+                return surface;
+            }
+            // BSP splits generally keep a fixed fraction of the available cells.
+            // Recheck the actual inner rect after each resize (borders and sidebars vary).
+            (surface * needed).div_ceil(visible).min(limit)
+        }
+        Self {
+            cols: grow(self.cols, visible_cols, browser.cols, MAX_COLS),
+            rows: grow(self.rows, visible_rows, browser.rows, MAX_ROWS),
+            ..self
+        }
+    }
+}
+
+pub async fn baseline(herdr: &Herdr, pane: &str, browser: Geometry) -> Result<Geometry> {
+    let reply = herdr.rpc("pane.layout", json!({"pane_id":pane})).await?;
+    let area = &reply["layout"]["area"];
+    let dimension = |key, max| -> Result<u32> {
+        Ok(area[key]
+            .as_u64()
+            .filter(|n| (1..=u64::from(max)).contains(n))
+            .context("invalid layout size")? as u32)
+    };
+    Ok(Geometry {
+        cols: dimension("width", MAX_COLS)?,
+        rows: dimension("height", MAX_ROWS)?,
+        ..browser
+    })
+}
+
+pub async fn connect(herdr: &Herdr, size: Geometry) -> Result<UnixStream> {
     // remote-client-bridge is a stdio proxy for this socket, but may start a
     // server if one isn't running. Connect only to the already-running local session.
     let stem = herdr
@@ -47,8 +88,8 @@ pub async fn connect(herdr: &Herdr, terminal_id: &str) -> Result<(UnixStream, St
     let socket = herdr.socket.with_file_name(format!("{stem}-client.sock"));
     let mut stream = crate::host::connect_herdr_socket(&socket).await?;
     let hello = json!({
-        "generation":1, "cell_width_px":CELL_WIDTH, "cell_height_px":CELL_HEIGHT,
-        "surface_size":{"cols":cols,"rows":rows}, "pixel_mouse":false,
+        "generation":1, "cell_width_px":size.cell_width, "cell_height_px":size.cell_height,
+        "surface_size":{"cols":size.cols,"rows":size.rows}, "pixel_mouse":false,
         "direct_graphics":false, "endpoint_keybindings":false, "mouse_capture":false,
         "surface_active":true, "snapshot_codecs":["shell.snapshot.v1"],
         "surface_codecs":["shell.surface.v1"], "input_codecs":["shell.input.semantic.v1"],
@@ -81,10 +122,27 @@ pub async fn connect(herdr: &Herdr, terminal_id: &str) -> Result<(UnixStream, St
             && welcome["surface_codec"] == "shell.surface.v1",
         "incompatible herdr graphics endpoint"
     );
-    Ok((stream, pane.pane_id))
+    Ok(stream)
 }
 
-pub async fn frame(stream: &mut UnixStream, buf: &mut Vec<u8>) -> Result<()> {
+pub async fn resize(stream: &mut (impl AsyncWrite + Unpin), size: Geometry) -> Result<()> {
+    // ClientShellResize in herdr 0.9.5's bincode ClientMessage enum.
+    let mut frame = vec![12];
+    for value in [size.cell_width, size.cell_height, size.cols, size.rows] {
+        if value < 251 {
+            frame.push(value as u8);
+        } else {
+            frame.push(251);
+            frame.extend_from_slice(&(value as u16).to_le_bytes());
+        }
+    }
+    frame.push(0); // pixel_mouse
+    stream.write_u32_le(frame.len() as u32).await?;
+    stream.write_all(&frame).await?;
+    Ok(())
+}
+
+pub async fn frame(stream: &mut (impl AsyncRead + Unpin), buf: &mut Vec<u8>) -> Result<()> {
     let len = stream.read_u32_le().await? as usize;
     ensure!((1..=MAX_FRAME).contains(&len), "invalid herdr frame length");
     buf.resize(len, 0);
@@ -143,9 +201,12 @@ impl<'a> Reader<'a> {
         ensure!(n <= self.0.len(), "invalid herdr vector length");
         Ok(n)
     }
-    fn grid(&mut self) -> Result<()> {
+    fn grid(&mut self) -> Result<(u32, u32)> {
         let count = self.count()?;
-        ensure!(count <= 500 * 300, "too many herdr cells");
+        ensure!(
+            count <= (MAX_COLS * MAX_ROWS) as usize,
+            "too many herdr cells"
+        );
         for _ in 0..count {
             self.bytes()?; // symbol
             self.skip(3)?; // foreground, background and modifiers
@@ -154,7 +215,7 @@ impl<'a> Reader<'a> {
                 self.number()?;
             } // hyperlink index
         }
-        self.skip(2)?; // grid size
+        let size = (self.integer()?, self.integer()?);
         if self.flag()? {
             self.skip(2)?;
             self.flag()?;
@@ -164,7 +225,7 @@ impl<'a> Reader<'a> {
             self.bytes()?;
         } // hyperlinks
         self.bytes()?; // direct graphics (not negotiated)
-        Ok(())
+        Ok(size)
     }
     fn asset_key(&mut self, pane: &str) -> Result<Option<AssetKey>> {
         // Only terminal images for the selected pane may leave the gateway.
@@ -196,7 +257,7 @@ impl<'a> Reader<'a> {
                 0 | 1 => {
                     u64::from(width) * u64::from(height) * u64::from(3 + format) == byte_length
                 }
-                2 => width as u64 * height as u64 * 4 <= MAX_IMAGE_BYTES as u64,
+                2 => true,
                 _ => false,
             };
         Ok(image.filter(|_| valid).map(|image| AssetKey {
@@ -217,6 +278,12 @@ struct AssetKey {
     height: u32,
     format: u32,
     byte_length: u64,
+}
+
+impl AssetKey {
+    fn decoded_bytes(&self) -> usize {
+        self.width as usize * self.height as usize * 4
+    }
 }
 
 #[derive(Serialize)]
@@ -242,6 +309,10 @@ struct Metadata {
     visible: bool,
     cols: u32,
     rows: u32,
+    cell_width: u32,
+    cell_height: u32,
+    omitted: Vec<String>,
+    more: bool,
     assets: Vec<AssetKey>,
     placements: Vec<Placement>,
     retained: Vec<String>,
@@ -250,25 +321,62 @@ struct Metadata {
 pub struct Scene<'a> {
     meta: Metadata,
     pixels: Vec<&'a [u8]>,
+    pub grid: (u32, u32),
 }
 
 impl Scene<'_> {
-    pub fn encode(&self, previous: &mut Vec<u8>) -> Result<Option<Vec<u8>>> {
+    pub fn pane_geometry(&self) -> Geometry {
+        Geometry {
+            cols: self.meta.cols,
+            rows: self.meta.rows,
+            cell_width: self.meta.cell_width,
+            cell_height: self.meta.cell_height,
+        }
+    }
+
+    pub fn encode(mut self, previous: &mut Vec<u8>) -> Result<Vec<Vec<u8>>> {
+        let assets = std::mem::take(&mut self.meta.assets);
+        let sources = std::mem::take(&mut self.pixels);
+        let mut packets = Vec::new();
+        let mut batch = Vec::new();
+        let mut decoded = 0;
+        for (asset, pixels) in assets.into_iter().zip(sources) {
+            let cost = asset.decoded_bytes();
+            if decoded + cost > MAX_IMAGE_BYTES {
+                self.meta.more = true;
+                packets.push(
+                    self.packet(&batch, previous)?
+                        .expect("nonempty asset batch"),
+                );
+                self.meta.assets.clear();
+                batch.clear();
+                decoded = 0;
+            }
+            decoded += cost;
+            self.meta.assets.push(asset);
+            batch.push(pixels);
+        }
+        self.meta.more = false;
+        if let Some(packet) = self.packet(&batch, previous)? {
+            packets.push(packet);
+        }
+        Ok(packets)
+    }
+
+    fn packet(&self, pixels: &[&[u8]], previous: &mut Vec<u8>) -> Result<Option<Vec<u8>>> {
         let meta = serde_json::to_vec(&self.meta)?;
         ensure!(
             meta.len() <= MAX_METADATA_BYTES,
             "too much graphics metadata"
         );
-        if meta == *previous && self.pixels.is_empty() {
+        if meta == *previous && pixels.is_empty() {
             return Ok(None);
         }
-        // A later frame containing the same scene but no new assets is also a duplicate.
-        // (One redundant metadata-only frame after a new asset is harmless.)
         let mut data =
-            Vec::with_capacity(4 + meta.len() + self.pixels.iter().map(|p| p.len()).sum::<usize>());
+            Vec::with_capacity(4 + meta.len() + pixels.iter().map(|p| p.len()).sum::<usize>());
         data.extend_from_slice(&(meta.len() as u32).to_le_bytes());
         data.extend_from_slice(&meta);
-        for bytes in &self.pixels {
+        for bytes in pixels {
             data.extend_from_slice(bytes);
         }
         *previous = meta;
@@ -292,8 +400,9 @@ pub fn scene<'a>(payload: &'a [u8], pane: &str) -> Result<Option<Scene<'a>>> {
     }
     r.bytes()?; // boot ID
     r.skip(2)?; // projection and surface revisions
-    r.grid()?;
+    let grid = r.grid()?;
     let mut inner = None;
+    let (mut cell_width, mut cell_height) = (0, 0);
     for _ in 0..r.count()? {
         let current = r.text()?;
         r.skip(5)?; // content revision and outer rect
@@ -308,7 +417,11 @@ pub fn scene<'a>(payload: &'a [u8], pane: &str) -> Result<Option<Scene<'a>>> {
             r.skip(3)?;
         } // scroll metrics
         r.take(4)?; // pane flags
-        r.skip(2)?; // pixel dimensions
+        let (pixel_width, pixel_height) = (r.integer()?, r.integer()?);
+        if current == pane {
+            cell_width = pixel_width.checked_div(rect.2).unwrap_or_default();
+            cell_height = pixel_height.checked_div(rect.3).unwrap_or_default();
+        }
     }
     for _ in 0..r.count()? {
         r.skip(10)?; // direction, position and two rects
@@ -331,20 +444,33 @@ pub fn scene<'a>(payload: &'a [u8], pane: &str) -> Result<Option<Scene<'a>>> {
         visible: inner.is_some(),
         cols: pane_cols,
         rows: pane_rows,
+        cell_width,
+        cell_height,
+        omitted: vec![],
+        more: false,
         assets: vec![],
         placements: vec![],
         retained: vec![],
     };
     let mut pixels = Vec::new();
-    let mut pixel_bytes = 0;
+    let mut wire_bytes = 0;
+    let mut decoded_bytes = 0;
     for _ in 0..r.count()? {
         let key = r.asset_key(pane)?;
         let bytes = r.bytes()?;
         if let Some(key) = key.filter(|key| key.byte_length == bytes.len() as u64 && meta.visible) {
-            if pixel_bytes + bytes.len() <= MAX_IMAGE_BYTES && pixels.len() < MAX_PLACEMENTS {
-                pixel_bytes += bytes.len();
+            let decoded = key.decoded_bytes();
+            if wire_bytes + bytes.len() <= MAX_IMAGE_BYTES
+                && decoded <= MAX_IMAGE_BYTES
+                && decoded_bytes + decoded <= MAX_SCENE_DECODED_BYTES
+                && pixels.len() < MAX_FRAME_ASSETS
+            {
+                wire_bytes += bytes.len();
+                decoded_bytes += decoded;
                 pixels.push(bytes);
                 meta.assets.push(key);
+            } else if meta.omitted.len() < MAX_PLACEMENTS {
+                meta.omitted.push(key.id);
             }
         }
     }
@@ -369,8 +495,8 @@ pub fn scene<'a>(payload: &'a [u8], pane: &str) -> Result<Option<Scene<'a>>> {
                 || source_height == 0
                 || source_x.saturating_add(source_width) > key.width
                 || source_y.saturating_add(source_height) > key.height
-                || offset_x >= CELL_WIDTH
-                || offset_y >= CELL_HEIGHT
+                || offset_x >= cell_width
+                || offset_y >= cell_height
             {
                 continue;
             }
@@ -398,7 +524,7 @@ pub fn scene<'a>(payload: &'a [u8], pane: &str) -> Result<Option<Scene<'a>>> {
         }
     }
     ensure!(r.0.is_empty(), "trailing bytes in graphics frame");
-    Ok(Some(Scene { meta, pixels }))
+    Ok(Some(Scene { meta, pixels, grid }))
 }
 
 #[cfg(test)]
@@ -440,9 +566,54 @@ mod tests {
         assert!(scene.meta.retained.is_empty());
         let placement = &scene.meta.placements[0];
         assert_eq!((placement.col, placement.row, placement.z), (1, 2, -1));
-        let encoded = scene.encode(&mut Vec::new()).unwrap().unwrap();
+        let mut frames = scene.encode(&mut Vec::new()).unwrap();
+        let encoded = frames.remove(0);
         let len = u32::from_le_bytes(encoded[..4].try_into().unwrap()) as usize;
         assert_eq!(&encoded[4 + len..], b"a\0\0\xff");
+    }
+
+    #[test]
+    fn decoded_scene_budget_splits_large_images_without_dropping_the_second() {
+        let bytes = surface();
+        let mut scene = scene(&bytes, "a").unwrap().unwrap();
+        for id in 0..2 {
+            scene.meta.assets.push(AssetKey {
+                id: id.to_string(),
+                width: 2048,
+                height: 2048,
+                format: 2,
+                byte_length: 1,
+            });
+            scene.pixels.push(b"p");
+        }
+        let frames = scene.encode(&mut Vec::new()).unwrap();
+        assert_eq!(frames.len(), 2);
+        for (index, frame) in frames.iter().enumerate() {
+            let len = u32::from_le_bytes(frame[..4].try_into().unwrap()) as usize;
+            let meta: serde_json::Value = serde_json::from_slice(&frame[4..4 + len]).unwrap();
+            assert_eq!(meta["more"], index == 0);
+            assert_eq!(
+                meta["assets"].as_array().unwrap().last().unwrap()["id"],
+                index.to_string()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn resize_wire_uses_client_shell_tag_and_unsigned_bincode() {
+        let mut frame = Vec::new();
+        resize(
+            &mut frame,
+            Geometry {
+                cols: 300,
+                rows: 250,
+                cell_width: 10,
+                cell_height: 17,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(frame, [8, 0, 0, 0, 12, 10, 17, 251, 44, 1, 250, 0]);
     }
 
     #[test]

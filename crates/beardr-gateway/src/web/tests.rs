@@ -73,6 +73,7 @@ fn app(dir: &Path, socket: PathBuf) -> Arc<App> {
         terminals: Terminals::new(rx),
         stop,
         revocations: watch::channel(0).0,
+        graphics: Default::default(),
     })
 }
 
