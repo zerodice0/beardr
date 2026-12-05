@@ -135,8 +135,9 @@ export function bindTerminalScroll(element: HTMLElement, button: HTMLButtonEleme
     const stroke = finger;
     const touch = event.touches[0];
     if (!stroke || event.touches.length !== 1 || touch.identifier !== stroke.id || options.pinching()) return;
-    // Upward finger movement shows older output; downward movement returns to live output.
-    const dy = stroke.point.clientY - touch.clientY;
+    // Follow the finger like page scrolling: dragging down reveals older output,
+    // dragging up returns toward live output.
+    const dy = touch.clientY - stroke.point.clientY;
     stroke.axis ??= scrollAxis(touch.clientX - stroke.point.clientX, dy);
     if (!stroke.axis) return;
     claim(event); // A drag must never synthesize a click or focus the input.

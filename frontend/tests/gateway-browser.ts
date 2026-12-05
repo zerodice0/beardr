@@ -346,7 +346,7 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, killGateway, st
     }
     const button = mobile.getByRole('button', { name: '맨 아래로', exact: true });
     const observerAt = deviceFrames.sent.length;
-    await swipe(bottom, top);
+    await swipe(top, bottom);
     assert.ok(!deviceFrames.sent.slice(observerAt).some(frame => frame.type === 'scroll'));
     assert.equal(await button.isHidden(), true);
     await mobile.getByRole('button', { name: '연결 가져오기' }).click();
@@ -356,17 +356,30 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, killGateway, st
 
     const beforeScrollLoad = deviceFrames.sockets;
     const scrollNav = await mobile.evaluate(() => performance.timeOrigin);
-    const historyAt = deviceFrames.received.length;
     const scrollInput = mobile.locator('#terminal textarea');
-    await scrollInput.press('Control+U');
-    await mobile.keyboard.insertText('beardr-history');
-    await scrollInput.press('Enter');
-    await until(() => deviceFrames.output(historyAt).includes('SCROLLBACK_FIXTURE_READY'), 'Fixture did not print scrollback');
+    const resetAt = deviceFrames.received.length;
+    await scrollInput.press('Control+C');
+    await until(() => deviceFrames.output(resetAt).includes('BEARDR_READY$'), 'Shell prompt missing before the scroll fixture');
+    async function runScrollFixture(command: string, marker: string) {
+      const inputAt = deviceFrames.sent.length;
+      const outputAt = deviceFrames.received.length;
+      await scrollInput.focus();
+      await mobile.keyboard.insertText(command);
+      await until(() => deviceFrames.sent.slice(inputAt).some(frame => frame.type === 'input' && frame.data === command),
+        `Fixture command not sent: ${command}`);
+      await scrollInput.press('Enter');
+      await until(() => deviceFrames.output(outputAt).includes(marker), `Fixture output missing: ${marker}`);
+    }
+    await runScrollFixture('beardr-history', 'SCROLLBACK_FIXTURE_READY');
     const screen = mobile.locator('#terminal canvas');
     const livePixels = await screen.screenshot();
     const printAt = deviceFrames.received.length;
-    await swipe(bottom, top);
+    const downAt = deviceFrames.sent.length;
+    await swipe(top, bottom);
     await button.waitFor();
+    const wheelSteps = (from: number) => deviceFrames.sent.slice(from)
+      .filter(frame => frame.scroll?.action === 'wheel').map(frame => frame.scroll?.steps ?? 0);
+    assert.ok(wheelSteps(downAt).some(steps => steps > 0));
     const [buttonBox, topbar, keyDeck, banner] = await Promise.all([
       button.boundingBox(), mobile.locator('.topbar').boundingBox(), mobile.locator('.key-deck').boundingBox(),
       mobile.locator('#connection-banner').boundingBox(),
@@ -375,8 +388,11 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, killGateway, st
     assert.ok(buttonBox.y >= topbar.y + topbar.height && buttonBox.y + buttonBox.height <= keyDeck.y);
     assert.ok(!banner || buttonBox.y >= banner.y + banner.height);
     // Different prefixes identify changed history cells in differential ANSI frames.
-    await until(() => deviceFrames.output(printAt).includes('AAAAAAAAAA'), 'Upward touch did not render earlier output');
+    await until(() => deviceFrames.output(printAt).includes('AAAAAAAAAA'), 'Downward touch did not render earlier output');
     assert.notDeepEqual(await screen.screenshot({ path: `${evidence}touch-scrollback.png` }), livePixels);
+    const upAt = deviceFrames.sent.length;
+    await swipe(bottom, (top + bottom) / 2);
+    await until(() => wheelSteps(upAt).some(steps => steps < 0), 'Upward touch did not scroll toward live output');
     await button.tap();
     await button.waitFor({ state: 'hidden' });
     const wheelAt = deviceFrames.sent.length;
@@ -386,7 +402,13 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, killGateway, st
     assert.ok(deviceFrames.sent.slice(wheelAt).some(frame => frame.scroll?.action === 'wheel' && (frame.scroll.steps ?? 0) > 0));
     await scrollInput.press('Control+U');
     await button.waitFor({ state: 'hidden' });
-    await swipe(top, bottom);
+    // At the live bottom, an upward drag has nothing newer to show; a downward
+    // drag scrolls history. Neither may reload the page or scroll the document.
+    const liveAt = deviceFrames.sent.length;
+    await swipe(bottom, top);
+    await until(() => wheelSteps(liveAt).some(steps => steps < 0), 'Upward touch did not send a downward wheel at the bottom');
+    assert.ok(wheelSteps(liveAt).every(steps => steps < 0));
+    assert.equal(await button.isHidden(), true);
     assert.equal(deviceFrames.sockets, beforeScrollLoad);
     assert.equal(await mobile.evaluate(() => performance.timeOrigin), scrollNav);
     assert.equal(await mobile.evaluate(() => scrollY), 0);
@@ -413,10 +435,7 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, killGateway, st
     await touch('touchMove', { x: x - 30, y: center, id: 1 }, { x: x + 30, y: center, id: 2 });
     await touch('touchEnd');
     await until(() => deviceFrames.sent.slice(restoreAt).some(frame => frame.type === 'resize'), 'Reverse pinch did not change terminal dimensions');
-    const appAt = deviceFrames.received.length;
-    await mobile.keyboard.insertText('beardr-scroll-app');
-    await scrollInput.press('Enter');
-    await until(() => deviceFrames.output(appAt).includes('WHEEL_APP_READY'), 'Alternate-screen fixture did not start');
+    await runScrollFixture('beardr-scroll-app', 'WHEEL_APP_READY');
     await mobile.mouse.move(x, top + 50);
     await mobile.mouse.wheel(0, -140);
     const capture = join(paneCwd, 'wheel-app-input');
@@ -425,7 +444,7 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, killGateway, st
     assert.ok(/\[<64;\d+;\d+M/u.test(appInput), `Wheel did not reach the app as an SGR mouse report: ${JSON.stringify(appInput)}`);
     assert.equal(await button.isHidden(), true);
     await cdp.detach();
-    console.log('scroll: observer blocked, vertical touch and wheel showed history, bottom and typing reset, no reload, horizontal ignored, pinch resized, alternate-screen app received wheel');
+    console.log('scroll: observer blocked; dragging down showed history, dragging up returned toward live output; wheel, bottom, typing, no reload, horizontal drag, pinch and alternate-screen app verified');
 
     await mobile.locator('#terminal textarea').press('Control+U');
     const phoneClipboardPath = await uploaded(mobile, () => pasteImage(mobile, 'beforeinput'));
