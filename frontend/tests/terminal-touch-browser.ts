@@ -91,8 +91,7 @@ export async function checkMobileLinks(browser: Browser, origin: string) {
     await write(page, `\x1b[5;10H${linkText(oscUrl, 'Open docs')}\x1b[6;1H😀 ${autoUrl}` +
       `\x1b[7;1H${linkText('mailto:a@example.test', 'https://cover.test/label')}\x1b[9;${wrapStart}H${wrapped}` +
       '\x1b[12;1Hhttps://hard.test/a\r\nnot-part-of-url');
-    // Ghostty focuses on attach independently of touches; start with the keyboard closed.
-    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+    await noEditor(page);
     const expected: string[][] = [];
     for (const [col, row, url] of [[10, 5, oscUrl], [4, 6, autoUrl], [wrapStart + 1, 9, wrapped],
       [2, 10, wrapped], [3, 12, 'https://hard.test/a']] as const) {
@@ -135,8 +134,7 @@ export async function checkMobileLinks(browser: Browser, origin: string) {
     const expectPlain = async (col: number, row: number) => {
       await tap(col, row);
       assert.deepEqual(await openedLinks(page), expected, `Not part of an inferred URL at ${col},${row}`);
-      assert.equal(await page.locator('#terminal textarea').evaluate(el => document.activeElement === el), true);
-      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+      await noEditor(page);
     };
     const underline = (text: string) => `\x1b[4m${text}\x1b[24m`;
     const issue = `${paragraph.slice(0, -10)}/issues/12`;
@@ -216,9 +214,7 @@ export async function checkMobileLinks(browser: Browser, origin: string) {
     for (const row of [7, 8, 35, 36]) {
       await tap(2, row);
       assert.deepEqual(await openedLinks(page), expected, `Unsupported link on row ${row} must not open`);
-      assert.equal(await page.locator('#terminal textarea').evaluate(el => document.activeElement === el), true,
-        'Unsupported link taps retain ordinary terminal focus');
-      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+      await noEditor(page);
     }
     await noEditor(page);
     const link = await position(10, 5);
@@ -257,8 +253,7 @@ export async function checkMobileLinks(browser: Browser, origin: string) {
     assert.deepEqual(await openedLinks(page), [...expected, openArgs(popupUrl)]);
     await noEditor(page);
     await tap(10, 2);
-    assert.equal(await page.locator('#terminal textarea').evaluate(el => document.activeElement === el), true,
-      'A normal terminal tap still opens the editor');
+    await noEditor(page);
   } finally {
     await cdp.detach();
     await page.close();
@@ -416,9 +411,7 @@ export async function checkMobileSelection(browser: Browser, origin: string) {
       await noEditor(page);
     }
     await tap(7, 5);
-    assert.equal(await page.locator('#terminal textarea').evaluate(el => document.activeElement === el), true,
-      'A short tap on a printed space still focuses the editor');
-    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+    await noEditor(page); // A short tap outside the cursor must not open the keyboard.
 
     await hold(8, 5);
     await touch('touchEnd', []);

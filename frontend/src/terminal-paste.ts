@@ -36,7 +36,7 @@ export function isCompanionPaste(previous: PasteEvent | undefined, current: Past
 }
 
 /** Intercept both clipboard paths before Ghostty's input handler wraps or emits the text. */
-export function bindTerminalPaste(container: HTMLElement, terminal: { hasBracketedPaste(): boolean; paste(text: string): void },
+export function bindTerminalPaste(container: HTMLElement, terminal: { hasBracketedPaste(): boolean; paste(text: string): void; commitComposition?(): void },
   dialog: HTMLDialogElement, ready: () => boolean, onLimit: () => void, onImage: (file: File) => void, signal: AbortSignal) {
   let previous: PasteEvent | undefined;
   let pending = '';
@@ -76,6 +76,8 @@ export function bindTerminalPaste(container: HTMLElement, terminal: { hasBracket
     const plain = sanitizePaste(text, bracketed);
     if (!fitsPaste(plain)) onLimit();
     else if (needsPasteConfirmation(plain, bracketed)) {
+      // The dialog takes focus, which would otherwise discard the provisional text.
+      terminal.commitComposition?.();
       pending = plain;
       dialog.showModal();
     } else if (plain) terminal.paste(plain);

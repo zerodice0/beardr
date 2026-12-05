@@ -6,6 +6,9 @@ import type { Browser, Page } from 'playwright';
 
 export async function openSettings(page: Page) {
   if (await page.locator('#settings-screen').isVisible()) return;
+  // A viewport change can update media-query styles before the panel moves to its new parent.
+  await page.waitForFunction(() => document.getElementById('pane-panel')?.parentElement?.id ===
+    (matchMedia('(max-width: 1023px)').matches ? 'pane-drawer' : 'pane-rail'));
   const available = page.locator('#pane-menu:visible, #open-settings:visible');
   await available.first().waitFor();
   if (!await page.locator('#open-settings').isVisible()) await page.locator('#pane-menu').click();

@@ -7,9 +7,11 @@ const HOLD_TIME = 500;
 const moved = (a: TerminalPoint, b: TerminalPoint) => Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) >= TAP_SLOP;
 
 export function bindTerminalTouch(container: HTMLElement, canvas: HTMLCanvasElement, signal: AbortSignal,
-  linkAt: ReturnType<typeof terminalLinkHit>, selection: ReturnType<typeof createTerminalSelection>) {
-  type Stroke = { start: Touch; point: Touch; time: number; link?: ReturnType<typeof linkAt>;
+  linkAt: ReturnType<typeof terminalLinkHit>, selection: ReturnType<typeof createTerminalSelection>,
+  keyboard: { hit: (point: TerminalPoint) => boolean; open: () => void }) {
+  type Stroke = { start: Touch; point: Touch; time: number; target: ReturnType<typeof linkAt> | 'cursor';
     cancelled: boolean; held: boolean; dragged: boolean; dismiss: boolean };
+  const targetAt = (point: TerminalPoint) => linkAt(point) ?? (keyboard.hit(point) ? 'cursor' : undefined);
   let tap: Stroke | undefined;
   let holdTimer = 0;
   const capture = { capture: true, signal };
@@ -47,7 +49,7 @@ export function bindTerminalTouch(container: HTMLElement, canvas: HTMLCanvasElem
     lastPointerType = 'touch';
     const dismiss = selection.visible();
     selection.clear();
-    const candidate: Stroke = { start, point: start, time: event.timeStamp, link: dismiss ? undefined : linkAt(start),
+    const candidate: Stroke = { start, point: start, time: event.timeStamp, target: dismiss ? undefined : targetAt(start),
       cancelled: false, held: false, dragged: false, dismiss };
     tap = candidate;
     holdTimer = window.setTimeout(() => {
@@ -85,14 +87,18 @@ export function bindTerminalTouch(container: HTMLElement, canvas: HTMLCanvasElem
       }
       return;
     }
-    if (!candidate.link || candidate.dragged || event.defaultPrevented || !event.cancelable) return;
-    // Link touches bypass Ghostty's touchend-to-keyboard route. A drag still
-    // reaches the separate scroll handler, so it can finish its wheel gesture.
+    if (candidate.dragged || event.defaultPrevented || !event.cancelable) return;
+    // A drag still reaches the scroll handler. For a tap, replace the native
+    // path even when there is no target, so it cannot focus the input.
     handledTouch = event.timeStamp;
     claim(event);
-    if (candidate.cancelled || event.timeStamp - candidate.time > TAP_TIME || !end || moved(candidate.start, end)) return;
-    const target = linkAt(end);
-    if (target?.key === candidate.link.key && target.link === candidate.link.link) openTerminalLink(target.link);
+    const start = candidate.target;
+    if (!start || candidate.cancelled || event.timeStamp - candidate.time > TAP_TIME || !end || moved(candidate.start, end)) return;
+    const target = targetAt(end);
+    if (start === 'cursor' && target === 'cursor') keyboard.open();
+    else if (typeof start === 'object' && typeof target === 'object' && target.key === start.key && target.link === start.link) {
+      openTerminalLink(target.link);
+    }
   }, cancellable);
   document.addEventListener('touchcancel', () => {
     if (tap) selection.clear();
