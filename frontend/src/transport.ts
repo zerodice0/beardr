@@ -13,15 +13,29 @@ export interface HostStatus extends NamedId {
   updatedAt: number | null;
 }
 
+/** herdr's agent lifecycle. Panes without an agent (herdr `unknown`) omit it. */
+export type AgentStatus = 'working' | 'blocked' | 'done' | 'idle';
+export const paneColors = ['red', 'orange', 'yellow', 'green', 'blue', 'purple', 'cyan', 'magenta'] as const;
+export type PaneColor = typeof paneColors[number];
+
+/** herdr's sidebar groups: number (when known) and label. */
+export interface PaneGroup extends NamedId { number?: number }
+export interface WorkspaceInfo extends PaneGroup { agentStatus?: AgentStatus }
+
 export interface PaneInfo {
   /** Native IDs are only unique within a host. */
   paneId: string;
   terminalId: string;
+  /** herdr's display name. Label, summary and agent can come from pane output: render as text only. */
   label: string;
   host: HostInfo;
-  workspace: NamedId;
-  tab: NamedId;
+  workspace: WorkspaceInfo;
+  tab: PaneGroup;
   agent?: string;
+  agentStatus?: AgentStatus;
+  /** The agent's one-line summary for its current state. */
+  summary?: string;
+  color?: PaneColor;
 }
 
 export type StreamEnd =

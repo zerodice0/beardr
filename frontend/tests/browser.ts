@@ -76,6 +76,29 @@ try {
     console.log('herdr fixture:', JSON.stringify(fixture));
     assert.deepEqual(await keyDescription(desktop, '중단'), { visible: '중단', title: 'Esc', description: 'Esc' });
     assert.deepEqual(await keyDescription(desktop, 'PgUp'), { visible: 'PgUp', title: 'PgUp', description: '' });
+    // The heading says where the agent works and what it is doing: state and workspace, then the summary.
+    // The local machine, the workspace number and the agent kind stay out of it.
+    const heading = () => desktop.evaluate(() => ['pane-state', 'pane-path', 'pane-title', 'pane-status']
+      .map(id => document.getElementById(id)!).map(node => node.hidden ? '' : node.textContent));
+    assert.deepEqual(await heading(), ['작업 중', 'beardr›개발', '🟧 [메인] orange-beaver', '상단 바와 pane 목록을 herdr 사이드바처럼 다시 그리는 중']);
+    const bar = await desktop.locator('.topbar').boundingBox();
+    assert.ok(bar && bar.height <= 49, `top bar is ${bar?.height}px`);
+    const codex = desktop.getByRole('button', { name: 'Codex', exact: true });
+    assert.equal(await codex.getAttribute('data-state'), 'blocked');
+    assert.equal(await codex.evaluate(button => button.getAttribute('aria-describedby')!.split(' ')
+      .map(id => document.getElementById(id)?.textContent).join(' / ')), '입력 필요 / 명령 실행 승인을 기다립니다');
+    // An unnamed tab is shown as "탭 n" only when its workspace has other tabs.
+    assert.deepEqual(await desktop.locator('.tab-row').allTextContents(), ['개발', '탭 2']);
+    // Image attachment sits with the input controls, beside the key bar editor.
+    assert.equal(await desktop.locator('.key-actions > #attach-image + #image-picker + #edit-keybar').count(), 1);
+    // The grid size is not chrome: it appears mid-terminal only while the font size changes.
+    const readout = desktop.locator('#grid-readout');
+    assert.equal(await readout.evaluate(el => getComputedStyle(el).opacity), '0');
+    await desktop.getByRole('button', { name: '터미널 글꼴 키우기' }).click();
+    await desktop.locator('#grid-readout.show').waitFor();
+    assert.match(await readout.textContent() ?? '', /^\d+×\d+16 px$/);
+    await desktop.getByRole('button', { name: '터미널 글꼴 줄이기' }).click();
+    await desktop.locator('#grid-readout:not(.show)').waitFor({ timeout: 2500 });
     await desktop.screenshot({ path: `${evidence}desktop-1440x900.png` });
     await reachLastKey(desktop);
 
@@ -102,6 +125,8 @@ try {
       ['\x1b[5~', '\x1b[5;5~', '\x1b[3;2~']);
     await desktop.getByRole('button', { name: 'pi · 키 변경', exact: true }).click();
     await ready(desktop);
+    // A saved machine is named before the workspace; an unnamed tab is not shown.
+    assert.deepEqual(await heading(), ['대기', 'review›키 설정', 'pi · 키 변경', '키 설정을 바꾼 호스트']);
     await key(desktop, '생각 수준').click();
     await desktop.getByRole('button', { name: 'pi · 빈 목록', exact: true }).click();
     await ready(desktop);
@@ -121,6 +146,8 @@ try {
     const shell = desktop.getByRole('button', { name: '셸', exact: true });
     await shell.click();
     await ready(desktop);
+    // A plain shell has no agent state; without a summary its name is what line 2 says.
+    assert.deepEqual(await heading(), ['', 'beardr›개발', '', '셸']);
     await key(desktop, 'Ctrl').click();
     assert.deepEqual(await keyDescription(desktop, '위'), { visible: '↑', title: 'Ctrl+↑', description: 'Ctrl+↑' });
     await key(desktop, '위').click();
@@ -311,7 +338,7 @@ try {
         }),
       };
     }), { separated: true, labels: [['줄바꿈', true]] });
-    const sizes = await phone.locator('.key-controls button').evaluateAll(items => items.map(button => {
+    const sizes = await phone.locator('.key-controls button:not([hidden])').evaluateAll(items => items.map(button => {
       const { width, height } = button.getBoundingClientRect();
       return [width, height];
     }));
@@ -326,6 +353,10 @@ try {
     const chooser = phone.getByRole('button', { name: 'pane 목록' });
     await chooser.tap();
     assert.equal(await chooser.getAttribute('aria-expanded'), 'true');
+    // The list drops from the heading and leaves the key bar (and the terminal's bottom rows) uncovered.
+    const [sheetBottom, deckTop] = await phone.evaluate(() => [document.getElementById('pane-panel')!.getBoundingClientRect().bottom,
+      document.querySelector('.key-deck')!.getBoundingClientRect().top]);
+    assert.ok(sheetBottom < deckTop - 100, `pane sheet ends at ${sheetBottom}, key bar starts at ${deckTop}`);
     await phone.getByRole('button', { name: 'pi · 빈 목록', exact: true }).tap();
     assert.equal(await chooser.getAttribute('aria-expanded'), 'false');
     await phone.waitForFunction(() => document.querySelector('#keybar button[aria-label="생각 수준"]')?.getAttribute('title')?.includes('빈 목록'));

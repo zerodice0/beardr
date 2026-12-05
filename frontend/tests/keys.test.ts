@@ -8,7 +8,7 @@ const thinking = { type: 'action', value: 'app.thinking.cycle', id: 'thinking', 
 const held = new Set<Latch>();
 
 test('a missing file uses pi defaults, an override sends its first key, and an empty array sends nothing', async () => {
-  for (const [hostId, expected] of [['lab', 'shift+tab'], ['review', 'ctrl+shift+x'], ['quiet', null]] as const) {
+  for (const [hostId, expected] of [['local', 'shift+tab'], ['review', 'ctrl+shift+x'], ['quiet', null]] as const) {
     const recorded: unknown[] = [];
     const fake = new FakeTransport(input => { recorded.push(input); });
     const pane = (await fake.listPanes()).find(item => item.host.id === hostId)!;

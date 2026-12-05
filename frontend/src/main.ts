@@ -7,6 +7,7 @@ import { keyFace, loadEntries, paneProfile, parseKeybindings, profileNames, reso
   type Keybindings, type KeyEntry, type Profile } from './keybar-model.ts';
 import { chordFromData, physicalChord, physicalOptionText, resolveChord, type Latch, type ResolvedKey } from './keys.ts';
 import { connectTerminalGraphics, graphicsPreference, graphicsReplaced, type GraphicsViewer } from './terminal-graphics.ts';
+import { agentStatus, displayText, headingStateNames, paneColor, paneHeading, statusNames, tabName, workspaceName } from './pane-display.ts';
 import { bindTerminalPaste } from './terminal-paste.ts';
 import { bindTerminalPinch } from './terminal-pinch.ts';
 import { clampFontSize, loadTerminalPreferences, MAX_FONT_SIZE, MIN_FONT_SIZE, saveTerminalPreferences } from './terminal-preferences.ts';
@@ -25,6 +26,9 @@ const status = byId('connection-status');
 const connectionBanner = byId('connection-banner');
 const connectionIndicator = byId('connection-indicator');
 const dimensions = byId('dimensions');
+const paneStatus = byId('pane-status');
+const gridReadout = byId('grid-readout');
+const readoutFont = byId('readout-font');
 const connectionAction = byId<HTMLButtonElement>('connection-action');
 const container = byId('terminal');
 const pasteDialog = byId<HTMLDialogElement>('paste-dialog');
@@ -86,6 +90,8 @@ for (const [button, direction] of [[prevKeys, -1], [nextKeys, 1]] as const) {
 bar.addEventListener('scroll', updateScrollButtons);
 
 function showPanel(open: boolean, restore = false) {
+  // The wide layout keeps the list in a rail; the heading then just moves focus there.
+  if (!narrow.matches) open = true;
   panel.classList.toggle('open', open);
   toggle.setAttribute('aria-expanded', String(open));
   if (open) (panel.querySelector<HTMLButtonElement>('[aria-current="true"]') ?? panel.querySelector('button'))?.focus();
@@ -104,6 +110,31 @@ function setStatus(text: string, ready = false) {
   status.textContent = text;
   connectionBanner.dataset.ready = String(ready);
   connectionIndicator.dataset.ready = String(ready);
+  connectionIndicator.title = text;
+}
+
+function glyph(state: string | undefined) {
+  const mark = document.createElement('span');
+  mark.className = 'state-glyph';
+  mark.dataset.state = state ?? 'none';
+  mark.setAttribute('aria-hidden', 'true');
+  return mark;
+}
+
+function span(className: string, text: string) {
+  const node = document.createElement('span');
+  node.className = className;
+  node.textContent = text;
+  return node;
+}
+
+/** herdr's workspace mark: the number in a small box, then the label. */
+function workspaceNodes(workspace: PaneInfo['workspace']) {
+  const name = workspaceName(workspace);
+  const nodes: (Node | string)[] = [];
+  if (name.number) nodes.push(span('ws-num', name.number), ' ');
+  nodes.push(span('ws-label', name.label));
+  return nodes;
 }
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -240,13 +271,48 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     fontLarger.setAttribute('aria-disabled', String(preferences.fontSize === MAX_FONT_SIZE));
   }
 
+  let readoutTimer: number | undefined;
+  /** The grid size only matters while the font changes: show it mid-screen for a moment. */
+  function flashReadout(mode: 'grid' | 'pinch', size = preferences.fontSize) {
+    readoutFont.textContent = `${Math.round(size)} px`;
+    gridReadout.dataset.mode = mode;
+    gridReadout.classList.add('show');
+    window.clearTimeout(readoutTimer);
+    readoutTimer = window.setTimeout(() => gridReadout.classList.remove('show'), 1000);
+  }
+
   function changeFontSize(size?: number) {
-    if (size !== undefined && size !== preferences.fontSize) {
+    const changed = size !== undefined && size !== preferences.fontSize;
+    if (changed) {
       preferences.fontSize = size;
       showFontSize();
       saveTerminalPreferences(storage, preferences);
     }
     session?.fitToContainer?.();
+    if (changed) flashReadout('grid');
+  }
+
+  /**
+   * Line 1: the agent's state and the workspace it works in. Line 2: what it is
+   * doing now (its summary), or the pane's name when there is no summary. The
+   * shape comes from paneHeading so the order can change without touching this.
+   */
+  function renderHeading(pane: PaneInfo) {
+    const remote = pane.host.id !== 'local';
+    const heading = paneHeading(pane, remote);
+    const state = byId('pane-state');
+    state.replaceChildren(...heading.state ? [glyph(heading.state), span('visually-hidden', headingStateNames[heading.state])] : []);
+    path.replaceChildren(...heading.place.flatMap((place, index) => {
+      if (index === 0) return [span(remote ? 'crumb crumb-machine' : 'crumb', place)];
+      const separator = span('crumb-separator', '›');
+      separator.setAttribute('aria-hidden', 'true');
+      return [separator, span('crumb', place)];
+    }));
+    title.textContent = heading.alias ?? '';
+    title.hidden = !heading.alias;
+    paneStatus.dataset.state = heading.state ?? 'none';
+    paneStatus.textContent = heading.doing;
+    paneStatus.classList.toggle('is-summary', Boolean(heading.alias));
   }
 
   function showKeybar() {
@@ -514,8 +580,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     setStatus(attempt ? reconnecting(attempt) : '연결 중');
     dimensions.textContent = '';
     bar.scrollLeft = 0;
-    title.textContent = pane.label;
-    path.textContent = [pane.host.label, pane.workspace.label, pane.tab.label].join(' / ');
+    renderHeading(pane);
     for (const [target, button] of paneButtons) button.setAttribute('aria-current', String(target === paneKey(pane)));
     const profile = paneProfile(pane.agent);
     byId('profile').textContent = profileNames[profile];
@@ -542,10 +607,14 @@ export async function start(transport: Transport, options: { demo?: boolean; che
       terminal.loadAddon(fit);
       terminal.open(container);
       const input = container.querySelector('textarea');
-      input?.setAttribute('aria-label', `${pane.label} 터미널 입력`);
+      input?.setAttribute('aria-label', `${displayText(pane.label, 80) || pane.paneId} 터미널 입력`);
       const canvas = container.querySelector('canvas');
       const pinching = canvas ? bindTerminalPinch(container, canvas, () => preferences.fontSize,
-        size => { if (session === current) changeFontSize(size); }, current.events.signal) : () => false;
+        size => {
+          if (session !== current) return;
+          changeFontSize(size);
+          flashReadout('grid');
+        }, current.events.signal, size => flashReadout('pinch', size)) : () => false;
       const fitTerminal = () => {
         if (terminal.options.fontSize !== preferences.fontSize) terminal.options.fontSize = preferences.fontSize;
         // Measure once at the final size; Terminal ignores an unchanged grid.
@@ -635,17 +704,6 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     }
   }
 
-  function group(list: HTMLElement, classes: string, label: string): HTMLUListElement {
-    const node = document.createElement('li');
-    const heading = document.createElement('span');
-    heading.className = `tree-label ${classes}`;
-    heading.textContent = label;
-    const children = document.createElement('ul');
-    node.append(heading, children);
-    list.append(node);
-    return children;
-  }
-
   function groups<T extends NamedId>(items: PaneInfo[], key: (pane: PaneInfo) => T) {
     const result = new Map<string, { name: T; items: PaneInfo[] }>();
     for (const pane of items) {
@@ -664,6 +722,42 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     target_changed: 'SSH 대상 변경 확인 필요', incompatible: '호환되지 않음',
   };
   let treeVersion = '';
+  // Name it by the pane name alone; state and summary are its description.
+  function paneChoice(pane: PaneInfo, stale: boolean, selected: string | undefined) {
+    const li = document.createElement('li');
+    const button = document.createElement('button');
+    const key = paneKey(pane);
+    const state = agentStatus(pane.agentStatus);
+    const summary = displayText(pane.summary);
+    const ids = paneIds++;
+    const name = span('choice-name', displayText(pane.label, 80) || pane.paneId);
+    name.id = `pane-name-${ids}`;
+    const stateName = state ? span('choice-state', statusNames[state]) : undefined;
+    const summaryLine = summary ? span('choice-summary', summary) : undefined;
+    const line = document.createElement('span');
+    line.className = 'choice-line';
+    line.append(glyph(state), name, ...stateName ? [stateName] : []);
+    button.append(line, ...summaryLine ? [summaryLine] : []);
+    const details = [stateName, summaryLine].filter(node => node !== undefined);
+    details.forEach((detail, index) => { detail.id = `pane-detail-${ids}-${index}`; });
+    button.type = 'button';
+    button.className = 'pane-choice';
+    button.dataset.state = state ?? 'none';
+    const color = paneColor(pane.color);
+    if (color) button.dataset.color = color;
+    button.setAttribute('aria-labelledby', name.id);
+    if (details.length) button.setAttribute('aria-describedby', details.map(detail => detail.id).join(' '));
+    button.disabled = stale;
+    button.setAttribute('aria-current', String(selected === key));
+    button.addEventListener('click', () => {
+      selectPane(pane);
+      if (narrow.matches) showPanel(false, true);
+    });
+    paneButtons.set(key, button);
+    li.append(button);
+    return li;
+  }
+  let paneIds = 0;
   function renderPanes() {
     // Ignore refresh timestamps so an unchanged tree retains focus and scroll.
     const version = JSON.stringify([panes, hosts?.map(({ id, label, status, stale }) => [id, label, status, stale])]);
@@ -677,35 +771,37 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     const entries = hosts ?? [...listed.values()].map(({ name }) => ({ ...name, status: 'local' as const, stale: false }));
     paneButtons.clear();
     for (const machine of entries) {
+      const section = document.createElement('li');
+      section.className = 'host';
+      const head = document.createElement('div');
+      head.className = 'host-row';
+      head.append(span('host-name', displayText(machine.label, 80) || machine.id));
       const state = [hostState[machine.status], machine.stale ? '이전 목록' : ''].filter(Boolean).join(' · ');
-      const hostList = group(tree, 'host-label', machine.label);
-      if (state) {
-        const detail = document.createElement('span');
-        detail.className = 'host-state';
-        detail.textContent = state;
-        hostList.previousElementSibling?.append(detail);
-      }
+      if (state) head.append(span('host-state', state));
+      const spaces = document.createElement('ul');
+      section.append(head, spaces);
+      tree.append(section);
       for (const workspace of groups(listed.get(machine.id)?.items ?? [], pane => pane.workspace)) {
-        const areaList = group(hostList, 'workspace-label', workspace.name.label);
-        for (const tab of groups(workspace.items, pane => pane.tab)) {
-          const tabList = group(areaList, 'tab-label', tab.name.label);
-          for (const pane of tab.items) {
-            const li = document.createElement('li');
-            const button = document.createElement('button');
-            const key = paneKey(pane);
-            button.type = 'button';
-            button.className = 'pane-choice';
-            button.textContent = pane.label;
-            button.disabled = machine.stale;
-            button.setAttribute('aria-current', String(selected === key));
-            button.addEventListener('click', () => {
-              selectPane(pane);
-              if (narrow.matches) showPanel(false, true);
-            });
-            paneButtons.set(key, button);
-            li.append(button);
-            tabList.append(li);
+        const space = document.createElement('li');
+        space.className = 'space';
+        const row = document.createElement('div');
+        row.className = 'space-row';
+        const spaceState = agentStatus(workspace.name.agentStatus);
+        row.append(...workspaceNodes(workspace.name), glyph(spaceState));
+        if (spaceState) row.title = statusNames[spaceState];
+        const list = document.createElement('ul');
+        space.append(row, list);
+        spaces.append(space);
+        const tabs = [...groups(workspace.items, pane => pane.tab)];
+        for (const tab of tabs) {
+          const name = tabName(tab.name, tabs.length);
+          if (name) {
+            const label = span('tab-row', name);
+            const item = document.createElement('li');
+            item.append(label);
+            list.append(item);
           }
+          for (const pane of tab.items) list.append(paneChoice(pane, machine.stale, selected));
         }
       }
     }
@@ -730,6 +826,8 @@ export async function start(transport: Transport, options: { demo?: boolean; che
       panes = await readPanes().catch(() => panes);
       hosts = await transport.listHosts().catch(() => hosts);
       renderPanes();
+      const fresh = session && panes.find(pane => paneKey(pane) === paneKey(session!.pane));
+      if (fresh) renderHeading(fresh);
       scheduleRefresh();
     } finally { refreshing = false; }
   }

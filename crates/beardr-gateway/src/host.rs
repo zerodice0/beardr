@@ -242,7 +242,65 @@ pub struct Pane {
     tab_id: String,
     label: Option<String>,
     title: Option<String>,
+    display_agent: Option<String>,
+    terminal_title_stripped: Option<String>,
     agent: Option<String>,
+    agent_status: Option<String>,
+    // Agents and pane output can write these maps; keep values untyped so one
+    // odd entry cannot fail the whole list.
+    #[serde(default)]
+    state_labels: HashMap<String, Value>,
+    #[serde(default)]
+    tokens: HashMap<String, Value>,
+}
+
+const LABEL_MAX: usize = 80;
+const SUMMARY_MAX: usize = 160;
+const PANE_COLORS: [&str; 8] = [
+    "red", "orange", "yellow", "green", "blue", "purple", "cyan", "magenta",
+];
+
+/// Names, titles and summaries can come from pane output, so they are
+/// untrusted: control and bidi-override characters are dropped, whitespace
+/// runs collapse to one space and the result is cut to `max` characters.
+pub fn display_text(text: &str, max: usize) -> Option<String> {
+    let mut chars = Vec::new();
+    for ch in text.chars() {
+        if matches!(ch, '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{061c}' | '\u{feff}'
+            | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        {
+            continue;
+        }
+        if ch.is_whitespace() || ch.is_control() {
+            if chars.last().is_some_and(|last| *last != ' ') {
+                chars.push(' ');
+            }
+        } else {
+            chars.push(ch);
+        }
+    }
+    while chars.last() == Some(&' ') {
+        chars.pop();
+    }
+    if chars.len() > max {
+        chars.truncate(max - 1);
+        while chars.last() == Some(&' ') {
+            chars.pop();
+        }
+        chars.push('…');
+    }
+    (!chars.is_empty()).then(|| chars.into_iter().collect())
+}
+
+/// herdr reports `unknown` for panes without an agent; omit it.
+fn agent_status(status: Option<&str>) -> Option<&'static str> {
+    match status? {
+        "working" => Some("working"),
+        "blocked" => Some("blocked"),
+        "done" => Some("done"),
+        "idle" => Some("idle"),
+        _ => None,
+    }
 }
 
 fn supported_herdr_version(version: &str) -> bool {
@@ -425,25 +483,7 @@ impl Herdr {
         host: &str,
         platform: &str,
     ) -> Result<Vec<Value>> {
-        fn labels<'a>(list: &'a Value, key: &str) -> Result<HashMap<&'a str, &'a str>> {
-            Ok(list
-                .as_array()
-                .context("invalid herdr list")?
-                .iter()
-                .filter_map(|item| Some((item[key].as_str()?, item["label"].as_str()?)))
-                .collect())
-        }
-        let workspaces = labels(workspaces, "workspace_id")?;
-        let tabs = labels(tabs, "tab_id")?;
-        Ok(panes.into_iter().map(|pane| {
-            let mut item = json!({"paneId":pane.pane_id, "terminalId":pane.terminal_id,
-                "label":pane.label.or(pane.title).unwrap_or_else(|| pane.pane_id.clone()),
-                "host":{"id":host, "label":self.label, "platform":platform},
-                "workspace":{"id":pane.workspace_id, "label":workspaces.get(pane.workspace_id.as_str()).copied().unwrap_or(&pane.workspace_id)},
-                "tab":{"id":pane.tab_id, "label":tabs.get(pane.tab_id.as_str()).copied().unwrap_or(&pane.tab_id)}});
-            if let Some(agent) = pane.agent { item["agent"] = json!(agent); }
-            item
-        }).collect())
+        project_list(panes, workspaces, tabs, host, &self.label, platform)
     }
 
     pub async fn input_pane(&self, pane: &str, terminal: &str) -> Result<Option<Value>> {
@@ -493,6 +533,81 @@ impl Herdr {
             .await?;
         Ok(())
     }
+}
+
+/// Groups follow herdr's sidebar: number, label and aggregate agent state.
+fn named(list: &HashMap<&str, &Value>, id: &str) -> Value {
+    let item = list.get(id).copied().unwrap_or(&Value::Null);
+    let mut named = json!({"id": id, "label": item["label"].as_str()
+        .and_then(|label| display_text(label, LABEL_MAX))
+        .unwrap_or_else(|| id.into())});
+    if let Some(number) = item["number"]
+        .as_u64()
+        .filter(|number| (1..=9999).contains(number))
+    {
+        named["number"] = json!(number);
+    }
+    if let Some(status) = agent_status(item["agent_status"].as_str()) {
+        named["agentStatus"] = json!(status);
+    }
+    named
+}
+
+fn project_list(
+    panes: Vec<Pane>,
+    workspaces: &Value,
+    tabs: &Value,
+    host: &str,
+    host_label: &str,
+    platform: &str,
+) -> Result<Vec<Value>> {
+    fn index<'a>(list: &'a Value, key: &str) -> Result<HashMap<&'a str, &'a Value>> {
+        Ok(list
+            .as_array()
+            .context("invalid herdr list")?
+            .iter()
+            .filter_map(|item| Some((item[key].as_str()?, item)))
+            .collect())
+    }
+    let workspaces = index(workspaces, "workspace_id")?;
+    let tabs = index(tabs, "tab_id")?;
+    Ok(panes
+        .into_iter()
+        .map(|pane| {
+            // herdr's sidebar name: a rename, then the agent's display name, then the title.
+            let label = [&pane.label, &pane.display_agent, &pane.title, &pane.terminal_title_stripped, &pane.agent]
+                .into_iter()
+                .find_map(|text| text.as_deref().and_then(|text| display_text(text, LABEL_MAX)))
+                .unwrap_or_else(|| pane.pane_id.clone());
+            let mut item = json!({"paneId":pane.pane_id, "terminalId":pane.terminal_id, "label":label,
+                "host":{"id":host, "label":host_label, "platform":platform},
+                "workspace":named(&workspaces, &pane.workspace_id),
+                "tab":named(&tabs, &pane.tab_id)});
+            item["tab"].as_object_mut().unwrap().remove("agentStatus");
+            if let Some(agent) = pane.agent.as_deref().and_then(|agent| display_text(agent, LABEL_MAX)) {
+                item["agent"] = json!(agent);
+            }
+            let status = agent_status(pane.agent_status.as_deref());
+            if let Some(status) = status {
+                item["agentStatus"] = json!(status);
+            }
+            // The state label for the current state is the agent's own one-line summary.
+            let summary = status
+                .and_then(|status| pane.state_labels.get(status))
+                .or_else(|| pane.tokens.get("summary"))
+                .and_then(Value::as_str)
+                .and_then(|text| display_text(text, SUMMARY_MAX));
+            if let Some(summary) = summary {
+                item["summary"] = json!(summary);
+            }
+            if let Some(color) = pane.tokens.get("color").and_then(Value::as_str)
+                .filter(|color| PANE_COLORS.contains(color))
+            {
+                item["color"] = json!(color);
+            }
+            item
+        })
+        .collect())
 }
 
 pub fn pane_not_found(error: &anyhow::Error) -> bool {
@@ -635,6 +750,51 @@ mod tests {
                 .kind(),
             io::ErrorKind::PermissionDenied
         );
+    }
+
+    #[test]
+    fn display_text_strips_controls_and_limits_length() {
+        assert_eq!(
+            display_text("a\x1b[31m\tb\n\u{202e}c\u{200d}d  ", 80).as_deref(),
+            Some("a [31m b c\u{200d}d")
+        );
+        assert_eq!(display_text(" \u{feff}\x07 ", 80), None);
+        assert_eq!(display_text("abcdef", 4).as_deref(), Some("abc…"));
+        assert_eq!(display_text("ab cdef", 4).as_deref(), Some("ab…"));
+    }
+
+    #[test]
+    fn list_projects_herdr_sidebar_fields() {
+        let panes: Vec<Pane> = serde_json::from_value(json!([
+            {"pane_id":"w1:p1","terminal_id":"t1","workspace_id":"w1","tab_id":"w1:t1",
+             "display_agent":"🟧 [main] orange-beaver","agent":"pi","agent_status":"working",
+             "state_labels":{"working":"Running\ttests\u{1b}","done":7},"tokens":{"color":"orange","summary":"Other"},
+             "terminal_title_stripped":"~/src - fish"},
+            {"pane_id":"w1:p2","terminal_id":"t2","workspace_id":"w1","tab_id":"w1:t2",
+             "agent_status":"unknown","terminal_title_stripped":"~/src - fish",
+             "state_labels":{"idle":"x"},"tokens":{"color":"url(x)","summary":"Shell summary"}},
+            {"pane_id":"w2:p1","terminal_id":"t3","workspace_id":"w2","tab_id":"w2:t1","label":"\u{1b}"}
+        ]))
+        .unwrap();
+        let workspaces = json!([{"workspace_id":"w1","number":1,"label":"~","agent_status":"working"},
+            {"workspace_id":"w2","number":0,"label":"","agent_status":"unknown"}]);
+        let tabs = json!([{"tab_id":"w1:t1","number":1,"label":"1","agent_status":"working"},
+            {"tab_id":"w1:t2","number":2,"label":"logs"}]);
+        let list = project_list(panes, &workspaces, &tabs, "local", "devbox", "linux").unwrap();
+        assert_eq!(
+            list[0],
+            json!({"paneId":"w1:p1","terminalId":"t1","label":"🟧 [main] orange-beaver",
+            "host":{"id":"local","label":"devbox","platform":"linux"},
+            "workspace":{"id":"w1","label":"~","number":1,"agentStatus":"working"},
+            "tab":{"id":"w1:t1","label":"1","number":1},
+            "agent":"pi","agentStatus":"working","summary":"Running tests","color":"orange"})
+        );
+        assert_eq!(list[1]["label"], "~/src - fish");
+        assert_eq!(list[1]["summary"], "Shell summary");
+        assert!(list[1].get("agentStatus").is_none() && list[1].get("color").is_none());
+        assert_eq!(list[2]["label"], "w2:p1");
+        assert_eq!(list[2]["workspace"], json!({"id":"w2","label":"w2"}));
+        assert_eq!(list[2]["tab"], json!({"id":"w2:t1","label":"w2:t1"}));
     }
 
     #[test]

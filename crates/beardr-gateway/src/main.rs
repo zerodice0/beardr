@@ -124,9 +124,7 @@ impl Config {
             binary: get("BEARDR_HERDR_BIN")
                 .or_else(|| env::var_os("HERDR_BIN_PATH"))
                 .unwrap_or_else(|| "herdr".into()),
-            label: get("BEARDR_HOST_LABEL")
-                .and_then(|value| value.into_string().ok())
-                .unwrap_or_else(|| "This PC".into()),
+            label: host_label(get("BEARDR_HOST_LABEL")),
             remote: None,
         };
         let machines = machines::Policy {
@@ -155,6 +153,20 @@ impl Config {
     fn backend(&self) -> PathBuf {
         self.state.join("http.sock")
     }
+}
+
+/// The local machine's name as herdr shows it: the configured label, or the
+/// short system host name.
+fn host_label(configured: Option<std::ffi::OsString>) -> String {
+    let short = |name: std::ffi::OsString| {
+        let name = name.into_string().ok()?;
+        host::display_text(name.split('.').next().unwrap_or_default(), 80)
+    };
+    configured
+        .and_then(|name| name.into_string().ok())
+        .and_then(|name| host::display_text(&name, 80))
+        .or_else(|| nix::unistd::gethostname().ok().and_then(short))
+        .unwrap_or_else(|| "localhost".into())
 }
 
 fn absolute(value: std::ffi::OsString, name: &str) -> Result<PathBuf> {
@@ -568,6 +580,14 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_label_prefers_configuration_then_short_host_name() {
+        assert_eq!(host_label(Some("  Work\nPC ".into())), "Work PC");
+        let system = host_label(None);
+        assert!(!system.is_empty() && !system.contains('.'));
+        assert_eq!(host_label(Some("\u{1b}".into())), system);
+    }
 
     #[test]
     fn keeps_socket_out_of_shared_writable_parents() {

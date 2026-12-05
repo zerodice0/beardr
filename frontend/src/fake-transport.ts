@@ -1,21 +1,28 @@
 import fixture from '../fixtures/herdr-0.9.5.json' with { type: 'json' };
-import { orderedInput, type HostInfo, type HostPlatform, type NamedId, type PaneInfo,
+import { orderedInput, type HostInfo, type HostPlatform, type PaneGroup, type PaneInfo, type WorkspaceInfo,
   type Stream, type StreamEnd, type Transport } from './transport.ts';
 
-const id = (value: string, label = value): NamedId => ({ id: value, label });
+const id = (value: string, label = value, number?: number) => ({ id: value, label, ...(number ? { number } : {}) });
 const demoHost = (value: string, platform: HostPlatform = 'linux'): HostInfo => ({ ...id(value), platform });
-const host = demoHost('lab');
-const work = id('beardr', 'beardr');
-const tab = id('dev', '개발');
-const pane = (h: HostInfo, key: string, label: string, agent?: string, area = work, group = tab): PaneInfo =>
-  ({ host: h, workspace: area, tab: group, paneId: key, terminalId: `vt-${key}`, label, agent });
+const host: HostInfo = { id: 'local', label: 'lab', platform: 'linux' };
+const work: WorkspaceInfo = { ...id('beardr', 'beardr', 1), agentStatus: 'working' };
+const keys: WorkspaceInfo = { ...id('bindings', '키 설정', 2), agentStatus: 'idle' };
+const tab = id('dev', '개발', 1);
+const agents = id('agents', '2', 2);
+const piTab = id('pi', '1', 1);
+type Extra = Pick<PaneInfo, 'agentStatus' | 'summary' | 'color'>;
+const pane = (h: HostInfo, key: string, label: string, agent?: string, area = work, group: PaneGroup = tab,
+  extra: Extra = {}): PaneInfo =>
+  ({ host: h, workspace: area, tab: group, paneId: key, terminalId: `vt-${key}`, label, agent, ...extra });
 const panes = [
-  pane(host, 'p1', 'pi', 'pi'), pane(host, 'p2', '셸'),
-  pane(host, 'p3', 'Claude Code', 'claude', work, id('agents', '다른 에이전트')),
-  pane(host, 'p4', 'Codex', 'codex', work, id('agents', '다른 에이전트')),
-  pane(demoHost('review', 'macos'), 'p1', 'pi · 키 변경', 'pi', id('bindings', '키 설정'), id('pi')),
-  pane(demoHost('quiet'), 'p1', 'pi · 빈 목록', 'pi', id('bindings', '키 설정'), id('pi')),
-  pane(demoHost('wsl', 'wsl'), 'p1', 'pi · WSL', 'pi', id('bindings', '키 설정'), id('pi')),
+  pane(host, 'p1', '🟧 [메인] orange-beaver', 'pi', work, tab,
+    { agentStatus: 'working', summary: '상단 바와 pane 목록을 herdr 사이드바처럼 다시 그리는 중', color: 'orange' }),
+  pane(host, 'p2', '셸'),
+  pane(host, 'p3', 'Claude Code', 'claude', work, agents, { agentStatus: 'done', summary: '시험 47개 통과', color: 'blue' }),
+  pane(host, 'p4', 'Codex', 'codex', work, agents, { agentStatus: 'blocked', summary: '명령 실행 승인을 기다립니다', color: 'green' }),
+  pane(demoHost('review', 'macos'), 'p1', 'pi · 키 변경', 'pi', keys, piTab, { agentStatus: 'idle', summary: '키 설정을 바꾼 호스트' }),
+  pane(demoHost('quiet'), 'p1', 'pi · 빈 목록', 'pi', keys, piTab, { agentStatus: 'idle' }),
+  pane(demoHost('wsl', 'wsl'), 'p1', 'pi · WSL', 'pi', keys, piTab, { agentStatus: 'working', summary: 'WSL 기본 키로 응답 생성 중' }),
 ];
 const bindings: Record<string, unknown> = {
   review: { 'app.thinking.cycle': ['ctrl+shift+x', 'shift+tab'] },

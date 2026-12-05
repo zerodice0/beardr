@@ -14,7 +14,7 @@ hex = "0.4"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-nix = { version = "0.31", features = ["term", "fs", "user", "process", "ioctl"] }
+nix = { version = "0.31", features = ["term", "fs", "user", "process", "ioctl", "hostname"] }
 qrcode = { version = "0.14", default-features = false }
 rand = "0.8"
 serde = { version = "1", features = ["derive"] }

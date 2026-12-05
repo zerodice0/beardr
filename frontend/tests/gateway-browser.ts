@@ -122,11 +122,16 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, killGateway, st
     const ownerSession = owner.waitForResponse('**/api/session');
     await owner.goto(`https://owner.${origin}/`);
     assert.equal((await (await ownerSession).json()).role, 'owner');
-    assert.equal((await (await panes).json()).length, 1);
+    const listed = await (await panes).json();
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0].host.label, 'Isolated test PC');
+    assert.deepEqual([listed[0].workspace.label, typeof listed[0].workspace.number], ['Gateway test', 'number']);
     await ready(owner);
     assert.equal(frames.received.find(frame => frame.type === 'snapshot')?.role, 'writer');
     await until(() => frames.output().includes('BEARDR_READY$'), 'Disposable shell prompt missing');
     assert.equal(await owner.locator('.pane-choice').count(), 1);
+    // The local machine is not named in the heading; its workspace is.
+    assert.equal(await owner.locator('#pane-path').textContent(), 'Gateway test');
     console.log('owner: unaided authentication, pane list, attachment and shell prompt');
     console.log('renderer:', await owner.evaluate(() => {
       const gl = document.createElement('canvas').getContext('webgl');
