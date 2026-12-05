@@ -1,0 +1,40 @@
+#pane-chips {
+  grid-row: 2;
+  grid-column: -2;
+  min-width: 0;
+  overflow-x: auto;
+  overscroll-behavior-inline: contain;
+  border-bottom: 1px solid var(--seam);
+  scrollbar-width: thin;
+}
+
+:is(#pane-chips, #recent-panes) ul { margin: 0; padding: 0; list-style: none; }
+#pane-chips ul { display: flex; align-items: center; gap: 4px; width: max-content; padding: 3px max(8px, env(safe-area-inset-right)) 3px max(8px, env(safe-area-inset-left)); }
+#pane-chips button {
+  display: block;
+  min-height: 30px;
+  max-width: min(42ch, 78vw);
+  padding-inline: 8px;
+  overflow: hidden;
+  color: var(--dim);
+  font-size: var(--text-meta);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#pane-chips button[aria-current='true'] { border-color: var(--mint); color: var(--glyph); }
+
+#recent-panes { padding-block: 0 8px; border-bottom: 1px solid var(--seam); }
+#recent-panes h3 { margin: 4px 8px; color: var(--dim); font-size: var(--text-meta); font-weight: 600; }
+#recent-panes button {
+  display: grid;
+  align-content: center;
+  width: 100%;
+  min-height: var(--touch);
+  padding: 4px 8px;
+  border-color: transparent;
+  background: transparent;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+#recent-panes button:hover { background: var(--key); }
+#recent-panes button span { color: var(--dim); font-size: var(--text-caption); }

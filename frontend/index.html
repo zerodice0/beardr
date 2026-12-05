@@ -42,6 +42,7 @@
       <!-- Connection state for scripts and tests; people see it in the connection banner. -->
       <span id="connection-indicator" class="visually-hidden" aria-hidden="true"></span>
     </header>
+    <nav id="pane-chips" aria-label="워크스페이스 pane" hidden><ul role="list"></ul></nav>
     <div id="pane-rail" hidden></div>
     <dialog id="pane-drawer" aria-labelledby="panes-title">
       <nav id="pane-panel" aria-labelledby="panes-title">
@@ -56,7 +57,13 @@
         </header>
         <button id="open-agent-picker" type="button">에이전트 선택</button>
         <h2 id="panes-title">pane 목록</h2>
-        <div id="pane-list"></div>
+        <div id="pane-list">
+          <section id="recent-panes" aria-labelledby="recent-panes-title" hidden>
+            <h3 id="recent-panes-title">최근 pane</h3>
+            <ul role="list"></ul>
+          </section>
+          <div id="pane-tree"></div>
+        </div>
         <footer class="panel-foot">
           <button id="open-settings" type="button" aria-controls="settings-screen">
             <svg aria-hidden="true" viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 5h13m-13 5h13m-13 5h13M7 3v4m6 1v4m-5 1v4"/></svg>

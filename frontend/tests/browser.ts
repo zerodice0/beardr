@@ -7,6 +7,7 @@ import type { DemoInput } from '../src/fake-transport.ts';
 import { defaultEntries } from '../src/keybar-model.ts';
 import { checkAgentPicker } from './agent-picker-browser.ts';
 import { checkKeyboardViewport } from './keyboard-viewport-browser.ts';
+import { checkPaneShortcuts } from './pane-shortcuts-browser.ts';
 import { checkSidebar, closeSettings, openSettings } from './sidebar-browser.ts';
 import { checkTerminalControls } from './terminal-controls-browser.ts';
 import { checkTerminalFontFallback } from './terminal-font-browser.ts';
@@ -477,6 +478,7 @@ try {
     try { await checkPaneRefresh(refreshPage, origin); } finally { await refreshPage.close(); }
     await checkSidebar(browser, origin);
     await checkAgentPicker(browser, origin);
+    await checkPaneShortcuts(browser, origin);
     await checkTerminalControls(browser, origin);
     await checkTerminalFontFallback(browser, origin);
     await checkKeyboardViewport(browser, origin);

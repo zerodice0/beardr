@@ -9,6 +9,9 @@ import { keyFace, loadEntries, paneProfile, parseKeybindings, profileNames, reso
 import { chordFromData, physicalChord, physicalOptionText, resolveChord, type Latch, type ResolvedKey } from './keys.ts';
 import { connectTerminalGraphics, graphicsPreference, graphicsReplaced, type GraphicsViewer } from './terminal-graphics.ts';
 import { agentStatus, displayText, headingStateNames, paneColor, paneHeading, statusNames, tabName, workspaceName } from './pane-display.ts';
+import { bindPaneHeadingGesture } from './pane-heading-gesture.ts';
+import { createPaneShortcuts, navigablePanes, paneKey } from './pane-shortcuts.ts';
+import './pane-shortcuts.css';
 import { bindTerminalPaste } from './terminal-paste.ts';
 import { bindTerminalPinch } from './terminal-pinch.ts';
 import { clampFontSize, loadTerminalPreferences, MAX_FONT_SIZE, MIN_FONT_SIZE, saveTerminalPreferences } from './terminal-preferences.ts';
@@ -20,7 +23,7 @@ import { isTransientEnd, reconnectDelay } from './reconnect.ts';
 import { bindSidebar } from './sidebar.ts';
 import { workspaceRows } from './workspace-tree.ts';
 import './style.css';
-const paneList = byId('pane-list');
+const paneList = byId('pane-tree');
 const title = byId('pane-title');
 const terminalLabel = byId('terminal-label');
 const path = byId('pane-path');
@@ -250,7 +253,6 @@ export async function start(transport: Transport, options: { demo?: boolean; che
   let ready = false;
   let cancelGestures: (() => void)[] = [];
   let refreshButtons: (() => void)[] = [];
-  const paneKey = (pane: PaneInfo) => JSON.stringify([pane.host.id, pane.terminalId]);
   const paneButtons = new Map<string, HTMLButtonElement>();
   const pathKey = (hostId: string) => `beardr.pi.path.v1:${hostId}`;
 
@@ -596,6 +598,8 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     const current: NonNullable<typeof session> = { pane, terminal, events: new AbortController(), attempt, graphicsViewer };
     session = current;
     agentPicker.update(panes, hosts, pane);
+    shortcuts.selected(pane);
+    shortcuts.update(panes, hosts, pane);
     try {
       terminal.loadAddon(fit);
       terminal.open(container);
@@ -842,6 +846,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
         current.pane = fresh;
         renderHeading(fresh);
       }
+      shortcuts.update(panes, hosts, fresh ?? current?.pane);
       scheduleRefresh();
     } finally { refreshing = false; }
   }
@@ -901,9 +906,13 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     }
   });
   function choosePane(pane: PaneInfo) {
-    selectPane(pane);
+    const selected = navigablePanes(panes, hosts).find(candidate => paneKey(candidate) === paneKey(pane));
+    if (!selected) return;
+    selectPane(selected);
     sidebar.closeDrawer();
   }
+  const shortcuts = createPaneShortcuts(byId('pane-chips'), byId('recent-panes'), choosePane);
+  bindPaneHeadingGesture(byId<HTMLButtonElement>('pane-toggle'), shortcuts);
   const agentPicker = createAgentPicker(byId<HTMLButtonElement>('open-agent-picker'), {
     choose: choosePane,
     refresh: () => { void refreshPanes(); },
