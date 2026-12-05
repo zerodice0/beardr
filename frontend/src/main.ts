@@ -324,6 +324,16 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     // Do not let a pointer move focus before navigation can discard the preedit.
     if (event.isPrimary && event.button === 0 && session?.terminal.isComposing) event.preventDefault();
   };
+  function discardComposition() {
+    const terminal = session?.terminal;
+    if (!terminal?.isComposing) return;
+    // Chromium can emit compositionend before blur. Let Ghostty's blur
+    // handler discard that preedit rather than interpreting it as a commit.
+    const discard = (event: CompositionEvent) => event.stopPropagation();
+    container.addEventListener('compositionend', discard, true);
+    try { terminal.blur(); }
+    finally { container.removeEventListener('compositionend', discard, true); }
+  }
   openKeyboard.addEventListener('mousedown', event => {
     if (container.contains(document.activeElement)) event.preventDefault();
   });
@@ -656,6 +666,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
 
   function selectPane(pane: PaneInfo, takeover = false, attempt = 0, graphicsViewer?: GraphicsViewer) {
     if (session && paneKey(session.pane) === paneKey(pane) && !session.finished && !takeover) return;
+    discardComposition();
     detach();
     connectionAction.hidden = !attempt;
     connectionAction.disabled = Boolean(attempt);
@@ -1019,10 +1030,20 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     selectPane(selected);
     sidebar.closeDrawer();
   }
-  const shortcuts = createPaneShortcuts(byId('pane-chips'), byId('recent-panes'), choosePane);
-  bindPaneHeadingGesture(byId<HTMLButtonElement>('pane-toggle'), shortcuts);
-  const agentPicker = createAgentPicker(byId<HTMLButtonElement>('open-agent-picker'), {
+  const chips = byId('pane-chips');
+  const recent = byId('recent-panes');
+  const heading = byId<HTMLButtonElement>('pane-toggle');
+  const openAgentPicker = byId<HTMLButtonElement>('open-agent-picker');
+  for (const list of [chips, recent]) list.addEventListener('pointerdown', event => {
+    if (event.target instanceof Element && event.target.closest('button')) keepCompositionFocused(event);
+  });
+  heading.addEventListener('pointerdown', keepCompositionFocused);
+  openAgentPicker.addEventListener('pointerdown', keepCompositionFocused);
+  const shortcuts = createPaneShortcuts(chips, recent, choosePane);
+  bindPaneHeadingGesture(heading, shortcuts);
+  const agentPicker = createAgentPicker(openAgentPicker, {
     choose: choosePane,
+    beforeOpen: discardComposition,
     refresh: () => { void refreshPanes(); },
   });
   agentPicker.update(panes, hosts);
@@ -1032,16 +1053,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
   if (hidden) hideTab();
   const sidebar = bindSidebar({
     onTriggerPointerDown: keepCompositionFocused,
-    beforeViewOpen: () => {
-      const terminal = session?.terminal;
-      if (!terminal?.isComposing) return;
-      // Chromium can emit compositionend before blur. Let Ghostty's blur
-      // handler discard that preedit rather than interpreting it as a commit.
-      const discard = (event: CompositionEvent) => event.stopPropagation();
-      container.addEventListener('compositionend', discard, true);
-      try { terminal.blur(); }
-      finally { container.removeEventListener('compositionend', discard, true); }
-    },
+    beforeViewOpen: discardComposition,
     onDrawerOpen: () => { void refreshPanes(); },
     onSettingsOpen: () => { settingsProfile.value = paneProfile(session?.pane.agent); },
   });

@@ -247,8 +247,63 @@ async function checkMobileIme(page: Page) {
       await assertNoPreeditSent(text);
     }
 
+    const heading = page.locator('#pane-toggle');
+    const navigate = async (text: string, action: () => Promise<void>, target: string) => {
+      await editor.focus();
+      await setComposition(text);
+      await action();
+      await page.getByRole('main', { name: target, exact: true }).waitFor();
+      await ready(page);
+      await composition.waitFor({ state: 'hidden' });
+      await setComposition('');
+      await assertNoPreeditSent(text);
+      assert.equal(await drawer.isVisible(), false);
+    };
+    await navigate('곰', () => page.locator('#pane-chips').getByRole('button', { name: /셸$/u }).tap(), '셸');
+    await navigate('별', async () => {
+      await page.locator('#pane-menu').tap();
+      await drawer.waitFor();
+      await page.locator('#recent-panes').getByRole('button', { name: 'Codex', exact: true }).tap();
+    }, 'Codex');
+    const headingGesture = async (swipe: boolean) => {
+      const box = await heading.boundingBox();
+      assert.ok(box);
+      const hx = box.x + box.width / 2, hy = box.y + box.height / 2;
+      await touch('touchStart', hx, hy);
+      try {
+        if (swipe) {
+          for (let i = 1; i <= 4; i++) await touch('touchMove', hx + i * 15, hy);
+        } else await page.waitForTimeout(520);
+      } finally { await touch('touchEnd'); }
+    };
+    await navigate('불', () => headingGesture(true), 'Claude Code');
+    await navigate('달', () => headingGesture(false), 'Codex');
+    await editor.focus();
+    await setComposition('눈');
+    await page.locator('#pane-menu').tap();
+    await drawer.waitFor();
+    await page.locator('#open-agent-picker').tap();
+    const picker = page.locator('#agent-picker');
+    await picker.waitFor();
+    await composition.waitFor({ state: 'hidden' });
+    await setComposition('');
+    await assertNoPreeditSent('눈');
+    await picker.getByRole('button', { name: '닫기', exact: true }).tap();
+    await picker.waitFor({ state: 'hidden' });
+    await page.locator('#close-drawer').tap();
+    await drawer.waitFor({ state: 'hidden' });
+
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.locator('#open-settings').waitFor();
+    await editor.focus();
+    await setComposition('숲');
+    await page.locator('#open-agent-picker').click();
+    await picker.waitFor();
+    await composition.waitFor({ state: 'hidden' });
+    await setComposition('');
+    await assertNoPreeditSent('숲');
+    await picker.getByRole('button', { name: '닫기', exact: true }).click();
+    await picker.waitFor({ state: 'hidden' });
     await openKeyboard.tap();
     await setComposition('값');
     await page.locator('#open-settings').click();
@@ -256,7 +311,7 @@ async function checkMobileIme(page: Page) {
     await setComposition('');
     await closeSettings(page);
     await assertNoPreeditSent('값');
-    console.log('IME and key bar: tap, swipe, repeat, collapse preserved focus and preedit; drawer and settings discarded preedit');
+    console.log('IME and key bar: preserved composition on key controls, discarded it on pane chips, recent panes, heading gestures, picker, drawer and settings');
   } finally { await cdp.detach(); }
 }
 

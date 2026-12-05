@@ -9,6 +9,7 @@ const stateLabels: Record<PickerState, string> = {
 
 export function createAgentPicker(trigger: HTMLButtonElement, options: {
   choose(pane: PaneInfo): void;
+  beforeOpen(): void;
   refresh(): void;
 }) {
   const dialog = document.createElement('dialog');
@@ -111,6 +112,7 @@ export function createAgentPicker(trigger: HTMLButtonElement, options: {
   }
 
   trigger.onclick = () => {
+    options.beforeOpen();
     dialog.showModal();
     render();
     options.refresh();
