@@ -1,0 +1,574 @@
+use std::{
+    collections::{HashMap, VecDeque},
+    io,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use anyhow::{bail, ensure, Context, Result};
+use tokio::{
+    io::AsyncReadExt,
+    process::Child,
+    sync::{watch, Mutex as AsyncMutex},
+    time::{timeout, Instant},
+};
+
+use crate::{host::Herdr, pty::Pty};
+
+const HIGH: usize = 256 * 1024;
+const LOW: usize = 64 * 1024;
+const REPLAY: usize = 128 * 1024;
+const CHUNK: usize = 8 * 1024;
+const STALL: Duration = Duration::from_secs(2);
+const IDLE: Duration = Duration::from_secs(30);
+const READY_MAX: Duration = Duration::from_secs(6);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum End {
+    Normal,
+    Takeover,
+    Flow,
+    Exited(Option<i32>),
+    Busy,
+    Error,
+}
+
+pub struct Chunk {
+    pub offset: u64,
+    pub bytes: Vec<u8>,
+}
+
+struct Client {
+    base: u64,
+    ack: u64,
+    sent: u64,
+    last_progress: Instant,
+    end: watch::Sender<Option<End>>,
+}
+
+struct Output {
+    tail: VecDeque<u8>,
+    end_offset: u64,
+    clients: std::collections::BTreeMap<u64, Client>,
+    next_id: u64,
+    writer: Option<u64>,
+    ready: bool,
+    paused: bool,
+    last_empty: Instant,
+    exit: Option<End>,
+    startup_suffix: Vec<u8>,
+}
+
+impl Output {
+    fn new() -> Self {
+        Self {
+            tail: VecDeque::new(),
+            end_offset: 0,
+            clients: Default::default(),
+            next_id: 0,
+            writer: None,
+            ready: false,
+            paused: false,
+            last_empty: Instant::now(),
+            exit: None,
+            startup_suffix: Vec::new(),
+        }
+    }
+
+    fn remove(&mut self, id: u64, reason: End) {
+        if let Some(client) = self.clients.remove(&id) {
+            client.end.send_replace(Some(reason));
+        }
+        if self.writer == Some(id) {
+            self.writer = self.clients.keys().next().copied();
+        }
+        if self.clients.is_empty() {
+            self.last_empty = Instant::now();
+        }
+    }
+
+    fn trim(&mut self) {
+        // Keep the reconnect tail and all bytes any healthy client has not yet sent.
+        let base = self.end_offset.saturating_sub(REPLAY as u64);
+        let base = self
+            .clients
+            .values()
+            .fold(base, |min, client| min.min(client.sent));
+        let start = self.end_offset - self.tail.len() as u64;
+        self.tail.drain(..(base - start) as usize);
+    }
+
+    fn join(&mut self, takeover: bool) -> (u64, watch::Receiver<Option<End>>, Chunk) {
+        if takeover {
+            if let Some(writer) = self.writer {
+                self.remove(writer, End::Takeover);
+            }
+        }
+        self.next_id += 1;
+        let id = self.next_id;
+        let base = self.end_offset.saturating_sub(REPLAY as u64);
+        let start = self.end_offset - self.tail.len() as u64;
+        let snapshot = Chunk {
+            offset: self.end_offset - base,
+            bytes: self
+                .tail
+                .range((base - start) as usize..)
+                .copied()
+                .collect(),
+        };
+        let (end, receiver) = watch::channel(None);
+        self.clients.insert(
+            id,
+            Client {
+                base,
+                ack: base,
+                sent: self.end_offset,
+                last_progress: Instant::now(),
+                end,
+            },
+        );
+        if self.writer.is_none() || takeover {
+            self.writer = Some(id);
+        }
+        self.trim();
+        (id, receiver, snapshot)
+    }
+
+    fn publish(&mut self, data: &[u8], now: Instant) {
+        for client in self.clients.values_mut() {
+            if client.ack == self.end_offset {
+                client.last_progress = now;
+            }
+        }
+        if !self.ready {
+            // v0.9.5 emits synchronized output only when it renders the first direct-attach frame.
+            const FRAME: &[u8] = b"\x1b[?2026h";
+            self.startup_suffix.extend_from_slice(data);
+            self.ready = self
+                .startup_suffix
+                .windows(FRAME.len())
+                .any(|bytes| bytes == FRAME);
+            let keep = if self.ready { 0 } else { FRAME.len() - 1 };
+            let drop = self.startup_suffix.len().saturating_sub(keep);
+            self.startup_suffix.drain(..drop);
+        }
+        self.end_offset += data.len() as u64;
+        self.tail.extend(data);
+        self.trim();
+    }
+
+    fn ack(&mut self, id: u64, offset: u64, now: Instant) -> bool {
+        let Some(client) = self.clients.get_mut(&id) else {
+            return true;
+        };
+        let Some(absolute) = client
+            .base
+            .checked_add(offset)
+            .filter(|&offset| offset <= client.sent)
+        else {
+            return false;
+        };
+        if absolute > client.ack {
+            client.ack = absolute;
+            client.last_progress = now;
+        }
+        true
+    }
+
+    fn budget(&mut self, now: Instant) -> usize {
+        let max = |out: &Self| {
+            out.clients
+                .values()
+                .map(|client| (out.end_offset - client.ack) as usize)
+                .max()
+                .unwrap_or(0)
+        };
+        let outstanding = max(self);
+        if outstanding >= HIGH {
+            self.paused = true;
+        }
+        if self.paused {
+            let stalled: Vec<_> = self
+                .clients
+                .iter()
+                .filter(|(_, client)| {
+                    self.end_offset - client.ack > LOW as u64
+                        && now.duration_since(client.last_progress) >= STALL
+                })
+                .map(|(&id, _)| id)
+                .collect();
+            for id in stalled {
+                self.remove(id, End::Flow);
+            }
+            if max(self) <= LOW {
+                self.paused = false;
+            }
+        }
+        if self.paused {
+            0
+        } else {
+            CHUNK.min(HIGH - max(self))
+        }
+    }
+}
+
+pub struct Session {
+    pty: Pty,
+    pane: String,
+    herdr: Herdr,
+    out: Mutex<Output>,
+    signal: watch::Sender<u64>,
+    serial_input: AsyncMutex<()>,
+}
+
+impl Session {
+    fn changed(&self) {
+        self.signal
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+
+    async fn run(self: Arc<Self>, mut child: Child, stop: watch::Receiver<bool>) {
+        let mut stop = stop;
+        let diagnostic = child.stderr.take().map(|pipe| {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let _ = pipe.take(64 * 1024).read_to_end(&mut buf).await;
+                buf
+            })
+        });
+        let mut changed = self.signal.subscribe();
+        let started = Instant::now();
+        let mut tick = tokio::time::interval(Duration::from_millis(50));
+        let mut bytes = [0; CHUNK];
+        let forced = loop {
+            if *stop.borrow() {
+                break Some(End::Normal);
+            }
+            let (budget, idle, ready) = {
+                let mut out = self.out.lock().unwrap();
+                let now = Instant::now();
+                let count = out.clients.len();
+                let budget = out.budget(now);
+                let idle = out.clients.is_empty() && now.duration_since(out.last_empty) >= IDLE;
+                if count != out.clients.len() {
+                    self.changed();
+                }
+                (budget, idle, out.ready)
+            };
+            if idle {
+                break Some(End::Normal);
+            }
+            if !ready && started.elapsed() >= READY_MAX {
+                break Some(End::Error);
+            }
+            tokio::select! {
+                _ = stop.changed() => {},
+                _ = tick.tick() => {},
+                _ = changed.changed() => {},
+                result = self.pty.read(&mut bytes[..budget]), if budget > 0 => match result {
+                    Ok(0) => break None,
+                    Ok(count) => {
+                        self.out.lock().unwrap().publish(&bytes[..count], Instant::now());
+                        self.changed();
+                    },
+                    Err(_) => break Some(End::Error),
+                },
+            }
+        };
+        if forced.is_some() {
+            let _ = child.start_kill();
+        }
+        let code = match timeout(Duration::from_secs(2), child.wait()).await {
+            Ok(Ok(status)) => status.code(),
+            _ => {
+                let _ = child.kill().await;
+                None
+            }
+        };
+        let diagnostic = if let Some(mut task) = diagnostic {
+            match timeout(Duration::from_millis(250), &mut task).await {
+                Ok(Ok(bytes)) => bytes,
+                _ => {
+                    task.abort();
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        let diagnostic = String::from_utf8_lossy(&diagnostic);
+        let mut out = self.out.lock().unwrap();
+        let reason = forced.unwrap_or_else(|| {
+            if diagnostic.contains("terminal attach taken over") {
+                End::Takeover
+            } else if !out.ready && diagnostic.contains("already") && diagnostic.contains("attach")
+            {
+                End::Busy
+            } else if !out.ready {
+                End::Error
+            } else {
+                End::Exited(code)
+            }
+        });
+        out.exit = Some(reason);
+        self.changed();
+    }
+}
+
+pub struct Terminals {
+    sessions: AsyncMutex<HashMap<String, Arc<Session>>>,
+    stop: watch::Receiver<bool>,
+}
+
+impl Terminals {
+    pub fn new(stop: watch::Receiver<bool>) -> Self {
+        Self {
+            sessions: AsyncMutex::new(HashMap::new()),
+            stop,
+        }
+    }
+
+    pub async fn wait_for_exit(&self) {
+        let _ = timeout(Duration::from_secs(3), async {
+            let sessions = self.sessions.lock().await;
+            for session in sessions.values() {
+                let mut updates = session.signal.subscribe();
+                while session.out.lock().unwrap().exit.is_none() {
+                    if updates.changed().await.is_err() {
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
+    }
+
+    pub async fn attach(
+        &self,
+        herdr: &Herdr,
+        terminal: &str,
+        cols: u16,
+        rows: u16,
+        takeover: bool,
+    ) -> Result<Subscription> {
+        ensure!(!*self.stop.borrow(), "gateway shutting down");
+        let mut sessions = self.sessions.lock().await;
+        ensure!(!*self.stop.borrow(), "gateway shutting down");
+        sessions.retain(|_, session| session.out.lock().unwrap().exit.is_none());
+        if let Some(session) = sessions.get(terminal) {
+            let session = session.clone();
+            drop(sessions);
+            let _ordered = session.serial_input.lock().await;
+            let mut out = session.out.lock().unwrap();
+            ensure!(out.exit.is_none(), "attach ended; reconnect");
+            ensure!(out.clients.len() < 16, "too many viewers");
+            let (id, end, replay) = out.join(takeover);
+            if out.writer == Some(id) {
+                let _ = session.pty.resize(cols, rows);
+            }
+            session.changed();
+            let updates = session.signal.subscribe();
+            return Ok(Subscription {
+                session: session.clone(),
+                id,
+                end,
+                replay,
+                updates,
+            });
+        }
+        ensure!(sessions.len() < 32, "too many attached panes");
+        let pane = herdr
+            .panes()
+            .await?
+            .into_iter()
+            .find(|pane| pane.terminal_id == terminal)
+            .context("unknown terminal")?;
+        ensure!(!*self.stop.borrow(), "gateway shutting down");
+        let (pty, child) = Pty::spawn(herdr, terminal, cols, rows, takeover)?;
+        let (signal, updates) = watch::channel(0);
+        let mut out = Output::new();
+        let (id, end, replay) = out.join(false);
+        let session = Arc::new(Session {
+            pty,
+            pane: pane.pane_id,
+            herdr: herdr.clone(),
+            out: Mutex::new(out),
+            signal,
+            serial_input: AsyncMutex::new(()),
+        });
+        sessions.insert(terminal.into(), session.clone());
+        tokio::spawn(session.clone().run(child, self.stop.clone()));
+        Ok(Subscription {
+            session,
+            id,
+            end,
+            replay,
+            updates,
+        })
+    }
+}
+
+pub enum Input {
+    Raw(String),
+    Keys(Vec<String>),
+}
+
+pub struct Subscription {
+    session: Arc<Session>,
+    id: u64,
+    end: watch::Receiver<Option<End>>,
+    pub replay: Chunk,
+    pub updates: watch::Receiver<u64>,
+}
+
+impl Subscription {
+    pub fn ready(&self) -> bool {
+        let out = self.session.out.lock().unwrap();
+        out.ready && out.writer == Some(self.id) && out.exit.is_none()
+    }
+
+    pub fn stopped(&self) -> Option<End> {
+        self.end.borrow().clone()
+    }
+
+    pub fn resize(&self, cols: u16, rows: u16) {
+        let out = self.session.out.lock().unwrap();
+        if out.writer == Some(self.id) && out.ready && out.exit.is_none() {
+            let _ = self.session.pty.resize(cols, rows);
+        }
+    }
+
+    pub fn next(&self) -> Result<Option<Chunk>, End> {
+        if let Some(reason) = self.stopped() {
+            return Err(reason);
+        }
+        let mut out = self.session.out.lock().unwrap();
+        let head = out.end_offset;
+        let tail = head - out.tail.len() as u64;
+        let Some(client) = out.clients.get_mut(&self.id) else {
+            return Err(self.end.borrow().clone().unwrap_or(End::Normal));
+        };
+        if let Some(count) = (head - client.sent)
+            .checked_sub(1)
+            .map(|count| (count + 1).min(CHUNK as u64))
+        {
+            let start = (client.sent - tail) as usize;
+            client.sent += count;
+            let offset = client.sent - client.base;
+            let bytes = out
+                .tail
+                .range(start..start + count as usize)
+                .copied()
+                .collect();
+            out.trim();
+            return Ok(Some(Chunk { offset, bytes }));
+        }
+        match &out.exit {
+            Some(reason) => Err(reason.clone()),
+            None => Ok(None),
+        }
+    }
+
+    pub fn ack(&self, offset: u64) -> bool {
+        let ok = self
+            .session
+            .out
+            .lock()
+            .unwrap()
+            .ack(self.id, offset, Instant::now());
+        self.session.changed();
+        ok
+    }
+
+    pub async fn input(&self, input: Input) -> Result<()> {
+        let _ordered = self.session.serial_input.lock().await;
+        if !self.ready() {
+            bail!("not the ready input owner");
+        }
+        timeout(Duration::from_secs(3), async {
+            match input {
+                Input::Raw(raw) => {
+                    // Bracketed paste carries a distinct delimiter; strip control characters
+                    // from its payload, not from ordinary input such as Ctrl+C and escape keys.
+                    const BEGIN: &str = "\x1b[200~";
+                    const END: &str = "\x1b[201~";
+                    if let Some(raw) = raw.strip_prefix(BEGIN) {
+                        let payload = raw
+                            .strip_suffix(END)
+                            .context("incomplete bracketed paste")?;
+                        let filtered: String = payload
+                            .chars()
+                            .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+                            .collect();
+                        self.session
+                            .pty
+                            .write(format!("{BEGIN}{filtered}{END}").as_bytes())
+                            .await?;
+                    } else {
+                        self.session.pty.write(raw.as_bytes()).await?;
+                    }
+                }
+                Input::Keys(keys) => self.session.herdr.keys(&self.session.pane, keys).await?,
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "PTY input timed out"))?
+    }
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        let mut out = self.session.out.lock().unwrap();
+        out.remove(self.id, End::Normal);
+        out.trim();
+        self.session.changed();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credit_pause_resume_and_replay() {
+        let now = Instant::now();
+        let mut out = Output::new();
+        let (first, _, _) = out.join(false);
+        for i in 0..HIGH / CHUNK {
+            assert_eq!(out.budget(now), CHUNK);
+            out.publish(&vec![i as u8; CHUNK], now);
+        }
+        assert_eq!(out.budget(now), 0);
+        assert!(!out.ack(first, HIGH as u64, now)); // never sent
+        out.clients.get_mut(&first).unwrap().sent = HIGH as u64;
+        let (second, _, replay) = out.join(false);
+        assert_eq!(out.writer, Some(first));
+        assert_eq!(replay.bytes.len(), REPLAY);
+        assert_eq!(replay.bytes[0], ((HIGH - REPLAY) / CHUNK) as u8);
+        assert!(out.ack(second, REPLAY as u64, now));
+        assert!(out.ack(first, (HIGH - LOW - 1) as u64, now));
+        assert_eq!(out.budget(now), 0);
+        assert!(out.ack(first, (HIGH - LOW) as u64, now));
+        assert_eq!(out.budget(now), CHUNK);
+    }
+
+    #[test]
+    fn stall_and_takeover_remove_only_the_affected_client() {
+        let now = Instant::now();
+        let mut out = Output::new();
+        let (first, first_end, _) = out.join(false);
+        let (second, second_end, _) = out.join(false);
+        out.publish(&vec![0; HIGH], now);
+        out.clients.get_mut(&second).unwrap().sent = HIGH as u64;
+        out.ack(second, HIGH as u64, now);
+        assert_eq!(out.budget(now + STALL - Duration::from_millis(1)), 0);
+        assert_eq!(out.budget(now + STALL), CHUNK);
+        assert_eq!(*first_end.borrow(), Some(End::Flow));
+        assert_eq!(out.writer, Some(second));
+        let (third, _, _) = out.join(true);
+        assert_eq!(out.writer, Some(third));
+        assert_eq!(*second_end.borrow(), Some(End::Takeover));
+        assert!(!out.clients.contains_key(&first));
+    }
+}

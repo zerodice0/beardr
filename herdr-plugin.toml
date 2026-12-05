@@ -1,0 +1,45 @@
+id = "io.github.zerodice0.beardr"
+name = "beardr"
+version = "0.1.0"
+min_herdr_version = "0.9.5"
+description = "View and control herdr panes from your browser over Tailscale Serve"
+platforms = ["linux", "macos"]
+
+[[build]]
+command = ["cargo", "build", "--locked", "--release", "--target-dir", "target", "-p", "beardr-gateway"]
+
+[[build]]
+command = ["./target/release/beardr-gateway", "frontend-build"]
+
+[[startup]]
+command = ["./target/release/beardr-gateway", "start"]
+
+[[actions]]
+id = "start"
+title = "Start beardr gateway"
+contexts = ["workspace"]
+command = ["./target/release/beardr-gateway", "start"]
+
+[[actions]]
+id = "stop"
+title = "Stop beardr gateway"
+contexts = ["workspace"]
+command = ["./target/release/beardr-gateway", "stop"]
+
+[[actions]]
+id = "status"
+title = "beardr gateway status"
+contexts = ["workspace"]
+command = ["./target/release/beardr-gateway", "status"]
+
+[[panes]]
+id = "phone"
+title = "Phone setup"
+placement = "zoomed"
+command = ["./target/release/beardr-gateway", "phone-setup"]
+
+[[actions]]
+id = "phone"
+title = "Phone setup"
+contexts = ["workspace"]
+command = ["herdr", "plugin", "pane", "open", "--plugin", "io.github.zerodice0.beardr", "--entrypoint", "phone", "--placement", "zoomed", "--focus"]

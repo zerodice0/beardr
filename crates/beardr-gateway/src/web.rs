@@ -1,0 +1,591 @@
+use std::{
+    future::{pending, Future},
+    net::{IpAddr, Ipv4Addr},
+    path::{Component, PathBuf},
+    pin::Pin,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use axum::{
+    extract::{
+        ws::{CloseFrame, Message, WebSocket},
+        DefaultBodyLimit, Path, Query, State, WebSocketUpgrade,
+    },
+    http::{header, HeaderMap, HeaderValue, StatusCode, Uri},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{delete, get, post},
+    Json, Router,
+};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::{sync::watch, time::timeout};
+
+use crate::{
+    auth::{Auth, PairError, COOKIE_AGE, COOKIE_NAME},
+    host::{self, Herdr, LocalApi},
+    terminal::{Chunk, End, Input, Subscription, Terminals},
+};
+
+pub struct App {
+    pub auth: Mutex<Auth>,
+    pub local: LocalApi,
+    pub herdr: Herdr,
+    pub home: PathBuf,
+    pub pi_dir: PathBuf,
+    pub dist: PathBuf,
+    pub terminals: Terminals,
+    pub stop: watch::Sender<bool>,
+    pub revocations: watch::Sender<u64>,
+}
+
+type Shared = Arc<App>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Access {
+    Owner,
+    Device(String),
+}
+
+impl App {
+    async fn identify(&self, headers: &HeaderMap) -> Option<(IpAddr, Option<Access>)> {
+        let address = ingress(headers)?;
+        let owner = self.local.owner(address).await.ok()?;
+        let token = headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|cookie| cookie.split(';'))
+            .filter_map(|pair| pair.trim().split_once('='))
+            .find_map(|(name, value)| (name == COOKIE_NAME).then_some(value));
+        let access = if owner {
+            Some(Access::Owner)
+        } else if let Some(token) = token {
+            self.auth.lock().unwrap().check(token).map(Access::Device)
+        } else {
+            None
+        };
+        Some((address, access))
+    }
+
+    fn active(&self, access: &Access) -> bool {
+        match access {
+            Access::Owner => true,
+            Access::Device(id) => self.auth.lock().unwrap().active(id),
+        }
+    }
+}
+
+fn one<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut inputs = headers.get_all(name).iter();
+    let value = inputs.next()?.to_str().ok()?;
+    if inputs.next().is_some() {
+        return None;
+    }
+    Some(value)
+}
+
+fn authority(headers: &HeaderMap) -> Option<&str> {
+    let value = one(headers, "x-forwarded-host")?;
+    let parsed = value.parse::<axum::http::uri::Authority>().ok()?;
+    let host = parsed.host();
+    if !host.ends_with(".ts.net")
+        || !host.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'-')
+        })
+        || value.contains('@')
+    {
+        return None;
+    }
+    let suffix = value.strip_prefix(host)?;
+    if !suffix.is_empty() && parsed.port_u16().is_none() {
+        return None;
+    }
+    Some(value.strip_suffix(":443").unwrap_or(value))
+}
+
+fn ingress(headers: &HeaderMap) -> Option<IpAddr> {
+    if headers.contains_key("tailscale-funnel-request")
+        || one(headers, "x-forwarded-proto")? != "https"
+    {
+        return None;
+    }
+    authority(headers)?;
+    let ip = one(headers, "x-forwarded-for")?.parse::<IpAddr>().ok()?;
+    let network = match ip {
+        IpAddr::V4(ip) => u32::from(ip) >> 22 == u32::from(Ipv4Addr::new(100, 64, 0, 0)) >> 22,
+        IpAddr::V6(ip) => ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+    };
+    network.then_some(ip)
+}
+
+fn same_origin(headers: &HeaderMap) -> bool {
+    matches!((authority(headers), one(headers, "origin")), (Some(host), Some(origin)) if origin.strip_prefix("https://") == Some(host))
+}
+
+fn error(status: StatusCode, code: &str) -> Response {
+    (status, Json(json!({"error": {"code": code}}))).into_response()
+}
+fn unauth() -> Response {
+    error(StatusCode::UNAUTHORIZED, "unauthenticated")
+}
+fn forbidden() -> Response {
+    error(StatusCode::FORBIDDEN, "invalid_origin")
+}
+
+pub fn router(app: Shared) -> Router {
+    Router::new()
+        .route("/api/session", get(session))
+        .route("/api/devices/pair", post(pair))
+        .route("/api/devices", get(devices))
+        .route("/api/devices/{id}", delete(revoke))
+        .route("/api/panes", get(panes))
+        .route("/api/keybindings", get(bindings))
+        .route("/api/ws", get(upgrade))
+        .fallback(static_file)
+        .layer(DefaultBodyLimit::max(4 * 1024))
+        .layer(middleware::from_fn(headers))
+        .with_state(app)
+}
+
+async fn headers(req: axum::extract::Request, next: Next) -> Response {
+    let api = req.uri().path().starts_with("/api");
+    let mut response = next.run(req).await;
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    if api {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
+}
+
+async fn session(State(app): State<Shared>, headers: HeaderMap) -> Response {
+    match app.identify(&headers).await.and_then(|(_, access)| access) {
+        Some(Access::Owner) => Json(json!({"role":"owner"})).into_response(),
+        Some(Access::Device(id)) => Json(json!({"role":"device", "deviceId":id})).into_response(),
+        None => unauth(),
+    }
+}
+
+#[derive(Deserialize)]
+struct Pair {
+    code: String,
+    #[serde(default)]
+    label: String,
+}
+
+async fn pair(State(app): State<Shared>, headers: HeaderMap, Json(input): Json<Pair>) -> Response {
+    if !same_origin(&headers) {
+        return forbidden();
+    }
+    let Some((ip, _)) = app.identify(&headers).await else {
+        return unauth();
+    };
+    let result = app
+        .auth
+        .lock()
+        .unwrap()
+        .pair(ip, &input.code, &input.label, Instant::now());
+    match result {
+        Ok(token) => (StatusCode::NO_CONTENT, [(header::SET_COOKIE, format!("{COOKIE_NAME}={token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age={COOKIE_AGE}"))]).into_response(),
+        Err(PairError::Invalid) => error(StatusCode::UNAUTHORIZED, "invalid_code"),
+        Err(PairError::Storage) => error(StatusCode::SERVICE_UNAVAILABLE, "pairing_unavailable"),
+        Err(PairError::RateLimited(seconds)) => {
+            let mut response = error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+            response.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_str(&seconds.to_string()).unwrap());
+            response
+        }
+    }
+}
+
+async fn devices(State(app): State<Shared>, headers: HeaderMap) -> Response {
+    match app.identify(&headers).await.and_then(|(_, access)| access) {
+        Some(Access::Owner) => {
+            Json(json!({"devices": app.auth.lock().unwrap().devices()})).into_response()
+        }
+        Some(Access::Device(_)) => error(StatusCode::FORBIDDEN, "owner_required"),
+        None => unauth(),
+    }
+}
+
+async fn revoke(State(app): State<Shared>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    if !same_origin(&headers) {
+        return forbidden();
+    }
+    match app.identify(&headers).await.and_then(|(_, access)| access) {
+        Some(Access::Owner) => match app.auth.lock().unwrap().revoke(&id) {
+            Ok(true) => {
+                app.revocations
+                    .send_modify(|version| *version = version.wrapping_add(1));
+                StatusCode::NO_CONTENT.into_response()
+            }
+            Ok(false) => error(StatusCode::NOT_FOUND, "device_not_found"),
+            Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "pairing_unavailable"),
+        },
+        Some(Access::Device(_)) => error(StatusCode::FORBIDDEN, "owner_required"),
+        None => unauth(),
+    }
+}
+
+async fn panes(State(app): State<Shared>, headers: HeaderMap) -> Response {
+    if !app
+        .identify(&headers)
+        .await
+        .is_some_and(|(_, access)| access.is_some())
+    {
+        return unauth();
+    }
+    match app.herdr.list().await {
+        Ok(value) => Json(value).into_response(),
+        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "herdr_unavailable"),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Bindings {
+    host_id: String,
+    path: Option<String>,
+}
+
+async fn bindings(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Query(query): Query<Bindings>,
+) -> Response {
+    if !app
+        .identify(&headers)
+        .await
+        .is_some_and(|(_, access)| access.is_some())
+    {
+        return unauth();
+    }
+    if query.host_id != "local" {
+        return error(StatusCode::NOT_FOUND, "unknown_host");
+    }
+    let result = tokio::task::spawn_blocking(move || {
+        host::keybindings(&app.pi_dir, &app.home, query.path.as_deref())
+    })
+    .await;
+    match result {
+        Ok(Ok(text)) => Json(json!({"text":text})).into_response(),
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            error(StatusCode::FORBIDDEN, "path_outside_pi_directory")
+        }
+        _ => error(StatusCode::INTERNAL_SERVER_ERROR, "keybindings_read_failed"),
+    }
+}
+
+async fn static_file(
+    State(app): State<Shared>,
+    method: axum::http::Method,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    use axum::http::Method;
+    if !matches!(method, Method::GET | Method::HEAD) {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    if ingress(&headers).is_none() {
+        return unauth();
+    }
+    let name = uri.path().trim_start_matches('/');
+    if name == "api" || name.starts_with("api/") {
+        return error(StatusCode::NOT_FOUND, "unknown_endpoint");
+    }
+    let path = std::path::Path::new(if name.is_empty() { "index.html" } else { name });
+    if !path.components().all(
+        |part| matches!(part, Component::Normal(name) if !name.to_string_lossy().starts_with('.')),
+    ) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let mime = match path.extension().and_then(|ext| ext.to_str()) {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js" | "mjs") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("wasm") => "application/wasm",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("ico") => "image/x-icon",
+        Some("woff2") => "font/woff2",
+        Some("json") => "application/json",
+        _ => "application/octet-stream",
+    };
+    let Ok(bytes) = tokio::fs::read(app.dist.join(path)).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let len = bytes.len().to_string();
+    let bytes = if method == Method::HEAD {
+        Vec::new()
+    } else {
+        bytes
+    };
+    (
+        [(header::CONTENT_TYPE, mime), (header::CONTENT_LENGTH, &len)],
+        bytes,
+    )
+        .into_response()
+}
+
+async fn upgrade(State(app): State<Shared>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
+    if !same_origin(&headers) {
+        return forbidden();
+    }
+    let Some((_, Some(access))) = app.identify(&headers).await else {
+        return unauth();
+    };
+    ws.max_message_size(256 * 1024)
+        .max_frame_size(256 * 1024)
+        .max_write_buffer_size(512 * 1024)
+        .on_upgrade(move |socket| serve_socket(socket, app, access))
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+enum ClientMessage {
+    Attach {
+        host_id: String,
+        terminal_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    TakeOver {
+        host_id: String,
+        terminal_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    Input {
+        id: u32,
+        data: String,
+    },
+    SendKeys {
+        id: u32,
+        keys: Vec<String>,
+    },
+    Resize {
+        cols: u16,
+        rows: u16,
+    },
+    PtyAck {
+        offset: u64,
+    },
+    Detach,
+}
+
+fn decode(message: Option<Result<Message, axum::Error>>) -> Result<Option<ClientMessage>, End> {
+    match message {
+        Some(Ok(Message::Text(text))) => serde_json::from_str(&text)
+            .map(Some)
+            .map_err(|_| End::Error),
+        Some(Ok(Message::Ping(_) | Message::Pong(_))) => Ok(None),
+        None | Some(Ok(Message::Close(_))) => Err(End::Normal),
+        _ => Err(End::Error),
+    }
+}
+
+fn dimensions(cols: u16, rows: u16) -> bool {
+    (1..=500).contains(&cols) && (1..=300).contains(&rows)
+}
+
+async fn send(ws: &mut WebSocket, value: Value) -> Result<(), End> {
+    timeout(
+        Duration::from_secs(2),
+        ws.send(Message::Text(value.to_string().into())),
+    )
+    .await
+    .map_err(|_| End::Flow)?
+    .map_err(|_| End::Normal)
+}
+
+async fn output(ws: &mut WebSocket, name: &str, chunk: &Chunk) -> Result<(), End> {
+    send(
+        ws,
+        json!({"type":name, "offset":chunk.offset, "data":STANDARD.encode(&chunk.bytes)}),
+    )
+    .await
+}
+
+async fn close(ws: &mut WebSocket, end: End) {
+    let (code, reason) = match &end {
+        End::Normal => (1000, "normal"),
+        End::Takeover => (4009, "takeover"),
+        End::Flow => (4008, "flow-control"),
+        End::Exited(_) => (1000, "pty-exit"),
+        End::Busy => (1011, "attach_busy"),
+        End::Error => (1011, "error"),
+    };
+    let msg = match end {
+        End::Exited(Some(exit_code)) => {
+            json!({"type":"pty-exit", "reason":reason, "exitCode":exit_code})
+        }
+        End::Busy | End::Error => json!({"type":"error", "code":reason}),
+        _ => json!({"type":"pty-exit", "reason":reason}),
+    };
+    // A blocked write should not keep holding a PTY subscription during teardown.
+    let _ = timeout(Duration::from_millis(250), async {
+        let _ = ws.send(Message::Text(msg.to_string().into())).await;
+        let _ = ws
+            .send(Message::Close(Some(CloseFrame {
+                code,
+                reason: reason.into(),
+            })))
+            .await;
+    })
+    .await;
+}
+
+enum Event {
+    Ready,
+    Chunk(Chunk),
+}
+
+async fn next(
+    sub: &Subscription,
+    updates: &mut watch::Receiver<u64>,
+    ready: bool,
+) -> Result<Event, End> {
+    loop {
+        if !ready && sub.ready() {
+            return Ok(Event::Ready);
+        }
+        if let Some(chunk) = sub.next()? {
+            return Ok(Event::Chunk(chunk));
+        }
+        if updates.changed().await.is_err() {
+            return Err(End::Error);
+        }
+    }
+}
+
+async fn serve_socket(mut ws: WebSocket, app: Shared, access: Access) {
+    let end = socket(&mut ws, &app, &access)
+        .await
+        .unwrap_or_else(|reason| reason);
+    close(&mut ws, end).await;
+}
+
+async fn socket(ws: &mut WebSocket, app: &App, access: &Access) -> Result<End, End> {
+    use ClientMessage as C;
+    let attach = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(message) = decode(ws.recv().await)? {
+                return Ok(message);
+            }
+        }
+    })
+    .await
+    .map_err(|_| End::Error)??;
+    let takeover = matches!(attach, C::TakeOver { .. });
+    let (host_id, terminal_id, cols, rows) = match attach {
+        C::Attach {
+            host_id,
+            terminal_id,
+            cols,
+            rows,
+        }
+        | C::TakeOver {
+            host_id,
+            terminal_id,
+            cols,
+            rows,
+        } => (host_id, terminal_id, cols, rows),
+        _ => return Err(End::Error),
+    };
+    if host_id != "local"
+        || terminal_id.len() > 128
+        || !dimensions(cols, rows)
+        || !app.active(access)
+    {
+        return Err(End::Error);
+    }
+    let sub = app
+        .terminals
+        .attach(&app.herdr, &terminal_id, cols, rows, takeover)
+        .await
+        .map_err(|_| End::Error)?;
+    output(ws, "snapshot", &sub.replay).await?;
+    let mut updates = sub.updates.clone();
+    let mut ready = false;
+    let mut revoke = app.revocations.subscribe();
+    let mut stop = app.stop.subscribe();
+    let mut expiry = tokio::time::interval(Duration::from_secs(1));
+    type Pending<'a> = (
+        Option<u32>,
+        Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>,
+    );
+    let mut input: Option<Pending<'_>> = None;
+    loop {
+        if *stop.borrow() {
+            return Ok(End::Normal);
+        }
+        if let Some(reason) = sub.stopped() {
+            return Err(reason);
+        }
+        tokio::select! {
+            _ = revoke.changed() => if !app.active(access) { return Err(End::Error); },
+            _ = stop.changed() => {},
+            _ = expiry.tick() => if !app.active(access) { return Err(End::Error); },
+            completed = async { match &mut input { Some((id, future)) => (*id, future.await), None => pending().await } } => {
+                input = None;
+                match completed {
+                    (Some(id), Ok(())) => send(ws, json!({"type":"input-accepted", "id":id})).await?,
+                    (id, Err(_)) => send(ws, json!({"type":"error", "code":"input_failed", "id":id})).await?,
+                    _ => {},
+                }
+            },
+            message = ws.recv() => if let Some(message) = decode(message)? {
+                let request = match message {
+                    C::Detach => return Ok(End::Normal),
+                    C::PtyAck { offset } => {
+                        if !sub.ack(offset) { return Err(End::Error); }
+                        None
+                    },
+                    C::Input { id, data } => Some((Some(id), Input::Raw(data), ready)),
+                    C::SendKeys { id, keys } => {
+                        let valid = !keys.is_empty() && keys.len() <= 64 && keys.iter().all(|key| !key.is_empty() && key.len() <= 64);
+                        Some((Some(id), Input::Keys(keys), ready && valid))
+                    },
+                    C::Resize { cols, rows } => {
+                        // Do not displace an in-flight write; apply resize independently.
+                        if ready && dimensions(cols, rows) { sub.resize(cols, rows); }
+                        None
+                    },
+                    _ => return Err(End::Error),
+                };
+                if let Some((id, command, valid)) = request {
+                    if valid && input.is_none() && app.active(access) {
+                        input = Some((id, Box::pin(sub.input(command))));
+                    } else {
+                        send(ws, json!({"type":"error", "id":id, "code":"input_not_ready"})).await?;
+                    }
+                }
+            },
+            event = next(&sub, &mut updates, ready) => match event? {
+                Event::Ready => {
+                    send(ws, json!({"type":"input-ready"})).await?;
+                    ready = true;
+                },
+                Event::Chunk(chunk) => output(ws, "pty-data", &chunk).await?,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

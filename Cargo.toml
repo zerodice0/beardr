@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/herdr-ssh", "crates/herdr-pairing"]
+members = ["crates/herdr-ssh", "crates/herdr-pairing", "crates/beardr-gateway"]
 exclude = ["spike"]
 resolver = "2"
 

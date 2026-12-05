@@ -1,0 +1,294 @@
+use std::{
+    collections::{HashMap, VecDeque},
+    fs::File,
+    io::{self, Write},
+    net::IpAddr,
+    path::PathBuf,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use rand::{rngs::OsRng, Rng, RngCore};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+
+pub const TTL: Duration = Duration::from_secs(600);
+pub const COOKIE_AGE: u64 = 31_536_000;
+pub const COOKIE_NAME: &str = "__Host-beardr_device";
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Device {
+    pub id: String,
+    label: String,
+    created_at: u64,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Stored {
+    id: String,
+    label: String,
+    created_at: u64,
+    hash: [u8; 32],
+}
+
+impl Stored {
+    fn public(&self) -> Device {
+        Device {
+            id: self.id.clone(),
+            label: self.label.clone(),
+            created_at: self.created_at,
+        }
+    }
+    fn active(&self) -> bool {
+        unix_time().saturating_sub(self.created_at) < COOKIE_AGE
+    }
+}
+
+fn unix_time() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn random_hex<const N: usize>() -> String {
+    let mut bytes = [0u8; N];
+    OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+fn digest(token: &str) -> [u8; 32] {
+    Sha256::digest(token.as_bytes()).into()
+}
+
+struct Code {
+    value: String,
+    expires: Instant,
+    failures: u8,
+}
+
+#[derive(Debug)]
+pub enum PairError {
+    Invalid,
+    RateLimited(u64),
+    Storage,
+}
+
+pub struct Auth {
+    path: PathBuf,
+    devices: Vec<Stored>,
+    pending: Option<Code>,
+    rates: HashMap<IpAddr, (u32, Instant)>,
+    shared: VecDeque<Instant>,
+}
+
+impl Auth {
+    pub fn load(path: PathBuf) -> io::Result<Self> {
+        let devices = match File::open(&path) {
+            Ok(file) => serde_json::from_reader(file)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        Ok(Self {
+            path,
+            devices,
+            pending: None,
+            rates: HashMap::new(),
+            shared: VecDeque::new(),
+        })
+    }
+
+    pub fn issue(&mut self, now: Instant) -> String {
+        let value = format!("{:06}", OsRng.gen_range(0..1_000_000));
+        self.pending = Some(Code {
+            value: value.clone(),
+            expires: now + TTL,
+            failures: 0,
+        });
+        value
+    }
+
+    fn save(&self, devices: &[Stored]) -> io::Result<()> {
+        let parent = self
+            .path
+            .parent()
+            .ok_or_else(|| io::Error::other("missing state directory"))?;
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer(&mut temp, devices)?;
+        temp.flush()?;
+        temp.as_file().sync_all()?;
+        temp.persist(&self.path)?;
+        Ok(())
+    }
+
+    pub fn pair(
+        &mut self,
+        ip: IpAddr,
+        value: &str,
+        label: &str,
+        now: Instant,
+    ) -> Result<String, PairError> {
+        self.shared
+            .retain(|&failure| now.duration_since(failure) < TTL);
+        let wait = self
+            .rates
+            .get(&ip)
+            .map(|&(_, until)| until)
+            .into_iter()
+            .chain((self.shared.len() >= 50).then(|| self.shared[0] + TTL))
+            .max();
+        if let Some(until) = wait.filter(|&until| until > now) {
+            return Err(PairError::RateLimited((until - now).as_secs().max(1)));
+        }
+        // Keep the Ovis six-digit format, including leading zeroes and presentation separators.
+        let digits: String = value.chars().filter(char::is_ascii_digit).collect();
+        let valid = self.pending.as_ref().is_some_and(|code| {
+            now < code.expires && bool::from(code.value.as_bytes().ct_eq(digits.as_bytes()))
+        });
+        if !valid {
+            if let Some(code) = &mut self.pending {
+                code.failures += 1;
+                if code.failures >= 5 || now >= code.expires {
+                    self.pending = None;
+                }
+            }
+            self.shared.push_back(now);
+            let count = self.rates.get(&ip).map_or(1, |&(count, until)| {
+                if now.duration_since(until) < TTL {
+                    (count + 1).min(7)
+                } else {
+                    1
+                }
+            });
+            if self.rates.len() >= 1024 && !self.rates.contains_key(&ip) {
+                if let Some(oldest) = self
+                    .rates
+                    .iter()
+                    .min_by_key(|(_, (_, until))| until)
+                    .map(|(&ip, _)| ip)
+                {
+                    self.rates.remove(&oldest);
+                }
+            }
+            self.rates.insert(
+                ip,
+                (count, now + Duration::from_secs((1 << (count - 1)).min(60))),
+            );
+            return Err(PairError::Invalid);
+        }
+        let token = random_hex::<32>();
+        let label: String = label
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(48)
+            .collect();
+        let mut devices: Vec<_> = self
+            .devices
+            .iter()
+            .filter(|entry| entry.active())
+            .cloned()
+            .collect();
+        devices.push(Stored {
+            id: random_hex::<8>(),
+            label: if label.is_empty() {
+                "Device".into()
+            } else {
+                label
+            },
+            created_at: unix_time(),
+            hash: digest(&token),
+        });
+        self.save(&devices).map_err(|_| PairError::Storage)?;
+        self.devices = devices;
+        self.pending = None;
+        self.rates.remove(&ip);
+        Ok(token)
+    }
+
+    pub fn check(&self, token: &str) -> Option<String> {
+        if token.len() != 64 {
+            return None;
+        }
+        let hash = digest(token);
+        self.devices
+            .iter()
+            .find(|entry| bool::from(entry.hash.ct_eq(&hash)) && entry.active())
+            .map(|entry| entry.id.clone())
+    }
+
+    pub fn active(&self, id: &str) -> bool {
+        self.devices
+            .iter()
+            .any(|entry| entry.id == id && entry.active())
+    }
+
+    pub fn devices(&self) -> Vec<Device> {
+        self.devices
+            .iter()
+            .filter(|entry| entry.active())
+            .map(Stored::public)
+            .collect()
+    }
+
+    pub fn revoke(&mut self, id: &str) -> io::Result<bool> {
+        let next: Vec<_> = self
+            .devices
+            .iter()
+            .filter(|entry| entry.id != id)
+            .cloned()
+            .collect();
+        if next.len() == self.devices.len() {
+            return Ok(false);
+        }
+        self.save(&next)?;
+        self.devices = next;
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_expiry_invalidation_backoff_and_persistent_revocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("devices.json");
+        let mut auth = Auth::load(file.clone()).unwrap();
+        let ip = "100.64.0.10".parse().unwrap();
+        let t = Instant::now();
+        let expired = auth.issue(t);
+        assert!(matches!(
+            auth.pair(ip, &expired, "", t + TTL),
+            Err(PairError::Invalid)
+        ));
+        let code = auth.issue(t + TTL);
+        assert_eq!(code.len(), 6);
+        assert!(matches!(
+            auth.pair(ip, &code, "", t + TTL),
+            Err(PairError::RateLimited(1))
+        ));
+        for i in 1..=5 {
+            assert!(matches!(
+                auth.pair(ip, "wrong", "", t + TTL + Duration::from_secs(i * 60)),
+                Err(PairError::Invalid)
+            ));
+        }
+        let now = t + TTL + Duration::from_secs(360);
+        assert!(matches!(
+            auth.pair(ip, &code, "", now),
+            Err(PairError::Invalid)
+        ));
+        let now = now + Duration::from_secs(60);
+        let code = auth.issue(now);
+        let token = auth.pair(ip, &code, " Test device ", now).unwrap();
+        let mut reloaded = Auth::load(file.clone()).unwrap();
+        let id = reloaded.check(&token).unwrap();
+        assert_eq!(reloaded.devices()[0].label, "Test device");
+        assert!(reloaded.revoke(&id).unwrap());
+        assert_eq!(Auth::load(file).unwrap().check(&token), None);
+    }
+}

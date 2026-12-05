@@ -1,0 +1,384 @@
+use std::{env, future::IntoFuture, path::Path, time::Duration};
+
+use axum::{body::Body, http::Request};
+use futures_util::{SinkExt, StreamExt};
+use tokio::{
+    net::{TcpListener, TcpStream, UnixListener},
+    task::JoinHandle,
+};
+use tokio_tungstenite::{
+    tungstenite::{client::IntoClientRequest, Message as WsMessage},
+    WebSocketStream,
+};
+use tower::ServiceExt;
+
+use super::*;
+
+const ORIGIN: &str = "https://pc.tail.ts.net";
+const HOST: &str = "pc.tail.ts.net";
+const OWNER: &str = "100.64.0.1";
+const GUEST: &str = "100.64.0.2";
+
+async fn fake_local(path: &Path) -> JoinHandle<()> {
+    let listener = UnixListener::bind(path).unwrap();
+    let routes = Router::new()
+        .route("/localapi/v0/status", get(|| async { Json(json!({"BackendState":"Running", "Self":{"UserID":1,"DNSName":"pc.tail.ts.net."}})) }))
+        .route("/localapi/v0/whois", get(|Query(query): Query<std::collections::HashMap<String, String>>| async move {
+            let response = match query.get("addr").map(String::as_str) {
+                Some("100.64.0.1:0") => json!({"Node":{"User":1}, "UserProfile":{"ID":1}}),
+                Some("100.64.0.2:0") => json!({"Node":{"User":2}, "UserProfile":{"ID":2}}),
+                Some("100.64.0.3:0") => json!({"Node":{"User":1,"Tags":["tag:device"]}, "UserProfile":{"ID":1}}),
+                _ => return StatusCode::NOT_FOUND.into_response(),
+            };
+            Json(response).into_response()
+        }));
+    tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() })
+}
+
+fn app(dir: &Path, socket: PathBuf) -> Arc<App> {
+    let (stop, rx) = watch::channel(false);
+    Arc::new(App {
+        auth: Mutex::new(Auth::load(dir.join("devices.json")).unwrap()),
+        local: LocalApi(dir.join("local.sock")),
+        herdr: Herdr {
+            socket,
+            binary: "herdr".into(),
+            label: "Test PC".into(),
+        },
+        home: dir.into(),
+        pi_dir: dir.into(),
+        dist: dir.into(),
+        terminals: Terminals::new(rx),
+        stop,
+        revocations: watch::channel(0).0,
+    })
+}
+
+fn req(method: &str, path: &str, ip: &str) -> axum::http::request::Builder {
+    Request::builder()
+        .method(method)
+        .uri(path)
+        .header("x-forwarded-host", HOST)
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-for", ip)
+}
+
+fn body() -> Body {
+    Body::empty()
+}
+
+#[tokio::test]
+async fn owner_whois_pair_cookie_revoke_and_origin() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(dir.path(), dir.path().join("no-herdr.sock"));
+    let local = fake_local(&app.local.0).await;
+    let router = router(app.clone());
+    let response = router
+        .clone()
+        .oneshot(req("GET", "/api/session", OWNER).body(body()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap()
+        .contains("'wasm-unsafe-eval'"));
+    for ip in [GUEST, "100.64.0.3", "100.64.0.4"] {
+        let response = router
+            .clone()
+            .oneshot(
+                req("GET", "/api/session", ip)
+                    .header("tailscale-user-login", "owner@example.invalid")
+                    .body(body())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+    let code = app.auth.lock().unwrap().issue(Instant::now());
+    let response = router
+        .clone()
+        .oneshot(
+            req("POST", "/api/devices/pair", GUEST)
+                .header("origin", ORIGIN)
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"code":code}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
+    assert!(cookie.contains("HttpOnly; Secure; SameSite=Strict; Max-Age=31536000"));
+    let cookie = cookie.split(';').next().unwrap();
+    let response = router
+        .clone()
+        .oneshot(
+            req("GET", "/api/session", GUEST)
+                .header("cookie", cookie)
+                .body(body())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let id = app.auth.lock().unwrap().devices()[0].id.clone();
+    let path = format!("/api/devices/{id}");
+    for (ip, origin, expected) in [
+        (OWNER, "https://untrusted.ts.net", StatusCode::FORBIDDEN),
+        (GUEST, ORIGIN, StatusCode::FORBIDDEN),
+        (OWNER, ORIGIN, StatusCode::NO_CONTENT),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                req("DELETE", &path, ip)
+                    .header("origin", origin)
+                    .header("cookie", cookie)
+                    .body(body())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+    let response = router
+        .clone()
+        .oneshot(
+            req("GET", "/api/session", GUEST)
+                .header("cookie", cookie)
+                .body(body())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let web = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let result =
+        tokio_tungstenite::connect_async(ws_request(addr, "https://untrusted.ts.net")).await;
+    assert!(
+        matches!(result, Err(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status() == StatusCode::FORBIDDEN)
+    );
+    web.abort();
+    local.abort();
+}
+
+fn ws_request(addr: std::net::SocketAddr, origin: &str) -> Request<()> {
+    let mut request = format!("ws://{addr}/api/ws").into_client_request().unwrap();
+    for (k, v) in [
+        ("x-forwarded-host", HOST),
+        ("x-forwarded-proto", "https"),
+        ("x-forwarded-for", OWNER),
+        ("origin", origin),
+    ] {
+        request
+            .headers_mut()
+            .insert(k, HeaderValue::from_str(v).unwrap());
+    }
+    request
+}
+
+type Browser = WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+
+async fn write(browser: &mut Browser, message: Value) {
+    browser
+        .send(WsMessage::Text(message.to_string().into()))
+        .await
+        .unwrap();
+}
+
+async fn read(browser: &mut Browser) -> Value {
+    let message = timeout(Duration::from_secs(6), browser.next())
+        .await
+        .expect("browser message timed out")
+        .unwrap()
+        .unwrap();
+    let WsMessage::Text(message) = message else {
+        panic!("unexpected WebSocket message: {message:?}");
+    };
+    serde_json::from_str(&message).unwrap()
+}
+
+async fn ready(browser: &mut Browser) {
+    loop {
+        let msg = read(browser).await;
+        match msg["type"].as_str() {
+            Some("snapshot" | "pty-data") => {
+                write(browser, json!({"type":"pty-ack","offset":msg["offset"]})).await
+            }
+            Some("input-ready") => break,
+            _ => panic!("unexpected ready response: {msg:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires an explicitly isolated named herdr server and disposable shell pane"]
+async fn isolated_herdr_gateway_roundtrip() {
+    let socket = PathBuf::from(
+        env::var_os("BEARDR_TEST_HERDR_SOCKET").expect("explicit isolated socket required"),
+    );
+    let isolated = PathBuf::from(
+        env::var_os("BEARDR_TEST_ROOT").expect("explicit isolated XDG root required"),
+    );
+    assert!(socket.starts_with(isolated.join("config/herdr/sessions")));
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(dir.path(), socket);
+    let local = fake_local(&app.local.0).await;
+    let pane_list = app.herdr.list().await.unwrap();
+    assert_eq!(pane_list.as_array().unwrap().len(), 1);
+    let terminal = pane_list[0]["terminalId"].as_str().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let web = tokio::spawn(axum::serve(listener, router(app.clone())).into_future());
+    let open =
+        |kind| json!({"type":kind,"hostId":"local","terminalId":terminal,"cols":80,"rows":24});
+    let (mut first, _) = tokio_tungstenite::connect_async(ws_request(addr, ORIGIN))
+        .await
+        .unwrap();
+    write(&mut first, open("attach")).await;
+    ready(&mut first).await;
+    let (mut observer, _) = tokio_tungstenite::connect_async(ws_request(addr, ORIGIN))
+        .await
+        .unwrap();
+    write(&mut observer, open("attach")).await;
+    let replay = read(&mut observer).await;
+    assert_eq!(replay["type"], "snapshot");
+    assert_ne!(replay["offset"], 0);
+    write(
+        &mut observer,
+        json!({"type":"pty-ack","offset":replay["offset"]}),
+    )
+    .await;
+    write(
+        &mut first,
+        json!({"type":"input","id":1,"data":"printf '%s%s\\n' 'beardr-' 'roundtrip'"}),
+    )
+    .await;
+    loop {
+        let msg = read(&mut first).await;
+        if msg["type"] == "input-accepted" {
+            assert_eq!(msg["id"], 1);
+            break;
+        }
+    }
+    write(
+        &mut first,
+        json!({"type":"send-keys","id":2,"keys":["enter"]}),
+    )
+    .await;
+    let mut joined = Vec::new();
+    loop {
+        let msg = read(&mut observer).await;
+        assert_eq!(msg["type"], "pty-data");
+        joined.extend(STANDARD.decode(msg["data"].as_str().unwrap()).unwrap());
+        write(
+            &mut observer,
+            json!({"type":"pty-ack","offset":msg["offset"]}),
+        )
+        .await;
+        if joined.windows(16).any(|part| part == b"beardr-roundtrip") {
+            break;
+        }
+        assert!(joined.len() < 128 * 1024);
+    }
+    let (mut takeover, _) = tokio_tungstenite::connect_async(ws_request(addr, ORIGIN))
+        .await
+        .unwrap();
+    write(&mut takeover, open("take-over")).await;
+    ready(&mut takeover).await;
+    loop {
+        let msg = read(&mut first).await;
+        if msg["type"] == "pty-exit" {
+            assert_eq!(msg["reason"], "takeover");
+            break;
+        }
+    }
+    let close = first.next().await.unwrap().unwrap();
+    assert!(matches!(close, WsMessage::Close(Some(frame)) if u16::from(frame.code) == 4009));
+    app.stop.send_replace(true);
+    app.terminals.wait_for_exit().await;
+    web.abort();
+    local.abort();
+}
+
+#[tokio::test]
+async fn full_output_window_still_accepts_ctrl_c_and_closes_with_4008() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("herdr.sock");
+    let mut app = app(dir.path(), socket.clone());
+    let script = dir.path().join("attach");
+    let capture = dir.path().join("input");
+    // Keep writing beyond the window while a separate foreground read accepts input.
+    std::fs::write(&script, format!(
+        "#!/bin/sh\nstty raw -echo\n( printf '\\033[?2026h'; dd if=/dev/zero bs=8192 count=40 2>/dev/null ) &\ndd bs=1 count=1 of='{}' 2>/dev/null\nwait\n",
+        capture.display(),
+    )).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    Arc::get_mut(&mut app).unwrap().herdr.binary = script.into();
+    let local = fake_local(&app.local.0).await;
+    let fake = UnixListener::bind(socket).unwrap();
+    let api = tokio::spawn(async move {
+        let (mut connection, _) = fake.accept().await.unwrap();
+        let mut request = String::new();
+        BufReader::new(&mut connection)
+            .read_line(&mut request)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&request).unwrap()["method"],
+            "pane.list"
+        );
+        connection.write_all(b"{\"id\":\"beardr\",\"result\":{\"panes\":[{\"pane_id\":\"p1\",\"terminal_id\":\"t1\",\"workspace_id\":\"w1\",\"tab_id\":\"tab1\"}]}}\n").await.unwrap();
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let web = tokio::spawn(axum::serve(listener, router(app.clone())).into_future());
+    let (mut browser, _) = tokio_tungstenite::connect_async(ws_request(addr, ORIGIN))
+        .await
+        .unwrap();
+    write(
+        &mut browser,
+        json!({"type":"attach","hostId":"local","terminalId":"t1","cols":80,"rows":24}),
+    )
+    .await;
+    let mut ready = false;
+    let mut offset = 0;
+    while offset < 256 * 1024 || !ready {
+        let msg = read(&mut browser).await;
+        match msg["type"].as_str() {
+            Some("snapshot" | "pty-data") => offset = msg["offset"].as_u64().unwrap(),
+            Some("input-ready") => ready = true,
+            _ => panic!("unexpected flow response: {msg:?}"),
+        }
+    }
+    assert_eq!(offset, 256 * 1024);
+    write(&mut browser, json!({"type":"input","id":9,"data":"\u{3}"})).await;
+    let accepted = read(&mut browser).await;
+    assert_eq!(accepted, json!({"type":"input-accepted","id":9}));
+    timeout(Duration::from_millis(500), async {
+        loop {
+            if std::fs::read(&capture).is_ok_and(|data| data == [3]) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Ctrl+C was not read from the saturated PTY");
+    let ended = read(&mut browser).await;
+    assert_eq!(ended["reason"], "flow-control");
+    let close = browser.next().await.unwrap().unwrap();
+    assert!(matches!(close, WsMessage::Close(Some(frame)) if u16::from(frame.code) == 4008));
+    app.stop.send_replace(true);
+    app.terminals.wait_for_exit().await;
+    web.abort();
+    local.abort();
+    api.await.unwrap();
+}
