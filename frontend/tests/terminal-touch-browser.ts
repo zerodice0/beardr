@@ -247,6 +247,14 @@ export async function checkMobileSelection(browser: Browser, origin: string) {
     await copy.tap();
     assert.equal(await clipboard(), '한글 뒤\n둘째', 'Dragging up extends from the first word without splitting a wide glyph');
 
+    const cols = Number((await page.locator('#dimensions').textContent())?.split('×')[0]);
+    await write(page, `\x1b[9;${cols - 5}Hhello world`);
+    await hold(cols - 3, 9);
+    await touch('touchMove', [await position(5, 10)]);
+    await touch('touchEnd', []);
+    await copy.tap();
+    assert.equal(await clipboard(), 'hello world', 'Retain the printed space at a soft-wrap boundary');
+
     await write(page, `\x1b[7;1H${linkText(oscUrl, 'Open docs')}`);
     await hold(1, 7);
     await touch('touchEnd', []);

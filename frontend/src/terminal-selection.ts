@@ -49,16 +49,22 @@ function selectedText(terminal: Terminal, selection: Range) {
   for (let y = firstRow; y <= lastRow; y++) {
     const line = rowCells(terminal, y);
     let row = '';
+    let lastPrinted = 0;
     const end = y === lastRow ? selection.last % cols : cols - 1;
     for (let x = y === firstRow ? selection.first % cols : 0; x <= end; x++) {
       const cell = line?.cells[x];
-      if (line && cell?.codepoint) row += cell.grapheme_len ? line.grapheme(x) : String.fromCodePoint(cell.codepoint);
-      else row += ' ';
+      if (line && cell?.codepoint) {
+        row += cell.grapheme_len ? line.grapheme(x) : String.fromCodePoint(cell.codepoint);
+        lastPrinted = row.length;
+      } else row += ' ';
       if (cell?.width === 2) x++; // Do not insert a space after a wide character.
     }
     const buffer = terminal.buffer.active;
-    if (y > firstRow && !buffer.getLine(terminalBufferStart(terminal) + y)?.isWrapped) text += '\n';
-    text += row.trimEnd();
+    const absoluteRow = terminalBufferStart(terminal) + y;
+    if (y > firstRow && !buffer.getLine(absoluteRow)?.isWrapped) text += '\n';
+    // Keep printed spaces at a soft wrap, but not unprinted cells (for example
+    // when a wide glyph wraps before reaching the last column).
+    text += y < lastRow && buffer.getLine(absoluteRow + 1)?.isWrapped ? row.slice(0, lastPrinted) : row.trimEnd();
   }
   return text;
 }
