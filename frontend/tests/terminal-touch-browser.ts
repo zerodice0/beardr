@@ -134,20 +134,25 @@ export async function checkMobileLinks(browser: Browser, origin: string) {
         'Unsupported link taps retain ordinary terminal focus');
       await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
     }
+    await noEditor(page);
     const link = await position(10, 5);
     for (const moved of [{ ...link, y: link.y + 100 }, { ...link, x: link.x + 40 }]) {
       await touch('touchStart', [link]);
       await touch('touchMove', [moved]);
       await touch('touchMove', [link]);
       await touch('touchEnd', []);
+      await noEditor(page);
     }
     const other = { x: link.x + 80, y: link.y + 30 };
     await touch('touchStart', [link]);
     await touch('touchStart', [link, other]);
     await touch('touchMove', [link, { ...other, x: other.x + 20 }]);
     await touch('touchEnd', []);
-    await touch('touchStart', [await position(10, 5)]);
-    await page.waitForTimeout(650);
+    await noEditor(page);
+    // The pinch resizes the grid; restore the link to a known visible row.
+    await write(page, `\x1b[5;1H\x1b[2K${linkText(oscUrl, 'Open docs')}`);
+    await touch('touchStart', [await position(2, 5)]);
+    await page.locator('.terminal-touch-highlight:visible').first().waitFor({ timeout: 2000 });
     await touch('touchEnd', []);
     assert.deepEqual(await openedLinks(page), expected, 'Blocked OSC 8, scroll, drag, pinch and long press cannot open links');
     await noEditor(page);
