@@ -232,11 +232,19 @@ export async function checkMobileSelection(browser: Browser, origin: string) {
       copyBox.x + copyBox.width <= 390 && copyBox.y + copyBox.height <= 844, 'Copy has a 44px target inside the viewport');
     assert.ok(markBox && (copyBox.y >= markBox.y + markBox.height || copyBox.y + copyBox.height <= markBox.y ||
       copyBox.x >= markBox.x + markBox.width || copyBox.x + copyBox.width <= markBox.x), 'Copy does not cover the highlight');
-    // A later redraw must not change the text captured at release.
-    await write(page, '\x1b[5;8H바뀜');
+    // Redrawing the same text or changing an unrelated status line preserves selection.
+    await write(page, '\x1b[5;8H한글\x1b[12;1Hnew status');
+    assert.equal(await copy.isVisible(), true);
     await copy.tap();
     assert.equal(await clipboard(), '한글');
     await copy.waitFor({ state: 'hidden' });
+    await hold(9, 5);
+    await touch('touchEnd', []);
+    await copy.waitFor();
+    // The selected row changed, even though its selected letters did not.
+    await write(page, '\x1b[5;1HBEFORE');
+    await copy.waitFor({ state: 'hidden' });
+    assert.equal(await highlight.count(), 0);
 
     await write(page, '\x1b[5;1H' + output);
     await hold(8, 5);

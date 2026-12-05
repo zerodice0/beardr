@@ -161,6 +161,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     try { graphicsCheckbox.checked = storage?.getItem(graphicsPreference) !== 'false'; } catch { /* Keep the default if storage is blocked. */ }
   }
   let session: { pane: PaneInfo; terminal: Terminal; events: AbortController; stream?: Stream; cancelPaste?: () => void;
+    checkSelection?: () => void;
     graphics?: ReturnType<typeof connectTerminalGraphics>; graphicsViewer?: GraphicsViewer; connected?: boolean;
     scroll?: ReturnType<typeof bindTerminalScroll>;
     observer?: ResizeObserver; fitToContainer?: () => void; finished?: boolean; attempt: number } | undefined;
@@ -560,6 +561,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
         // Its optional callback waits for animation frames, which pause in hidden tabs.
         if (chunk.data.byteLength) {
           current.terminal.write(chunk.data);
+          current.checkSelection?.();
           current.scroll?.rendered();
         }
         stream.ack(chunk.offset);
@@ -614,6 +616,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
       const canvas = container.querySelector('canvas');
       const selection = canvas && createTerminalSelection(terminal, canvas, container, terminalCopy, current.events.signal,
         () => showNotice('선택한 텍스트를 복사하지 못했습니다. 클립보드 권한을 확인하세요.'));
+      current.checkSelection = selection?.checkOutput;
       terminalBottom.addEventListener('click', () => selection?.clear(), { signal: current.events.signal });
       const pinching = canvas ? bindTerminalPinch(container, canvas, () => preferences.fontSize,
         size => {

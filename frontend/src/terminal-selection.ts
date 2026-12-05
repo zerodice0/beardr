@@ -69,6 +69,18 @@ function selectedText(terminal: Terminal, selection: Range) {
   return text;
 }
 
+function selectedRows(terminal: Terminal, selection: Range) {
+  const first = Math.floor(selection.first / terminal.cols);
+  const last = Math.floor(selection.last / terminal.cols);
+  const rows: string[] = [];
+  for (let y = first; y <= last; y++) {
+    const line = rowCells(terminal, y);
+    rows.push(line?.cells.map((cell, x) => cell.grapheme_len ? line.grapheme(x) :
+      cell.codepoint ? String.fromCodePoint(cell.codepoint) : ' ').join('') ?? '');
+  }
+  return rows;
+}
+
 async function copyText(text: string) {
   try {
     await navigator.clipboard.writeText(text);
@@ -116,6 +128,7 @@ export function createTerminalSelection(terminal: Terminal, canvas: HTMLCanvasEl
   let anchor: Range | undefined;
   let selected: Range | undefined;
   let snapshot = '';
+  let renderedRows: string[] | undefined;
   // beardr.1's programmatic select() indexes from the start of the buffer
   // instead of the visible viewport. Do not interfere with its mouse selection.
   const marks = Array.from({ length: 3 }, () => {
@@ -129,6 +142,7 @@ export function createTerminalSelection(terminal: Terminal, canvas: HTMLCanvasEl
   function clear() {
     anchor = selected = undefined;
     snapshot = '';
+    renderedRows = undefined;
     marks.forEach(mark => { mark.hidden = true; });
     button.hidden = true;
   }
@@ -180,6 +194,7 @@ export function createTerminalSelection(terminal: Terminal, canvas: HTMLCanvasEl
     if (!selected) return;
     snapshot = selectedText(terminal, selected);
     if (!snapshot) { clear(); return; }
+    renderedRows = selectedRows(terminal, selected);
     anchor = undefined;
     button.hidden = false;
     const rects = marks.filter(mark => !mark.hidden).map(mark => mark.getBoundingClientRect());
@@ -226,5 +241,9 @@ export function createTerminalSelection(terminal: Terminal, canvas: HTMLCanvasEl
   terminal.onResize(clear);
   window.visualViewport?.addEventListener('resize', clear, { signal });
   signal.addEventListener('abort', () => { clear(); marks.forEach(mark => mark.remove()); }, { once: true });
-  return { start, extend, finish, clear, visible: () => selected !== undefined };
+  function checkOutput() {
+    if (!selected || !renderedRows) return;
+    if (selectedRows(terminal, selected).some((row, index) => row !== renderedRows?.[index])) clear();
+  }
+  return { start, extend, finish, clear, checkOutput, visible: () => selected !== undefined };
 }
