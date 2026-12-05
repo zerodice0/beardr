@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as pause } from 'node:timers/promises';
 import { chromium, type Page } from 'playwright';
 import { withGateway } from './gateway-fixture.ts';
+import { openSettings } from './sidebar-browser.ts';
 import { checkRenderedFont, recordTerminalFont } from './terminal-font-browser.ts';
 import { testGatewayGraphics } from './gateway-graphics-browser.ts';
 
@@ -211,7 +212,23 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, killGateway, st
     const lastSize = frames.sent.findLast(frame => frame.type === 'resize');
     // herdr redraws the newly sized grid. Check the last row and its width in the remote redraw.
     await until(() => frames.output(sizeOutput).includes(`\x1b[${lastSize?.rows};1H${' '.repeat(lastSize?.cols ?? 0)}\x1b`), 'Resized grid not returned by herdr');
-    console.log('resize: herdr redraw matches the browser grid');
+    const barSizes = [];
+    for (const expanded of [false, true]) {
+      const sentAt = frames.sent.length;
+      const receivedAt = frames.received.length;
+      await owner.locator('#toggle-keybar').click();
+      await until(() => frames.sent.slice(sentAt).some(frame => frame.type === 'resize'), 'Key bar resize did not reach the gateway');
+      const resize = frames.sent.slice(sentAt).find(frame => frame.type === 'resize')!;
+      await until(() => frames.output(receivedAt).includes(`\x1b[${resize.rows};1H${' '.repeat(resize.cols ?? 0)}\x1b`), 'Key bar resize did not redraw the herdr grid');
+      await pause(200);
+      assert.equal(frames.sent.slice(sentAt).filter(frame => frame.type === 'resize').length, 1);
+      assert.equal(await owner.locator('#toggle-keybar').getAttribute('aria-expanded'), String(expanded));
+      assert.equal(resize.cols, lastSize?.cols);
+      barSizes.push(resize.rows ?? 0);
+    }
+    assert.ok(barSizes[0] > barSizes[1]);
+    assert.equal(barSizes[1], lastSize?.rows);
+    console.log('resize: herdr redraw matches the browser grid; collapsing and expanding the key bar each sends one resize');
 
     for (const [source, suffix] of [['paste', 'abc'], ['beforeinput', 'def']] as const) {
       const testText = `a\x1b[201~b\x01\x9b${suffix}`;
@@ -300,9 +317,10 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, killGateway, st
     assert.equal(new URL(mobile.url()).hash, '');
     assert.equal(await mobile.getByRole('button', { name: '페어링된 기기' }).isHidden(), true);
     assert.equal(await mobile.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
-    await mobile.getByRole('button', { name: 'pane 목록' }).click();
+    await mobile.locator('#pane-menu').click();
     assert.equal(await mobile.locator('.pane-choice').first().isVisible(), true);
-    await mobile.getByRole('button', { name: 'pane 목록' }).click();
+    await mobile.locator('#close-drawer').click();
+    await mobile.locator('#pane-drawer').waitFor({ state: 'hidden' });
     assert.ok(deviceFrames.received.some(frame => frame.type === 'snapshot' && frame.role === 'observer' && (frame.offset ?? 0) > 0));
     const cdp = await mobile.context().newCDPSession(mobile);
     const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd', ...points: { x: number; y: number; id: number }[]) =>
@@ -562,6 +580,7 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, killGateway, st
     assert.equal(frames.sockets, ownerSockets);
     console.log('reconnect: CLI stop/start recovers without an online event or button; retry count reset');
 
+    await openSettings(owner);
     await owner.getByRole('button', { name: '페어링된 기기' }).click();
     const devices = owner.getByRole('dialog', { name: '페어링된 기기' });
     await devices.getByRole('button', { name: /기기 해지/ }).waitFor();

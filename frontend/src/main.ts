@@ -16,10 +16,9 @@ import { bindTerminalViewport } from './terminal-viewport.ts';
 import type { HostStatus, NamedId, PaneInfo, Stream, StreamEnd, Transport } from './transport.ts';
 import { GatewayError } from './web-transport.ts';
 import { isTransientEnd, reconnectDelay } from './reconnect.ts';
+import { bindSidebar } from './sidebar.ts';
+import { workspaceRows } from './workspace-tree.ts';
 import './style.css';
-
-const panel = byId('pane-panel');
-const toggle = byId<HTMLButtonElement>('pane-toggle');
 const paneList = byId('pane-list');
 const title = byId('pane-title');
 const terminalLabel = byId('terminal-label');
@@ -47,8 +46,9 @@ const fontPanel = byId('terminal-font');
 const fontSmaller = byId<HTMLButtonElement>('font-smaller');
 const fontLarger = byId<HTMLButtonElement>('font-larger');
 const fontSize = byId<HTMLOutputElement>('font-size');
-const openEditor = createEditor(edit);
-const narrow = window.matchMedia('(max-width: 1023px)');
+const openEditor = createEditor();
+const settingsProfile = byId<HTMLSelectElement>('settings-profile');
+const settingsEdit = byId<HTMLButtonElement>('settings-edit-keybar');
 const nerdFont = '"D2KodingLigature Nerd Font Mono"';
 const fallbackFonts = 'ui-monospace, "DejaVu Sans Mono", monospace, "Noto Sans CJK KR", "Noto Color Emoji"';
 const fontLoadTimeout = 4000;
@@ -91,23 +91,6 @@ for (const [button, direction] of [[prevKeys, -1], [nextKeys, 1]] as const) {
   });
 }
 bar.addEventListener('scroll', updateScrollButtons);
-
-function showPanel(open: boolean, restore = false) {
-  // The wide layout keeps the rail visible without putting the narrow sheet in its open state.
-  panel.classList.toggle('open', narrow.matches && open);
-  toggle.setAttribute('aria-expanded', String(!narrow.matches || open));
-  if (open) (panel.querySelector<HTMLButtonElement>('[aria-current="true"]') ?? panel.querySelector('button'))?.focus();
-  if (!open && restore) toggle.focus();
-}
-
-showPanel(false);
-narrow.addEventListener('change', () => showPanel(false, narrow.matches && panel.contains(document.activeElement)));
-panel.addEventListener('keydown', event => {
-  if (event.key === 'Escape' && narrow.matches && panel.classList.contains('open')) showPanel(false, true);
-});
-window.addEventListener('pointerdown', event => {
-  if (narrow.matches && event.target instanceof Node && !toggle.contains(event.target) && !panel.contains(event.target)) showPanel(false);
-});
 
 function setStatus(text: string, ready = false, attempt?: number) {
   if (status.textContent !== text) status.textContent = text;
@@ -247,6 +230,14 @@ export async function start(transport: Transport, options: { demo?: boolean; che
   window.addEventListener('online', reconnectNow);
   const reconnecting = '다시 연결하는 중…';
   const damagedProfiles = new Set<Profile>();
+  function profileEntries(profile: Profile) {
+    const cached = memory.get(profile);
+    if (cached) return cached;
+    const loaded = loadEntries(storage, profile);
+    memory.set(profile, loaded.entries);
+    if (loaded.damaged) damagedProfiles.add(profile);
+    return loaded.entries;
+  }
   const overflowObserver = new ResizeObserver(updateOverflow);
   overflowObserver.observe(strip);
   const held = new Set<Latch>();
@@ -591,14 +582,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     for (const [target, button] of paneButtons) button.setAttribute('aria-current', String(target === paneKey(pane)));
     const profile = paneProfile(pane.agent);
     byId('profile').textContent = profileNames[profile];
-    const cached = memory.get(profile);
-    if (cached) entries = cached;
-    else {
-      const loaded = loadEntries(storage, profile);
-      entries = loaded.entries;
-      memory.set(profile, entries);
-      if (loaded.damaged) damagedProfiles.add(profile);
-    }
+    entries = profileEntries(profile);
     showStorageNotice(profile);
     bindings = new Map();
     bindingError = undefined;
@@ -753,11 +737,12 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     const ids = paneIds++;
     const name = span('choice-name', displayText(pane.label, 80) || pane.paneId);
     name.id = `pane-name-${ids}`;
-    const stateName = state ? span('choice-state', statusNames[state]) : undefined;
+    const stateName = state ? span('visually-hidden', statusNames[state]) : undefined;
     const summaryLine = summary ? span('choice-summary', summary) : undefined;
     const line = document.createElement('span');
     line.className = 'choice-line';
     line.append(glyph(state), name, ...stateName ? [stateName] : []);
+    if (state) button.title = statusNames[state];
     button.append(line, ...summaryLine ? [summaryLine] : []);
     const details = [stateName, summaryLine].filter(node => node !== undefined);
     details.forEach((detail, index) => { detail.id = `pane-detail-${ids}-${index}`; });
@@ -772,7 +757,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     button.setAttribute('aria-current', String(selected === key));
     button.addEventListener('click', () => {
       selectPane(pane);
-      if (narrow.matches) showPanel(false, true);
+      sidebar.closeDrawer();
     });
     paneButtons.set(key, button);
     li.append(button);
@@ -802,17 +787,22 @@ export async function start(transport: Transport, options: { demo?: boolean; che
       const spaces = document.createElement('ul');
       section.append(head, spaces);
       tree.append(section);
-      for (const workspace of groups(listed.get(machine.id)?.items ?? [], pane => pane.workspace)) {
+      for (const workspace of workspaceRows(listed.get(machine.id)?.items ?? [])) {
         const space = document.createElement('li');
-        space.className = 'space';
+        space.className = workspace.indented ? 'space worktree' : 'space';
         const row = document.createElement('div');
         row.className = 'space-row';
         const spaceState = agentStatus(workspace.name.agentStatus);
         row.append(span('ws-label', workspaceName(workspace.name)), glyph(spaceState));
         if (spaceState) row.title = statusNames[spaceState];
-        const list = document.createElement('ul');
-        space.append(row, list);
+        space.append(row);
         spaces.append(space);
+        if (!workspace.items.length) {
+          space.append(span('empty-workspace', '열 수 있는 pane 없음'));
+          continue;
+        }
+        const list = document.createElement('ul');
+        space.append(list);
         for (const tab of groups(workspace.items, pane => pane.tab)) {
           const item = document.createElement('li');
           item.className = 'tab';
@@ -861,41 +851,47 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     scheduleRefresh();
     void refreshPanes();
   });
-  toggle.addEventListener('click', () => {
-    const open = !panel.classList.contains('open');
-    showPanel(open);
-    if (open && narrow.matches) void refreshPanes();
-  });
-  edit.addEventListener('click', () => {
-    const initial = session;
-    if (!initial) return;
-    const hostId = initial.pane.host.id;
-    const profile = paneProfile(initial.pane.agent);
+  function editProfile(profile: Profile, trigger: HTMLButtonElement) {
+    const hostId = session?.pane.host.id;
     cancelGestures.forEach(cancel => cancel());
-    openEditor({ profile, items: entries, bindingPath: readPath(hostId), save(items) {
+    openEditor({ profile, trigger, items: profileEntries(profile), bindingPath: hostId ? readPath(hostId) : '', save(items) {
       memory.set(profile, items);
       const stored = saveEntries(storage, profile, items);
-      if (stored && damagedProfiles.delete(profile) && session === initial) {
-        storageNotice.hidden = false;
-        storageNotice.textContent = '읽을 수 없던 키 바 원본을 따로 보관했습니다.';
-      }
-      if (session === initial) {
+      const recovered = stored && damagedProfiles.delete(profile);
+      if (session && paneProfile(session.pane.agent) === profile) {
+        if (recovered) {
+          storageNotice.hidden = false;
+          storageNotice.textContent = '읽을 수 없던 키 바 원본을 따로 보관했습니다.';
+        }
         entries = items;
         for (const mod of held) if (!items.some(item => item.type === 'latch' && item.value === mod)) held.delete(mod);
         renderBar();
         showNotice();
       }
       return stored;
-    }, async refresh(bindingPath) {
+    }, refresh: hostId ? async bindingPath => {
       paths.set(hostId, bindingPath);
       let saved = false;
       try { storage?.setItem(pathKey(hostId), bindingPath); saved = Boolean(storage); } catch { /* Keep it in memory. */ }
-      if (session !== initial) return 'pane을 먼저 선택하세요.';
-      showNotice();
-      const refreshed = await refreshBindings(initial, bindingPath);
+      let refreshed: string;
+      if (session?.pane.host.id === hostId && paneProfile(session.pane.agent) === 'pi') {
+        showNotice();
+        refreshed = await refreshBindings(session, bindingPath);
+      } else {
+        try {
+          const contents = await transport.readKeybindings(hostId, bindingPath || undefined);
+          refreshed = contents === null ? '호스트에 키 설정 파일이 없어 pi 기본값을 씁니다.' : '호스트의 pi 키 설정을 읽었습니다.';
+        } catch (error) {
+          refreshed = `호스트의 pi 키 설정을 읽지 못했습니다. ${message(error)}`;
+        }
+      }
       return saved ? refreshed : `${refreshed} 경로는 이 페이지에서만 유지됩니다.`;
-    } });
+    } : undefined });
+  }
+  edit.addEventListener('click', () => {
+    if (session) editProfile(paneProfile(session.pane.agent), edit);
   });
+  settingsEdit.addEventListener('click', () => editProfile(settingsProfile.value as Profile, settingsEdit));
   window.addEventListener('blur', () => cancelGestures.forEach(cancel => cancel()));
   window.addEventListener('pagehide', detach);
   window.addEventListener('pageshow', event => {
@@ -906,6 +902,10 @@ export async function start(transport: Transport, options: { demo?: boolean; che
   });
   if (panes[0]) selectPane(panes[0]);
   else setStatus('선택할 pane이 없습니다.');
+  const sidebar = bindSidebar({
+    onDrawerOpen: () => { void refreshPanes(); },
+    onSettingsOpen: () => { settingsProfile.value = paneProfile(session?.pane.agent); },
+  });
 }
 
 export function showStartupError(error: unknown) {

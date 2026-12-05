@@ -27,12 +27,14 @@
   </main>
   <div id="workbench" class="workbench" hidden>
     <header class="topbar">
+      <button id="pane-menu" class="icon-button" type="button" aria-label="pane 메뉴" aria-expanded="false" aria-controls="pane-panel">
+        <svg aria-hidden="true" viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M3 5h14M3 10h14M3 15h14"/></svg>
+      </button>
       <button id="pane-toggle" class="pane-heading" type="button" aria-label="pane 목록" aria-describedby="pane-state pane-path pane-title pane-status" aria-expanded="false" aria-controls="pane-panel" hidden>
         <span class="pane-line">
           <span id="pane-state" class="pane-state"></span>
           <span id="pane-path" class="crumbs"></span>
           <span id="pane-title" class="pane-alias">선택한 pane</span>
-          <svg class="chevron" aria-hidden="true" viewBox="0 0 12 12" width="12" height="12"><path d="M3 4.5 6 7.5l3-3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </span>
         <span id="pane-status" class="agent-line"></span>
       </button>
@@ -40,15 +42,52 @@
       <!-- Connection state for scripts and tests; people see it in the connection banner. -->
       <span id="connection-indicator" class="visually-hidden" aria-hidden="true"></span>
     </header>
-    <nav id="pane-panel" aria-labelledby="panes-title">
-      <header class="panel-head">
-        <h1 class="wordmark"><span aria-hidden="true" class="mark">›_</span> beardr</h1>
-        <span id="demo-badge" class="demo-badge" hidden>로컬 데모</span>
+    <div id="pane-rail" hidden></div>
+    <dialog id="pane-drawer" aria-labelledby="panes-title">
+      <nav id="pane-panel" aria-labelledby="panes-title">
+        <header class="panel-head">
+          <div>
+            <h1 class="wordmark"><span aria-hidden="true" class="mark">›_</span> beardr</h1>
+            <span id="demo-badge" class="demo-badge" hidden>로컬 데모</span>
+          </div>
+          <button id="close-drawer" class="icon-button" type="button" aria-label="pane 목록 닫기" autofocus>
+            <svg aria-hidden="true" viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="m5 5 10 10M15 5 5 15"/></svg>
+          </button>
+        </header>
+        <h2 id="panes-title">pane 목록</h2>
+        <div id="pane-list"></div>
+        <footer class="panel-foot">
+          <button id="open-settings" type="button" aria-controls="settings-screen">
+            <svg aria-hidden="true" viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 5h13m-13 5h13m-13 5h13M7 3v4m6 1v4m-5 1v4"/></svg>
+            설정
+          </button>
+        </footer>
+      </nav>
+    </dialog>
+    <main id="settings-screen" aria-labelledby="settings-title" hidden>
+      <header class="settings-header">
+        <button id="close-settings" class="icon-button" type="button" aria-label="설정에서 돌아가기">
+          <svg aria-hidden="true" viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M16 10H4m5-5-5 5 5 5"/></svg>
+        </button>
+        <h1 id="settings-title">설정</h1>
       </header>
-      <h2 id="panes-title">pane 목록</h2>
-      <div id="pane-list"></div>
-      <footer class="panel-foot">
-        <div id="terminal-font" class="terminal-font" role="group" aria-labelledby="terminal-font-label" hidden>
+      <div class="settings-body">
+        <section aria-labelledby="shortcut-settings-title">
+          <h2 id="shortcut-settings-title">키 바 단축키</h2>
+          <div class="shortcut-settings">
+            <label for="settings-profile">프로필</label>
+            <select id="settings-profile">
+              <option value="shell">셸</option>
+              <option value="pi">pi</option>
+              <option value="claude">Claude Code</option>
+              <option value="codex">Codex</option>
+            </select>
+            <button id="settings-edit-keybar" type="button" aria-haspopup="dialog">키 바 편집</button>
+          </div>
+        </section>
+        <section aria-labelledby="terminal-settings-title">
+          <h2 id="terminal-settings-title">터미널</h2>
+          <div id="terminal-font" class="terminal-font" role="group" aria-labelledby="terminal-font-label" hidden>
           <span id="terminal-font-label">터미널 글꼴 크기</span>
           <div class="font-stepper">
             <button id="font-smaller" class="icon-button" type="button" aria-label="터미널 글꼴 줄이기">−</button>
@@ -62,10 +101,14 @@
           <label><input id="inline-images-enabled" type="checkbox" aria-describedby="inline-images-warning"> 인라인 이미지 표시</label>
           <p id="inline-images-status" role="status"></p>
         </details>
-        <button id="manage-devices" type="button" aria-haspopup="dialog" hidden>페어링된 기기</button>
-      </footer>
-    </nav>
-    <main aria-labelledby="terminal-label">
+        </section>
+        <section class="device-settings" aria-labelledby="device-settings-title">
+          <h2 id="device-settings-title">기기</h2>
+          <button id="manage-devices" type="button" aria-haspopup="dialog" hidden>페어링된 기기</button>
+        </section>
+      </div>
+    </main>
+    <main class="terminal-main" aria-labelledby="terminal-label">
       <span id="terminal-label" hidden>선택한 pane</span>
       <div id="connection-banner" class="connection-banner">
         <p id="connection-status" role="status">불러오는 중</p>

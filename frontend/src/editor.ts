@@ -19,10 +19,11 @@ export function byId<T extends HTMLElement>(id: string): T {
 
 interface EditorOptions {
   profile: Profile;
+  trigger: HTMLButtonElement;
   items: KeyEntry[];
   bindingPath: string;
   save(items: KeyEntry[]): boolean;
-  refresh(path: string): Promise<string>;
+  refresh?(path: string): Promise<string>;
 }
 
 function newKeyId(): string {
@@ -32,7 +33,7 @@ function newKeyId(): string {
     byte => byte.toString(16).padStart(2, '0')).join('')}`;
 }
 
-export function createEditor(trigger: HTMLButtonElement) {
+export function createEditor() {
   const dialog = byId<HTMLDialogElement>('key-editor');
   const list = byId<HTMLOListElement>('editor-items');
   const title = byId('editor-title');
@@ -233,11 +234,11 @@ export function createEditor(trigger: HTMLButtonElement) {
   bindingForm.addEventListener('submit', async event => {
     event.preventDefault();
     const active = options;
-    const status = await active.refresh(path.value.trim());
-    if (dialog.open && options === active) saving.textContent = status;
+    const status = await active.refresh?.(path.value.trim());
+    if (dialog.open && options === active && status !== undefined) saving.textContent = status;
   });
   close.addEventListener('click', () => dialog.close());
-  dialog.addEventListener('close', () => trigger.focus());
+  dialog.addEventListener('close', () => { if (!dialog.open) options.trigger.focus(); });
 
   return (next: EditorOptions) => {
     options = next;
@@ -245,7 +246,7 @@ export function createEditor(trigger: HTMLButtonElement) {
     title.textContent = `${profileNames[options.profile]} 키 바 편집`;
     saving.textContent = '변경 사항은 이 브라우저에 저장됩니다.';
     kind.options[2].hidden = kind.options[2].disabled = options.profile !== 'pi';
-    byId('binding-settings').hidden = options.profile !== 'pi';
+    byId('binding-settings').hidden = options.profile !== 'pi' || !options.refresh;
     path.value = options.bindingPath;
     form.reset();
     resetChord();

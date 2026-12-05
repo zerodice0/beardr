@@ -578,7 +578,48 @@ fn project_list(
             .filter_map(|item| Some((item[key].as_str()?, item)))
             .collect())
     }
-    let workspaces = index(workspaces, "workspace_id")?;
+    let workspace_index = index(workspaces, "workspace_id")?;
+    let listed_workspaces = workspaces
+        .as_array()
+        .context("invalid herdr workspace list")?;
+    let with_panes: std::collections::HashSet<_> = panes
+        .iter()
+        .map(|pane| pane.workspace_id.as_str())
+        .collect();
+    let mut workspace_info = HashMap::new();
+    let mut empty_parents = HashMap::<&str, Vec<Value>>::new();
+    let mut linked = Vec::new();
+    for (order, workspace) in listed_workspaces.iter().enumerate() {
+        let Some(id) = workspace["workspace_id"].as_str() else {
+            continue;
+        };
+        let mut item = named(&workspace_index, id);
+        item["order"] = json!(order);
+        let worktree = &workspace["worktree"];
+        if let (Some(repo_key), Some(is_linked)) = (
+            worktree["repo_key"].as_str().filter(|key| !key.is_empty()),
+            worktree["is_linked_worktree"].as_bool(),
+        ) {
+            // A repository key can be a filesystem path; export only an opaque grouping ID.
+            let repo = <sha2::Sha256 as sha2::Digest>::digest(repo_key.as_bytes());
+            item["worktree"] =
+                json!({ "repoKey": hex::encode(repo), "isLinkedWorktree": is_linked });
+            if is_linked {
+                linked.push((id, repo_key));
+            } else if !with_panes.contains(id) {
+                empty_parents
+                    .entry(repo_key)
+                    .or_default()
+                    .push(item.clone());
+            }
+        }
+        workspace_info.insert(id, item);
+    }
+    for (id, repo_key) in linked {
+        if let Some(parents) = empty_parents.get(repo_key) {
+            workspace_info.get_mut(id).unwrap()["worktree"]["emptyParents"] = json!(parents);
+        }
+    }
     let tabs = index(tabs, "tab_id")?;
     Ok(panes
         .into_iter()
@@ -590,7 +631,8 @@ fn project_list(
                 .unwrap_or_else(|| pane.pane_id.clone());
             let mut item = json!({"paneId":pane.pane_id, "terminalId":pane.terminal_id, "label":label,
                 "host":{"id":host, "label":host_label, "platform":platform},
-                "workspace":named(&workspaces, &pane.workspace_id),
+                "workspace":workspace_info.get(pane.workspace_id.as_str()).cloned()
+                    .unwrap_or_else(|| named(&workspace_index, &pane.workspace_id)),
                 "tab":named(&tabs, &pane.tab_id)});
             item["tab"].as_object_mut().unwrap().remove("agentStatus");
             if let Some(agent) = pane.agent.as_deref().and_then(|agent| display_text(agent, LABEL_MAX)) {
@@ -797,7 +839,7 @@ mod tests {
             list[0],
             json!({"paneId":"w1:p1","terminalId":"t1","label":"Test runner",
             "host":{"id":"local","label":"devbox","platform":"linux"},
-            "workspace":{"id":"w1","label":"~","number":1,"agentStatus":"working"},
+            "workspace":{"id":"w1","label":"~","number":1,"agentStatus":"working","order":0},
             "tab":{"id":"w1:t1","label":"1","number":1},
             "agent":"pi","agentStatus":"working","summary":"Running tests","color":"orange"})
         );
@@ -805,10 +847,49 @@ mod tests {
         assert_eq!(list[1]["summary"], "Shell summary");
         assert!(list[1].get("agentStatus").is_none() && list[1].get("color").is_none());
         assert_eq!(list[2]["label"], "w2:p1");
-        assert_eq!(list[2]["workspace"], json!({"id":"w2","label":"w2"}));
+        assert_eq!(
+            list[2]["workspace"],
+            json!({"id":"w2","label":"w2","order":1})
+        );
         assert_eq!(list[2]["tab"], json!({"id":"w2:t1","label":"w2:t1"}));
         assert_eq!(list[3]["label"], "Pi");
         assert_eq!(list[4]["label"], "Renamed");
+    }
+
+    #[test]
+    fn worktree_projection_omits_paths_and_includes_an_empty_parent() {
+        let panes: Vec<Pane> = serde_json::from_value(json!([
+            {"pane_id":"child:p1","terminal_id":"t1","workspace_id":"child","tab_id":"child:t1"},
+            {"pane_id":"second:p1","terminal_id":"t2","workspace_id":"second","tab_id":"second:t1"}
+        ]))
+        .unwrap();
+        let worktree = |is_linked| {
+            json!({"repo_key":"/local/sensitive/path", "repo_root":"/local/sensitive/path",
+            "checkout_path":"/local/checkout/path", "is_linked_worktree":is_linked})
+        };
+        let workspaces = json!([
+            {"workspace_id":"parent","label":"Main","worktree":worktree(false)},
+            {"workspace_id":"second","label":"Also main","worktree":worktree(false)},
+            {"workspace_id":"child","label":"Worktree","worktree":worktree(true)}
+        ]);
+        let list =
+            project_list(panes, &workspaces, &json!([]), "machine", "Label", "linux").unwrap();
+        let child = &list[0]["workspace"];
+        let second = &list[1]["workspace"];
+        assert_eq!(child["order"], 2);
+        assert_eq!(second["order"], 1);
+        assert_eq!(child["worktree"]["isLinkedWorktree"], true);
+        assert_eq!(second["worktree"]["isLinkedWorktree"], false);
+        let key = child["worktree"]["repoKey"].as_str().unwrap();
+        assert_eq!(key.len(), 64);
+        assert_eq!(second["worktree"]["repoKey"], key);
+        assert_eq!(
+            child["worktree"]["emptyParents"],
+            json!([
+                {"id":"parent","label":"Main","order":0,"worktree":{"repoKey":key,"isLinkedWorktree":false}}
+            ])
+        );
+        assert!(!json!(list).to_string().contains("/local/"));
     }
 
     #[test]

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import type { Browser, Page } from 'playwright';
+import { closeSettings, openSettings } from './sidebar-browser.ts';
 
 declare global { interface Window { terminalResizes: number[][] } }
 const evidence = fileURLToPath(new URL('../../spike/output/terminal-controls/', import.meta.url));
@@ -166,7 +167,6 @@ export async function checkTerminalControls(browser: Browser, origin: string) {
     const capture = (name: string) => page.screenshot({ path: `${evidence}${viewport.width}x${viewport.height}-${name}.png` });
     const ready = () => page.locator('#connection-indicator[data-ready="true"]').waitFor();
     const grid = async () => (await page.locator('#dimensions').textContent())!.split('×').map(Number);
-    const chooser = page.getByRole('button', { name: 'pane 목록' });
     const smaller = page.getByRole('button', { name: '터미널 글꼴 줄이기' });
     const larger = page.getByRole('button', { name: '터미널 글꼴 키우기' });
     const size = page.locator('#font-size');
@@ -197,31 +197,32 @@ export async function checkTerminalControls(browser: Browser, origin: string) {
         continue;
       }
       await capture('default');
-      await chooser.tap();
+      await openSettings(page);
       await larger.focus();
       for (let i = 0; i < 4; i++) await larger.press('Enter');
       assert.equal(await size.textContent(), '19 px');
       assert.ok((await grid()).every((value, axis) => value < initial[axis]));
       await capture('font-controls');
-      await chooser.tap();
+      await closeSettings(page);
       await capture('larger');
-      await chooser.tap();
+      await openSettings(page);
       for (let i = 0; i < 7; i++) await smaller.press('Space');
       assert.equal(await size.textContent(), '12 px');
       assert.ok((await grid()).every((value, axis) => value > initial[axis]));
-      await chooser.tap();
+      await closeSettings(page);
       await capture('smaller');
-      await chooser.tap();
+      await openSettings(page);
       for (let i = 0; i < 3; i++) await larger.press('Enter');
-      await chooser.tap();
+      await closeSettings(page);
       assert.deepEqual(await grid(), initial);
       await checkKeybarControls(page, ready, grid, touch);
       if (viewport.width === 390) {
         await checkPinch(page, grid);
-        await chooser.tap();
+        await openSettings(page);
         assert.equal(await size.textContent(), '17 px');
         await smaller.press('Enter');
         assert.equal(await size.textContent(), '16 px');
+        await closeSettings(page);
         await page.reload();
         await ready();
         assert.equal(await size.textContent(), '16 px');

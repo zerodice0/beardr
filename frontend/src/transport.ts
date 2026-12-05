@@ -20,7 +20,12 @@ export type PaneColor = typeof paneColors[number];
 
 /** herdr's sidebar groups: number (when known) and label. */
 export interface PaneGroup extends NamedId { number?: number }
-export interface WorkspaceInfo extends PaneGroup { agentStatus?: AgentStatus }
+export interface WorkspaceInfo extends PaneGroup {
+  agentStatus?: AgentStatus;
+  /** Order in the host's workspace listing, independent of pane arrival order. */
+  order?: number;
+  worktree?: { repoKey: string; isLinkedWorktree: boolean; emptyParents?: WorkspaceInfo[] };
+}
 
 export interface PaneInfo {
   /** Native IDs are only unique within a host. */

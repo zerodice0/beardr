@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as pause } from 'node:timers/promises';
 import { chromium, type Page } from 'playwright';
 import { withGateway } from './gateway-fixture.ts';
+import { closeSettings, openSettings } from './sidebar-browser.ts';
 import type { PaneInfo } from '../src/transport.ts';
 
 const evidence = fileURLToPath(new URL('../../spike/output/images/', import.meta.url));
@@ -205,18 +206,27 @@ while not os.path.exists(path + '.stop'):
       const ready = page.locator('#connection-indicator[data-ready="true"]');
       await ready.waitFor();
       const settings = page.locator('#inline-images');
-      if (!await settings.isVisible()) await page.locator('#pane-toggle').click();
-      await settings.locator('summary').click();
       const checkbox = page.getByRole('checkbox', { name: '인라인 이미지 표시' });
+      const openImageSettings = async () => {
+        await openSettings(page);
+        if (!await checkbox.isVisible()) await settings.locator('summary').click();
+      };
+      const changeImages = async (enabled: boolean) => {
+        await openImageSettings();
+        await checkbox.setChecked(enabled);
+        await closeSettings(page);
+      };
+      await openImageSettings();
       assert.equal(await checkbox.isChecked(), false);
+      await closeSettings(page);
       assert.equal(graphicsSockets, 0);
       const before = await measure('before');
-      await checkbox.check();
+      await changeImages(true);
       await until(async () => (await page.locator('#inline-images-status').textContent()) === '',
         'Initial graphics scene missing');
       await pause(150);
       const during = await measure('during');
-      await checkbox.uncheck();
+      await changeImages(false);
       await until(async () => {
         const area = JSON.parse(herdr('pane', 'layout', '--pane', target.paneId)).result.layout.area;
         return area.width === before.area.width && area.height === before.area.height;
@@ -229,7 +239,7 @@ while not os.path.exists(path + '.stop'):
       assert.ok(during.otherTab.signals > before.otherTab.signals);
       assert.ok(during.sibling.xpixel > 0 && during.otherTab.ypixel > 0);
       assert.equal(await page.evaluate(() => localStorage.getItem('beardr.inline-images.v1')), 'false');
-      await checkbox.check();
+      await changeImages(true);
       const readyForHeight = async (height: number) => {
         const oldGrid = await page.locator('#dimensions').textContent();
         await page.setViewportSize({ width: 390, height });
@@ -270,11 +280,10 @@ while not os.path.exists(path + '.stop'):
       assert.deepEqual(afterRetry.otherTab, keyboardEnd.otherTab, 'Retry reset the other tab PTY');
       assert.deepEqual(afterRetry.sibling, keyboardEnd.sibling, 'Retry reset the sibling PTY');
       await page.setViewportSize({ width: 1080, height: 720 });
-      if (!await checkbox.isVisible()) await page.locator('#pane-toggle').click();
-      await checkbox.uncheck();
+      await changeImages(false);
       for (const [name] of probes) await writeFile(join(root, `${name}.stop`), '');
       await pause(150);
-      await checkbox.check();
+      await changeImages(true);
       const kitty = (id: number, z: number, data: string) => `\\033_Ga=T,t=d,f=100,i=${id},c=6,r=2,z=${z},q=2;${data}\\033\\\\`;
       herdr('pane', 'run', target.paneId, `seq 80; printf '\\033[2J\\033[4;2H${kitty(1, -1, red)}\\033[4;12H${kitty(2, 0, green)}\\033[4;2HMMMMMM\\033[4;12HMMMMMM\\033[8;1H'`);
       await until(async () => {
@@ -283,12 +292,11 @@ while not os.path.exists(path + '.stop'):
       }, 'Kitty PNGs did not render under and above the text');
       const initial = await colors(page);
       await page.screenshot({ path: `${evidence}inline-images.png` });
-      await checkbox.uncheck();
+      await changeImages(false);
       await until(async () => { const c = await colors(page); return c.red === 0 && c.green === 0; }, 'Image survived opt-out');
       assert.equal(await page.evaluate(() => localStorage.getItem('beardr.inline-images.v1')), 'false');
-      await checkbox.check();
+      await changeImages(true);
       await until(async () => (await colors(page)).y === initial.y, 'Image did not return after opt-in');
-      if (!await checkbox.isVisible()) await page.locator('#pane-toggle').click();
       const startSocket = async () => await page.evaluate(async terminalId => {
         const second = new WebSocket(new URL('/api/graphics', location.href.replace(/^http/, 'ws')));
         const result = await new Promise<number>((resolve, reject) => {
@@ -315,8 +323,8 @@ while not os.path.exists(path + '.stop'):
       await ready.waitFor();
       await pause(400);
       assert.equal(graphicsSockets, socketsAfterReplacement, 'Superseded viewer tried to reclaim the slot after terminal reconnect');
-      await checkbox.uncheck();
-      await checkbox.check();
+      await changeImages(false);
+      await changeImages(true);
       await until(async () => (await colors(page)).green > 50, 'Viewer could not reclaim the graphics slot');
       const terminalsBeforeStop = terminalSockets;
       const graphicsBeforeStop = graphicsSockets;
@@ -348,7 +356,9 @@ while not os.path.exists(path + '.stop'):
       await page.screenshot({ path: `${evidence}inline-images-scrolled.png` });
       await rpc('pane.scroll', { pane_id: target.paneId, offset_from_bottom: 0 });
       await until(async () => (await colors(page)).y === initial.y, 'Image did not return after scrolling');
+      await openSettings(page);
       await page.getByRole('button', { name: '터미널 글꼴 키우기' }).click();
+      await closeSettings(page);
       await until(async () => { const next = await colors(page); return next.y > initial.y && next.green > initial.green; },
         'Images did not follow the resized terminal cells');
       await page.setViewportSize({ width: 980, height: 680 });
@@ -368,7 +378,8 @@ while not os.path.exists(path + '.stop'):
       await until(async () => (await colors(page)).green > beforePinch.green, 'Image did not follow pinch resize');
       const choose = async (index: number) => {
         const choices = page.locator('.pane-choice');
-        if (!await choices.first().isVisible()) await page.locator('#pane-toggle').click();
+        await page.locator('#pane-menu:visible, .pane-choice:visible').first().waitFor();
+        if (!await choices.first().isVisible()) await page.locator('#pane-menu').click();
         await choices.nth(index).click();
       };
       await choose(1);
@@ -393,8 +404,7 @@ while not os.path.exists(path + '.stop'):
       await page.screenshot({ path: `${evidence}inline-images-portrait.png` });
       await page.setViewportSize({ width: 980, height: 680 });
       await until(async () => (await colors(page)).green > 50, 'Image missing after returning to landscape');
-      if (!await checkbox.isVisible()) await page.locator('#pane-toggle').click();
-      await checkbox.uncheck();
+      await changeImages(false);
       await until(async () => { const c = await colors(page); return c.red === 0 && c.green === 0; }, 'Image survived opt-out');
       assert.equal(await page.evaluate(() => localStorage.getItem('beardr.inline-images.v1')), 'false');
       await noPong(origin, target.terminalId);

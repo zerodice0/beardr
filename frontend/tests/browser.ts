@@ -6,6 +6,7 @@ import { createServer } from 'vite';
 import type { DemoInput } from '../src/fake-transport.ts';
 import { defaultEntries } from '../src/keybar-model.ts';
 import { checkKeyboardViewport } from './keyboard-viewport-browser.ts';
+import { checkSidebar, closeSettings, openSettings } from './sidebar-browser.ts';
 import { checkTerminalControls } from './terminal-controls-browser.ts';
 import { checkTerminalFontFallback } from './terminal-font-browser.ts';
 
@@ -89,12 +90,13 @@ async function checkPaneRefresh(page: Page, origin: string) {
     start(new RefreshTransport(), { demo: true }).catch(showStartupError);` }));
   await page.goto(origin);
   await ready(page);
-  const chooser = page.getByRole('button', { name: 'pane 목록' });
+  const chooser = page.locator('#pane-toggle');
   const summary = (revision: number) => page.getByText(`summary ${revision}`, { exact: true })
     .and(page.locator('#pane-status')).waitFor({ timeout: 5000 });
   assert.equal(await chooser.getAttribute('aria-expanded'), 'true');
-  await chooser.click();
-  assert.equal(await page.getByRole('button', { name: 'pane 1', exact: true }).evaluate(el => el === document.activeElement), true);
+  const activePane = page.getByRole('button', { name: 'pane 1', exact: true });
+  await activePane.focus();
+  assert.equal(await activePane.evaluate(el => el === document.activeElement), true);
   await page.setViewportSize({ width: 1023, height: 844 });
   await page.locator('#pane-toggle[aria-expanded="false"]').waitFor();
   assert.equal(await page.locator('#pane-panel').isVisible(), false);
@@ -148,6 +150,8 @@ try {
     assert.ok(bar && bar.height <= 49, `top bar is ${bar?.height}px`);
     const codex = desktop.getByRole('button', { name: 'Codex', exact: true });
     assert.equal(await codex.getAttribute('data-state'), 'blocked');
+    assert.equal(await codex.getAttribute('title'), '입력 필요');
+    assert.equal(await codex.locator('.choice-line .visually-hidden').textContent(), '입력 필요');
     assert.equal(await codex.evaluate(button => button.getAttribute('aria-describedby')!.split(' ')
       .map(id => document.getElementById(id)?.textContent).join(' / ')), '입력 필요 / 명령 실행 승인을 기다립니다');
     // Only named tabs get heading rows; each tab still groups its own panes.
@@ -160,10 +164,12 @@ try {
     // The grid size is not chrome: it appears mid-terminal only while the font size changes.
     const readout = desktop.locator('#grid-readout');
     assert.equal(await readout.evaluate(el => getComputedStyle(el).opacity), '0');
+    await openSettings(desktop);
     await desktop.getByRole('button', { name: '터미널 글꼴 키우기' }).click();
-    await desktop.locator('#grid-readout.show').waitFor();
+    await desktop.locator('#grid-readout.show').waitFor({ state: 'attached' });
     assert.match(await readout.textContent() ?? '', /^\d+×\d+16 px$/);
     await desktop.getByRole('button', { name: '터미널 글꼴 줄이기' }).click();
+    await closeSettings(desktop);
     await desktop.locator('#grid-readout:not(.show)').waitFor({ timeout: 2500 });
     await desktop.screenshot({ path: `${evidence}desktop-1440x900.png` });
     await reachLastKey(desktop);
@@ -427,14 +433,11 @@ try {
     await phone.screenshot({ path: `${evidence}phone-390x844-end.png` });
     await phone.getByRole('button', { name: '이전 키 보기' }).click();
     await waitForNext(false);
-    const chooser = phone.getByRole('button', { name: 'pane 목록' });
+    const chooser = phone.locator('#pane-toggle');
     await chooser.tap();
     assert.equal(await chooser.getAttribute('aria-expanded'), 'true');
-    // The list drops from the heading and leaves the key bar (and the terminal's bottom rows) uncovered.
-    const [sheetBottom, deckTop] = await phone.evaluate(() => [document.getElementById('pane-panel')!.getBoundingClientRect().bottom,
-      document.querySelector('.key-deck')!.getBoundingClientRect().top]);
-    assert.ok(sheetBottom < deckTop - 100, `pane sheet ends at ${sheetBottom}, key bar starts at ${deckTop}`);
     await phone.getByRole('button', { name: 'pi · 빈 목록', exact: true }).tap();
+    await phone.locator('#pane-drawer').waitFor({ state: 'hidden' });
     assert.equal(await chooser.getAttribute('aria-expanded'), 'false');
     await phone.waitForFunction(() => document.querySelector('#keybar button[aria-label="생각 수준"]')?.getAttribute('title')?.includes('빈 목록'));
     await key(phone, '생각 수준').tap({ force: true });
@@ -471,6 +474,7 @@ try {
     await phone.close();
     const refreshPage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     try { await checkPaneRefresh(refreshPage, origin); } finally { await refreshPage.close(); }
+    await checkSidebar(browser, origin);
     await checkTerminalControls(browser, origin);
     await checkTerminalFontFallback(browser, origin);
     await checkKeyboardViewport(browser, origin);

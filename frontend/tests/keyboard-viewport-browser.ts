@@ -149,7 +149,8 @@ export async function checkKeyboardViewport(browser: Browser, origin: string) {
       await page.clock.runFor(64);
       assert.equal(await input.evaluate(el => document.activeElement === el), true);
       const expandBox = (await expand.boundingBox())!;
-      assert.equal(expandBox.x, collapseBox.x);
+      assert.equal((await deck.boundingBox())!.height, 0, 'collapsed deck does not reserve space');
+      assert.ok(expandBox.width >= 44 && expandBox.height >= 44, 'expand has a 44 px touch target');
       assert.equal(expandBox.y + expandBox.height, 514, 'collapsed handle stays above the screen keyboard');
       const collapsed = await grid();
       assert.equal(collapsed[0], opened[0]);

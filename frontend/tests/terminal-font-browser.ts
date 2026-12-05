@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import type { Browser, Page } from 'playwright';
+import { closeSettings, openSettings } from './sidebar-browser.ts';
 
 const family = 'D2KodingLigature Nerd Font Mono';
 const regular = '한글\ue0b0\uf015';
@@ -65,7 +66,9 @@ export async function checkTerminalFontFallback(browser: Browser, origin: string
         await page.evaluate(() => document.fonts.load('700 15px "D2KodingLigature Nerd Font Mono"').then(() => {}));
       }
       const before = await page.evaluate(() => window.fontMeasurements.length);
+      await openSettings(page);
       await page.getByRole('button', { name: '터미널 글꼴 키우기' }).click();
+      await closeSettings(page);
       await page.waitForFunction(count => window.fontMeasurements.length > count, before);
       const measurements = await page.evaluate(() => window.fontMeasurements);
       assert.ok(measurements.every(({ font }) => !font.includes(family) && font.includes('DejaVu Sans Mono')));
