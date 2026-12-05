@@ -265,14 +265,15 @@ pi의 주요 단축키는 수식키가 붙은 Enter·Tab·화살표다(Shift+Ent
 | herdr-ssh, herdr-pairing | herdr-terminal-android에서 복사하고 출처를 기록한다 |
 | 워크스페이스 | 개발 호스트의 herdr 워크스페이스 `beardr`에서 관리한다. 작업별 변경은 worktree로 나누고 저장소 조율은 HAM main 하나가 맡는다 |
 
-공개 전 점검:
+공개 전 점검(2026-12-05 모두 끝내고 공개했다):
 
-- 커밋 기록에 비밀 값, 호스트 이름, tailnet 주소, 홈 경로가 없는지 확인하고 보안 검토를 받는다.
+- 커밋 기록에 비밀 값, 호스트 이름, tailnet 주소, 홈 경로가 없는지 확인하고 보안 검토를 받는다. 보안 검토 판정은 '조건부 공개 가능'이었고, 남은 과제는 '보안 후속 과제'에 있다.
 - `THIRD_PARTY_NOTICES.md`: Ghostty(MIT), Wuffs(Apache-2.0), ghostty-web(MIT), Ovis(MIT), xterm PR #6090(MIT), herdr-terminal-android(MIT, `herdr-gen1`은 herdr에서 온 Apache-2.0).
 - 기기 검증 위치: Android 에뮬레이터는 개발 호스트(Linux), iOS 빌드는 Mac.
-- 이전 커밋 메시지에 개발 호스트 이름이 남아 있다. 공개 전에 커밋 기록을 정리한다.
-- `frontend/package.json`의 ghostty-web 의존성 `file:../../beardr-ghostty-web`을 npm에 게시한 `@zerodice0/ghostty-web`의 고정 버전으로 바꾼다(2026-12-05 사용자 결정). 패키지에는 dist, wasm, 라이선스 고지(ghostty-web, Ghostty, Wuffs)가 들어가고, 패키지 메타데이터의 저장소는 공개한 포크를 가리킨다. 게시 뒤 새로 클론한 beardr가 README대로 빌드되는지 확인한다.
+- 이전 커밋에 남은 개발 호스트 이름은 커밋 기록을 다시 써서 지웠다.
+- `frontend/package.json`의 ghostty-web 의존성 `file:../../beardr-ghostty-web`을 npm에 게시한 `@zerodice0/ghostty-web`의 고정 버전으로 바꾼다(2026-12-05 사용자 결정). 패키지에는 dist, wasm, 라이선스 고지(ghostty-web, Ghostty, Wuffs)가 들어가고, 패키지 메타데이터의 저장소는 공개한 포크를 가리킨다. 게시 뒤 새로 클론한 beardr가 README대로 빌드되는지 확인한다. 게시한 버전은 `0.4.0-beardr.1`이고 소스는 포크의 `beardr-release` 브랜치다.
+- 남은 일: coder/ghostty-web에 Ghostty v1.4.0 업그레이드와 Kitty 그래픽을 이슈로 제안하는 일은 사용자 승인 뒤에 한다.
 
 ## 남은 질문
 
-- 없음 (2026-12-04 기준)
+- 없음 (2026-12-05 기준)
