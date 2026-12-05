@@ -37,7 +37,8 @@
         <span id="pane-status" class="agent-line"></span>
       </button>
       <span class="visually-hidden">키 바 프리셋 <span id="profile"></span></span>
-      <p id="connection-indicator" class="link-state" title="불러오는 중"><span aria-hidden="true" class="status-dot"></span></p>
+      <!-- Connection state for scripts and tests; people see it in the connection banner. -->
+      <span id="connection-indicator" class="visually-hidden" aria-hidden="true"></span>
     </header>
     <nav id="pane-panel" aria-labelledby="panes-title">
       <header class="panel-head">

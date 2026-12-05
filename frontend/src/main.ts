@@ -115,7 +115,6 @@ function setStatus(text: string, ready = false, attempt?: number) {
   else connectionBanner.dataset.attempt = String(attempt);
   connectionBanner.dataset.ready = String(ready);
   connectionIndicator.dataset.ready = String(ready);
-  connectionIndicator.title = text;
 }
 
 function glyph(state: string | undefined) {

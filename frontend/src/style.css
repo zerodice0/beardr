@@ -123,9 +123,6 @@ button:not(:disabled):hover { border-color: rgba(255, 255, 255, .24); }
 .agent-line { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dim); font-size: var(--text-meta); line-height: 1.35; }
 .agent-line:empty { display: none; }
 .pane-line:has(.state-glyph) + .agent-line { padding-left: 16px; }
-.link-state { flex: none; display: grid; place-items: center; width: 28px; height: 44px; }
-.status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--amber); }
-.link-state[data-ready='true'] .status-dot { background: var(--mint); }
 
 /* Agent state, as herdr's sidebar marks it: a spinning arc while working, a
    filled coral dot when it needs the user, mint when done, an empty ring when idle. */
