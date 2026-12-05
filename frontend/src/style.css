@@ -155,7 +155,9 @@ button:not(:disabled):hover { border-color: rgba(255, 255, 255, .24); }
 #terminal { height: 100%; width: 100%; position: relative; overflow: hidden; touch-action: pan-x pan-y; }
 .key-deck { min-width: 0; border-top: 1px solid var(--seam); background: var(--bezel); padding-bottom: env(safe-area-inset-bottom); }
 .key-deck:has(.key-strip[hidden]):not(:has(.key-notice:not([hidden], :empty))) { border: 0; background: var(--screen); }
-#image-status:empty { position: absolute; padding: 0; }
+#image-status { position: absolute; inset: auto max(8px, env(safe-area-inset-right)) calc(100% + 6px) auto; max-width: min(32rem, calc(100% - 16px)); margin: 0; padding: 8px 12px; background: var(--bezel); border: 1px solid var(--seam-strong); border-radius: 6px; color: var(--amber); overflow-wrap: anywhere; font-size: var(--text-meta); pointer-events: none; }
+#image-status:empty { opacity: 0; }
+.key-deck { position: relative; }
 .key-notice { padding: 6px 12px 0; overflow-wrap: anywhere; color: var(--amber); font-size: var(--text-meta); }
 .key-strip { display: flex; align-items: center; gap: 2px; padding: 4px max(4px, env(safe-area-inset-right)) 4px max(4px, env(safe-area-inset-left)); }
 .scroll-keys { flex: 0 0 var(--touch); min-height: var(--touch); padding: 0; border-color: transparent; background: transparent; color: var(--dim); font: 20px var(--mono); }
@@ -174,6 +176,7 @@ button:not(:disabled):hover { border-color: rgba(255, 255, 255, .24); }
 .keycap[aria-disabled='true'] small { color: var(--faint); font-family: inherit; }
 #attach-image { grid-row: 1; grid-column: 4; }
 #attach-image:disabled, #edit-keybar:disabled { opacity: .45; }
+#attach-image[data-remote] { opacity: .65; }
 #edit-keybar { grid-row: 1; grid-column: 5; }
 #toggle-keybar { grid-row: 1; grid-column: 6; -webkit-tap-highlight-color: transparent; }
 #toggle-keybar[aria-expanded='false'] svg { transform: rotate(180deg); }

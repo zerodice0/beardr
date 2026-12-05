@@ -18,8 +18,9 @@ use tokio::{
 };
 
 use crate::{
+    auth::Access,
     host::{pane_not_found, Herdr},
-    image::{self, ImageError, StoredImage},
+    image::{self, ImageError, StoredImage, UploadPermit},
     machines::MachineError,
     pty::Pty,
 };
@@ -63,7 +64,7 @@ struct Client {
     last_progress: Instant,
     blocking_since: Option<Instant>,
     end: watch::Sender<Option<End>>,
-    image_token: String,
+    image_token: Option<(String, Access)>,
 }
 
 struct Output {
@@ -164,7 +165,7 @@ impl Output {
                 last_progress: Instant::now(),
                 blocking_since: None,
                 end,
-                image_token: image::random_hex(),
+                image_token: None,
             },
         );
         if self.writer.is_none() || takeover {
@@ -554,17 +555,32 @@ impl Terminals {
         }
     }
 
-    pub async fn image_target(&self, terminal: &str, token: &str) -> Option<ImageTarget> {
+    pub async fn image_target(
+        &self,
+        terminal: &str,
+        token: &str,
+        access: &Access,
+    ) -> Option<ImageTarget> {
         let key = ("local".into(), terminal.into(), None);
         let session = self.sessions.lock().await.get(&key)?.clone();
-        let writer = {
+        let (writer, end) = {
             let out = session.out.lock().unwrap();
             let writer = out.writer?;
-            let expected = &out.clients.get(&writer)?.image_token;
-            (out.ready_for(writer) && bool::from(expected.as_bytes().ct_eq(token.as_bytes())))
-                .then_some(writer)?
+            let client = out.clients.get(&writer)?;
+            let (expected, principal) = client.image_token.as_ref()?;
+            if !out.ready_for(writer)
+                || principal != access
+                || !bool::from(expected.as_bytes().ct_eq(token.as_bytes()))
+            {
+                return None;
+            }
+            (writer, client.end.subscribe())
         };
-        Some(ImageTarget { session, writer })
+        Some(ImageTarget {
+            session,
+            writer,
+            end,
+        })
     }
 
     pub async fn wait_for_exit(&self) {
@@ -755,6 +771,7 @@ impl Terminals {
 pub struct ImageTarget {
     session: Arc<Session>,
     writer: u64,
+    pub end: watch::Receiver<Option<End>>,
 }
 
 impl ImageTarget {
@@ -766,15 +783,19 @@ impl ImageTarget {
         self,
         state_dir: &Path,
         bytes: Bytes,
-        permit: OwnedSemaphorePermit,
+        permit: UploadPermit,
         authorized: impl Fn() -> bool,
     ) -> Result<StoredImage, ImageError> {
         let format = image::Format::detect(&bytes)?;
         // Use the same serial lock as WebSocket text and key input, including
         // across a takeover. Never retry a send whose outcome is unknown.
-        let _serial = self.session.serial_input.lock().await;
+        let serial = self.session.serial_input.lock().await;
         if !self.ready(&authorized) {
             return Err(ImageError::NotReady);
+        }
+        if serial.prefix {
+            // Do not bypass the attach CLI's pending prefix or feed it an image reference.
+            return Err(ImageError::PrefixPending);
         }
         let Session {
             herdr, terminal, ..
@@ -797,7 +818,9 @@ impl ImageTarget {
             .await
             .map_err(input_error)?
             .ok_or(ImageError::PaneGone)?;
-        let cwd = info["cwd"].as_str().map(PathBuf::from);
+        // In herdr, `cwd` can be set by terminal output (OSC 7);
+        // `foreground_cwd` is taken from the actual PTY process group.
+        let cwd = info["foreground_cwd"].as_str().map(PathBuf::from);
         if !self.ready(&authorized) {
             return Err(ImageError::NotReady);
         }
@@ -819,7 +842,7 @@ impl ImageTarget {
             return Err(ImageError::NotReady);
         }
         herdr
-            .text(&pane, &format!("@{} ", stored.path), false)
+            .text(&pane, &stored.reference(), false)
             .await
             .map_err(input_error)?;
         Ok(stored)
@@ -1064,13 +1087,19 @@ impl Subscription {
         self.session.out.lock().unwrap().ready_for(self.id) && self.session.remote_error().is_none()
     }
 
-    pub fn image_token(&self) -> Option<String> {
+    pub fn image_token(&self, access: &Access) -> Option<String> {
         if self.session.herdr.remote.is_some() {
             return None;
         }
-        let out = self.session.out.lock().unwrap();
-        out.ready_for(self.id)
-            .then(|| out.clients[&self.id].image_token.clone())
+        let mut out = self.session.out.lock().unwrap();
+        if !out.ready_for(self.id) {
+            return None;
+        }
+        let client = out.clients.get_mut(&self.id)?;
+        let (token, _) = client
+            .image_token
+            .get_or_insert_with(|| (image::random_hex::<16>(), access.clone()));
+        Some(token.clone())
     }
 
     pub fn stopped(&self) -> Option<End> {

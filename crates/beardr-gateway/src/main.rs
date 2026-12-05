@@ -455,7 +455,7 @@ async fn run(config: Config) -> Result<()> {
         pi_dir: config.pi_dir,
         dist: config.dist,
         state_dir: config.state,
-        image_slot: Arc::new(tokio::sync::Semaphore::new(1)),
+        image_uploads: Default::default(),
         terminals: Terminals::new(shutdown.clone()),
         stop,
         revocations,

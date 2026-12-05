@@ -82,7 +82,7 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd }) => {
     assert.equal(result.status(), 200, JSON.stringify(payload));
     assert.equal(payload.usedFallback, false);
     assert.equal(dirname(payload.path), join(await realpath(paneCwd), '.beardr'));
-    assert.match(payload.path, /\/paste-\d{8}-\d{6}-[a-f0-9]{32}\.png$/);
+    assert.match(payload.path, /\/paste-\d{8}-\d{6}-[a-f0-9]{12}\.png$/);
     assert.deepEqual(await readFile(payload.path), image);
     assert.equal(await readFile(join(dirname(payload.path), '.gitignore'), 'utf8'), '*\n');
     await page.getByText('입력 줄에 이미지 경로를 넣었습니다.').waitFor();
@@ -132,14 +132,25 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd }) => {
     await owner.screenshot({ path: `${evidence}owner-1440x900.png` });
 
     const clipSentAt = frames.sent.length;
+    const imageRoute = '**/api/pane/image?*';
+    let releaseImage!: () => void;
+    const heldImage = new Promise<void>(resolve => { releaseImage = resolve; });
+    await owner.route(imageRoute, async route => { await heldImage; await route.continue(); }, { times: 1 });
     const clipboardPath = await uploaded(owner, async () => {
-      await owner.locator('#terminal textarea').focus();
-      await owner.keyboard.insertText('before ');
-      await pasteImage(owner, 'paste');
-      await owner.keyboard.insertText('after');
+      try {
+        await owner.locator('#terminal textarea').focus();
+        await owner.keyboard.insertText('before ');
+        await pasteImage(owner, 'paste');
+        await owner.getByText('이미지를 올리는 중입니다.').waitFor();
+        await pasteImage(owner, 'paste');
+        await owner.getByText('이미지를 올리는 중이어서 두 번째 이미지는 보내지 않았습니다.').waitFor();
+        await owner.keyboard.insertText('after');
+      } finally {
+        releaseImage();
+      }
     });
     assert.ok(frames.sent.slice(clipSentAt).every(frame => frame.type !== 'send-keys' && !frame.data?.includes('IMAGE_TEXT_MUST_NOT_BE_PASTED')));
-    await assertInputLine(owner, `before @${clipboardPath} after`);
+    await assertInputLine(owner, `before @"${clipboardPath}" after`);
     await owner.locator('#terminal textarea').press('Control+U');
 
     const enter = owner.locator('#keybar').getByRole('button', { name: 'Enter', exact: true });
@@ -291,8 +302,10 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd }) => {
 
     await mobile.locator('#terminal textarea').press('Control+U');
     const phoneClipboardPath = await uploaded(mobile, () => pasteImage(mobile, 'beforeinput'));
-    await assertInputLine(mobile, `@${phoneClipboardPath} `);
+    await assertInputLine(mobile, `@"${phoneClipboardPath}" `);
     await mobile.locator('#terminal textarea').press('Control+U');
+    const pickerAt = deviceFrames.sent.length;
+    const pickerSizeBefore = await mobile.locator('#dimensions').textContent();
     const pickerPath = await uploaded(mobile, async () => {
       const [chooser] = await Promise.all([
         mobile.waitForEvent('filechooser', { timeout: 5000 }),
@@ -301,10 +314,13 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd }) => {
       await chooser.setFiles({ name: 'chosen.png', mimeType: 'image/png', buffer: image });
     });
     assert.notEqual(pickerPath, phoneClipboardPath);
-    await assertInputLine(mobile, `@${pickerPath} `);
+    await assertInputLine(mobile, `@"${pickerPath}" `);
     await mkdir(pasteEvidence, { recursive: true });
     await mobile.screenshot({ path: join(pasteEvidence, 'attachment-390x844.png') });
-    console.log('image: clipboard paste, mobile beforeinput and file picker saved bytes and inserted paths without Enter');
+    await mobile.getByText('입력 줄에 이미지 경로를 넣었습니다.').waitFor({ state: 'hidden' });
+    assert.equal(await mobile.locator('#dimensions').textContent(), pickerSizeBefore);
+    assert.ok(!deviceFrames.sent.slice(pickerAt).some(frame => frame.type === 'resize'));
+    console.log('image: clipboard, mobile picker, quoted paths, busy notice and no resize on notice dismissal');
 
     // Print glyphs in the isolated shell rather than in the browser fixture.
     const mobileInput = mobile.locator('#terminal textarea');

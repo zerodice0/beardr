@@ -16,7 +16,7 @@ export function needsPasteConfirmation(text: string, bracketed: boolean): boolea
   return !bracketed && /[\r\n]/.test(text);
 }
 
-function clipboardImage(data: DataTransfer | null): File | undefined {
+export function clipboardImage(data: Pick<DataTransfer, 'items' | 'files'> | null): File | undefined {
   if (!data) return undefined;
   for (const item of data.items) {
     if (item.kind === 'file' && item.type.startsWith('image/')) {
@@ -27,10 +27,18 @@ function clipboardImage(data: DataTransfer | null): File | undefined {
   return Array.from(data.files).find(file => file.type.startsWith('image/'));
 }
 
+type PasteEvent = { text: string; image?: Pick<File, 'size' | 'type'>; source: 'paste' | 'beforeinput'; at: number };
+
+export function isCompanionPaste(previous: PasteEvent | undefined, current: PasteEvent): boolean {
+  if (!previous || previous.source === current.source || current.at - previous.at >= 100) return false;
+  if (current.image) return previous.image?.size === current.image.size && previous.image.type === current.image.type;
+  return previous.text === current.text || Boolean(previous.image && !current.text);
+}
+
 /** Intercept both clipboard paths before Ghostty's input handler wraps or emits the text. */
 export function bindTerminalPaste(container: HTMLElement, terminal: { hasBracketedPaste(): boolean; paste(text: string): void },
   dialog: HTMLDialogElement, ready: () => boolean, onLimit: () => void, onImage: (file: File) => void, signal: AbortSignal) {
-  let previous: { text: string; image: boolean; source: 'paste' | 'beforeinput'; at: number } | undefined;
+  let previous: PasteEvent | undefined;
   let pending = '';
   function cancel() {
     pending = '';
@@ -50,20 +58,20 @@ export function bindTerminalPaste(container: HTMLElement, terminal: { hasBracket
     if (dialog.open) return;
     const file = clipboardImage(data);
     const text = data?.getData('text/plain') || fallbackText;
-    const now = performance.now();
-    // Some mobile keyboards deliver both events for one paste. Suppress the
-    // companion text event after an image, but not repeats from the same source.
-    if (previous && previous.source !== source && (previous.image || (!file && previous.text === text)) && now - previous.at < 100) {
+    const current = { text, image: file, source, at: performance.now() };
+    // Do not delay text input while waiting for a potential second event.
+    // Suppress a matching event from the other source, not repeats from the same source.
+    if (isCompanionPaste(previous, current)) {
       previous = undefined;
       return;
     }
     if (file) {
-      previous = { text: '', image: true, source, at: now };
+      previous = current;
       onImage(file);
       return;
     }
     if (!text || !ready()) return;
-    previous = { text, image: false, source, at: now };
+    previous = current;
     const bracketed = terminal.hasBracketedPaste();
     const plain = sanitizePaste(text, bracketed);
     if (!fitsPaste(plain)) onLimit();

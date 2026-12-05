@@ -27,6 +27,7 @@ export async function withGateway<T>(evidence: string, run: (fixture: {
   await mkdir(evidence, { recursive: true });
   const root = await mkdtemp(join(tmpdir(), 'beardr-e2e-'));
   const config = join(root, 'config/herdr');
+  const paneCwd = join(root, '한글 work');
   const name = 'browser';
   const herdrSocket = join(config, 'sessions', name, 'herdr.sock');
   const state = join(root, 'gateway');
@@ -64,11 +65,13 @@ export async function withGateway<T>(evidence: string, run: (fixture: {
 
   try {
     await mkdir(config, { recursive: true });
+    await mkdir(paneCwd);
     await writeFile(join(config, 'shell'), '#!/bin/sh\nexec /bin/bash --noprofile --rcfile "$HOME/config/herdr/bashrc" -i\n', { mode: 0o700 });
     // Read the editor buffer without submitting it or depending on terminal wrapping.
     await writeFile(join(config, 'bashrc'), `PS1='BEARDR_READY$ '
-record_line() { printf '%s' "$READLINE_LINE" > "$HOME/input-line.tmp"; mv "$HOME/input-line.tmp" "$HOME/input-line"; }
+record_line() { printf '%s' "$READLINE_LINE" > "$PWD/input-line.tmp"; mv "$PWD/input-line.tmp" "$PWD/input-line"; }
 bind -x '"\\C-g":record_line'
+printf '\\033]7;file://localhost%s\\a' "$HOME"
 `);
     await writeFile(join(root, 'beardr-order'), `#!/usr/bin/env python3
 import os, sys, termios, tty
@@ -104,7 +107,7 @@ print('\\r\\n19048375')
     await once(local, 'listening');
     const herdr = start('herdr', 'herdr', ['--session', name, 'server']);
     await waitForSocket(herdrSocket, herdr);
-    execFileSync('herdr', ['--session', name, 'workspace', 'create', '--cwd', root, '--label', 'Gateway test'], { env, timeout: 3000 });
+    execFileSync('herdr', ['--session', name, 'workspace', 'create', '--cwd', paneCwd, '--label', 'Gateway test'], { env, timeout: 3000 });
     const gatewayBin = join(repo, 'target/debug/beardr-gateway');
     const gateway = start('gateway', gatewayBin, ['run']);
     const backend = join(state, 'http.sock');
@@ -154,7 +157,7 @@ print('\\r\\n19048375')
         socket.write('code\n');
       });
     }
-    const result = await run({ origin: `beardr.test.ts.net:${address.port}`, paneCwd: root, issueCode });
+    const result = await run({ origin: `beardr.test.ts.net:${address.port}`, paneCwd, issueCode });
     // The attach outlives its last viewer, so this exercises shutdown with a live PTY.
     const exited = once(gateway, 'exit');
     const stopped = execFileSync(gatewayBin, ['stop'], { env, cwd: repo, timeout: 6000, encoding: 'utf8' });

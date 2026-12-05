@@ -26,13 +26,10 @@ use axum::{
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::{
-    sync::{watch, Semaphore},
-    time::timeout,
-};
+use tokio::{sync::watch, time::timeout};
 
 use crate::{
-    auth::{Auth, PairError, COOKIE_AGE, COOKIE_NAME},
+    auth::{Access, Auth, PairError, COOKIE_AGE, COOKIE_NAME},
     host::{self, Herdr, LocalApi, NodeIdentity, SelfCache},
     image::{self, ImageError},
     machines::{MachineError, Machines},
@@ -51,19 +48,13 @@ pub struct App {
     pub pi_dir: PathBuf,
     pub dist: PathBuf,
     pub state_dir: PathBuf,
-    pub image_slot: Arc<Semaphore>,
+    pub image_uploads: image::Uploads,
     pub terminals: Terminals,
     pub stop: watch::Sender<bool>,
     pub revocations: watch::Sender<u64>,
 }
 
 type Shared = Arc<App>;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Access {
-    Owner,
-    Device(String),
-}
 
 const IP_BURST: f64 = 16.0;
 const IP_PER_SECOND: f64 = 8.0;
@@ -510,7 +501,11 @@ async fn pane_image(
     else {
         return error(StatusCode::CONFLICT, "input_not_ready");
     };
-    let Some(target) = app.terminals.image_target(&pane.terminal_id, token).await else {
+    let Some(mut target) = app
+        .terminals
+        .image_target(&pane.terminal_id, token, &access)
+        .await
+    else {
         return error(StatusCode::CONFLICT, "input_not_ready");
     };
     if one(&headers, "content-type") != Some("application/octet-stream") {
@@ -522,11 +517,18 @@ async fn pane_image(
     {
         return error(StatusCode::PAYLOAD_TOO_LARGE, "image_too_large");
     }
-    // The buffers are larger than normal API bodies; bound them separately.
-    let Ok(permit) = app.image_slot.clone().try_acquire_owned() else {
+    // Bound large body buffers separately, without allowing one principal to fill every slot.
+    let Some(permit) = app.image_uploads.admit(&access) else {
         return error(StatusCode::TOO_MANY_REQUESTS, "image_upload_busy");
     };
-    let bytes = match timeout(Duration::from_secs(30), to_bytes(body, image::MAX_BYTES)).await {
+    let mut stop = app.stop.subscribe();
+    let body = tokio::select! {
+        biased;
+        _ = stop.wait_for(|stopped| *stopped) => return error(StatusCode::CONFLICT, "input_not_ready"),
+        _ = target.end.wait_for(Option::is_some) => return error(StatusCode::CONFLICT, "input_not_ready"),
+        result = timeout(app.image_uploads.body_timeout, to_bytes(body, image::MAX_BYTES)) => result,
+    };
+    let bytes = match body {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(err))
             if std::error::Error::source(&err)
@@ -547,11 +549,12 @@ async fn pane_image(
             Json(json!({"path":stored.path, "usedFallback":stored.used_fallback})).into_response()
         }
         Err(ImageError::NotReady) => error(StatusCode::CONFLICT, "input_not_ready"),
+        Err(ImageError::PrefixPending) => error(StatusCode::CONFLICT, "image_prefix_pending"),
         Err(ImageError::InvalidFormat) => {
             error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid_image_format")
         }
         Err(ImageError::TooLarge) => error(StatusCode::PAYLOAD_TOO_LARGE, "image_too_large"),
-        Err(ImageError::PaneGone) => error(StatusCode::NOT_FOUND, "pane_not_found"),
+        Err(ImageError::PaneGone) => error(StatusCode::NOT_FOUND, "image_pane_not_found"),
         Err(ImageError::Storage) => {
             error(StatusCode::INTERNAL_SERVER_ERROR, "image_storage_failed")
         }
@@ -898,7 +901,7 @@ async fn socket(ws: &mut WebSocket, app: &App, access: &Access) -> Result<End, E
             event = next(&sub, &mut updates, ready) => match event? {
                 Event::Ready => {
                     let mut message = json!({"type":"input-ready"});
-                    if let Some(token) = sub.image_token() {
+                    if let Some(token) = sub.image_token(access) {
                         message["imageToken"] = token.into();
                     }
                     send(ws, message).await?;
