@@ -294,6 +294,7 @@ fn forbidden() -> Response {
 pub fn router(app: Shared) -> Router {
     Router::new()
         .route("/api/session", get(session))
+        .route("/api/build", get(build))
         .route("/api/devices/pair", post(pair))
         .route("/api/devices", get(devices))
         .route("/api/devices/{id}", delete(revoke))
@@ -567,6 +568,42 @@ async fn pane_image(
     }
 }
 
+const BUILD_META: &str = r#"<meta name="beardr-build" content="">"#;
+
+fn build_id(index: &[u8]) -> String {
+    hex::encode(<sha2::Sha256 as sha2::Digest>::digest(index))
+}
+
+async fn build(State(app): State<Shared>, headers: HeaderMap) -> Response {
+    if ingress(&headers).is_none() {
+        return unauth();
+    }
+    match tokio::fs::read(app.dist.join("index.html")).await {
+        Ok(index) => Json(json!({"id": build_id(&index)})).into_response(),
+        Err(_) => error(StatusCode::NOT_FOUND, "build_unavailable"),
+    }
+}
+
+fn static_cache(path: &std::path::Path) -> &'static str {
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("")
+        .as_bytes();
+    // Vite output uses an eight-character base64url hash after a hyphen.
+    if path.starts_with("assets")
+        && stem.len() > 9
+        && stem[stem.len() - 9] == b'-'
+        && stem[stem.len() - 8..]
+            .iter()
+            .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+    {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    }
+}
+
 async fn static_file(
     State(app): State<Shared>,
     method: axum::http::Method,
@@ -602,9 +639,19 @@ async fn static_file(
         Some("json") => "application/json",
         _ => "application/octet-stream",
     };
-    let Ok(bytes) = tokio::fs::read(app.dist.join(path)).await else {
+    let Ok(mut bytes) = tokio::fs::read(app.dist.join(path)).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if path == std::path::Path::new("index.html") {
+        if let Ok(html) = std::str::from_utf8(&bytes) {
+            // Hash the exact bytes served by this request, not a later API read.
+            let meta = format!(
+                r#"<meta name="beardr-build" content="{}">"#,
+                build_id(&bytes)
+            );
+            bytes = html.replacen(BUILD_META, &meta, 1).into_bytes();
+        }
+    }
     let len = bytes.len().to_string();
     let bytes = if method == Method::HEAD {
         Vec::new()
@@ -612,7 +659,11 @@ async fn static_file(
         bytes
     };
     (
-        [(header::CONTENT_TYPE, mime), (header::CONTENT_LENGTH, &len)],
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::CONTENT_LENGTH, &len),
+            (header::CACHE_CONTROL, static_cache(path)),
+        ],
         bytes,
     )
         .into_response()

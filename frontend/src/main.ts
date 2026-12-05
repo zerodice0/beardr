@@ -194,6 +194,24 @@ export async function start(transport: Transport, options: { demo?: boolean; che
   syncGraphics();
   const viewportSettling = bindTerminalViewport(byId('workbench'), () => session?.fitToContainer?.());
   let hidden = document.hidden;
+  const loadedBuild = document.querySelector<HTMLMetaElement>('meta[name="beardr-build"]')?.content;
+  const updateStatus = byId('update-status');
+  const reload = byId<HTMLButtonElement>('update-reload');
+  reload.addEventListener('click', () => location.reload());
+  let checkGeneration = 0;
+  async function checkBuild() {
+    if (options.demo || !loadedBuild || hidden) return;
+    const generation = ++checkGeneration;
+    try {
+      const response = await fetch('/api/build', { signal: AbortSignal.timeout(3000) });
+      if (!response.ok) return;
+      const { id } = await response.json();
+      if (generation !== checkGeneration || typeof id !== 'string') return;
+      const changed = id !== loadedBuild;
+      connectionBanner.dataset.update = String(changed);
+      updateStatus.hidden = reload.hidden = !changed;
+    } catch { /* An unreachable gateway has no update status to report. */ }
+  }
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   let waiting: { current: NonNullable<typeof session>; checking: boolean; immediate?: boolean } | undefined;
   function cancelReconnect() {
@@ -209,7 +227,10 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     }
     const { current } = waiting;
     cancelReconnect();
-    if (session === current) selectPane(current.pane, false, current.attempt + 1, current.graphicsViewer);
+    if (session === current) {
+      void checkBuild();
+      selectPane(current.pane, false, current.attempt + 1, current.graphicsViewer);
+    }
   }
   async function scheduleReconnect(current: NonNullable<typeof session>, reason: StreamEnd) {
     const checkAccess = reason.kind === 'error' ? options.checkAccess : undefined;
@@ -237,7 +258,10 @@ export async function start(transport: Transport, options: { demo?: boolean; che
   document.addEventListener('visibilitychange', () => {
     hidden = document.hidden;
     if (hidden) clearTimeout(reconnectTimer);
-    else reconnectNow();
+    else {
+      if (!waiting) void checkBuild();
+      reconnectNow();
+    }
   });
   window.addEventListener('online', reconnectNow);
   const reconnecting = '다시 연결하는 중…';
@@ -742,6 +766,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
         current.attempt = 0;
         current.connected = true;
         syncGraphics();
+        void checkBuild();
         imageAttachment.setTarget(stream, pane.host.id !== 'local', true);
         setStatus(options.demo ? '재생 중' : '연결됨', true);
         connectionAction.hidden = true;

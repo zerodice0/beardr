@@ -94,6 +94,57 @@ fn body() -> Body {
 }
 
 #[tokio::test]
+async fn frontend_build_identifies_the_served_html_and_controls_static_caching() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(dir.path(), dir.path().join("no-herdr.sock"));
+    let router = router(app);
+    let index = dir.path().join("index.html");
+    std::fs::write(&index, BUILD_META).unwrap();
+    std::fs::create_dir(dir.path().join("assets")).unwrap();
+    for path in ["assets/index-A-BC_DEF.js", "assets/logo.svg", "favicon.ico"] {
+        std::fs::write(dir.path().join(path), "file").unwrap();
+    }
+    let get = |path| {
+        router
+            .clone()
+            .oneshot(req("GET", path, OWNER).body(body()).unwrap())
+    };
+    let response = get("/").await.unwrap();
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-cache");
+    let html = to_bytes(response.into_body(), 1024).await.unwrap();
+    let id = build_id(BUILD_META.as_bytes());
+    assert_eq!(
+        html,
+        format!(r#"<meta name="beardr-build" content="{id}">"#)
+    );
+    let response = get("/api/build").await.unwrap();
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let body = to_bytes(response.into_body(), 1024).await.unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["id"], id);
+    std::fs::write(&index, "different index").unwrap();
+    let body = to_bytes(get("/api/build").await.unwrap().into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["id"],
+        build_id(b"different index")
+    );
+    for (path, cache) in [
+        ("/index.html", "no-cache"),
+        ("/favicon.ico", "no-cache"),
+        ("/assets/logo.svg", "no-cache"),
+        (
+            "/assets/index-A-BC_DEF.js",
+            "public, max-age=31536000, immutable",
+        ),
+    ] {
+        let response = get(path).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], cache);
+    }
+}
+
+#[tokio::test]
 async fn owner_whois_pair_cookie_revoke_and_origin() {
     let dir = tempfile::tempdir().unwrap();
     let app = app(dir.path(), dir.path().join("no-herdr.sock"));

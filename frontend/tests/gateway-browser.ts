@@ -863,6 +863,20 @@ await withGateway(join(evidence, 'wrapped-url'), async ({ origin, herdr, root })
       if (marker === 'MAIN_EDITOR') await writeFile(join(root, 'cursor-editor-alt'), '');
     }
     console.log('pi editor: isolated herdr attach preserved the hidden caret and both editor rows on the main and alternate screens');
+
+    const build = await page.locator('meta[name="beardr-build"]').getAttribute('content');
+    assert.match(build ?? '', /^[0-9a-f]{64}$/);
+    assert.equal(await page.evaluate(async () => (await (await fetch('/api/build')).json()).id), build);
+    const newBuild = page.locator('#connection-banner').getByText('새 버전이 있습니다', { exact: true });
+    const reload = page.locator('#connection-banner').getByRole('button', { name: '새로 고침', exact: true });
+    assert.equal(await newBuild.isVisible(), false);
+    await page.route('**/api/build', route => route.fulfill({ json: { id: 'f'.repeat(64) } }));
+    const before = frames.sockets;
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await newBuild.waitFor();
+    assert.equal(frames.sockets, before, 'An available update must not automatically reload the tab');
+    await Promise.all([page.waitForEvent('framenavigated'), reload.click()]);
+    console.log('build: deployed version mismatch appears in the connection row; only the button reloads the page');
   } finally { await browser.close(); }
 }, async ({ root }) => {
   const lines = shellLinks.map(({ prefix, url }) => `'${prefix}${url} for details.'`).join(' ');
