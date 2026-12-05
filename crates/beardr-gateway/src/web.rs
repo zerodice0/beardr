@@ -34,6 +34,8 @@ use crate::{
     terminal::{Chunk, End, Input, PaneNotFound, Subscription, Terminals},
 };
 
+mod graphics_ws;
+
 pub struct App {
     pub auth: Mutex<Auth>,
     pub local: LocalApi,
@@ -49,6 +51,7 @@ pub struct App {
     pub stop: watch::Sender<bool>,
     pub sockets: watch::Sender<()>,
     pub revocations: watch::Sender<u64>,
+    pub(crate) graphics: graphics_ws::GraphicsSlot,
 }
 
 type Shared = Arc<App>;
@@ -300,6 +303,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/hosts", get(hosts))
         .route("/api/keybindings", get(bindings))
         .route("/api/ws", get(upgrade))
+        .route("/api/graphics", get(graphics_ws::upgrade))
         .fallback(static_file)
         .layer(DefaultBodyLimit::max(4 * 1024))
         .layer(middleware::from_fn(headers))

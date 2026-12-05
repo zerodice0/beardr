@@ -1,4 +1,5 @@
 mod auth;
+mod graphics;
 mod host;
 mod machines;
 mod plugin;
@@ -456,6 +457,7 @@ async fn run(config: Config) -> Result<()> {
         stop,
         sockets: watch::channel(()).0,
         revocations,
+        graphics: Default::default(),
     });
     let ctl_task = tokio::spawn(control(ctl, app.clone(), status));
     let mut sigterm = signal(SignalKind::terminate())?;

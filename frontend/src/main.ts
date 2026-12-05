@@ -5,6 +5,7 @@ import { bindKeyGesture } from './key-gesture.ts';
 import { loadEntries, paneProfile, parseKeybindings, profileNames, resolveEntry, saveEntries,
   type Keybindings, type KeyEntry, type Profile } from './keybar-model.ts';
 import { chordFromData, physicalChord, physicalOptionText, resolveChord, type Latch, type ResolvedKey } from './keys.ts';
+import { connectTerminalGraphics, graphicsPreference, graphicsReplaced, type GraphicsViewer } from './terminal-graphics.ts';
 import { bindTerminalPaste } from './terminal-paste.ts';
 import { bindTerminalPinch } from './terminal-pinch.ts';
 import { clampFontSize, loadTerminalPreferences, MAX_FONT_SIZE, MIN_FONT_SIZE, saveTerminalPreferences } from './terminal-preferences.ts';
@@ -128,8 +129,42 @@ export async function start(transport: Transport, options: { demo?: boolean; che
   let storage: Storage | undefined;
   try { storage = localStorage; } catch { /* Storage may be blocked by the browser. */ }
   const preferences = loadTerminalPreferences(storage);
+  const graphicsSettings = byId<HTMLDetailsElement>('inline-images');
+  const graphicsCheckbox = byId<HTMLInputElement>('inline-images-enabled');
+  const graphicsStatus = byId('inline-images-status');
+  graphicsSettings.hidden = !!options.demo;
+  try { graphicsCheckbox.checked = storage?.getItem(graphicsPreference) === 'true'; } catch { /* Storage is optional. */ }
   let session: { pane: PaneInfo; terminal: Terminal; events: AbortController; stream?: Stream; cancelPaste?: () => void;
+    graphics?: ReturnType<typeof connectTerminalGraphics>; graphicsViewer?: GraphicsViewer; connected?: boolean;
     observer?: ResizeObserver; fitToContainer?: () => void; finished?: boolean; attempt: number } | undefined;
+  function syncGraphics() {
+    if (options.demo) return;
+    const current = session;
+    const attached = current?.connected && !current.finished;
+    if (graphicsCheckbox.checked && attached && current.graphics) return;
+    current?.graphics?.stop();
+    if (current) current.graphics = undefined;
+    if (!graphicsCheckbox.checked) {
+      if (current) current.graphicsViewer = undefined;
+      graphicsStatus.textContent = '이 기능을 끈 동안 pi에서는 PI_IMAGE_PROTOCOL=none으로 이미지 전송을 끌 수 있습니다.';
+    } else if (!attached) {
+      graphicsStatus.textContent = '로컬 pane에 연결하면 인라인 이미지를 표시합니다.';
+    } else if (current.pane.host.id !== 'local') {
+      graphicsStatus.textContent = '저장 머신의 pane은 아직 지원하지 않습니다.';
+    } else if (current.graphicsViewer?.replaced) {
+      graphicsStatus.textContent = graphicsReplaced;
+    } else {
+      const viewer = current.graphicsViewer ??= { id: crypto.randomUUID() };
+      current.graphics = connectTerminalGraphics(current.terminal, current.pane.terminalId, viewer, text => {
+        if (session === current) graphicsStatus.textContent = text;
+      });
+    }
+  }
+  graphicsCheckbox.addEventListener('change', () => {
+    try { storage?.setItem(graphicsPreference, String(graphicsCheckbox.checked)); } catch { /* Use the choice for this page. */ }
+    syncGraphics();
+  });
+  syncGraphics();
   const viewportSettling = bindTerminalViewport(byId('workbench'), () => session?.fitToContainer?.());
   let hidden = document.hidden;
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
@@ -147,7 +182,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     }
     const { current } = waiting;
     cancelReconnect();
-    if (session === current) selectPane(current.pane, false, current.attempt + 1);
+    if (session === current) selectPane(current.pane, false, current.attempt + 1, current.graphicsViewer);
   }
   async function scheduleReconnect(current: NonNullable<typeof session>, reason: StreamEnd) {
     const checkAccess = reason.kind === 'error' ? options.checkAccess : undefined;
@@ -370,6 +405,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     current?.observer?.disconnect();
     current?.events.abort();
     current?.stream?.close();
+    current?.graphics?.stop();
     current?.terminal.dispose();
     container.replaceChildren();
   }
@@ -406,6 +442,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
   function endSession(current: NonNullable<typeof session>, reason: StreamEnd) {
     if (session !== current || current.finished) return;
     current.finished = true;
+    syncGraphics();
     ready = false;
     current.cancelPaste?.();
     held.clear();
@@ -451,6 +488,8 @@ export async function start(transport: Transport, options: { demo?: boolean; che
         stream.ack(chunk.offset);
         if (chunk.snapshotRole === 'observer' && !ready && !current.finished && !options.demo) {
           current.attempt = 0;
+          current.connected = true;
+          syncGraphics();
           setStatus('보기 중 · 입력권 대기');
           enableConnectionAction('연결 가져오기', current, true);
         }
@@ -461,7 +500,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     }
   }
 
-  function selectPane(pane: PaneInfo, takeover = false, attempt = 0) {
+  function selectPane(pane: PaneInfo, takeover = false, attempt = 0, graphicsViewer?: GraphicsViewer) {
     if (session && paneKey(session.pane) === paneKey(pane) && !session.finished && !takeover) return;
     detach();
     connectionAction.hidden = !attempt;
@@ -492,7 +531,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
       theme: { background: '#101a21', foreground: '#eff5ed', cursor: '#91ddcb' },
     });
     const fit = new FitAddon();
-    const current: NonNullable<typeof session> = { pane, terminal, events: new AbortController(), attempt };
+    const current: NonNullable<typeof session> = { pane, terminal, events: new AbortController(), attempt, graphicsViewer };
     session = current;
     try {
       terminal.loadAddon(fit);
@@ -507,12 +546,14 @@ export async function start(transport: Transport, options: { demo?: boolean; che
         // Measure once at the final size; Terminal ignores an unchanged grid.
         const size = fit.proposeDimensions();
         if (size) terminal.resize(size.cols, size.rows);
+        current.graphics?.refresh();
       };
       current.fitToContainer = () => {
         if (!pinching() && !viewportSettling()) fitTerminal();
       };
       fitTerminal();
       const stream = current.stream = transport.attach(pane.host.id, pane.terminalId, terminal.cols, terminal.rows, { takeover });
+      syncGraphics();
       let pasting = false;
       current.cancelPaste = bindTerminalPaste(container, {
         hasBracketedPaste: () => terminal.hasBracketedPaste(),
@@ -568,6 +609,8 @@ export async function start(transport: Transport, options: { demo?: boolean; che
         if (!allowed || session !== current || current.finished) return;
         ready = true;
         current.attempt = 0;
+        current.connected = true;
+        syncGraphics();
         edit.disabled = false;
         setStatus(options.demo ? '재생 중' : '연결됨', true);
         connectionAction.hidden = true;

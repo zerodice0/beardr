@@ -5,6 +5,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { chromium, type Page } from 'playwright';
 import { withGateway } from './gateway-fixture.ts';
 import { checkRenderedFont, recordTerminalFont } from './terminal-font-browser.ts';
+import { testGatewayGraphics } from './gateway-graphics-browser.ts';
 
 const evidence = fileURLToPath(new URL('../../spike/output/web-gateway/', import.meta.url));
 const reconnectEvidence = fileURLToPath(new URL('../../spike/output/reconnect/', import.meta.url));
@@ -391,3 +392,4 @@ await withGateway(evidence, async ({ origin, issueCode, killGateway, stopGateway
     console.log('revocation: owner dialog revokes the live mobile client and returns it to pairing');
   } finally { await browser.close(); }
 });
+await testGatewayGraphics();

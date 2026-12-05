@@ -1,0 +1,286 @@
+import type { IRenderable, Terminal } from '@zerodice0/ghostty-web';
+
+type Graphics = NonNullable<IRenderable['graphics']>;
+type Image = NonNullable<ReturnType<Graphics['getPixels']>>;
+type Draw = ReturnType<Graphics['getPlacements']>[number];
+type Asset = Pick<Image, 'width' | 'height' | 'format'> & { id: string; byteLength: number };
+type Placement = Pick<Draw, 'row' | 'col' | 'sourceWidth' | 'sourceHeight' | 'sourceX' | 'sourceY' | 'offsetX' | 'offsetY' | 'z'> & {
+  id: string; cols: number; rows: number;
+};
+type Scene = { visible: boolean; cols: number; rows: number; cellWidth: number; cellHeight: number;
+  assets: Asset[]; placements: Placement[]; retained: string[]; omitted: string[]; more: boolean };
+const frameBytes = 30 * 1024 * 1024;
+const cacheBytes = 64 * 1024 * 1024;
+const metadataBytes = 3 * 1024 * 1024;
+const frameAssets = 64;
+const limit = 4096;
+const maxCacheAssets = 256;
+
+export const graphicsPreference = 'beardr.inline-images.v1';
+export const graphicsReplaced = '다른 창이나 기기에서 인라인 이미지를 사용 중입니다. 여기서 다시 보려면 설정을 껐다 켜세요.';
+export type GraphicsViewer = { id: string; replaced?: boolean };
+
+function int(n: unknown, min: number, max: number): n is number {
+  return typeof n === 'number' && Number.isInteger(n) && n >= min && n <= max;
+}
+const key = (id: unknown): id is string => typeof id === 'string' && id.length > 0 && id.length <= 128;
+const rgbaSize = ({ width, height }: Pick<Asset, 'width' | 'height'>) => width * height * 4;
+
+export function pngMatches(asset: Asset, bytes: Uint8Array): boolean {
+  if (bytes.length < 33) return false;
+  const header = new DataView(bytes.buffer, bytes.byteOffset, 24);
+  return header.getUint32(0) === 0x89504e47 && header.getUint32(4) === 0x0d0a1a0a &&
+    header.getUint32(8) === 13 && header.getUint32(12) === 0x49484452 &&
+    header.getUint32(16) === asset.width && header.getUint32(20) === asset.height;
+}
+
+export function parseGraphicsFrame(data: unknown) {
+  if (!(data instanceof ArrayBuffer) || data.byteLength < 4 || data.byteLength > 4 + frameBytes + metadataBytes) {
+    throw new Error('graphics frame size');
+  }
+  const size = new DataView(data).getUint32(0, true);
+  if (size > metadataBytes || size > data.byteLength - 4 || data.byteLength - 4 - size > frameBytes) {
+    throw new Error('graphics metadata size');
+  }
+  const scene = JSON.parse(new TextDecoder().decode(new Uint8Array(data, 4, size))) as Scene;
+  if (!scene || !Array.isArray(scene.assets) || scene.assets.length > frameAssets ||
+      !Array.isArray(scene.placements) || scene.placements.length > limit ||
+      !Array.isArray(scene.retained) || scene.retained.length > limit || !scene.retained.every(key) ||
+      !Array.isArray(scene.omitted) || scene.omitted.length > limit || !scene.omitted.every(key) ||
+      typeof scene.visible !== 'boolean' || typeof scene.more !== 'boolean' || !int(scene.cols, 0, 1000) || !int(scene.rows, 0, 600) ||
+      !int(scene.cellWidth, 0, 256) || !int(scene.cellHeight, 0, 256)) throw new Error('invalid graphics scene');
+  for (const p of scene.placements) {
+    if (!p || !key(p.id) || !int(p.col, 0, scene.cols - 1) || !int(p.row, 0, scene.rows - 1) ||
+        !int(p.cols, 1, scene.cols - p.col) || !int(p.rows, 1, scene.rows - p.row) ||
+        !int(p.sourceX, 0, limit - 1) || !int(p.sourceY, 0, limit - 1) ||
+        !int(p.sourceWidth, 1, limit - p.sourceX) || !int(p.sourceHeight, 1, limit - p.sourceY) ||
+        !int(p.offsetX, 0, scene.cellWidth - 1) || !int(p.offsetY, 0, scene.cellHeight - 1) ||
+        !int(p.z, -2147483648, 2147483647)) throw new Error('invalid graphics placement');
+  }
+  let offset = 4 + size, decoded = 0;
+  const images = new Map<string, { asset: Asset; bytes: Uint8Array<ArrayBuffer> }>();
+  for (const asset of scene.assets) {
+    if (!asset || !key(asset.id) || images.has(asset.id) || !int(asset.width, 1, limit) ||
+        !int(asset.height, 1, limit) || !int(asset.format, 0, 2) || !int(asset.byteLength, 1, data.byteLength - offset) ||
+        (asset.format < 2 && asset.byteLength !== asset.width * asset.height * (3 + asset.format))) {
+      throw new Error('invalid graphics asset');
+    }
+    decoded += rgbaSize(asset);
+    if (decoded > frameBytes) throw new Error('graphics decoded frame size');
+    images.set(asset.id, { asset, bytes: new Uint8Array(data, offset, asset.byteLength) });
+    offset += asset.byteLength;
+  }
+  if (offset !== data.byteLength) throw new Error('graphics frame length');
+  return { scene, images };
+}
+
+export function discardGraphicsAssets(cache: ReadonlyMap<string, number>, visible: ReadonlySet<string>,
+  retained: ReadonlySet<string>, bytes: number, incoming: number, added: number, budget = cacheBytes): string[] {
+  const discard: string[] = [];
+  let count = cache.size;
+  for (const [id, size] of cache) {
+    if (!visible.has(id) && !retained.has(id)) { discard.push(id); bytes -= size; count--; }
+  }
+  for (const [id, size] of cache) {
+    if (bytes + incoming <= budget && count + added <= maxCacheAssets) break;
+    if (!visible.has(id) && retained.has(id)) { discard.push(id); bytes -= size; count--; }
+  }
+  return discard;
+}
+
+async function pixels(asset: Asset, bytes: Uint8Array<ArrayBuffer>): Promise<Image | undefined> {
+  const { width, height, format } = asset;
+  if (format !== 2) return { width, height, format, bytes: bytes.slice() };
+  // Both the advertised and IHDR sizes must fit before asking Chromium to decode.
+  if (!pngMatches(asset, bytes)) return;
+  try {
+    const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
+    try {
+      if (bitmap.width !== width || bitmap.height !== height) return;
+      const surface = document.createElement('canvas');
+      surface.width = width;
+      surface.height = height;
+      const ctx = surface.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return;
+      ctx.drawImage(bitmap, 0, 0);
+      return { width, height, format: 1, bytes: new Uint8Array(ctx.getImageData(0, 0, width, height).data.buffer) };
+    } finally { bitmap.close(); }
+  } catch { /* Invalid or unsupported PNG: leave terminal text usable. */ }
+}
+
+/** Supplies the pinned ghostty-web renderer with a pane's external graphics only. */
+export function connectTerminalGraphics(terminal: Terminal, terminalId: string, viewer: GraphicsViewer,
+  status: (text: string) => void): { stop(): void; refresh(): void } {
+  const buffer = terminal.wasmTerm;
+  if (!buffer) return { stop() {}, refresh() {} };
+  const original = buffer.graphics;
+  const assets = new Map<string, { image: Image; id: number; generation: bigint }>();
+  const generations = new Map<number, bigint>();
+  const images = new Map<number, Image>();
+  let nextId = 0;
+  let byteCount = 0;
+  let placements: Placement[] = [];
+  let cellWidth = 1, cellHeight = 1;
+  let width = 0, height = 0, history = -1;
+  let changed = true;
+  let draws: Draw[] = [];
+  const source: Graphics = {
+    prepare(w, h) {
+      if (width !== w || height !== h) { width = w; height = h; changed = true; }
+    },
+    getPlacements(historyRows) {
+      if (history !== historyRows || changed) {
+        history = historyRows;
+        changed = false;
+        draws = [];
+        for (const p of placements) {
+          const asset = assets.get(p.id);
+          if (!asset) continue;
+          const offsetX = Math.round(p.offsetX * width / cellWidth), offsetY = Math.round(p.offsetY * height / cellHeight);
+          draws.push({ ...p, id: asset.id, generation: asset.generation, row: p.row + historyRows, offsetX, offsetY,
+            width: p.cols * width, height: p.rows * height });
+        }
+        draws.sort((a, b) => a.z - b.z);
+      }
+      return draws;
+    },
+    getPixels: id => images.get(id),
+    getImageGeneration: id => generations.get(id),
+    getMaxDimension: () => limit,
+    rememberBitmapFailure() { /* The renderer caches bitmap failures by generation. */ },
+  };
+  Object.defineProperty(buffer, 'graphics', { configurable: true, value: source });
+  const url = new URL('/api/graphics', location.href);
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+  let ws: WebSocket | undefined;
+  let stopped = false;
+  let retry: ReturnType<typeof setTimeout> | undefined;
+  let resize: ReturnType<typeof setTimeout> | undefined;
+  let delay = 250;
+  let sentGeometry = '';
+  // A cached asset can become visible after eviction while herdr still considers
+  // it delivered. Remember what was lost (not just what has not arrived yet).
+  const forgotten = new Set<string>();
+  const retried = new Set<string>();
+  const rejected = new Set<string>();
+  const forgetScene = () => {
+    assets.clear();
+    images.clear();
+    generations.clear();
+    forgotten.clear();
+    rejected.clear();
+    byteCount = 0;
+    placements = [];
+    changed = true;
+  };
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    clearTimeout(retry);
+    clearTimeout(resize);
+    ws?.close();
+    ws = undefined;
+    forgetScene();
+    Object.defineProperty(buffer, 'graphics', { configurable: true, value: original });
+  };
+  const geometry = () => {
+    const metrics = terminal.renderer?.getMetrics();
+    return { cols: terminal.cols, rows: terminal.rows,
+      cellWidth: Math.max(1, Math.round(metrics?.width ?? 8)), cellHeight: Math.max(1, Math.round(metrics?.height ?? 16)) };
+  };
+  const refresh = () => {
+    clearTimeout(resize);
+    resize = setTimeout(() => {
+      const next = geometry();
+      const signature = JSON.stringify(next);
+      if (ws?.readyState !== WebSocket.OPEN || signature === sentGeometry) return;
+      ws.send(JSON.stringify({ type: 'graphics-resize', geometry: next }));
+      sentGeometry = signature;
+    }, 120);
+  };
+  function reconnect(socket: WebSocket, replaced = false) {
+    if (stopped || ws !== socket) return;
+    ws = undefined;
+    socket.close();
+    forgetScene();
+    if (replaced) {
+      viewer.replaced = true;
+      status(graphicsReplaced);
+      return;
+    }
+    status('인라인 이미지에 다시 연결하는 중입니다. 화면 글자는 계속 볼 수 있습니다.');
+    retry = setTimeout(open, delay);
+    delay = Math.min(delay * 2, 8000);
+  }
+  function open() {
+    if (stopped) return;
+    const socket = ws = new WebSocket(url);
+    socket.binaryType = 'arraybuffer';
+    socket.addEventListener('open', () => {
+      if (ws !== socket) return;
+      const next = geometry();
+      sentGeometry = JSON.stringify(next);
+      socket.send(JSON.stringify({ type: 'graphics-attach', terminalId, viewerId: viewer.id, geometry: next }));
+    });
+    socket.addEventListener('close', event => reconnect(socket, event.code === 4001));
+    socket.addEventListener('message', async ({ data }: MessageEvent<unknown>) => {
+      if (stopped || ws !== socket || typeof data === 'string') return;
+      try {
+        const { scene, images: incoming } = parseGraphicsFrame(data);
+        const visible = new Set(scene.placements.map(p => p.id));
+        const retained = new Set(scene.retained);
+        const live = (id: string) => visible.has(id) || retained.has(id);
+        for (const set of [forgotten, rejected, retried]) for (const id of set) if (!live(id)) set.delete(id);
+        for (const id of scene.omitted) if (live(id)) forgotten.add(id);
+        const additions = [...incoming.values()]
+          .filter(({ asset }) => visible.has(asset.id) && !assets.has(asset.id) && !rejected.has(asset.id));
+        const cache = new Map([...assets].map(([id, entry]) => [id, rgbaSize(entry.image)]));
+        const cost = additions.reduce((total, { asset }) => total + rgbaSize(asset), 0);
+        for (const id of discardGraphicsAssets(cache, visible, retained, byteCount, cost, additions.length)) {
+          const entry = assets.get(id)!;
+          assets.delete(id);
+          images.delete(entry.id);
+          generations.delete(entry.id);
+          byteCount -= cache.get(id)!;
+          if (retained.has(id)) forgotten.add(id);
+        }
+        for (const { asset, bytes } of additions) {
+          const cost = rgbaSize(asset);
+          if (byteCount + cost > cacheBytes || assets.size >= maxCacheAssets) { forgotten.add(asset.id); continue; }
+          const image = await pixels(asset, bytes);
+          if (stopped || ws !== socket) return;
+          if (!image) { rejected.add(asset.id); continue; }
+          forgotten.delete(asset.id);
+          retried.delete(asset.id);
+          const id = ++nextId;
+          const generation = BigInt(id);
+          assets.set(asset.id, { image, id, generation });
+          generations.set(id, generation);
+          images.set(id, image);
+          byteCount += cost;
+        }
+        for (const id of incoming.keys()) if (retained.has(id) && !visible.has(id) && !assets.has(id)) forgotten.add(id);
+        cellWidth = scene.cellWidth || 1;
+        cellHeight = scene.cellHeight || 1;
+        placements = scene.visible ? scene.placements : [];
+        changed = true;
+        const missing = [...visible].filter(id => !assets.has(id) && !rejected.has(id) && forgotten.has(id));
+        const recoverable = missing.filter(id => !retried.has(id));
+        if (!scene.more && recoverable.length) {
+          for (const id of recoverable) retried.add(id);
+          reconnect(socket);
+          return;
+        }
+        delay = 250;
+        const requested = geometry();
+        status(!scene.visible ? '선택한 pane이 이 연결을 열 때 herdr에서 표시하던 탭에 없어 이미지를 볼 수 없습니다.' :
+          missing.length || [...visible].some(id => rejected.has(id)) ? '메모리 한도 또는 이미지 형식 때문에 일부 이미지를 표시할 수 없습니다.' :
+          scene.cols < requested.cols || scene.rows < requested.rows ? 'herdr의 pane 표시 영역을 벗어난 이미지는 잘릴 수 있습니다.' : '');
+        socket.send('{"type":"graphics-ack"}');
+      } catch { reconnect(socket); }
+    });
+  }
+  status('인라인 이미지 연결 중');
+  open();
+  return { stop, refresh };
+}

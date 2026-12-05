@@ -74,6 +74,7 @@ fn app(dir: &Path, socket: PathBuf) -> Arc<App> {
         stop,
         sockets: watch::channel(()).0,
         revocations: watch::channel(0).0,
+        graphics: Default::default(),
     })
 }
 

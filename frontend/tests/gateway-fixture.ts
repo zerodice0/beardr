@@ -20,7 +20,9 @@ async function waitForSocket(path: string, process: ChildProcess) {
 }
 
 export async function withGateway<T>(evidence: string, run: (fixture: {
-  origin: string; issueCode(): Promise<string>; killGateway(): Promise<void>; stopGateway(): Promise<void>; startGateway(): Promise<void>;
+  origin: string; root: string; issueCode(): Promise<string>; herdr(...args: string[]): string;
+  rpc(method: string, params: object): Promise<unknown>;
+  killGateway(): Promise<void>; stopGateway(): Promise<void>; startGateway(): Promise<void>;
 }) => Promise<T>) {
   if (process.getuid === undefined) throw new Error('The gateway fixture requires Unix sockets');
   const repo = fileURLToPath(new URL('../../', import.meta.url));
@@ -172,7 +174,29 @@ print('\\r\\n19048375')
         throw new Error('Gateway did not exit cleanly or left socket paths behind');
       }
     }
-    const result = await run({ origin: `beardr.test.ts.net:${address.port}`, issueCode, killGateway, stopGateway, startGateway });
+    function rpc(method: string, params: object): Promise<unknown> {
+      return new Promise((resolve, reject) => {
+        const socket = connect(herdrSocket);
+        track(socket);
+        let output = '';
+        socket.on('error', reject);
+        socket.setTimeout(2000, () => socket.destroy(new Error('Fixture RPC timed out')));
+        socket.on('data', chunk => {
+          output += chunk.toString();
+          const line = output.indexOf('\n');
+          if (line < 0) return;
+          socket.destroy();
+          try {
+            const response = JSON.parse(output.slice(0, line));
+            if (response.error) reject(new Error(JSON.stringify(response.error)));
+            else resolve(response.result);
+          } catch (error) { reject(error); }
+        });
+        socket.write(JSON.stringify({ id: 'graphics-fixture', method, params }) + '\n');
+      });
+    }
+    const result = await run({ origin: `beardr.test.ts.net:${address.port}`, root, issueCode, rpc, killGateway, stopGateway, startGateway,
+      herdr: (...args) => execFileSync('herdr', ['--session', name, ...args], { env, timeout: 3000, encoding: 'utf8' }) });
     // The attach outlives its last viewer, so this exercises shutdown with a live PTY.
     await stopGateway();
     console.log('stop: CLI stopped the gateway after a live attach and both sockets were cleaned up');

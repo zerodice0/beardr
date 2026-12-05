@@ -252,6 +252,27 @@ fn supported_herdr_version(version: &str) -> bool {
     })
 }
 
+fn check_herdr_socket(path: &Path) -> Result<()> {
+    let stat = std::fs::symlink_metadata(path).context("stat herdr socket")?;
+    ensure!(
+        stat.file_type().is_socket() && stat.uid() == nix::unistd::geteuid().as_raw(),
+        "herdr socket must be owned by the current user"
+    );
+    Ok(())
+}
+
+pub async fn connect_herdr_socket(path: &Path) -> Result<UnixStream> {
+    check_herdr_socket(path)?;
+    let socket = UnixStream::connect(path)
+        .await
+        .context("connect to herdr")?;
+    ensure!(
+        socket.peer_cred()?.uid() == nix::unistd::geteuid().as_raw(),
+        "untrusted herdr peer"
+    );
+    Ok(socket)
+}
+
 impl Herdr {
     pub async fn version_warning(&self) -> Option<String> {
         let detected = timeout(
@@ -282,12 +303,7 @@ impl Herdr {
         ))
     }
     pub fn check_socket(&self) -> Result<()> {
-        let stat = std::fs::symlink_metadata(&self.socket).context("stat herdr socket")?;
-        ensure!(
-            stat.file_type().is_socket() && stat.uid() == nix::unistd::geteuid().as_raw(),
-            "herdr socket must be owned by the current user"
-        );
-        Ok(())
+        check_herdr_socket(&self.socket)
     }
 
     pub async fn rpc(&self, method: &str, params: Value) -> Result<Value> {
@@ -305,14 +321,7 @@ impl Herdr {
 
     async fn rpc_on_socket(&self, method: &str, params: Value) -> Result<Value> {
         timeout(API_TIMEOUT, async {
-            self.check_socket()?;
-            let mut sock = UnixStream::connect(&self.socket)
-                .await
-                .context("connect to herdr")?;
-            ensure!(
-                sock.peer_cred()?.uid() == nix::unistd::geteuid().as_raw(),
-                "untrusted herdr peer"
-            );
+            let mut sock = connect_herdr_socket(&self.socket).await?;
             let mut request =
                 serde_json::to_vec(&json!({"id":"beardr", "method":method, "params":params}))?;
             request.push(b'\n');
