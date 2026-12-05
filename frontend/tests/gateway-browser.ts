@@ -23,10 +23,10 @@ async function until(condition: () => unknown, message: string, timeout = 8500) 
   do { if (condition()) return; await pause(25); } while (Date.now() < end);
   assert.fail(message);
 }
-async function installPasteModeFixture(page: Page) {
+async function installPasteModeFixture(page: Page, marker = 'BEARDR_PASTE_OFF') {
   // herdr 0.9.5 always enables bracketed paste on its outer attach. Replace a
   // disposable shell marker with an equally long DEC reset on the browser side.
-  await page.addInitScript(() => {
+  await page.addInitScript(marker => {
     const add = WebSocket.prototype.addEventListener;
     WebSocket.prototype.addEventListener = function (this: WebSocket, type: string,
       listener: EventListenerOrEventListenerObject, options?: boolean | AddEventListenerOptions) {
@@ -35,7 +35,6 @@ async function installPasteModeFixture(page: Page) {
         if (!(event instanceof MessageEvent) || typeof event.data !== 'string') return listener.call(this, event);
         const frame = JSON.parse(event.data);
         if (frame.type === 'snapshot' || frame.type === 'pty-data') {
-          const marker = 'BEARDR_PASTE_OFF';
           const bytes = atob(frame.data);
           if (bytes.includes(marker)) {
             frame.data = btoa(bytes.replaceAll(marker, '\x1b[?2004l'.padEnd(marker.length)));
@@ -45,7 +44,7 @@ async function installPasteModeFixture(page: Page) {
         return listener.call(this, event);
       }, options);
     };
-  });
+  }, marker);
 }
 
 async function paste(page: Page, text: string, source: 'paste' | 'beforeinput' = 'paste') {
@@ -196,7 +195,9 @@ await withGateway(evidence, async ({ origin, issueCode }) => {
     const mobile = await browser.newPage({ ignoreHTTPSErrors: true, viewport: { width: 390, height: 844 },
       isMobile: true, hasTouch: true });
     mobile.setDefaultTimeout(9000);
-    await installPasteModeFixture(mobile);
+    // The owner's marker can reappear in the mobile client's replay or resize redraw.
+    const mobilePasteMarker = 'PHONE_PASTE_OFF';
+    await installPasteModeFixture(mobile, mobilePasteMarker);
     mobile.on('pageerror', error => errors.push(error.message));
     const deviceFrames = observe(mobile);
     const code = await issueCode();
@@ -225,9 +226,9 @@ await withGateway(evidence, async ({ origin, issueCode }) => {
     await mobile.screenshot({ path: `${evidence}device-390x844.png` });
     const triggerOff = deviceFrames.received.length;
     await mobile.locator('#terminal textarea').press('Control+U');
-    await mobile.keyboard.insertText("printf '%s%s\\n' 'BEARDR_' 'PASTE_OFF'");
+    await mobile.keyboard.insertText("printf '%s%s\\n' 'PHONE_' 'PASTE_OFF'");
     await mobile.locator('#terminal textarea').press('Enter');
-    await until(() => deviceFrames.output(triggerOff).includes('BEARDR_PASTE_OFF'), 'Mobile paste-mode marker missing');
+    await until(() => deviceFrames.output(triggerOff).includes(mobilePasteMarker), 'Mobile paste-mode marker missing');
     const mobilePasteAt = deviceFrames.sent.length;
     await paste(mobile, ':\n:\n', 'beforeinput');
     const mobileDialog = mobile.getByRole('alertdialog', { name: dialogName });
@@ -236,7 +237,8 @@ await withGateway(evidence, async ({ origin, issueCode }) => {
     assert.ok(box && box.x >= 0 && box.y >= 0 && box.x + box.width <= 390 && box.y + box.height <= 844);
     await mobile.screenshot({ path: `${evidence}paste-390x844.png` });
     await mobileDialog.getByRole('button', { name: '취소' }).tap();
-    assert.ok(!deviceFrames.sent.slice(mobilePasteAt).some(frame => frame.type === 'input'));
+    await mobileDialog.waitFor({ state: 'hidden' });
+    assert.deepEqual(deviceFrames.sent.slice(mobilePasteAt).filter(frame => frame.type === 'input'), []);
     await paste(mobile, ':\r\n:\n', 'beforeinput');
     await mobileDialog.getByRole('button', { name: '붙여넣기', exact: true }).tap();
     await until(() => deviceFrames.sent.slice(mobilePasteAt).some(frame => frame.data === '\x1b[200~:\r:\r\x1b[201~'),

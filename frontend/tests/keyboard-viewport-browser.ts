@@ -34,6 +34,12 @@ export async function checkKeyboardViewport(browser: Browser, origin: string) {
           window.keyboardViewport = Object.assign(new EventTarget(), { height, offsetTop: 0, scale: 1 });
           Object.defineProperty(window, 'visualViewport', { value: window.keyboardViewport });
         }, phone.height);
+      } else {
+        await page.addInitScript(() => {
+          window.addEventListener('resize', () => {
+            document.documentElement.dataset.keyboardLayoutHeight = String(window.innerHeight);
+          });
+        });
       }
       await page.route('**/src/bootstrap.ts', route => route.fulfill({ contentType: 'application/javascript', body: `
         import { FakeTransport } from '/src/fake-transport.ts';
@@ -93,7 +99,13 @@ export async function checkKeyboardViewport(browser: Browser, origin: string) {
         await setVisualViewport(page, phone.height);
       }
       await input.focus();
-      const resize = (height: number) => visualOnly ? setVisualViewport(page, height) : page.setViewportSize({ ...phone, height });
+      async function resize(height: number) {
+        if (visualOnly) return setVisualViewport(page, height);
+        // setViewportSize updates layout before Chromium delivers the native resize event.
+        // Don't advance the mocked debounce clock until the app can observe this height.
+        await page.setViewportSize({ ...phone, height });
+        await page.locator(`html[data-keyboard-layout-height="${height}"]`).waitFor({ state: 'attached', timeout: 5000 });
+      }
       async function transition(heights: number[], count: number) {
         for (const height of heights) {
           await resize(height);
