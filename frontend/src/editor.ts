@@ -1,5 +1,15 @@
 import { defaultEntries, piDefaults, profileNames, type KeyEntry, type Profile } from './keybar-model.ts';
-import { chordCaption, parseChord, type Latch } from './keys.ts';
+import { chordCaption, chordName, parseChord, resolveChord, type Latch } from './keys.ts';
+
+const specialKeys = [
+  ['기본 및 편집', ['esc', 'tab', 'enter', 'backspace', 'delete', 'insert', 'space', 'plus', 'clear']],
+  ['이동', ['up', 'down', 'left', 'right', 'home', 'end', 'pageup', 'pagedown']],
+  ['기능 키', Array.from({ length: 12 }, (_, i) => `f${i + 1}`)],
+] as const;
+const specialLabels = new Map([
+  ['up', '↑ 위'], ['down', '↓ 아래'], ['left', '← 왼쪽'], ['right', '→ 오른쪽'],
+  ['backspace', 'Backspace'], ['clear', 'Clear (전송 불가)'],
+]);
 
 export function byId<T extends HTMLElement>(id: string): T {
   const element = document.getElementById(id);
@@ -31,8 +41,14 @@ export function createEditor(trigger: HTMLButtonElement) {
   const kind = byId<HTMLSelectElement>('key-kind');
   const value = byId<HTMLInputElement>('key-value');
   const latch = byId<HTMLSelectElement>('latch-value');
-  const help = byId('key-help');
-  const valueLabel = byId('key-value-label');
+  const chordFields = byId<HTMLFieldSetElement>('chord-fields');
+  const special = byId<HTMLSelectElement>('special-key');
+  const character = byId<HTMLInputElement>('key-character');
+  const modifierButtons = [...chordFields.querySelectorAll<HTMLButtonElement>('button[data-modifier]')];
+  const previewBox = byId('chord-preview-box');
+  const preview = byId<HTMLOutputElement>('chord-preview');
+  const previewName = preview.querySelector('span')!;
+  const previewCaption = preview.querySelector('small')!;
   const error = byId('key-error');
   const label = byId<HTMLInputElement>('key-label');
   const reset = byId<HTMLButtonElement>('reset-keys');
@@ -44,6 +60,12 @@ export function createEditor(trigger: HTMLButtonElement) {
 
   const actions = byId<HTMLDataListElement>('pi-actions');
   for (const name of piDefaults.keys()) actions.append(new Option(name, name));
+  for (const [name, keys] of specialKeys) {
+    const group = document.createElement('optgroup');
+    group.label = name;
+    for (const key of keys) group.append(new Option(specialLabels.get(key) ?? chordCaption({ key, mods: [] }), key));
+    special.append(group);
+  }
 
   function save() {
     const stored = options.save(items.map(item => ({ ...item })));
@@ -52,14 +74,15 @@ export function createEditor(trigger: HTMLButtonElement) {
 
   function render(focusRow = -1, focusAction = 'name') {
     list.replaceChildren();
+    byId('editor-empty').hidden = items.length > 0;
     for (const [index, item] of items.entries()) {
       const cell = document.createElement('li');
       const row = document.createElement('div');
       row.className = 'editor-row';
       const detail = document.createElement('code');
       detail.textContent = item.value;
-      const nameLabel = document.createElement('label');
-      nameLabel.textContent = '버튼 이름';
+      const itemSummary = document.createElement('div');
+      itemSummary.className = 'editor-item';
       const name = document.createElement('input');
       name.value = item.label;
       name.maxLength = 40;
@@ -71,18 +94,21 @@ export function createEditor(trigger: HTMLButtonElement) {
           item.label = trimmed;
           save();
           for (const button of buttons.querySelectorAll('button')) {
-            button.setAttribute('aria-label', `${item.label} ${button.textContent}`);
+            button.setAttribute('aria-label', `${item.label} ${button.title}`);
           }
         }
         name.value = item.label;
       });
-      nameLabel.append(name);
+      itemSummary.append(name, detail);
       const buttons = document.createElement('div');
       buttons.className = 'editor-actions';
-      for (const [action, text, delta] of [['up', '위로', -1], ['down', '아래로', 1], ['remove', '삭제', 0]] as const) {
+      for (const [action, text, glyph, delta] of [
+        ['up', '위로', '↑', -1], ['down', '아래로', '↓', 1], ['remove', '삭제', '삭제', 0],
+      ] as const) {
         const button = document.createElement('button');
         button.type = 'button';
-        button.textContent = text;
+        button.textContent = glyph;
+        button.title = text;
         button.setAttribute('aria-label', `${item.label} ${text}`);
         button.dataset.action = action;
         button.disabled = delta !== 0 && !items[index + delta];
@@ -95,7 +121,7 @@ export function createEditor(trigger: HTMLButtonElement) {
         });
         buttons.append(button);
       }
-      row.append(detail, nameLabel, buttons);
+      row.append(itemSummary, buttons);
       cell.append(row);
       list.append(cell);
       if (focusRow === index) (row.querySelector<HTMLElement>(`[data-action=${focusAction}]:not(:disabled)`) ?? name).focus();
@@ -105,27 +131,50 @@ export function createEditor(trigger: HTMLButtonElement) {
   function clearError() {
     error.hidden = true;
     error.textContent = '';
-    value.removeAttribute('aria-invalid');
+    for (const field of [value, character, special]) field.removeAttribute('aria-invalid');
+  }
+
+  function selectedChord() {
+    const text = character.value;
+    // The selection, rather than a mobile keyboard's automatic casing, sets Shift.
+    if (text && [...text].length !== 1) return null;
+    const base = special.value || (text === ' ' ? 'space' : /^[A-Z]$/.test(text) ? text.toLowerCase() : text);
+    const pressed = modifierButtons.filter(button => button.getAttribute('aria-pressed') === 'true');
+    return base ? parseChord([...pressed.map(button => button.dataset.modifier!), base].join('+')) : null;
+  }
+
+  function updatePreview() {
+    const chord = selectedChord();
+    const resolved = chord && resolveChord(chord);
+    const caption = chord ? chordCaption(chord) : '';
+    const name = label.value.trim() || caption;
+    previewName.textContent = chord ? name : '키를 선택하세요';
+    previewCaption.textContent = resolved?.kind === 'disabled' ? '보낼 수 없음' : caption;
+    previewCaption.hidden = !chord || (name === caption && resolved?.kind !== 'disabled');
+    preview.classList.toggle('unavailable', resolved?.kind === 'disabled');
   }
 
   function updateKind() {
-    const isLatch = kind.value === 'latch';
+    const isKey = kind.value === 'key';
     const isAction = kind.value === 'action';
-    value.hidden = valueLabel.hidden = value.disabled = isLatch;
-    latch.hidden = latch.disabled = !isLatch;
-    valueLabel.textContent = isAction ? 'pi 동작 이름' : '키 또는 조합';
-    if (isAction) value.setAttribute('list', actions.id);
-    else value.removeAttribute('list');
-    help.textContent = isLatch ? '탭해서 수식키를 고정하거나 풉니다.' : isAction
-      ? '예: app.thinking.cycle' : '예: Esc, Ctrl+W, Ctrl++, PageUp';
+    chordFields.hidden = chordFields.disabled = previewBox.hidden = !isKey;
+    byId('action-field').hidden = value.disabled = !isAction;
+    byId('latch-field').hidden = latch.disabled = kind.value !== 'latch';
     clearError();
+    updatePreview();
   }
 
-  function badValue(message: string) {
+  function badValue(field: HTMLInputElement | HTMLSelectElement, message: string) {
     error.textContent = message;
     error.hidden = false;
-    value.setAttribute('aria-invalid', 'true');
-    value.focus();
+    field.setAttribute('aria-invalid', 'true');
+    field.focus();
+  }
+
+  function resetChord() {
+    character.value = special.value = '';
+    for (const button of modifierButtons) button.setAttribute('aria-pressed', 'false');
+    updatePreview();
   }
 
   form.addEventListener('submit', event => {
@@ -139,23 +188,25 @@ export function createEditor(trigger: HTMLButtonElement) {
     } else if (kind.value === 'action') {
       const action = value.value.trim();
       if (options.profile !== 'pi' || !/^[\w.-]+$/.test(action)) {
-        badValue('app.thinking.cycle과 같은 pi 동작 이름을 입력하세요.');
+        badValue(value, 'app.thinking.cycle과 같은 pi 동작 이름을 입력하세요.');
         return;
       }
       item = { id, type: 'action', value: action, label: name || action };
     } else {
-      const chord = parseChord(value.value);
+      const chord = selectedChord();
       if (!chord) {
-        badValue('Esc 또는 Ctrl+W처럼 키나 조합을 입력하세요.');
+        badValue(character.value ? character : special,
+          '특수키를 고르거나 글자·숫자·기호 한 개를 입력하세요. 수식키는 Ctrl, Alt, Shift, Super/Cmd 중에서 고르세요.');
         return;
       }
-      item = { id, type: 'key', value: value.value === ' ' ? 'space' : value.value.trim(), label: name || chordCaption(chord) };
+      item = { id, type: 'key', value: chordName(chord), label: name || chordCaption(chord) };
     }
     items.push(item);
     save();
     render();
     value.value = label.value = '';
-    (value.disabled ? latch : value).focus();
+    resetChord();
+    (kind.value === 'key' ? special : kind.value === 'action' ? value : latch).focus();
   });
   reset.addEventListener('click', () => {
     items = defaultEntries(options.profile);
@@ -164,6 +215,21 @@ export function createEditor(trigger: HTMLButtonElement) {
   });
   kind.addEventListener('change', updateKind);
   value.addEventListener('input', clearError);
+  label.addEventListener('input', updatePreview);
+  special.addEventListener('change', () => {
+    if (special.value) character.value = '';
+    clearError();
+    updatePreview();
+  });
+  character.addEventListener('input', () => {
+    if (character.value) special.value = '';
+    clearError();
+    updatePreview();
+  });
+  for (const button of modifierButtons) button.addEventListener('click', () => {
+    button.setAttribute('aria-pressed', String(button.getAttribute('aria-pressed') !== 'true'));
+    updatePreview();
+  });
   bindingForm.addEventListener('submit', async event => {
     event.preventDefault();
     const active = options;
@@ -182,8 +248,10 @@ export function createEditor(trigger: HTMLButtonElement) {
     byId('binding-settings').hidden = options.profile !== 'pi';
     path.value = options.bindingPath;
     form.reset();
+    resetChord();
     updateKind();
     render();
     dialog.showModal();
+    dialog.scrollTop = 0;
   };
 }

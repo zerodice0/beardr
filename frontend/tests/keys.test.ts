@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { FakeTransport } from '../src/fake-transport.ts';
 import { defaultEntries, loadEntries, parseKeybindings, resolveEntry, saveEntries, type KeyEntry } from '../src/keybar-model.ts';
-import { chordFromData, parseChord, physicalChord, physicalOptionText, resolveChord, type Latch } from '../src/keys.ts';
+import { chordCaption, chordFromData, chordName, parseChord, physicalChord, physicalOptionText, resolveChord, type Latch } from '../src/keys.ts';
 
 const thinking = { type: 'action', value: 'app.thinking.cycle', id: 'thinking', label: '생각 수준' } as const;
 const held = new Set<Latch>();
@@ -51,7 +51,24 @@ test('herdr aliases, symbols, modifiers and raw navigation are resolved without 
     assert.equal(result.kind === 'logical' && result.value, logical, key);
   }
   assert.equal(parseChord('ctrl+ctrl+w'), null);
+});
 
+test('modifier aliases are case-insensitive and use canonical names and captions', () => {
+  for (const [input, canonical] of [
+    ['ctrl+cmd+shift+t', 'ctrl+shift+super+t'], [' CoMmAnD + K ', 'shift+super+k'],
+    ['META+k', 'super+k'], ['Win+k', 'super+k'], ['CONTROL+w', 'ctrl+w'],
+    ['Option+t', 'alt+t'], ['oPt+t', 'alt+t'], ['ctrl+opt++', 'ctrl+alt+plus'],
+    ['Cmd+PageUp', 'super+pageup'],
+  ]) {
+    const chord = parseChord(input);
+    assert.ok(chord, input);
+    assert.equal(chordName(chord), canonical);
+    assert.deepEqual(parseChord(canonical), chord);
+  }
+  assert.equal(chordCaption(parseChord('ctrl+cmd+shift+t')!), 'Ctrl+Shift+Super+T');
+  for (const input of ['ctrl+control+t', 'option+opt+t', 'cmd+win+t', 'super+meta+t', 'unknown+t', 'cmd', 'cmd+']) {
+    assert.equal(parseChord(input), null, input);
+  }
 });
 
 test('ordinary buttons use held modifiers; saved chords and pi actions do not alter the held set', () => {

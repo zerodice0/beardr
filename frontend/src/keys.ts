@@ -3,6 +3,11 @@ export type Modifier = typeof modifiers[number];
 export type Latch = Exclude<Modifier, 'super'>;
 export interface Chord { key: string; mods: readonly Modifier[] }
 
+const modifierNames = new Map<string, Modifier>([
+  ...modifiers.map(mod => [mod, mod] as const),
+  ['control', 'ctrl'], ['option', 'alt'], ['opt', 'alt'],
+  ['cmd', 'super'], ['command', 'super'], ['meta', 'super'], ['win', 'super'],
+]);
 const named = new Map(Object.entries({
   escape: 'esc', esc: 'esc', return: 'enter', enter: 'enter', tab: 'tab', space: 'space',
   backspace: 'backspace', bs: 'backspace', up: 'up', down: 'down', left: 'left', right: 'right',
@@ -23,14 +28,22 @@ export function parseChord(input: string): Chord | null {
   const parts = token === '+' ? ['plus'] : token.endsWith('++')
     ? [...token.slice(0, -2).split('+'), 'plus'] : token.split('+');
   const base = parts.pop()?.trim() ?? '';
-  const mods = new Set(parts.map(part => part.trim().toLowerCase()));
-  if (mods.size !== parts.length || [...mods].some(mod => !modifiers.some(known => known === mod))) return null;
+  const mods = new Set<Modifier>();
+  for (const part of parts) {
+    const mod = modifierNames.get(part.trim().toLowerCase());
+    if (!mod || mods.has(mod)) return null;
+    mods.add(mod);
+  }
   const lower = base.toLowerCase();
   const key = named.get(lower) ?? (/^f(?:[1-9]|1[0-2])$/.test(lower) ? lower : null)
     ?? ([...base].length === 1 && !/[\p{C}\s+]/u.test(base) ? base : null);
   if (!key) return null;
   if (/^[A-Z]$/.test(key)) mods.add('shift');
   return { key: /^[A-Z]$/.test(key) ? lower : key, mods: modifiers.filter(mod => mods.has(mod)) };
+}
+
+export function chordName({ key, mods }: Chord): string {
+  return [...mods, key].join('+');
 }
 
 export function chordCaption({ key, mods }: Chord): string {
@@ -56,7 +69,7 @@ export function resolveChord(chord: Chord): ResolvedKey {
     return { kind: 'raw', value, caption, repeats };
   }
   if (key === 'clear') return { kind: 'disabled', reason: `${caption} 키는 herdr 0.9.5에서 보낼 수 없습니다.` };
-  return { kind: 'logical', value: [...mods, key].join('+'), caption, repeats };
+  return { kind: 'logical', value: chordName(chord), caption, repeats };
 }
 
 // Key normalization follows Ovis (herdr-web-ui, MIT), src/lib/keys.ts:

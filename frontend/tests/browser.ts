@@ -188,7 +188,12 @@ try {
     await opener.click();
     const dialog = desktop.getByRole('dialog');
     await dialog.waitFor();
-    await dialog.getByLabel('키 또는 조합').fill('Ctrl+W');
+    const character = dialog.getByRole('textbox', { name: '글자 한 개' });
+    const modifier = (name: string) => dialog.getByRole('button', { name, exact: true });
+    await modifier('Ctrl').press('Space');
+    assert.equal(await modifier('Ctrl').getAttribute('aria-pressed'), 'true');
+    await character.fill('W');
+    assert.equal(await dialog.locator('#chord-preview > span').textContent(), 'Ctrl+W');
     await dialog.locator('#key-label').fill('단어 지우기');
     await dialog.getByRole('button', { name: '키 추가', exact: true }).click();
     await dialog.getByRole('button', { name: '단어 지우기 위로' }).click();
@@ -209,6 +214,36 @@ try {
     await shell.click();
     assert.deepEqual(await shellKeys(), saved);
     await opener.click();
+    const special = dialog.getByRole('combobox', { name: '특수키' });
+    const addKey = dialog.getByRole('button', { name: '키 추가', exact: true });
+    await character.fill('unknown+t');
+    await addKey.click();
+    assert.match(await dialog.getByRole('alert').textContent() ?? '', /Ctrl, Alt, Shift, Super\/Cmd/);
+    assert.equal(await character.getAttribute('aria-invalid'), 'true');
+    assert.equal(await character.evaluate(el => document.activeElement === el), true);
+    await special.selectOption('f12');
+    assert.equal(await character.inputValue(), '');
+    assert.equal(await dialog.locator('#chord-preview > span').textContent(), 'F12');
+    await character.fill('t');
+    assert.equal(await special.inputValue(), '');
+    for (const name of ['Ctrl', 'Shift', 'Super/Cmd']) await modifier(name).click();
+    await dialog.locator('#key-label').fill('팀패널');
+    assert.equal(await dialog.locator('#chord-preview > span').textContent(), '팀패널');
+    assert.equal(await dialog.locator('#chord-preview > small').textContent(), 'Ctrl+Shift+Super+T');
+    await addKey.click();
+    assert.equal(await modifier('Ctrl').getAttribute('aria-pressed'), 'false');
+    await dialog.getByText('ctrl+shift+super+t', { exact: true }).waitFor();
+    assert.equal(await dialog.getByRole('alert').isVisible(), false);
+    await dialog.getByRole('button', { name: '닫기', exact: true }).click();
+    assert.equal(await key(desktop, '팀패널').locator('small').textContent(), 'Ctrl+Shift+Super+T');
+    await key(desktop, '팀패널').click();
+    assert.equal((await logical()).at(-1), 'ctrl+shift+super+t');
+    await desktop.reload();
+    await ready(desktop);
+    await shell.click();
+    await key(desktop, '팀패널').waitFor();
+    await opener.click();
+    await dialog.getByText('ctrl+shift+super+t', { exact: true }).waitFor();
     await dialog.getByRole('button', { name: '기본값으로 되돌리기' }).click();
     await dialog.getByRole('button', { name: '닫기', exact: true }).click();
     assert.equal((await shellKeys())[0], 'Esc');
@@ -290,7 +325,19 @@ try {
     await key(phone, '보존 키').waitFor();
     await phone.locator('#storage-notice').filter({ hasText: '원본을 따로 보관합니다.' }).waitFor();
     await phone.getByRole('button', { name: '키 바 편집' }).tap();
-    await phone.getByRole('button', { name: '기본값으로 되돌리기' }).tap();
+    const phoneEditor = phone.getByRole('dialog');
+    assert.equal(await phoneEditor.evaluate(el => el.scrollWidth <= el.clientWidth), true);
+    const modifierSizes = await phoneEditor.locator('[data-modifier]').evaluateAll(buttons =>
+      buttons.map(button => [button.getBoundingClientRect().width, button.getBoundingClientRect().height]));
+    assert.ok(modifierSizes.every(([width, height]) => width >= 44 && height >= 44));
+    const specialKeys = phoneEditor.getByRole('combobox', { name: '특수키' });
+    assert.deepEqual(await specialKeys.locator('option').evaluateAll(options => options.map(option => (option as HTMLOptionElement).value)),
+      ['', 'esc', 'tab', 'enter', 'backspace', 'delete', 'insert', 'space', 'plus', 'clear', 'up', 'down', 'left', 'right',
+        'home', 'end', 'pageup', 'pagedown', ...Array.from({ length: 12 }, (_, i) => `f${i + 1}`)]);
+    await specialKeys.selectOption('pageup');
+    await phoneEditor.getByRole('button', { name: 'Alt', exact: true }).tap();
+    assert.equal(await phoneEditor.locator('#chord-preview > span').textContent(), 'Alt+PgUp');
+    await phoneEditor.getByRole('button', { name: '기본값으로 되돌리기' }).tap();
     assert.deepEqual(await phone.evaluate(() => Object.keys(localStorage)
       .filter(key => /^beardr\.keybar\.v1\.backup:shell:\d+$/.test(key))
       .map(key => localStorage.getItem(key))), [damaged]);

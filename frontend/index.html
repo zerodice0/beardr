@@ -86,20 +86,56 @@
       <button id="close-editor" type="button" autofocus>닫기</button>
     </header>
     <p id="editor-saving" role="status">변경 사항은 이 브라우저에 저장됩니다.</p>
-    <ol id="editor-items" aria-label="키 순서"></ol>
-    <form id="add-key" class="editor-form">
-      <label for="key-kind">종류</label>
-      <select id="key-kind"><option value="key">키 또는 조합</option><option value="latch">수식키 고정</option><option value="action">pi 동작</option></select>
-      <label for="key-value" id="key-value-label">키</label>
-      <input id="key-value" type="text" required autocomplete="off" aria-describedby="key-help key-error">
-      <select id="latch-value" aria-label="고정할 수식키" hidden disabled><option value="ctrl">Ctrl</option><option value="alt">Alt</option><option value="shift">Shift</option></select>
-      <p id="key-help"></p>
+    <form id="add-key" class="editor-form" aria-labelledby="add-key-title">
+      <div class="editor-form-heading">
+        <h3 id="add-key-title">새 키</h3>
+        <select id="key-kind" aria-label="버튼 종류"><option value="key">키 또는 조합</option><option value="latch">수식키 고정</option><option value="action">pi 동작</option></select>
+      </div>
+      <fieldset id="chord-fields">
+        <legend class="visually-hidden">키 조합</legend>
+        <fieldset class="editor-modifiers">
+          <legend>수식키</legend>
+          <div>
+            <button type="button" data-modifier="ctrl" aria-pressed="false">Ctrl</button>
+            <button type="button" data-modifier="alt" aria-pressed="false">Alt</button>
+            <button type="button" data-modifier="shift" aria-pressed="false">Shift</button>
+            <button type="button" data-modifier="super" aria-pressed="false">Super/Cmd</button>
+          </div>
+        </fieldset>
+        <div class="editor-key-choice">
+          <label for="special-key">특수키
+            <select id="special-key" aria-describedby="key-help key-error"><option value="">특수키 선택</option></select>
+          </label>
+          <label for="key-character">글자 한 개
+            <input id="key-character" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="예: t, 1, +" aria-describedby="key-help key-error">
+          </label>
+        </div>
+        <p id="key-help">특수키를 고르거나 글자·숫자·기호 한 개를 입력하세요.</p>
+      </fieldset>
+      <label id="action-field" hidden>pi 동작 이름
+        <input id="key-value" type="text" autocomplete="off" list="pi-actions" placeholder="예: app.thinking.cycle" aria-describedby="key-error" disabled>
+      </label>
+      <label id="latch-field" hidden>고정할 수식키
+        <select id="latch-value" disabled><option value="ctrl">Ctrl</option><option value="alt">Alt</option><option value="shift">Shift</option></select>
+      </label>
       <p id="key-error" role="alert" hidden></p>
-      <label for="key-label">버튼 이름</label>
-      <input id="key-label" type="text" maxlength="40" autocomplete="off" placeholder="비워 두면 키 이름을 씁니다">
+      <label for="key-label">버튼 이름 (선택)
+        <input id="key-label" type="text" maxlength="40" autocomplete="off" placeholder="비워 두면 키 이름을 씁니다">
+      </label>
       <datalist id="pi-actions"></datalist>
-      <button type="submit">키 추가</button>
+      <div class="editor-form-footer">
+        <div id="chord-preview-box">
+          <span id="chord-preview-label">버튼 미리보기</span>
+          <output id="chord-preview" class="keycap" aria-labelledby="chord-preview-label"><span>키를 선택하세요</span><small hidden></small></output>
+        </div>
+        <button class="primary-action" type="submit">키 추가</button>
+      </div>
     </form>
+    <section class="editor-list" aria-labelledby="editor-list-title">
+      <h3 id="editor-list-title">등록된 키</h3>
+      <ol id="editor-items" aria-label="키 순서"></ol>
+      <p id="editor-empty" hidden>등록된 키가 없습니다. 위에서 새 키를 추가하세요.</p>
+    </section>
     <section id="binding-settings" hidden aria-labelledby="binding-title">
       <h3 id="binding-title">호스트의 pi 키 설정</h3>
       <form id="binding-form" class="editor-form">
