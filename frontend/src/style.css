@@ -162,22 +162,27 @@ button:not(:disabled):hover { border-color: rgba(255, 255, 255, .24); }
 .connection-banner[data-ready='true'] #connection-status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; padding: 0; }
 .terminal-stage { min-height: 0; min-width: 0; padding: 6px 4px 2px max(8px, env(safe-area-inset-left)); overflow: hidden; background: var(--screen); }
 #terminal { height: 100%; width: 100%; position: relative; overflow: hidden; touch-action: pan-x pan-y; }
-.key-deck { position: relative; min-width: 0; border-top: 1px solid var(--seam); background: var(--bezel); padding-bottom: env(safe-area-inset-bottom); }
-.key-deck:has(.key-strip[hidden]):not(:has(.key-notice:not([hidden]))) { border: 0; background: var(--screen); }
+/* The key bar is an aid, so it shares the terminal background and stays quieter
+   than the text above it. Rows keep 44px touch targets; the drawn caps are 28px. */
+.key-deck { --cap-height: 28px; --cap-fill: rgba(255, 255, 255, .045); position: relative; min-width: 0; border-top: 1px solid var(--seam); background: var(--screen); padding-bottom: env(safe-area-inset-bottom); }
+.key-deck:has(.key-strip[hidden]):not(:has(.key-notice:not([hidden]))) { border: 0; }
 #image-status { position: absolute; inset: auto max(8px, env(safe-area-inset-right)) calc(100% + 6px) auto; max-width: min(32rem, calc(100% - 16px)); margin: 0; padding: 8px 12px; background: var(--bezel); border: 1px solid var(--seam-strong); border-radius: 6px; color: var(--amber); overflow-wrap: anywhere; font-size: var(--text-meta); pointer-events: none; }
 #image-status:empty { opacity: 0; }
 .key-notice { padding: 6px 12px 0; overflow-wrap: anywhere; color: var(--amber); font-size: var(--text-meta); }
-.key-controls { --key-edge: 4px; position: relative; display: flex; align-items: center; gap: 2px; padding: 4px max(var(--key-edge), env(safe-area-inset-right)) 4px max(var(--key-edge), env(safe-area-inset-left)); }
-.key-controls:has(.key-strip[hidden]) { padding-block: 0; min-height: 24px; }
+.key-controls { --key-edge: 4px; position: relative; display: flex; align-items: center; gap: 2px; padding: 0 max(var(--key-edge), env(safe-area-inset-right)) 0 max(var(--key-edge), env(safe-area-inset-left)); }
+.key-controls:has(.key-strip[hidden]) { min-height: 24px; }
 .key-strip { display: flex; flex: 1; min-width: 0; align-items: center; gap: 2px; }
-.key-actions { display: flex; flex: none; align-items: center; border-inline-start: 1px solid var(--seam-strong); padding-inline-start: 2px; }
+.key-actions { display: flex; flex: none; align-items: center; border-inline-start: 1px solid var(--seam); padding-inline-start: 2px; }
 .key-controls:has(.key-strip[hidden]) .key-actions { border: 0; padding: 0; }
-.scroll-keys { flex: 0 0 var(--touch); min-height: var(--touch); padding: 0; border-color: transparent; background: transparent; color: var(--dim); font: 20px var(--mono); }
-.scroll-keys[aria-disabled='true'] { color: var(--faint); opacity: .5; cursor: default; }
+.key-actions .icon-button { color: var(--faint); background: transparent; }
+.key-actions .icon-button:not(:disabled):hover { color: var(--dim); background: transparent; }
+.scroll-keys { flex: 0 0 var(--touch); min-height: var(--touch); padding: 0; border-color: transparent; background: transparent; color: var(--faint); font: 16px var(--mono); }
+.scroll-keys[aria-disabled='true'] { opacity: .35; cursor: default; }
 #keybar { flex: 1; min-width: 0; display: flex; gap: 4px; margin: 0; padding: 0 2px; list-style: none; overflow-x: auto; scrollbar-width: none; }
 #keybar::-webkit-scrollbar { display: none; }
 #keybar > li { flex: none; position: relative; }
 #keybar > li:only-child:not(:has(button)) { padding: 12px 8px; color: var(--faint); font-size: var(--text-meta); }
+/* Base keycap, also used by the editor's chord preview. */
 .keycap { display: grid; align-content: center; justify-items: center; min-width: var(--touch); /* The thicker keycap base sits outside the 44px target. */ min-height: calc(var(--touch) + 1px); max-width: min(16rem, calc(100vw - 132px - 2 * var(--touch))); padding: 2px 10px; line-height: 1.15; white-space: nowrap; background: var(--key); border-color: var(--seam); border-bottom: 2px solid rgba(0, 0, 0, .45); touch-action: pan-x; -webkit-touch-callout: none; user-select: none; }
 .keycap > * { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .keycap small { color: var(--dim); font: var(--text-caption)/1.2 var(--mono); }
@@ -186,16 +191,30 @@ button:not(:disabled):hover { border-color: rgba(255, 255, 255, .24); }
 .keycap[aria-disabled='true'] { background: transparent; color: var(--faint); border-style: dashed; border-color: var(--seam-strong); cursor: help; }
 /* The caption is then Korean prose, which a monospace fallback spaces out. */
 .keycap[aria-disabled='true'] small { color: var(--faint); font-family: inherit; }
+/* The button is the full-height target; ::before draws the smaller cap inside it. */
+#keybar .keycap { position: relative; isolation: isolate; display: grid; place-items: center; min-width: var(--touch); min-height: var(--touch); max-width: min(16rem, calc(100vw - 132px - 2 * var(--touch))); padding: 0 10px; border: 0; background: transparent; color: var(--dim); font-size: 12.5px; line-height: 1; white-space: nowrap; touch-action: pan-x; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; user-select: none; }
+#keybar .keycap::before { content: ''; position: absolute; inset: calc((100% - var(--cap-height)) / 2) 0; z-index: -1; border: 1px solid transparent; border-radius: 5px; background: var(--cap-fill); }
+#keybar .keycap > span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+#keybar .keycap.caption { font: 13px/1 var(--mono); }
+#keybar .keycap:focus-visible { outline: 0; }
+#keybar .keycap:focus-visible::before { outline: 2px solid var(--mint); outline-offset: 1px; }
+#keybar .keycap:active::before { background: rgba(255, 255, 255, .14); }
+#keybar .keycap:not([aria-disabled='true']):active { color: var(--glyph); }
+/* A fixed modifier stays lit until released: mint text, tinted cap and an outline. */
+#keybar .keycap[aria-pressed='true'] { color: var(--mint); }
+#keybar .keycap[aria-pressed='true']::before { background: rgba(145, 221, 203, .16); border-color: rgba(145, 221, 203, .6); }
+#keybar .keycap[aria-disabled='true'] { color: var(--faint); cursor: help; }
+#keybar .keycap[aria-disabled='true']::before { background: transparent; border: 1px dashed var(--seam-strong); }
 #attach-image { grid-row: 1; grid-column: 4; }
 #attach-image:disabled, #edit-keybar:disabled { opacity: .45; }
 #attach-image[data-remote] { opacity: .65; }
 .key-controls:has(.key-strip[hidden]) #edit-keybar { display: none; }
-#toggle-keybar { color: var(--dim); background: transparent; outline-offset: -2px; -webkit-tap-highlight-color: transparent; }
-#toggle-keybar svg { box-sizing: content-box; border: 1px solid var(--seam-strong); border-radius: 6px; padding: 8px 10px; background: var(--key); }
-#toggle-keybar:hover svg, #toggle-keybar:focus-visible svg { color: var(--glyph); }
+#toggle-keybar { outline-offset: -2px; -webkit-tap-highlight-color: transparent; }
+#toggle-keybar svg { box-sizing: content-box; border: 1px solid transparent; border-radius: 6px; padding: 4px 6px; }
+#toggle-keybar:hover svg, #toggle-keybar:focus-visible svg { color: var(--dim); }
 /* Keep the full touch target; only the small handle takes up space below the terminal. */
 #toggle-keybar[aria-expanded='false'] { position: absolute; right: max(var(--key-edge), env(safe-area-inset-right)); bottom: 0; align-items: end; }
-#toggle-keybar[aria-expanded='false'] svg { padding-block: 1px; transform: rotate(180deg); }
+#toggle-keybar[aria-expanded='false'] svg { padding: 1px 10px; border-color: var(--seam); background: var(--cap-fill); transform: rotate(180deg); }
 
 /* Key bar editor */
 #key-editor {
@@ -252,6 +271,7 @@ input, select { min-height: 36px; padding: 6px 8px; width: 100%; min-width: 0; b
 }
 @media (max-width: 599px) {
   .keycap { padding-inline: 6px; }
+  #keybar .keycap { padding-inline: 8px; }
 }
 @media (min-width: 600px) {
   .pane-heading { display: flex; align-items: baseline; gap: 12px; }
@@ -266,7 +286,9 @@ input, select { min-height: 36px; padding: 6px 8px; width: 100%; min-width: 0; b
   .workbench:has(#pane-panel.open)::after { content: none; }
   .topbar { min-height: 44px; padding-left: 12px; }
 }
+@media (hover: hover) {
+  #keybar .keycap:not([aria-disabled='true']):hover, .scroll-keys:not([aria-disabled='true']):hover { color: var(--glyph); }
+}
 @media (min-width: 1024px) and (pointer: fine) {
-  .keycap { min-height: 40px; min-width: 40px; }
-  .scroll-keys { min-height: 40px; }
+  #keybar .keycap { min-width: 36px; }
 }

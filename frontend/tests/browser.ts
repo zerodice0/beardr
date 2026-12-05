@@ -19,6 +19,14 @@ async function ready(page: Page) {
   await page.waitForFunction(() => document.querySelector('#dimensions')?.textContent?.includes('×'));
 }
 function key(page: Page, name: string) { return page.locator('#keybar').getByRole('button', { name, exact: true }); }
+// The key combination is the button's description and hover text, not a second visible line.
+function keyDescription(page: Page, name: string) {
+  return key(page, name).evaluate(button => ({
+    visible: button.textContent,
+    title: button.getAttribute('title'),
+    description: document.getElementById(button.getAttribute('aria-describedby') ?? '')?.textContent ?? '',
+  }));
+}
 
 async function reachLastKey(page: Page) {
   const next = page.getByRole('button', { name: '다음 키 보기' });
@@ -66,8 +74,8 @@ try {
     }));
     const fixture = await desktop.evaluate(async path => (await import(path)).checkFixture(), '/tests/fixture-browser.ts');
     console.log('herdr fixture:', JSON.stringify(fixture));
-    assert.equal(await key(desktop, '중단').locator('small').textContent(), 'Esc');
-    assert.equal(await key(desktop, '중단').locator('small').isVisible(), true);
+    assert.deepEqual(await keyDescription(desktop, '중단'), { visible: '중단', title: 'Esc', description: 'Esc' });
+    assert.deepEqual(await keyDescription(desktop, 'PgUp'), { visible: 'PgUp', title: 'PgUp', description: '' });
     await desktop.screenshot({ path: `${evidence}desktop-1440x900.png` });
     await reachLastKey(desktop);
 
@@ -97,7 +105,9 @@ try {
     await key(desktop, '생각 수준').click();
     await desktop.getByRole('button', { name: 'pi · 빈 목록', exact: true }).click();
     await ready(desktop);
-    await desktop.waitForFunction(() => document.querySelector('#keybar button[aria-label="생각 수준"]')?.textContent?.includes('보낼 수 없음'));
+    await desktop.waitForFunction(() => document.querySelector('#keybar button[aria-label="생각 수준"]')?.getAttribute('aria-disabled') === 'true');
+    assert.deepEqual(await keyDescription(desktop, '생각 수준'), { visible: '생각 수준',
+      title: '호스트 키 설정에서 이 동작을 빈 목록으로 껐습니다.', description: '보낼 수 없음. 호스트 키 설정에서 이 동작을 빈 목록으로 껐습니다.' });
     await key(desktop, '생각 수준').focus();
     await desktop.keyboard.press('Enter');
     await desktop.locator('#key-notice').filter({ hasText: '호스트 키 설정에서 이 동작을 빈 목록으로' }).waitFor();
@@ -112,6 +122,7 @@ try {
     await shell.click();
     await ready(desktop);
     await key(desktop, 'Ctrl').click();
+    assert.deepEqual(await keyDescription(desktop, '위'), { visible: '↑', title: 'Ctrl+↑', description: 'Ctrl+↑' });
     await key(desktop, '위').click();
     await key(desktop, '^C').click();
     assert.deepEqual((await logical()).slice(-2), ['ctrl+up', 'ctrl+c']);
@@ -235,7 +246,8 @@ try {
     await dialog.getByText('ctrl+shift+super+t', { exact: true }).waitFor();
     assert.equal(await dialog.getByRole('alert').isVisible(), false);
     await dialog.getByRole('button', { name: '닫기', exact: true }).click();
-    assert.equal(await key(desktop, '팀패널').locator('small').textContent(), 'Ctrl+Shift+Super+T');
+    assert.deepEqual(await keyDescription(desktop, '팀패널'),
+      { visible: '팀패널', title: 'Ctrl+Shift+Super+T', description: 'Ctrl+Shift+Super+T' });
     await key(desktop, '팀패널').click();
     assert.equal((await logical()).at(-1), 'ctrl+shift+super+t');
     await desktop.reload();
@@ -252,6 +264,7 @@ try {
       await desktop.getByRole('button', { name: profile, exact: true }).click();
       await key(desktop, 'Shift+Tab').waitFor();
       assert.equal(await desktop.locator('#profile').textContent(), profile);
+      assert.deepEqual(await keyDescription(desktop, 'Shift+Tab'), { visible: '⇧Tab', title: 'Shift+Tab', description: '' });
     }
     // Emulate macOS layout output while keeping the shell attached to a Linux host.
     await desktop.addInitScript(() => {
@@ -297,7 +310,7 @@ try {
           return [label.textContent, box.width > 0 && box.left >= bar.left && box.right <= bar.right];
         }),
       };
-    }), { separated: true, labels: [['줄바꿈', true], ['Shift+Enter', true]] });
+    }), { separated: true, labels: [['줄바꿈', true]] });
     const sizes = await phone.locator('.key-controls button').evaluateAll(items => items.map(button => {
       const { width, height } = button.getBoundingClientRect();
       return [width, height];

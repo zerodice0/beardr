@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { FakeTransport } from '../src/fake-transport.ts';
-import { defaultEntries, loadEntries, parseKeybindings, resolveEntry, saveEntries, type KeyEntry } from '../src/keybar-model.ts';
+import { defaultEntries, keyFace, loadEntries, parseKeybindings, resolveEntry, saveEntries, type KeyEntry } from '../src/keybar-model.ts';
 import { chordCaption, chordFromData, chordName, parseChord, physicalChord, physicalOptionText, resolveChord, type Latch } from '../src/keys.ts';
 
 const thinking = { type: 'action', value: 'app.thinking.cycle', id: 'thinking', label: '생각 수준' } as const;
@@ -243,4 +243,15 @@ test('damaged storage keeps valid unique entries and preserves every backup, eve
   assert.equal(map.get(oldBackup), 'legacy');
   assert.equal(map.get(backup), raw);
   assert.equal(map.get(`${backup}:1`), '[');
+});
+
+test('key bar buttons show a given name, or the short caption of an unnamed key', () => {
+  assert.deepEqual(keyFace({ id: 'a', type: 'key', value: 'shift+tab', label: 'Shift+Tab' }), { text: '⇧Tab', mono: true });
+  assert.deepEqual(keyFace({ id: 'b', type: 'key', value: 'ctrl+c', label: 'Ctrl+C' }), { text: '^C', mono: true });
+  assert.deepEqual(keyFace({ id: 'c', type: 'key', value: 'ctrl+shift+up', label: 'Ctrl+Shift+↑' }), { text: '^⇧↑', mono: true });
+  assert.deepEqual(keyFace({ id: 'd', type: 'key', value: 'alt+left', label: 'Alt+←' }), { text: 'Alt+←', mono: true });
+  assert.deepEqual(keyFace({ id: 'e', type: 'key', value: 'ctrl+shift+super+t', label: '팀패널' }), { text: '팀패널', mono: false });
+  assert.deepEqual(keyFace({ id: 'f', type: 'action', value: 'app.model.select', label: '모델 선택' }), { text: '모델 선택', mono: false });
+  assert.deepEqual(keyFace({ id: 'g', type: 'latch', value: 'ctrl', label: 'Ctrl' }), { text: 'Ctrl', mono: true });
+  assert.deepEqual(keyFace({ id: 'h', type: 'key', value: 'esc', label: 'Esc' }), { text: 'Esc', mono: true });
 });
