@@ -149,19 +149,54 @@ async function checkMobileIme(page: Page) {
 
   // Android Back can dismiss the keyboard without blurring. Chromium's mobile
   // emulation has no OS keyboard, so observe the cancellation at the DOM edge.
-  const tapState = () => page.locator('#keybar').getAttribute('data-test-touchend');
-  await page.locator('#keybar').evaluate(el => el.addEventListener('touchend', event => {
+  const bar = page.locator('#keybar');
+  const logical = () => page.evaluate(() => window.demoInputs.flatMap(input => input.kind === 'logical' ? input.keys : []));
+  const tapState = () => bar.getAttribute('data-test-touchend');
+  await bar.evaluate(el => el.addEventListener('touchend', event => {
     el.setAttribute('data-test-touchend', String(event.defaultPrevented));
   }));
+  const beforeTap = (await logical()).length;
   await button.tap({ timeout: 5_000 });
   assert.equal(await tapState(), 'true', 'Key bar touchend must not reactivate the focused editor');
+  assert.deepEqual((await logical()).slice(beforeTap), ['esc'], 'One touch tap must send exactly one key');
   assert.equal((await inputState()).editor, true, 'Touch cancellation must not steal editor focus');
   await editor.blur();
   await button.tap({ timeout: 5_000 });
   assert.deepEqual(await inputState(), closed, 'A tap after editor blur must not refocus it');
 
   const cdp = await page.context().newCDPSession(page);
+  const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd', x?: number, y?: number) =>
+    cdp.send('Input.dispatchTouchEvent', { type, touchPoints: x === undefined || y === undefined ? [] : [{ x, y }] });
   try {
+    const beforeSwipe = await logical();
+    const strip = await bar.boundingBox();
+    assert.ok(strip);
+    const x = strip.x + strip.width * 0.8, y = strip.y + strip.height / 2;
+    assert.equal(await page.evaluate(({ x, y }) => !!document.elementFromPoint(x, y)?.closest('#keybar button'), { x, y }), true);
+    await touch('touchStart', x, y);
+    try {
+      for (let step = 1; step <= 8; step++) await touch('touchMove', x - strip.width * 0.6 * step / 8, y);
+    } finally { await touch('touchEnd'); }
+    await page.waitForFunction(() => document.getElementById('keybar')!.scrollLeft > 20);
+    assert.deepEqual(await logical(), beforeSwipe, 'A horizontal swipe over a key must scroll without sending it');
+
+    const arrow = key(page, '위');
+    await arrow.scrollIntoViewIfNeeded();
+    const box = await arrow.boundingBox();
+    assert.ok(box);
+    const beforeHold = (await logical()).length;
+    await touch('touchStart', box.x + box.width / 2, box.y + box.height / 2);
+    try {
+      await page.waitForFunction(count => window.demoInputs.filter(input => input.kind === 'logical').length >= count + 2,
+        beforeHold, { timeout: 3_000 });
+    } finally { await touch('touchEnd'); }
+    assert.equal(await tapState(), 'true', 'Releasing a held key must also cancel touchend');
+    const held = (await logical()).slice(beforeHold);
+    assert.ok(held.length >= 2 && held.every(item => item === 'up'), 'Holding a key must repeat only that key');
+    // Check that release stops the timer across multiple repeat periods.
+    await page.waitForTimeout(150);
+    assert.deepEqual((await logical()).slice(beforeHold), held, 'Release must stop touch repeat');
+
     await page.locator('#terminal canvas').first().tap();
     await cdp.send('Input.imeSetComposition', { text: '간', selectionStart: 1, selectionEnd: 1 });
     const composition = page.locator('.ghostty-composition-view');
@@ -170,11 +205,12 @@ async function checkMobileIme(page: Page) {
     await chooser.tap();
     assert.equal((await inputState()).editor, true, 'Opening the pane chooser must not commit on blur');
     await page.getByRole('button', { name: '셸', exact: true }).tap();
+    await page.getByRole('main', { name: '셸', exact: true }).waitFor();
     await ready(page);
     await composition.waitFor({ state: 'hidden' });
     assert.equal(await page.evaluate(() => window.demoInputs.some(input => input.kind === 'raw' && input.data === '간')), false,
       'Switching panes must not send the unfinished syllable to either pane');
-    console.log('Mobile IME: initial focus, cancelled key-bar tap, input after blur, and pane switch');
+    console.log('Mobile IME and key bar: focus, exactly one key per tap, swipe, repeat, and discarded preedit on pane switch');
   } finally { await cdp.detach(); }
 }
 
@@ -524,15 +560,13 @@ try {
     await phone.close();
     const refreshPage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     try { await checkPaneRefresh(refreshPage, origin); } finally { await refreshPage.close(); }
-    // The mobile IME fixture needs a newer renderer than the pinned package.
-    if (process.env.BEARDR_IME_REVIEW) {
-      const imePhone = await browser.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 1, isMobile: true, hasTouch: true });
+    const imePhone = await browser.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 1, isMobile: true, hasTouch: true });
+    try {
       await recordDemoInput(imePhone);
       await imePhone.goto(origin);
       await ready(imePhone);
       await checkMobileIme(imePhone);
-      await imePhone.close();
-    }
+    } finally { await imePhone.close(); }
     await checkTerminalControls(browser, origin);
     await checkTerminalFontFallback(browser, origin);
     await checkKeyboardViewport(browser, origin);

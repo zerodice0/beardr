@@ -260,11 +260,9 @@ export async function start(transport: Transport, options: { demo?: boolean; che
   let refreshButtons: (() => void)[] = [];
   const paneKey = (pane: PaneInfo) => JSON.stringify([pane.host.id, pane.terminalId]);
   const paneButtons = new Map<string, HTMLButtonElement>();
-  const isComposing = (terminal?: Terminal) => (terminal as (Terminal & { readonly isComposing?: boolean }) | undefined)?.isComposing;
   const keepCompositionFocused = (event: PointerEvent) => {
-    // A pointer would blur the editor before the pane click can dispose of it.
-    // Keep it focused until the switch so the browser cannot commit on blur.
-    if (event.isPrimary && event.button === 0 && isComposing(session?.terminal)) event.preventDefault();
+    // Keep the editor focused until the switch can dispose of it without committing on blur.
+    if (event.isPrimary && event.button === 0 && session?.terminal.isComposing) event.preventDefault();
   };
   toggle.addEventListener('pointerdown', keepCompositionFocused);
   const pathKey = (hostId: string) => `beardr.pi.path.v1:${hostId}`;
@@ -386,11 +384,6 @@ export async function start(transport: Transport, options: { demo?: boolean; che
       '저장한 키 바에 읽을 수 없는 항목이 있습니다. 다음에 저장할 때 원본을 따로 보관합니다.';
   }
 
-  function finishComposition(terminal: Terminal) {
-    // Keep the frontend buildable with the older package until the next release.
-    (terminal as Terminal & { commitComposition?(): void }).commitComposition?.();
-  }
-
   function resolve(item: Exclude<KeyEntry, { type: 'latch' }>): ResolvedKey {
     if (!ready) return { kind: 'disabled', reason: '터미널에 연결된 뒤 키를 보낼 수 있습니다.' };
     if (item.type === 'action') {
@@ -467,7 +460,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
         });
         cancelGestures.push(bindKeyGesture(button, () => {
           const current = session;
-          if (current && ready && resolved.kind !== 'disabled') finishComposition(current.terminal);
+          if (current && ready && resolved.kind !== 'disabled') current.terminal.commitComposition();
           return send(resolved, current);
         }, () => resolved.kind !== 'disabled' && resolved.repeats));
       }
@@ -619,10 +612,8 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     bindingError = undefined;
     bindingPending = profile === 'pi';
     edit.disabled = true;
-    // The published renderer ignores these until beardr updates its pinned version.
-    const renderOptions = { lineHeight: 1.2, minimumContrastRatio: 4.5 };
     const terminal = new Terminal({
-      ghostty, fontFamily, fontSize: preferences.fontSize, ...renderOptions, cursorBlink: false,
+      ghostty, fontFamily, fontSize: preferences.fontSize, lineHeight: 1.2, minimumContrastRatio: 4.5, cursorBlink: false,
       theme: {
         background: '#101a21', foreground: '#eff5ed', cursor: '#91ddcb',
         black: '#778693', red: '#e28082', green: '#9bbe8c', yellow: '#cba96f',
@@ -638,7 +629,6 @@ export async function start(transport: Transport, options: { demo?: boolean; che
       terminal.loadAddon(fit);
       terminal.open(container);
       const input = container.querySelector('textarea');
-      const ime = terminal as Terminal & { readonly isComposing?: boolean };
       input?.setAttribute('aria-label', `${displayText(pane.label, 80) || pane.paneId} 터미널 입력`);
       const canvas = container.querySelector('canvas');
       const pinching = canvas ? bindTerminalPinch(container, canvas, () => preferences.fontSize,
@@ -677,10 +667,10 @@ export async function start(transport: Transport, options: { demo?: boolean; che
       let pasting = false;
       current.cancelPaste = bindTerminalPaste(container, {
         hasBracketedPaste: () => terminal.hasBracketedPaste(),
-        commitComposition: () => finishComposition(terminal),
+        commitComposition: () => terminal.commitComposition(),
         paste: data => {
           // Commit before marking the paste so the pending syllable is plain text.
-          finishComposition(terminal);
+          terminal.commitComposition();
           // Ghostty emits onData synchronously from paste(). Keep it on the same input FIFO.
           pasting = true;
           try { terminal.paste(data); } finally { pasting = false; }
@@ -695,14 +685,13 @@ export async function start(transport: Transport, options: { demo?: boolean; che
       dimensions.textContent = `${terminal.cols}×${terminal.rows}`;
       terminal.onResize(updateSize);
       // Leave latches armed during IME, but never apply them to a provisional edit or commit.
-      let composing = false;
       let softInput: InputEvent | undefined;
-      const imeActive = () => ime.isComposing ?? composing;
-      input?.addEventListener('compositionstart', () => { composing = true; softInput = undefined; }, true);
-      input?.addEventListener('compositionend', () => { composing = false; softInput = undefined; }, true);
-      input?.addEventListener('blur', () => { composing = false; softInput = undefined; }, true);
+      const clearSoftInput = () => { softInput = undefined; };
+      input?.addEventListener('compositionstart', clearSoftInput, true);
+      input?.addEventListener('compositionend', clearSoftInput, true);
+      input?.addEventListener('blur', clearSoftInput, true);
       input?.addEventListener('beforeinput', event => {
-        softInput = !imeActive() && !event.isComposing && ['insertText', 'insertLineBreak', 'insertParagraph',
+        softInput = !terminal.isComposing && !event.isComposing && ['insertText', 'insertLineBreak', 'insertParagraph',
           'deleteContentBackward', 'deleteContentForward'].includes(event.inputType) ? event : undefined;
         queueMicrotask(() => { if (softInput === event) softInput = undefined; });
       }, true);
@@ -715,7 +704,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
         void send(chord ? resolveChord(chord) : { kind: 'raw', value: data }, current);
       });
       terminal.attachCustomKeyEventHandler(event => {
-        if (session !== current || !ready || imeActive() || event.isComposing || event.keyCode === 229) return false;
+        if (session !== current || !ready || terminal.isComposing || event.isComposing || event.keyCode === 229) return false;
         const text = physicalOptionText(event, held, isMacOS);
         if (text !== null) {
           // Ghostty would encode the Alt modifier instead of sending the typed text.
@@ -893,7 +882,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
   });
   toggle.addEventListener('click', () => {
     const open = !panel.classList.contains('open');
-    showPanel(open, false, !isComposing(session?.terminal));
+    showPanel(open, false, !session?.terminal.isComposing);
     if (open && narrow.matches) void refreshPanes();
   });
   edit.addEventListener('click', () => {

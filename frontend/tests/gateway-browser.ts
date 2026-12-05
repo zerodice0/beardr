@@ -176,10 +176,13 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, root, herdr, ki
       await enter.click();
       await until(() => frames.sent.slice(first).some(frame => frame.type === 'send-keys' && frame.keys?.[0] === 'enter'), 'Logical Enter missing');
     }
-    // Opt in with a locally built IME-capable fork until the dependency is released.
+    // Save optional phone-size evidence from the real gateway and isolated herdr pane.
     const imeEvidence = process.env.BEARDR_IME_EVIDENCE;
     if (imeEvidence) {
       await mkdir(imeEvidence, { recursive: true });
+      const desktopViewport = owner.viewportSize()!;
+      const paneId = JSON.parse(herdr('api', 'snapshot')).result.snapshot.focused_pane_id as string;
+      const readPane = () => herdr('pane', 'read', paneId, '--source', 'visible', '--raw');
       const editor = owner.locator('#terminal textarea');
       const view = owner.locator('.ghostty-composition-view');
       const requestedRow = Number(process.env.BEARDR_IME_ROW_HEIGHT ?? 0);
@@ -216,12 +219,20 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, root, herdr, ki
         assert.deepEqual(input().map(({ type, data }) => [type, data]), [['input', '간다']]);
       }
       try {
+        await owner.setViewportSize({ width: 390, height: 844 });
         // Capture the requested geometry using beardr's real font controls.
         while (requestedRow && await gridRowHeight() < requestedRow && fontSteps < 10) {
           await owner.locator('#font-larger').click();
           fontSteps++;
         }
         if (requestedRow) assert.equal(await gridRowHeight(), requestedRow);
+        await command(String.raw`printf '\033[2J\033[H'; printf '%s\n' '┌────────────┐' '│ 한글  box  │' '├────────────┤' '└────────────┘' BOX_READY`);
+        await until(() => {
+          const lines = readPane().split('\n').map(line => line.trimEnd());
+          return lines.includes('┌────────────┐') && lines.includes('└────────────┘') && lines.includes('BOX_READY');
+        }, 'Box drawing fixture not displayed');
+        await owner.getByText('입력 줄에 이미지 경로를 넣었습니다.').waitFor({ state: 'hidden' });
+        await owner.screenshot({ path: join(imeEvidence, 'shell-box-lines.png') });
         await compose('shell');
         await assertInputLine(owner, '간다');
         await owner.screenshot({ path: join(imeEvidence, 'shell-committed.png') });
@@ -252,8 +263,6 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, root, herdr, ki
             models: [{ id: 'ime-offline' }],
           } } }));
           const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
-          const paneId = JSON.parse(herdr('api', 'snapshot')).result.snapshot.focused_pane_id as string;
-          const readPane = () => herdr('pane', 'read', paneId, '--source', 'visible', '--raw');
           await command(`PI_CODING_AGENT_DIR=${quote(agentDir)} ${quote(pi)} --offline --no-session --no-extensions --no-skills --no-themes --no-prompt-templates --no-tools --provider ime-fixture --model ime-offline`);
           await until(() => readPane().split('\n').some(line => line.includes('ime-offline') && !line.includes('--model')),
             'Isolated pi prompt not ready');
@@ -270,6 +279,7 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, root, herdr, ki
         console.log(`IME: Chromium CDP preedit stayed local; one commit reached ${pi ? 'shell and pi' : 'the shell'}`);
       } finally {
         await cdp.detach();
+        await owner.setViewportSize(desktopViewport);
         for (; fontSteps > 0; fontSteps--) await owner.locator('#font-smaller').click();
       }
     }
@@ -459,8 +469,11 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, root, herdr, ki
     assert.equal(await mobile.evaluate(() => performance.timeOrigin), scrollNav);
     assert.equal(await mobile.evaluate(() => scrollY), 0);
 
+    // Stop the preceding vertical coast and wait for the input FIFO before measuring the horizontal swipe.
+    await assertInputLine(mobile, '');
     const horizontalAt = deviceFrames.sent.length;
     await swipe(top + 80, top + 85, 100);
+    await assertInputLine(mobile, '');
     assert.ok(!deviceFrames.sent.slice(horizontalAt).some(frame => frame.scroll?.action === 'wheel'));
     const pinchAt = deviceFrames.sent.length;
     const pinchSize = await mobile.locator('#dimensions').textContent();
