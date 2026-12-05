@@ -87,11 +87,13 @@ export function bindTerminalTouch(container: HTMLElement, canvas: HTMLCanvasElem
       }
       return;
     }
-    if (candidate.dragged || event.defaultPrevented || !event.cancelable) return;
-    // A drag still reaches the scroll handler. For a tap, replace the native
-    // path even when there is no target, so it cannot focus the input.
+    if (candidate.dragged) return;
+    // A drag still reaches the scroll handler. Even a non-cancelable tap
+    // must not reach Ghostty's touchend focus handler.
+    const alreadyClaimed = event.defaultPrevented;
     handledTouch = event.timeStamp;
     claim(event);
+    if (alreadyClaimed) return;
     const start = candidate.target;
     if (!start || candidate.cancelled || event.timeStamp - candidate.time > TAP_TIME || !end || moved(candidate.start, end)) return;
     const target = targetAt(end);

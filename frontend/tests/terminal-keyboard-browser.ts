@@ -115,6 +115,13 @@ export async function checkKeyboardOpen(browser: Browser, origin: string) {
     await tap(19, 5);
     await tap(10, 9);
     await noEditor('Other cells on the cursor row and column must stay closed');
+    const ordinary = await position(19, 5);
+    await canvas.evaluate((target, { x, y }) => {
+      const changedTouches = [new Touch({ identifier: 1, target, clientX: x, clientY: y })];
+      target.dispatchEvent(new TouchEvent('touchstart', { bubbles: true, touches: changedTouches }));
+      target.dispatchEvent(new TouchEvent('touchend', { bubbles: true, cancelable: false, changedTouches }));
+    }, ordinary);
+    await noEditor('Even a non-cancelable ordinary tap must not reach Ghostty focus');
     await page.locator('#keybar').getByRole('button', { name: 'Esc', exact: true }).tap();
     await noEditor('A normal key bar action should send a key without focusing the editor');
     await page.waitForFunction(() => window.keyboardFixture.inputs.length === 1);
