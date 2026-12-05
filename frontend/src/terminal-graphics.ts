@@ -1,4 +1,5 @@
 import type { IRenderable, Terminal } from '@zerodice0/ghostty-web';
+import type { PaneInfo } from './transport.ts';
 
 type Graphics = NonNullable<IRenderable['graphics']>;
 type Image = NonNullable<ReturnType<Graphics['getPixels']>>;
@@ -109,8 +110,9 @@ async function pixels(asset: Asset, bytes: Uint8Array<ArrayBuffer>): Promise<Ima
 }
 
 /** Supplies the pinned ghostty-web renderer with a pane's external graphics only. */
-export function connectTerminalGraphics(terminal: Terminal, terminalId: string, viewer: GraphicsViewer,
-  status: (text: string) => void): { stop(): void; refresh(): void } {
+export function connectTerminalGraphics(terminal: Terminal, pane: Pick<PaneInfo, 'host' | 'terminalId'>,
+  viewer: GraphicsViewer, status: (text: string) => void): { stop(): void; refresh(): void } {
+  const { host: { id: hostId }, terminalId } = pane;
   const buffer = terminal.wasmTerm;
   if (!buffer) return { stop() {}, refresh() {} };
   const original = buffer.graphics;
@@ -220,7 +222,7 @@ export function connectTerminalGraphics(terminal: Terminal, terminalId: string, 
       if (ws !== socket) return;
       const next = geometry();
       sentGeometry = JSON.stringify(next);
-      socket.send(JSON.stringify({ type: 'graphics-attach', terminalId, viewerId: viewer.id, geometry: next }));
+      socket.send(JSON.stringify({ type: 'graphics-attach', hostId, terminalId, viewerId: viewer.id, geometry: next }));
     });
     socket.addEventListener('close', event => reconnect(socket, event.code === 4001));
     socket.addEventListener('message', async ({ data }: MessageEvent<unknown>) => {

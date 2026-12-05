@@ -58,7 +58,7 @@
 | `GET /api/keybindings?hostId=local[&path=…]` | `{"text":"{}"}` 또는 파일이 없으면 `{"text":null}`. 기본값은 pi 에이전트 디렉터리의 `keybindings.json`. 절대 경로 및 `~/` 경로도 이 디렉터리 아래에서만 허용한다. 상대 경로는 디렉터리를 기준으로 해석한다. 원격은 경로를 지정하지 않으면 `{"text":null}`을 반환하고 경로를 지정하면 403 `remote_keybindings_unsupported`를 반환한다. 로컬은 `keybindings.json` 이름만 허용한다. pi 에이전트 디렉터리 자체는 현재 사용자 소유의 심볼릭 링크여도 되지만, 상위 경로 이동과 그 아래의 심볼릭 링크는 거부한다. |
 | `POST /api/pane/image?hostId=local&terminalId=…` | `Content-Type: application/octet-stream`, 본문은 원본 이미지 바이트(최대 32 MiB), `X-Beardr-Image-Token`은 현재 로컬 입력권의 토큰이다. 성공하면 `{"path":"/…/.beardr/paste-20260101-000000-….png","usedFallback":false}`를 반환한다. |
 | `GET /api/ws` | 인증 및 Origin 검사를 통과하면 WebSocket으로 업그레이드한다. 한 연결은 한 번의 attach를 맡는다. |
-| `GET /api/graphics` | 인증 및 Origin 검사를 통과하면 로컬 pane의 별도 그래픽 WebSocket으로 업그레이드한다. |
+| `GET /api/graphics` | 인증 및 Origin 검사를 통과하면 로컬 또는 허용된 저장 머신 pane의 별도 그래픽 WebSocket으로 업그레이드한다. |
 
 ### 이미지 첨부
 
@@ -106,11 +106,11 @@ pane이 다른 workspace로 옮겨져 herdr가 `pane_not_found`로 요청을 거
 
 ### 인라인 이미지 WebSocket
 
-`GET /api/graphics`는 기본으로 꺼진 로컬 pane 실험 기능이다. 브라우저는 서랍에서 경고를 확인하고 기능을 켠 뒤에만 이 소켓을 열며 설정을 `localStorage`에 저장한다. 인증, `Origin` 확인, 기기 해지, 게이트웨이 종료는 `/api/ws`와 같은 정책을 따른다. 이미지 채널이 종료되어도 글자와 입력은 기존 `/api/ws` 연결에서 계속 처리한다.
+`GET /api/graphics`는 기본으로 꺼진 인라인 이미지 실험 기능이다. 브라우저는 설정에서 경고를 확인하고 기능을 켠 뒤에만 이 소켓을 열며 설정을 `localStorage`에 저장한다. 인증, `Origin` 확인, 기기 해지, 게이트웨이 종료는 `/api/ws`와 같은 정책을 따른다. 그래픽 소켓을 열지 못하거나 그래픽 채널만 종료되어도 글자와 입력은 기존 `/api/ws` 연결에서 계속 처리한다.
 
-- 클라이언트는 첫 텍스트 메시지로 `{"type":"graphics-attach","terminalId":"…","viewerId":"…","geometry":{"cols":80,"rows":24,"cellWidth":10,"cellHeight":17}}`를 보낸다. `geometry`는 브라우저 터미널의 열·행과 셀 크기(CSS 픽셀)다. 값이 바뀌면 `{"type":"graphics-resize","geometry":{…}}`를 보낸다. 게이트웨이는 공유 레이아웃 크기로 시작한다. 대상 pane에 필요한 공간에 맞춰 현재 표면 크기를 조정하며, 처음의 공유 레이아웃보다 작게 줄이지 않는다. `viewerId`는 같은 그래픽 보기의 자동 재접속을 식별하는 선택 항목이다. 같은 pane이고 레이아웃이 바뀌지 않았으면 직전 표면 크기를 이어 쓴다. 한도 안에서 충분히 확대하지 못하면 브라우저에 알린다.
-- 게이트웨이는 `remote-client-bridge`가 사용하는 로컬 클라이언트 소켓(`herdr-client.sock` 등)에 직접 연결한다. herdr를 자동으로 시작하거나 탭을 바꾸지 않으며, `direct_graphics`와 셀 패치를 협상하지 않는다. 그래픽 연결은 시작할 때의 서버 기본 탭을 그린다. native TUI에서 탭을 옮기더라도 그래픽 연결이 따라가지 않을 수 있다. 저장 머신의 기존 SSH 전달 소켓은 JSON API 전용이다.
-- 그래픽 연결을 열거나 크기를 조절하면 데스크톱 herdr의 레이아웃과 다른 탭의 PTY 크기(행·열과 픽셀)가 바뀔 수 있다. pane 전환이나 재접속 때도 바뀔 수 있으며, SIGWINCH가 발생하거나 활성 탭의 알림이 생략될 수 있다. 기능을 꺼서 공유 레이아웃이 돌아와도 다른 herdr 앱이 크기를 다시 맞출 때까지 바뀐 PTY 크기가 남을 수 있다.
+- 클라이언트는 첫 텍스트 메시지로 `{"type":"graphics-attach","hostId":"local","terminalId":"…","viewerId":"…","geometry":{"cols":80,"rows":24,"cellWidth":10,"cellHeight":17}}`를 보낸다. `hostId`는 `/api/ws`와 같으며, 이전 클라이언트가 생략하면 `local`로 처리한다. 게이트웨이는 해당 호스트의 pane 목록에서 `terminalId`를 확인한다. `geometry`는 브라우저 터미널의 열·행과 셀 크기(CSS 픽셀)다. 값이 바뀌면 `{"type":"graphics-resize","geometry":{…}}`를 보낸다. 게이트웨이는 공유 레이아웃 크기로 시작한다. 대상 pane에 필요한 공간에 맞춰 현재 표면 크기를 조정하며, 처음의 공유 레이아웃보다 작게 줄이지 않는다. `viewerId`는 같은 그래픽 보기의 자동 재접속을 식별하는 선택 항목이다. 호스트, 터미널, pane 및 SSH 연결 세대가 같고 레이아웃이 바뀌지 않았으면 직전 표면 크기를 이어 쓴다. 한도 안에서 충분히 확대하지 못하면 브라우저에 알린다.
+- 게이트웨이는 `remote-client-bridge`가 사용하는 클라이언트 소켓(`herdr-client.sock` 등)을 연다. 로컬은 직접 연결하고, 저장 머신은 검증한 named session의 API 소켓과 같은 디렉터리에 있는 클라이언트 소켓을 기존 SSH 마스터로 별도 전달한다. 브라우저는 주소나 소켓 경로를 지정할 수 없다. 머신 공유를 철회하거나 SSH 연결이 끊기면 해당 그래픽 연결도 닫힌다. herdr를 자동으로 시작하거나 탭을 바꾸지 않으며, `direct_graphics`와 셀 패치를 협상하지 않는다. 그래픽 연결은 접속할 때 해당 머신에서 열린 탭을 그린다. 데스크톱 herdr에서 탭을 옮겨도 이미 열린 그래픽 연결이 따라가지 않을 수 있다.
+- 그래픽 연결을 열거나 크기를 조절하면 해당 머신의 데스크톱 herdr 레이아웃과 다른 탭의 PTY 크기(행·열과 픽셀)가 바뀔 수 있다. pane 전환이나 재접속 때도 바뀔 수 있으며, SIGWINCH가 발생하거나 활성 탭의 알림이 생략될 수 있다. 기능을 꺼서 공유 레이아웃이 돌아와도 다른 herdr 앱이 크기를 다시 맞출 때까지 바뀐 PTY 크기가 남을 수 있다.
 - 바이너리 메시지는 리틀 엔디언 `u32` JSON 바이트 길이, UTF-8 JSON, 이미지 데이터 순이다. `visible`, `cols`, `rows`는 대상 pane의 표시 여부와 영역이다. `assets`에는 이미지(`id`, `width`, `height`, `format`: `0` RGB, `1` RGBA, `2` PNG, `byteLength`)를 적고 같은 순서로 바이트를 보낸다. `placements`는 pane 안쪽을 기준으로 한 전체 배치(`id`, `col`, `row`, `cols`, `rows`, `sourceX`, `sourceY`, `sourceWidth`, `sourceHeight`, `offsetX`, `offsetY`, `z`)다. 오프셋은 해당 장면의 `cellWidth`, `cellHeight` 픽셀을 기준으로 한다. `retained`는 배치 밖에서도 보관할 수 있는 ID이며, `omitted`는 예산으로 보내지 못한 자산이다. `more: true`이면 같은 장면의 자산이 다음 메시지에도 이어진다. 다른 pane과 팝업의 그래픽은 전송하지 않는다.
 - 게이트웨이는 한 번에 한 메시지만 보내고 `{"type":"graphics-ack"}`를 4초 동안 기다린다. 10초마다 ping을 보내며 5초 동안 pong이 없으면 연결을 닫는다. 실패 시 `{"type":"graphics-unavailable"}`를 보내고 브라우저는 지수 백오프로 다시 연결한다. 게이트웨이당 활성 그래픽 연결은 하나다. 새 연결이 기존 연결을 대체하면 이전 연결의 종료 코드 `4001`에는 자동 재연결하지 않는다.
 - 이미지의 전송 크기와 해제 크기(`width × height × 4`)는 메시지마다 각각 30 MiB, 자산은 64개로 제한한다. 브라우저는 PNG의 IHDR을 확인하고 캐시를 64 MiB로 제한한다. 먼저 화면 밖의 retained 이미지를 비우고, 버린 이미지가 다시 필요할 때 그래픽 연결을 다시 열어 herdr가 해당 바이트를 다시 보내도록 요청한다.

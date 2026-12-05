@@ -6,6 +6,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use serde::Serialize;
 use serde_json::json;
+use std::path::{Path, PathBuf};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
 
@@ -95,16 +96,28 @@ pub async fn baseline(herdr: &Herdr, pane: &str, browser: Geometry) -> Result<Ge
     })
 }
 
-pub async fn connect(herdr: &Herdr, size: Geometry) -> Result<UnixStream> {
-    // remote-client-bridge is a stdio proxy for this socket, but may start a
-    // server if one isn't running. Connect only to the already-running local session.
-    let stem = herdr
-        .socket
+// remote-client-bridge may start a server if one isn't running. Use the
+// sibling socket of the already-running local or SSH-verified session instead.
+pub fn client_socket(api: &Path) -> Result<PathBuf> {
+    let stem = api
         .file_stem()
         .and_then(|name| name.to_str())
         .context("invalid API socket name")?;
-    let socket = herdr.socket.with_file_name(format!("{stem}-client.sock"));
-    let mut stream = crate::host::connect_herdr_socket(&socket).await?;
+    Ok(api.with_file_name(format!("{stem}-client.sock")))
+}
+
+pub fn socket(herdr: &Herdr) -> Result<PathBuf> {
+    match &herdr.remote {
+        Some(remote) => remote
+            .graphics_socket
+            .clone()
+            .context("no SSH graphics forward"),
+        None => client_socket(&herdr.socket),
+    }
+}
+
+pub async fn connect(socket: &Path, size: Geometry) -> Result<UnixStream> {
+    let mut stream = crate::host::connect_herdr_socket(socket).await?;
     let hello = json!({
         "generation":1, "cell_width_px":size.cell_width, "cell_height_px":size.cell_height,
         "surface_size":{"cols":size.cols,"rows":size.rows}, "pixel_mouse":false,

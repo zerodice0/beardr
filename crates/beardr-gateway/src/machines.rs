@@ -212,6 +212,7 @@ pub struct Remote {
     control: PathBuf,
     session: String,
     binary: String,
+    pub graphics_socket: Option<PathBuf>,
     pub platform: &'static str,
     pub retired: watch::Receiver<Option<MachineError>>,
 }
@@ -479,7 +480,7 @@ async fn discover(
     ssh: &OsStr,
     control: &Path,
     socket: &Path,
-) -> MachineResult<(&'static str, String)> {
+) -> MachineResult<(&'static str, String, PathBuf)> {
     while !std::fs::symlink_metadata(control).is_ok_and(|meta| meta.file_type().is_socket()) {
         sleep(Duration::from_millis(50)).await;
     }
@@ -532,11 +533,22 @@ async fn discover(
     }
     let remote = status["socket"]
         .as_str()
-        .filter(|p| p.len() <= 107 && socket_path(Path::new(p)))
+        .map(PathBuf::from)
+        .filter(|p| p.as_os_str().len() <= 107 && socket_path(p))
         .ok_or(MachineError::Incompatible)?;
-    let mut spec = socket.as_os_str().to_os_string();
+    forward_socket(ssh, control, socket, &remote).await?;
+    Ok((platform, binary.into(), remote))
+}
+
+async fn forward_socket(
+    ssh: &OsStr,
+    control: &Path,
+    local: &Path,
+    remote: &Path,
+) -> MachineResult<()> {
+    let mut spec = local.as_os_str().to_os_string();
     spec.push(":");
-    spec.push(remote);
+    spec.push(remote.as_os_str());
     let mut forward = mux(ssh, control);
     forward
         .args(["-O", "forward", "-L"])
@@ -546,7 +558,7 @@ async fn discover(
     if !output.status.success() {
         return Err(MachineError::Unavailable);
     }
-    Ok((platform, binary.into()))
+    Ok(())
 }
 
 /// herdr reports its default session as `"session": null`, while saved
@@ -889,13 +901,36 @@ async fn generation(
         Err(error) => return error,
     };
     let outcome: MachineResult<()> = async {
-        let (platform, binary) = tokio::select! {
+        let (platform, binary, remote_api) = tokio::select! {
             biased;
             _ = async { let _ = stop.wait_for(|s| *s).await; } => return Err(MachineError::Unknown),
             _ = master.child.wait() => return Err(master.failure().await),
             result = timeout(COMMAND_LIMIT, discover(&entry.profile, ssh, &control, &socket)) => {
                 result.map_err(|_| MachineError::Unavailable)??
             }
+        };
+        // Use the sibling of the verified session's API socket. An optional
+        // graphics forward must never make the API or terminal attach fail.
+        let graphics_socket = async {
+            let remote = crate::graphics::client_socket(&remote_api).ok()?;
+            if remote.as_os_str().len() > 107 || !socket_path(&remote) {
+                return None;
+            }
+            let local = dir.path().join("g");
+            timeout(
+                Duration::from_secs(1),
+                forward_socket(ssh, &control, &local, &remote),
+            )
+            .await
+            .ok()?
+            .ok()?;
+            Some(local)
+        };
+        let graphics_socket = tokio::select! {
+            biased;
+            _ = stop.wait_for(|s| *s) => return Err(MachineError::Unknown),
+            _ = master.child.wait() => return Err(MachineError::Unavailable),
+            socket = graphics_socket => socket,
         };
         let (retire, retired) = watch::channel(None);
         let herdr = Herdr {
@@ -907,6 +942,7 @@ async fn generation(
                 control,
                 session: entry.profile.session.clone(),
                 binary,
+                graphics_socket,
                 platform,
                 retired,
             })),

@@ -163,14 +163,12 @@ export async function start(transport: Transport, options: { demo?: boolean; che
       if (current) current.graphicsViewer = undefined;
       graphicsStatus.textContent = '이 기능을 끈 동안 pi에서는 PI_IMAGE_PROTOCOL=none으로 이미지 전송을 끌 수 있습니다.';
     } else if (!attached) {
-      graphicsStatus.textContent = '로컬 pane에 연결하면 인라인 이미지를 표시합니다.';
-    } else if (current.pane.host.id !== 'local') {
-      graphicsStatus.textContent = '저장 머신의 pane은 아직 지원하지 않습니다.';
+      graphicsStatus.textContent = 'pane에 연결하면 인라인 이미지를 표시합니다.';
     } else if (current.graphicsViewer?.replaced) {
       graphicsStatus.textContent = graphicsReplaced;
     } else {
       const viewer = current.graphicsViewer ??= { id: crypto.randomUUID() };
-      current.graphics = connectTerminalGraphics(current.terminal, current.pane.terminalId, viewer, text => {
+      current.graphics = connectTerminalGraphics(current.terminal, current.pane, viewer, text => {
         if (session === current) graphicsStatus.textContent = text;
       });
     }

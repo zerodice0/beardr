@@ -11,7 +11,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 use tokio::{
     sync::{watch, Mutex},
     time::{interval, interval_at, timeout, Instant},
@@ -36,12 +36,29 @@ impl GraphicsSlot {
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct SurfaceTarget {
+    host: String,
+    terminal: String,
+    pane: String,
+    generation: Option<PathBuf>,
+}
+
 struct PreviousSurface {
     viewer: String,
-    pane: String,
+    target: SurfaceTarget,
     baseline: Geometry,
     size: Geometry,
     browser: Geometry,
+}
+
+impl PreviousSurface {
+    fn matches(&self, viewer: Option<&str>, target: &SurfaceTarget, layout: Geometry) -> bool {
+        // The viewer ID is not enough: IDs can collide across herdr sessions.
+        viewer == Some(self.viewer.as_str())
+            && *target == self.target
+            && (layout.grid() == self.baseline.grid() || layout.grid() == self.size.grid())
+    }
 }
 
 struct Viewport {
@@ -182,6 +199,7 @@ async fn unauthorized(app: &super::App, access: &Access) {
 enum Client {
     #[serde(rename = "graphics-attach")]
     Attach {
+        host_id: Option<String>,
         terminal_id: String,
         viewer_id: Option<String>,
         geometry: Geometry,
@@ -193,13 +211,14 @@ enum Client {
 }
 
 async fn run(ws: &mut WebSocket, app: &super::App) -> Result<Option<u16>> {
-    let (terminal_id, viewer, browser) = match timeout(IO_LIMIT, ws.recv()).await? {
+    let (host_id, terminal_id, viewer, browser) = match timeout(IO_LIMIT, ws.recv()).await? {
         Some(Ok(Message::Text(text))) => match serde_json::from_str::<Client>(&text)? {
             Client::Attach {
+                host_id,
                 terminal_id,
                 viewer_id,
                 geometry,
-            } => (terminal_id, viewer_id, geometry.validate()?),
+            } => (host_id, terminal_id, viewer_id, geometry.validate()?),
             _ => bail!("expected graphics attach"),
         },
         _ => return Ok(None),
@@ -209,17 +228,40 @@ async fn run(ws: &mut WebSocket, app: &super::App) -> Result<Option<u16>> {
     }
     let viewer = viewer
         .filter(|id| id.len() == 36 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'));
-    let pane = timeout(IO_LIMIT, app.herdr.pane_for_terminal(&terminal_id))
+    // Older clients omitted the host and could only view local graphics.
+    let host_id = host_id.unwrap_or_else(|| "local".to_owned());
+    let herdr = if host_id == "local" {
+        app.herdr.clone()
+    } else {
+        app.machines.route(&host_id)?
+    };
+    let socket = graphics::socket(&herdr)?;
+    let pane = timeout(IO_LIMIT, herdr.pane_for_terminal(&terminal_id))
         .await??
         .context("missing pane")?;
+    let remote = herdr.remote.as_deref();
+    let target = SurfaceTarget {
+        host: host_id,
+        terminal: terminal_id,
+        pane: pane.pane_id,
+        generation: remote.map(|remote| remote.generation().to_owned()),
+    };
+    let retired = async {
+        if let Some(remote) = remote {
+            remote.closed().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
     let (lease, mut latest) = app.graphics.request();
     let superseded = latest.wait_for(|newest| *newest != lease);
     tokio::select! {
         biased;
+        _ = retired => Ok(None),
         _ = superseded => Ok(Some(REPLACED)),
         result = async {
             let mut slot = app.graphics.active.lock().await;
-            serve(ws, &app.herdr, &pane.pane_id, viewer, browser, &mut slot).await
+            serve(ws, &herdr, socket, target, viewer, browser, &mut slot).await
         } => result.map(|()| None),
     }
 }
@@ -227,19 +269,16 @@ async fn run(ws: &mut WebSocket, app: &super::App) -> Result<Option<u16>> {
 async fn serve(
     ws: &mut WebSocket,
     herdr: &crate::host::Herdr,
-    pane: &str,
+    socket: PathBuf,
+    target: SurfaceTarget,
     viewer: Option<String>,
     browser: Geometry,
     previous: &mut Option<PreviousSurface>,
 ) -> Result<()> {
-    let layout = timeout(IO_LIMIT, graphics::baseline(herdr, pane, browser)).await??;
-    // The client keeps its viewer ID only across automatic retries. Reuse a
-    // surface only for the same pane, and not over a changed native layout.
-    let saved = previous.take().filter(|saved| {
-        viewer.as_ref() == Some(&saved.viewer)
-            && pane == saved.pane
-            && (layout.grid() == saved.baseline.grid() || layout.grid() == saved.size.grid())
-    });
+    let layout = timeout(IO_LIMIT, graphics::baseline(herdr, &target.pane, browser)).await??;
+    let saved = previous
+        .take()
+        .filter(|saved| saved.matches(viewer.as_deref(), &target, layout));
     let (baseline, size, old_browser) = saved.map_or((layout, layout, browser), |saved| {
         (
             saved.baseline,
@@ -259,14 +298,15 @@ async fn serve(
         shrink: (false, false),
     };
     viewport.request(browser);
+    let pane = target.pane.clone();
     *previous = viewer.map(|viewer| PreviousSurface {
         viewer,
-        pane: pane.to_owned(),
+        target,
         baseline,
         size,
         browser: old_browser,
     });
-    let (mut reader, mut writer) = timeout(IO_LIMIT, graphics::connect(herdr, size))
+    let (mut reader, mut writer) = timeout(IO_LIMIT, graphics::connect(&socket, size))
         .await??
         .into_split();
     let mut bytes = Vec::new();
@@ -312,7 +352,7 @@ async fn serve(
                 }
             }
         }
-        let Some(scene) = graphics::scene(&bytes, pane)? else {
+        let Some(scene) = graphics::scene(&bytes, &pane)? else {
             continue;
         };
         viewport.observe(&scene);
@@ -383,6 +423,38 @@ mod tests {
         assert!(slot.active.try_lock().is_err());
         drop(guard);
         assert!(slot.active.try_lock().is_ok());
+    }
+
+    #[test]
+    fn retry_does_not_inherit_geometry_across_hosts_or_ssh_generations() {
+        let layout = Geometry {
+            cols: 80,
+            rows: 24,
+            cell_width: 9,
+            cell_height: 16,
+        };
+        let target = |host: &str, terminal: &str, generation: Option<&str>| SurfaceTarget {
+            host: host.into(),
+            terminal: terminal.into(),
+            pane: "w1:p1".into(),
+            generation: generation.map(PathBuf::from),
+        };
+        let prior = PreviousSurface {
+            viewer: "test-connection".into(),
+            target: target("ssh:a", "term_1", Some("master-1")),
+            baseline: layout,
+            size: Geometry {
+                cols: 160,
+                ..layout
+            },
+            browser: layout,
+        };
+        let viewer = Some(prior.viewer.as_str());
+        assert!(prior.matches(viewer, &prior.target, prior.size));
+        assert!(!prior.matches(viewer, &target("local", "term_1", None), layout));
+        assert!(!prior.matches(viewer, &target("ssh:b", "term_1", Some("master-1")), layout));
+        assert!(!prior.matches(viewer, &target("ssh:a", "term_1", Some("master-2")), layout));
+        assert!(!prior.matches(viewer, &target("ssh:a", "term_2", Some("master-1")), layout));
     }
 
     #[tokio::test]

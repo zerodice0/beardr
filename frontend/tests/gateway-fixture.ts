@@ -19,11 +19,15 @@ async function waitForSocket(path: string, process: ChildProcess) {
   throw new Error(`Fixture socket unavailable: ${path}`);
 }
 
+type PrepareGateway = (fixture: {
+  root: string; env: NodeJS.ProcessEnv; start(label: string, command: string, args: string[]): ChildProcess;
+}) => Promise<void>;
+
 export async function withGateway<T>(evidence: string, run: (fixture: {
   origin: string; root: string; paneCwd: string; issueCode(): Promise<string>; herdr(...args: string[]): string;
   rpc(method: string, params: object): Promise<unknown>;
   killGateway(): Promise<void>; stopGateway(): Promise<void>; startGateway(): Promise<void>;
-}) => Promise<T>) {
+}) => Promise<T>, prepare?: PrepareGateway) {
   if (process.getuid === undefined) throw new Error('The gateway fixture requires Unix sockets');
   const repo = fileURLToPath(new URL('../../', import.meta.url));
   await mkdir(evidence, { recursive: true });
@@ -136,6 +140,7 @@ print('\\r\\n19048375')
     const herdr = start('herdr', 'herdr', ['--session', name, 'server']);
     await waitForSocket(herdrSocket, herdr);
     execFileSync('herdr', ['--session', name, 'workspace', 'create', '--cwd', paneCwd, '--label', 'Gateway test'], { env, timeout: 3000 });
+    await prepare?.({ root, env, start });
     const gatewayBin = join(repo, 'target/debug/beardr-gateway');
     const backend = join(state, 'http.sock');
     const control = join(state, 'ctl.sock');
