@@ -378,6 +378,19 @@ export async function checkMobileSelection(browser: Browser, origin: string) {
     assert.equal(await copy.isHidden(), true);
     await noEditor(page);
 
+    for (const col of [7, 30]) { // Printed space and an unprinted cell.
+      await touch('touchStart', [await position(col, 5)]);
+      await page.waitForTimeout(650);
+      await touch('touchEnd', []);
+      assert.equal(await highlight.count(), 0);
+      assert.equal(await copy.isHidden(), true);
+      await noEditor(page);
+    }
+    await tap(7, 5);
+    assert.equal(await page.locator('#terminal textarea').evaluate(el => document.activeElement === el), true,
+      'A short tap on a printed space still focuses the editor');
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+
     await hold(8, 5);
     await touch('touchEnd', []);
     await copy.waitFor();

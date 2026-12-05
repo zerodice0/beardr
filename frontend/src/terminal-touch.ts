@@ -74,7 +74,9 @@ export function bindTerminalTouch(container: HTMLElement, canvas: HTMLCanvasElem
     window.clearTimeout(holdTimer);
     if (!candidate || event.touches.length) return;
     const end = Array.from(event.changedTouches).find(touch => touch.identifier === candidate.start.identifier);
-    if (candidate.held || (candidate.dismiss && !candidate.dragged)) {
+    // A hold on a blank cell is not a keyboard tap, but a drag can still scroll.
+    const stationaryHold = !candidate.dragged && event.timeStamp - candidate.time >= HOLD_TIME;
+    if (candidate.held || stationaryHold || (candidate.dismiss && !candidate.dragged)) {
       handledTouch = event.timeStamp;
       claim(event);
       if (candidate.held) {
