@@ -31,7 +31,6 @@ const REPLAY: usize = 128 * 1024;
 const CHUNK: usize = 8 * 1024;
 const PAUSE_MAX: Duration = Duration::from_secs(10);
 const STALL: Duration = Duration::from_secs(2);
-const IDLE: Duration = Duration::from_secs(30);
 const READY_MAX: Duration = Duration::from_secs(6);
 const SESSION_LIMIT: usize = 32;
 const REATTACH_WINDOW: Duration = Duration::from_millis(1200);
@@ -77,7 +76,6 @@ struct Output {
     writer: Option<u64>,
     ready: bool,
     paused: bool,
-    last_empty: Instant,
     pane_missing: bool,
     detached: bool,
     exit: Option<End>,
@@ -95,7 +93,6 @@ impl Output {
             writer: None,
             ready: false,
             paused: false,
-            last_empty: Instant::now(),
             pane_missing: false,
             detached: false,
             exit: None,
@@ -105,14 +102,16 @@ impl Output {
     }
 
     fn remove(&mut self, id: u64, reason: End) {
-        if let Some(client) = self.clients.remove(&id) {
-            client.end.send_replace(Some(reason));
+        let Some(client) = self.clients.remove(&id) else {
+            return;
+        };
+        // Takeover replaces the writer in the same critical section.
+        if self.clients.is_empty() && reason != End::Takeover {
+            self.detached = true;
         }
+        client.end.send_replace(Some(reason));
         if self.writer == Some(id) {
             self.writer = self.clients.keys().next().copied();
-        }
-        if self.clients.is_empty() {
-            self.last_empty = Instant::now();
         }
     }
 
@@ -367,12 +366,7 @@ impl Session {
             if !can_retry() {
                 break reason;
             }
-            let command = self
-                .herdr
-                .remote
-                .as_ref()
-                .unwrap()
-                .attach(&self.terminal, false);
+            let command = attach_command(&self.herdr, &self.terminal, false);
             let mut current = self.pty.lock().unwrap();
             let Ok((next, next_child)) =
                 command.and_then(|cmd| Ok(Pty::spawn(cmd, current.cols, current.rows)?))
@@ -413,26 +407,21 @@ impl Session {
             if *stop.borrow() {
                 break Some(End::Normal);
             }
-            let (budget, idle, ready) = {
+            let (budget, ready) = {
                 let mut out = self.out.lock().unwrap();
                 if out.pane_missing {
                     break Some(End::PaneNotFound);
                 }
-                if out.detached {
-                    break Some(End::Normal);
-                }
-                let now = Instant::now();
                 let count = out.clients.len();
-                let budget = out.budget(now);
-                let idle = out.clients.is_empty() && now.duration_since(out.last_empty) >= IDLE;
+                let budget = out.budget(Instant::now());
                 if count != out.clients.len() {
                     self.changed();
                 }
-                (budget, idle, out.ready)
+                if out.detached {
+                    break Some(End::Normal);
+                }
+                (budget, out.ready)
             };
-            if idle {
-                break Some(End::Normal);
-            }
             if !ready && started.elapsed() >= READY_MAX {
                 break Some(End::Error);
             }
@@ -540,6 +529,24 @@ impl Session {
     }
 }
 
+fn attach_command(herdr: &Herdr, terminal: &str, takeover: bool) -> Result<Command> {
+    if let Some(remote) = &herdr.remote {
+        if let Some(error) = remote.error() {
+            return Err(error.into());
+        }
+        return remote.attach(terminal, takeover);
+    }
+    let mut command = Command::new(&herdr.binary);
+    command
+        .args(["terminal", "attach", terminal])
+        .env("HERDR_SOCKET_PATH", &herdr.socket)
+        .env_remove("HERDR_SESSION");
+    if takeover {
+        command.arg("--takeover");
+    }
+    Ok(command)
+}
+
 type SessionKey = (String, String, Option<PathBuf>);
 
 pub struct Terminals {
@@ -645,7 +652,7 @@ impl Terminals {
                             }
                         })
                         .await
-                        .context("previous remote attach did not exit")?;
+                        .context("previous attach did not exit")?;
                     } else if let Some(joined) =
                         Self::join(session.clone(), cols, rows, takeover).await?
                     {
@@ -682,22 +689,7 @@ impl Terminals {
                     .as_ref()
                     .and_then(|session| session.out.lock().unwrap().reattach_until())
             };
-            let command = if let Some(remote) = &herdr.remote {
-                if let Some(error) = remote.error() {
-                    return Err(error.into());
-                }
-                remote.attach(&pane.terminal_id, takeover)?
-            } else {
-                let mut command = Command::new(&herdr.binary);
-                command
-                    .args(["terminal", "attach", &pane.terminal_id])
-                    .env("HERDR_SOCKET_PATH", &herdr.socket)
-                    .env_remove("HERDR_SESSION");
-                if takeover {
-                    command.arg("--takeover");
-                }
-                command
-            };
+            let command = attach_command(herdr, &pane.terminal_id, takeover)?;
             let (pty, child) = Pty::spawn(command, cols, rows)?;
             let (signal, updates) = watch::channel(0);
             let mut out = Output::new();
@@ -1335,11 +1327,6 @@ impl Drop for Subscription {
     fn drop(&mut self) {
         let mut out = self.session.out.lock().unwrap();
         out.remove(self.id, End::Normal);
-        // A device may lose access while its socket is blocked on output.
-        // Do not retain an idle remote PTY with no subscribers.
-        if self.session.herdr.remote.is_some() && out.clients.is_empty() {
-            out.detached = true;
-        }
         out.trim();
         self.session.changed();
     }
@@ -1494,6 +1481,22 @@ mod tests {
         assert_eq!(*slow_end.borrow(), Some(End::Flow));
         assert_eq!(*fast_end.borrow(), None);
         assert_eq!(out.writer, Some(fast));
+    }
+
+    #[test]
+    fn only_the_last_subscriber_detaches_the_session() {
+        let mut out = Output::new();
+        let (writer, writer_end, _) = out.join(false);
+        let (replacement, _, _) = out.join(true);
+        assert_eq!(*writer_end.borrow(), Some(End::Takeover));
+        assert!(!out.detached);
+        let (observer, _, _) = out.join(false);
+        out.remove(writer, End::Normal);
+        out.remove(replacement, End::Normal);
+        assert!(!out.detached);
+        assert_eq!(out.writer, Some(observer));
+        out.remove(observer, End::Normal);
+        assert!(out.detached);
     }
 
     #[test]

@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as pause } from 'node:timers/promises';
 import { chromium, type Page } from 'playwright';
 import { withGateway } from './gateway-fixture.ts';
+import { paneSizeProbe, startShellClient, trackConnections, visibilityLifecycle } from './gateway-visibility-browser.ts';
 import { closeSettings, openSettings } from './sidebar-browser.ts';
 import { graphicsPreference } from '../src/terminal-graphics.ts';
 import type { PaneInfo } from '../src/transport.ts';
@@ -430,13 +431,19 @@ async function loopbackPort() {
   return address.port;
 }
 
-async function testRemoteGraphics() {
+async function testRemoteGraphics(visibilityOnly = false) {
   const id = 'a'.repeat(32), host = `ssh:${id}`, label = 'Isolated SSH PC', session = 'remote';
   const proof = join(evidence, 'remote');
   let remote: (...args: string[]) => string;
   let graphicsSocket: string, policy: string, remoteCwd: string;
   const socketExists = (path: string) => stat(path).then(info => info.isSocket(), () => false);
   await withGateway(proof, async ({ origin, root, herdr }) => {
+    const visibilityProbe = async () => {
+      const id = JSON.parse(remote('api', 'snapshot')).result.snapshot.focused_pane_id as string;
+      const probe = await paneSizeProbe(join(root, 'remote-size'), command => remote('pane', 'run', id, command));
+      return { id, probe };
+    };
+    const remoteSize = visibilityOnly ? await visibilityProbe() : undefined;
     const generation = async () => {
       const state = join(root, 'gateway');
       for (const entry of await readdir(state)) {
@@ -454,6 +461,7 @@ async function testRemoteGraphics() {
     try {
       const page = await browser.newPage({ ignoreHTTPSErrors: true, viewport: { width: 1200, height: 800 } });
       page.setDefaultTimeout(8000);
+      const sockets = remoteSize && trackConnections(page);
       const base = `https://owner.${origin}`;
       const ready = page.locator('#connection-indicator[data-ready="true"]');
       const graphicsStatus = page.locator('#inline-images-status');
@@ -496,6 +504,13 @@ async function testRemoteGraphics() {
         return !!localPane && !!remotePane;
       }, 'The remote machine did not appear');
       assert.ok(localPane && remotePane);
+      if (remoteSize && sockets) {
+        await page.setViewportSize({ width: 390, height: 844 });
+        await choose(label);
+        assert.equal(remotePane.paneId, remoteSize.id);
+        await visibilityLifecycle(page, remotePane, remoteSize.probe, sockets);
+        return;
+      }
       assert.equal(await page.evaluate(key => localStorage.getItem(key), graphicsPreference), null);
       const image = (data: string) => `printf '\\033[2J\\033[4;2H\\033_Ga=T,t=d,f=100,i=1,c=6,r=2,q=2;${data}\\033\\\\\\033[8;1H'`;
       herdr('pane', 'run', localPane.paneId, image(red));
@@ -597,6 +612,7 @@ async function testRemoteGraphics() {
     await until(() => socketExists(join(folder, 'herdr.sock')), 'Remote named session did not start');
     remote('workspace', 'create', '--cwd', remoteCwd, '--label', 'Remote images');
     await until(() => socketExists(graphicsSocket), 'Remote named session has no client socket');
+    if (visibilityOnly) await startShellClient(root, session, start);
 
     // OpenSSH denies Unix-socket forwarding from an unprivileged daemon. Map
     // this user to root inside a private Linux user/mount namespace only.
@@ -636,6 +652,6 @@ async function testRemoteGraphics() {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  if (process.argv.includes('--remote')) await testRemoteGraphics();
+  if (process.argv.includes('--remote')) await testRemoteGraphics(process.argv.includes('--visibility'));
   else await testGatewayGraphics();
 }

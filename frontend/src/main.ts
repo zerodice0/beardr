@@ -10,7 +10,7 @@ import { chordFromData, physicalChord, physicalOptionText, resolveChord, type La
 import { connectTerminalGraphics, graphicsPreference, graphicsReplaced, type GraphicsViewer } from './terminal-graphics.ts';
 import { agentStatus, displayText, headingStateNames, paneColor, paneHeading, statusNames, tabName, workspaceName } from './pane-display.ts';
 import { bindPaneHeadingGesture } from './pane-heading-gesture.ts';
-import { createPaneShortcuts, navigablePanes, paneKey } from './pane-shortcuts.ts';
+import { createPaneShortcuts, paneKey } from './pane-shortcuts.ts';
 import './pane-shortcuts.css';
 import { focusTerminalKeyboard, keyboardTargetHit } from './terminal-keyboard.ts';
 import { terminalLinkHit } from './terminal-links.ts';
@@ -194,6 +194,9 @@ export async function start(transport: Transport, options: { demo?: boolean; che
   syncGraphics();
   const viewportSettling = bindTerminalViewport(byId('workbench'), () => session?.fitToContainer?.());
   let hidden = document.hidden;
+  let hideDeadline: number | undefined;
+  let hideTimer: ReturnType<typeof setTimeout> | undefined;
+  let suspended: { pane: PaneInfo; graphicsViewer?: GraphicsViewer } | undefined;
   const loadedBuild = document.querySelector<HTMLMetaElement>('meta[name="beardr-build"]')?.content;
   const updateStatus = byId('update-status');
   const reload = byId<HTMLButtonElement>('update-reload');
@@ -255,14 +258,45 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     if (retry.immediate) reconnectNow();
     else reconnectTimer = setTimeout(reconnectNow, reconnectDelay(current.attempt + 1));
   }
-  document.addEventListener('visibilitychange', () => {
-    hidden = document.hidden;
-    if (hidden) clearTimeout(reconnectTimer);
-    else {
-      if (!waiting) void checkBuild();
+  function suspendAttach() {
+    const current = session;
+    if (!current || current.finished) return;
+    suspended = { pane: current.pane, graphicsViewer: current.graphicsViewer };
+    // Clear the session before closing so neither socket can report a lost connection.
+    detach();
+    connectionAction.hidden = true;
+  }
+  function hideTab() {
+    hidden = true;
+    clearTimeout(reconnectTimer);
+    if (options.demo || hideDeadline !== undefined) return;
+    hideDeadline = Date.now() + 5000;
+    hideTimer = setTimeout(suspendAttach, 5000);
+    const terminal = session?.terminal;
+    if (terminal?.isComposing) {
+      // This is a blur on the same pane, not a pane switch. Commit while its stream is open.
+      terminal.commitComposition();
+      terminal.blur();
+    }
+  }
+  function showTab() {
+    clearTimeout(hideTimer);
+    // Pages in the back-forward cache cannot run their timer until restored.
+    if (hideDeadline !== undefined && Date.now() >= hideDeadline) suspendAttach();
+    hideDeadline = undefined;
+    hidden = false;
+    if (!waiting) void checkBuild();
+    if (suspended) {
+      const { pane, graphicsViewer } = suspended;
+      suspended = undefined;
+      selectPane(panes.find(candidate => paneKey(candidate) === paneKey(pane)) ?? pane, false, 0, graphicsViewer);
+    } else {
       reconnectNow();
     }
-  });
+  }
+  document.addEventListener('visibilitychange', () => { if (document.hidden) hideTab(); else showTab(); });
+  window.addEventListener('pagehide', hideTab);
+  window.addEventListener('pageshow', () => { if (!document.hidden) showTab(); });
   window.addEventListener('online', reconnectNow);
   const reconnecting = '다시 연결하는 중…';
   const damagedProfiles = new Set<Profile>();
@@ -978,14 +1012,6 @@ export async function start(transport: Transport, options: { demo?: boolean; che
   }
   settingsEdit.addEventListener('click', () => editProfile(settingsProfile.value as Profile));
   window.addEventListener('blur', () => cancelGestures.forEach(cancel => cancel()));
-  window.addEventListener('pagehide', detach);
-  window.addEventListener('pageshow', event => {
-    if (event.persisted) {
-      const choices = navigablePanes(panes, hosts);
-      const selected = choices.find(pane => paneButtons.get(paneKey(pane))?.getAttribute('aria-current') === 'true') ?? choices[0];
-      if (selected) selectPane(selected);
-    }
-  });
   function choosePane(pane: PaneInfo) {
     if (!hostAllowsPane(pane.host.id, hosts)) return;
     const selected = panes.find(candidate => paneKey(candidate) === paneKey(pane));
@@ -1003,6 +1029,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
   const firstPane = panes.find(pane => hostAllowsPane(pane.host.id, hosts));
   if (firstPane) selectPane(firstPane);
   else setStatus('선택할 pane이 없습니다.');
+  if (hidden) hideTab();
   const sidebar = bindSidebar({
     onTriggerPointerDown: keepCompositionFocused,
     beforeViewOpen: () => {

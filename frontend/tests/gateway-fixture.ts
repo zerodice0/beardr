@@ -131,7 +131,7 @@ cols, rows = os.get_terminal_size()
 for i in range(300):
     sys.stdout.write('\\x1b[H' + '\\n'.join(chr(65 + (i + r) % 26) * (cols - 2) for r in range(rows - 1)))
     sys.stdout.flush()
-    time.sleep(0.025)
+    time.sleep(0.008)
 print('\\r\\n19048375')
 `, { mode: 0o700 });
     await writeFile(env.HERDR_CONFIG_PATH!, `onboarding = false\n[terminal]\ndefault_shell = ${JSON.stringify(join(config, 'shell'))}\nshell_mode = "non_login"\n`);
@@ -236,9 +236,9 @@ print('\\r\\n19048375')
     }
     const result = await run({ origin: `beardr.test.ts.net:${address.port}`, root, paneCwd, issueCode, rpc, killGateway, stopGateway, startGateway,
       herdr: (...args) => execFileSync('herdr', ['--session', name, ...args], { env, timeout: 3000, encoding: 'utf8' }) });
-    // The attach outlives its last viewer, so this exercises shutdown with a live PTY.
+    // Verify the control command stops the gateway and removes its sockets.
     await stopGateway();
-    console.log('stop: CLI stopped the gateway after a live attach and both sockets were cleaned up');
+    console.log('stop: CLI stopped the gateway and both sockets were cleaned up');
     return result;
   } finally {
     for (const socket of traffic) socket.destroy();
