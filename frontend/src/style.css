@@ -224,6 +224,9 @@ button:not(:disabled):hover { border-color: rgba(255, 255, 255, .24); }
 .connection-banner[data-ready='true'] #connection-status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; padding: 0; }
 .terminal-stage { position: relative; min-height: 0; min-width: 0; padding: 6px 4px 2px max(8px, env(safe-area-inset-left)); overflow: hidden; background: var(--screen); }
 #terminal { height: 100%; width: 100%; position: relative; overflow: hidden; touch-action: none; }
+#terminal canvas { -webkit-touch-callout: none; user-select: none; }
+.terminal-touch-highlight { position: absolute; z-index: 1; pointer-events: none; background: color-mix(in srgb, var(--mint) 29%, transparent); }
+#terminal-copy { position: fixed; z-index: 2; min-width: var(--touch); min-height: var(--touch); background: var(--bezel); color: var(--mint); font-size: var(--text-meta); }
 #terminal-bottom { position: absolute; z-index: 1; inset: auto max(8px, env(safe-area-inset-right)) 6px auto; min-height: var(--touch); padding-inline: 10px; background: var(--bezel); border-color: var(--seam-strong); color: var(--mint); font-size: var(--text-meta); }
 /* The key bar is an aid, so it shares the terminal background and stays quieter
    than the text above it. Rows keep 44px touch targets; the drawn caps are 28px. */

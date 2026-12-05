@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { fileURLToPath } from 'node:url';
 import type { Browser, Page } from 'playwright';
 import type { TerminalScroll } from '../src/transport.ts';
 
@@ -118,6 +119,8 @@ export async function checkMobileLinks(browser: Browser, origin: string) {
     await touch('touchEnd', []);
     assert.deepEqual(await openedLinks(page), expected, 'Blocked OSC 8, scroll, drag, pinch and long press cannot open links');
     await noEditor(page);
+    await tap(10, 2); // Dismiss the selection from holding the OSC 8 label.
+    await noEditor(page);
     await page.context().route(autoUrl, route => route.fulfill({ body: 'Link destination', contentType: 'text/plain' }));
     await page.evaluate(() => { window.allowTerminalPopup = true; });
     const [popup] = await Promise.all([page.waitForEvent('popup'), tap(4, 6)]);
@@ -157,4 +160,137 @@ export async function checkDesktopLinks(browser: Browser, origin: string) {
     assert.deepEqual(await openedLinks(page), [openArgs(oscUrl), openArgs(autoUrl)]);
     console.log('Terminal links: mobile OSC 8, plain and soft-wrapped URLs, gesture exclusions and focus; desktop modifier clicks');
   } finally { await page.close(); }
+}
+
+export async function checkMobileSelection(browser: Browser, origin: string) {
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+    await setupFixture(page, origin);
+    const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd', points: { x: number; y: number }[]) =>
+      cdp.send('Input.dispatchTouchEvent', { type, touchPoints: points.map((point, id) => ({ ...point, id })) });
+    const position = (col: number, row: number) => cellPosition(page, col, row);
+    const tap = async (col: number, row: number) => {
+      const { x, y } = await position(col, row);
+      await page.touchscreen.tap(x, y);
+    };
+    const copy = page.getByRole('button', { name: '복사', exact: true });
+    const highlight = page.locator('.terminal-touch-highlight:visible');
+    const clipboard = () => page.evaluate(() => navigator.clipboard.readText());
+    const hold = async (col: number, row: number) => {
+      await touch('touchStart', [await position(col, row)]);
+      await highlight.first().waitFor({ timeout: 2000 });
+    };
+    const output = 'before 한글 뒤\x1b[6;1H둘째 end';
+    // Seed local scrollback to exercise viewport coordinates beyond the first buffer row.
+    await write(page, '\x1b[999;1H' + 'past output\r\n'.repeat(12) + '\x1b[2J\x1b[5;1H' + output);
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+    await hold(9, 5); // The second cell of the first wide glyph.
+    assert.equal(await canvas(page).evaluate(el => el.dispatchEvent(new PointerEvent('contextmenu', {
+      bubbles: true, cancelable: true, pointerType: 'touch',
+    }))), false, 'A touch context menu must be cancelled');
+    await touch('touchEnd', []);
+    await copy.waitFor();
+    await noEditor(page);
+    const [copyBox, markBox] = await Promise.all([copy.boundingBox(), highlight.first().boundingBox()]);
+    assert.ok(copyBox && copyBox.width >= 44 && copyBox.height >= 44 && copyBox.x >= 0 && copyBox.y >= 0 &&
+      copyBox.x + copyBox.width <= 390 && copyBox.y + copyBox.height <= 844, 'Copy has a 44px target inside the viewport');
+    assert.ok(markBox && (copyBox.y >= markBox.y + markBox.height || copyBox.y + copyBox.height <= markBox.y ||
+      copyBox.x >= markBox.x + markBox.width || copyBox.x + copyBox.width <= markBox.x), 'Copy does not cover the highlight');
+    // A later redraw must not change the text captured at release.
+    await write(page, '\x1b[5;8H바뀜');
+    await copy.tap();
+    assert.equal(await clipboard(), '한글');
+    await copy.waitFor({ state: 'hidden' });
+
+    await write(page, '\x1b[5;1H' + output);
+    await hold(8, 5);
+    await touch('touchMove', [await position(6, 6)]);
+    await touch('touchEnd', []);
+    await copy.waitFor();
+    await page.screenshot({ path: fileURLToPath(new URL('../../spike/output/phase1-final/touch-selection.png', import.meta.url)) });
+    await copy.tap();
+    assert.equal(await clipboard(), '한글 뒤\n둘째 e');
+    assert.equal(await page.evaluate(() => window.touchFixture.scrolls.some(request => request.action === 'wheel')),
+      false, 'Selection dragging sends no wheel');
+
+    await hold(2, 6);
+    await touch('touchMove', [await position(8, 5)]);
+    await touch('touchEnd', []);
+    await copy.tap();
+    assert.equal(await clipboard(), '한글 뒤\n둘째', 'Dragging up extends from the first word without splitting a wide glyph');
+
+    await write(page, `\x1b[7;1H${linkText(oscUrl, 'Open docs')}`);
+    await hold(1, 7);
+    await touch('touchEnd', []);
+    await copy.waitFor();
+    await tap(7, 7);
+    await copy.waitFor({ state: 'hidden' });
+    assert.equal(await highlight.count(), 0);
+    await noEditor(page);
+    assert.deepEqual(await openedLinks(page), [], 'Holding and dismissing on an OSC 8 label cannot open it');
+
+    await touch('touchStart', [await position(8, 5)]);
+    await touch('touchMove', [await position(8, 15)]);
+    await touch('touchEnd', []);
+    await page.waitForFunction(() => window.touchFixture.scrolls.some(request => request.action === 'wheel'));
+    assert.equal(await copy.isHidden(), true);
+
+    await hold(8, 5);
+    await touch('touchEnd', []);
+    await copy.waitFor();
+    await page.setViewportSize({ width: 360, height: 740 });
+    await copy.waitFor({ state: 'hidden' });
+    assert.equal(await highlight.count(), 0);
+
+    await hold(8, 5);
+    await touch('touchEnd', []);
+    await copy.waitFor();
+    const first = await position(8, 5);
+    const second = await position(16, 5);
+    await touch('touchStart', [first, second]);
+    await touch('touchMove', [first, await position(19, 5)]);
+    await touch('touchEnd', []);
+    await copy.waitFor({ state: 'hidden' });
+    assert.equal(await highlight.count(), 0);
+    await noEditor(page);
+
+    await hold(8, 5);
+    await touch('touchEnd', []);
+    await copy.waitFor();
+    await page.locator('#pane-toggle').tap();
+    await page.getByRole('button', { name: '셸', exact: true }).tap();
+    await copy.waitFor({ state: 'hidden' });
+    assert.equal(await highlight.count(), 0);
+  } finally {
+    await cdp.detach();
+    await page.close();
+  }
+
+  const observer = await browser.newPage({ viewport: { width: 320, height: 560 }, isMobile: true, hasTouch: true });
+  const observerCdp = await observer.context().newCDPSession(observer);
+  try {
+    await observer.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+    await setupFixture(observer, origin, false);
+    await write(observer, '\x1b[5;1H보기 전용');
+    await observer.evaluate(() => {
+      (document.activeElement as HTMLElement | null)?.blur();
+      Object.defineProperty(navigator.clipboard, 'writeText', { value: async () => { throw new Error('Denied'); } });
+    });
+    const x = await cellPosition(observer, 6, 5);
+    await observerCdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [x] });
+    await observer.locator('.terminal-touch-highlight:visible').first().waitFor();
+    await observerCdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    const copy = observer.getByRole('button', { name: '복사', exact: true });
+    await copy.focus();
+    await observer.keyboard.press('Enter');
+    assert.equal(await observer.evaluate(() => navigator.clipboard.readText()), '전용');
+    assert.equal(await copy.isHidden(), true);
+    await noEditor(observer);
+  } finally {
+    await observerCdp.detach();
+    await observer.close();
+  }
+  console.log('Mobile terminal selection: Korean, both drag directions, release snapshot, copy and fallback, focus, gestures, resize and pane cleanup');
 }

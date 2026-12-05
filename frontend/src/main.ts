@@ -17,6 +17,7 @@ import { bindTerminalPaste } from './terminal-paste.ts';
 import { bindTerminalPinch } from './terminal-pinch.ts';
 import { clampFontSize, loadTerminalPreferences, MAX_FONT_SIZE, MIN_FONT_SIZE, saveTerminalPreferences } from './terminal-preferences.ts';
 import { bindTerminalScroll } from './terminal-scroll.ts';
+import { createTerminalSelection } from './terminal-selection.ts';
 import { bindTerminalTouch } from './terminal-touch.ts';
 import { bindTerminalViewport } from './terminal-viewport.ts';
 import { hostAllowsPane, type HostStatus, type NamedId, type PaneInfo, type Stream, type StreamEnd, type Transport } from './transport.ts';
@@ -40,6 +41,7 @@ const readoutFont = byId('readout-font');
 const connectionAction = byId<HTMLButtonElement>('connection-action');
 const container = byId('terminal');
 const terminalBottom = byId<HTMLButtonElement>('terminal-bottom');
+const terminalCopy = byId<HTMLButtonElement>('terminal-copy');
 const pasteDialog = byId<HTMLDialogElement>('paste-dialog');
 const bar = byId('keybar');
 const strip = byId('key-strip');
@@ -610,6 +612,9 @@ export async function start(transport: Transport, options: { demo?: boolean; che
       const input = container.querySelector('textarea');
       input?.setAttribute('aria-label', `${displayText(pane.label, 80) || pane.paneId} 터미널 입력`);
       const canvas = container.querySelector('canvas');
+      const selection = canvas && createTerminalSelection(terminal, canvas, container, terminalCopy, current.events.signal,
+        () => showNotice('선택한 텍스트를 복사하지 못했습니다. 클립보드 권한을 확인하세요.'));
+      terminalBottom.addEventListener('click', () => selection?.clear(), { signal: current.events.signal });
       const pinching = canvas ? bindTerminalPinch(container, canvas, () => preferences.fontSize,
         size => {
           if (session !== current) return;
@@ -619,10 +624,11 @@ export async function start(transport: Transport, options: { demo?: boolean; che
           }
           changeFontSize(size);
         }, current.events.signal, {
-          onPinchStart: () => current.scroll?.reset(),
+          onPinchStart: () => { selection?.clear(); current.scroll?.reset(); },
           preview: size => flashReadout('pinch', size),
         }) : () => false;
       const fitTerminal = () => {
+        selection?.clear();
         if (terminal.options.fontSize !== preferences.fontSize) terminal.options.fontSize = preferences.fontSize;
         // Measure once at the final size; Terminal ignores an unchanged grid.
         const size = fit.proposeDimensions();
@@ -641,7 +647,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
         reportError: error => showNotice(`터미널을 스크롤하지 못했습니다. ${message(error)}`),
         focusInput: () => terminal.focus(),
       });
-      if (canvas) bindTerminalTouch(container, canvas, current.events.signal, terminalLinkHit(terminal, canvas));
+      if (canvas && selection) bindTerminalTouch(container, canvas, current.events.signal, terminalLinkHit(terminal, canvas), selection);
       syncGraphics();
       imageAttachment.setTarget(stream, pane.host.id !== 'local');
       let pasting = false;
