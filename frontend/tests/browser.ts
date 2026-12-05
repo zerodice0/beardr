@@ -14,7 +14,7 @@ const evidence = fileURLToPath(new URL('../../spike/output/phase1-final/', impor
 const server = await createServer({ root, server: { host: '127.0.0.1', port: 0 } });
 
 async function ready(page: Page) {
-  await page.getByText('재생 중', { exact: true }).waitFor();
+  await page.locator('#connection-indicator[data-ready="true"]').waitFor();
   await page.locator('#terminal canvas').first().waitFor();
   await page.waitForFunction(() => document.querySelector('#dimensions')?.textContent?.includes('×'));
 }

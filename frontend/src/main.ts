@@ -11,6 +11,7 @@ import { clampFontSize, loadTerminalPreferences, MAX_FONT_SIZE, MIN_FONT_SIZE, s
 import { bindTerminalViewport } from './terminal-viewport.ts';
 import type { HostStatus, NamedId, PaneInfo, Stream, StreamEnd, Transport } from './transport.ts';
 import { GatewayError } from './web-transport.ts';
+import { isTransientEnd, reconnectDelay } from './reconnect.ts';
 import './style.css';
 
 const panel = byId('pane-panel');
@@ -19,6 +20,8 @@ const paneList = byId('pane-list');
 const title = byId('pane-title');
 const path = byId('pane-path');
 const status = byId('connection-status');
+const connectionBanner = byId('connection-banner');
+const connectionIndicator = byId('connection-indicator');
 const dimensions = byId('dimensions');
 const connectionAction = byId<HTMLButtonElement>('connection-action');
 const container = byId('terminal');
@@ -96,13 +99,14 @@ window.addEventListener('pointerdown', event => {
 
 function setStatus(text: string, ready = false) {
   status.textContent = text;
-  if (status.parentElement) status.parentElement.dataset.ready = String(ready);
+  connectionBanner.dataset.ready = String(ready);
+  connectionIndicator.dataset.ready = String(ready);
 }
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-export async function start(transport: Transport, options: { demo?: boolean; onConnectionError?: () => Promise<void> } = {}) {
+export async function start(transport: Transport, options: { demo?: boolean; checkAccess?: () => Promise<boolean> } = {}) {
   async function readPanes() {
     try { return await transport.listPanes(); }
     catch (error) {
@@ -125,19 +129,56 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
   try { storage = localStorage; } catch { /* Storage may be blocked by the browser. */ }
   const preferences = loadTerminalPreferences(storage);
   let session: { pane: PaneInfo; terminal: Terminal; events: AbortController; stream?: Stream; cancelPaste?: () => void;
-    observer?: ResizeObserver; fitToContainer?: () => void; finished?: boolean } | undefined;
+    observer?: ResizeObserver; fitToContainer?: () => void; finished?: boolean; attempt: number } | undefined;
   const viewportSettling = bindTerminalViewport(byId('workbench'), () => session?.fitToContainer?.());
-  let hidden = document.visibilityState === 'hidden';
-  let visibilityCycle = Number(hidden);
-  let shownAt = -Infinity;
-  let retriedCycle = 0;
+  let hidden = document.hidden;
+  let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  let waiting: { current: NonNullable<typeof session>; checking: boolean; immediate?: boolean } | undefined;
+  function cancelReconnect() {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = undefined;
+    waiting = undefined;
+  }
+  function reconnectNow() {
+    if (!waiting || hidden) return;
+    if (waiting.checking) {
+      waiting.immediate = true;
+      return;
+    }
+    const { current } = waiting;
+    cancelReconnect();
+    if (session === current) selectPane(current.pane, false, current.attempt + 1);
+  }
+  async function scheduleReconnect(current: NonNullable<typeof session>, reason: StreamEnd) {
+    const checkAccess = reason.kind === 'error' ? options.checkAccess : undefined;
+    const retry: NonNullable<typeof waiting> = { current, checking: Boolean(checkAccess) };
+    waiting = retry;
+    if (hidden && reason.kind === 'flow-control') setStatus(`출력 확인 지연으로 연결이 끊겼습니다. (${reason.code})`);
+    else setStatus(reconnecting(current.attempt + 1));
+    if (checkAccess) {
+      // A WebSocket close cannot report a rejected upgrade's HTTP status. Check
+      // before retrying, but keep retrying if the gateway itself is unreachable.
+      const allowed = await checkAccess().catch(() => true);
+      if (waiting !== retry) return;
+      if (!allowed) {
+        cancelReconnect();
+        connectionAction.hidden = true;
+        setStatus('이 기기를 다시 페어링하세요.');
+        return;
+      }
+      retry.checking = false;
+    }
+    if (hidden) return;
+    if (retry.immediate) reconnectNow();
+    else reconnectTimer = setTimeout(reconnectNow, reconnectDelay(current.attempt + 1));
+  }
   document.addEventListener('visibilitychange', () => {
-    const nextHidden = document.visibilityState === 'hidden';
-    if (nextHidden === hidden) return;
-    hidden = nextHidden;
-    if (hidden) visibilityCycle++;
-    else shownAt = performance.now();
+    hidden = document.hidden;
+    if (hidden) clearTimeout(reconnectTimer);
+    else reconnectNow();
   });
+  window.addEventListener('online', reconnectNow);
+  const reconnecting = (attempt: number) => `다시 연결하는 중… (${attempt}번째)`;
   const damagedProfiles = new Set<Profile>();
   const overflowObserver = new ResizeObserver(updateOverflow);
   overflowObserver.observe(strip);
@@ -320,6 +361,7 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
   }
 
   function detach() {
+    cancelReconnect();
     const current = session;
     session = undefined;
     ready = false;
@@ -355,6 +397,7 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
   }
 
   function enableConnectionAction(label: string, current: NonNullable<typeof session>, takeover = false) {
+    connectionAction.disabled = false;
     connectionAction.textContent = label;
     connectionAction.onclick = () => { if (session === current) selectPane(current.pane, takeover); };
     connectionAction.hidden = false;
@@ -374,19 +417,7 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
         setStatus('다른 클라이언트가 연결을 가져갔습니다.');
         enableConnectionAction('다시 가져오기', current, true);
         break;
-      case 'flow-control': {
-        setStatus(`출력 확인 지연으로 연결이 끊겼습니다. (${reason.code})`);
-        // A frozen tab may not receive its close until it becomes visible again.
-        if (retriedCycle === visibilityCycle || (!hidden && performance.now() - shownAt > 5000)) break;
-        retriedCycle = visibilityCycle;
-        const reconnect = () => {
-          if (!hidden && session === current) selectPane(current.pane);
-        };
-        if (hidden) document.addEventListener('visibilitychange', reconnect, { signal: current.events.signal });
-        else reconnect();
-        if (session !== current) return;
-        break;
-      }
+      case 'flow-control': void scheduleReconnect(current, reason); break;
       case 'pty-exit': setStatus(reason.exitCode === undefined ? '터미널 종료' : `터미널 종료 (${reason.exitCode})`); break;
       case 'error':
         if (reason.error instanceof GatewayError && reason.error.code === 'attach_busy') {
@@ -396,10 +427,14 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
           setStatus(message(reason.error));
           if (reason.error.code === 'unknown_host') connectionAction.hidden = true;
           void refreshPanes();
+        } else if (isTransientEnd(reason)) {
+          void scheduleReconnect(current, reason);
         } else {
-          setStatus('연결 오류');
-          showNotice(message(reason.error));
-          void options.onConnectionError?.().catch(() => {});
+          setStatus(message(reason.error));
+          if (reason.error instanceof GatewayError && (reason.error.code === 'unauthenticated' || reason.error.status === 401)) {
+            connectionAction.hidden = true;
+            void options.checkAccess?.().catch(() => {});
+          }
         }
         break;
     }
@@ -415,6 +450,7 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
         if (chunk.data.byteLength) current.terminal.write(chunk.data);
         stream.ack(chunk.offset);
         if (chunk.snapshotRole === 'observer' && !ready && !current.finished && !options.demo) {
+          current.attempt = 0;
           setStatus('보기 중 · 입력권 대기');
           enableConnectionAction('연결 가져오기', current, true);
         }
@@ -425,12 +461,13 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
     }
   }
 
-  function selectPane(pane: PaneInfo, takeover = false) {
+  function selectPane(pane: PaneInfo, takeover = false, attempt = 0) {
     if (session && paneKey(session.pane) === paneKey(pane) && !session.finished && !takeover) return;
     detach();
-    connectionAction.hidden = true;
+    connectionAction.hidden = !attempt;
+    connectionAction.disabled = Boolean(attempt);
     showNotice();
-    setStatus('연결 중');
+    setStatus(attempt ? reconnecting(attempt) : '연결 중');
     dimensions.textContent = '';
     bar.scrollLeft = 0;
     title.textContent = pane.label;
@@ -455,7 +492,7 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
       theme: { background: '#101a21', foreground: '#eff5ed', cursor: '#91ddcb' },
     });
     const fit = new FitAddon();
-    const current: NonNullable<typeof session> = { pane, terminal, events: new AbortController() };
+    const current: NonNullable<typeof session> = { pane, terminal, events: new AbortController(), attempt };
     session = current;
     try {
       terminal.loadAddon(fit);
@@ -530,6 +567,7 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
       void stream.inputReady.then(allowed => {
         if (!allowed || session !== current || current.finished) return;
         ready = true;
+        current.attempt = 0;
         edit.disabled = false;
         setStatus(options.demo ? '재생 중' : '연결됨', true);
         connectionAction.hidden = true;
@@ -540,8 +578,8 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
       if (profile === 'pi') void refreshBindings(current, readPath(pane.host.id));
     } catch (error) {
       detach();
-      setStatus('연결 오류');
-      showNotice(message(error));
+      connectionAction.hidden = true;
+      setStatus(`연결 오류: ${message(error)}`);
       renderBar();
     }
   }
@@ -692,7 +730,5 @@ export async function start(transport: Transport, options: { demo?: boolean; onC
 }
 
 export function showStartupError(error: unknown) {
-  setStatus('불러오기 실패');
-  notice.hidden = false;
-  notice.textContent = message(error);
+  setStatus(`불러오기 실패: ${message(error)}`);
 }

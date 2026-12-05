@@ -20,7 +20,7 @@ async function waitForSocket(path: string, process: ChildProcess) {
 }
 
 export async function withGateway<T>(evidence: string, run: (fixture: {
-  origin: string; issueCode(): Promise<string>;
+  origin: string; issueCode(): Promise<string>; killGateway(): Promise<void>; stopGateway(): Promise<void>; startGateway(): Promise<void>;
 }) => Promise<T>) {
   if (process.getuid === undefined) throw new Error('The gateway fixture requires Unix sockets');
   const repo = fileURLToPath(new URL('../../', import.meta.url));
@@ -101,9 +101,22 @@ print('\\r\\n19048375')
     await waitForSocket(herdrSocket, herdr);
     execFileSync('herdr', ['--session', name, 'workspace', 'create', '--cwd', root, '--label', 'Gateway test'], { env, timeout: 3000 });
     const gatewayBin = join(repo, 'target/debug/beardr-gateway');
-    const gateway = start('gateway', gatewayBin, ['run']);
     const backend = join(state, 'http.sock');
-    await waitForSocket(backend, gateway);
+    const control = join(state, 'ctl.sock');
+    let gateway: ChildProcess;
+    let runs = 0;
+    async function startGateway() {
+      gateway = start(runs++ ? `gateway-${runs}` : 'gateway', gatewayBin, ['run']);
+      await waitForSocket(backend, gateway);
+    }
+    async function killGateway() {
+      const exited = once(gateway, 'exit');
+      if (!gateway.kill('SIGKILL')) throw new Error('Could not kill the fixture gateway');
+      await exited;
+      // A killed process cannot unlink sockets; don't let waitForSocket see stale paths.
+      await Promise.all([rm(backend, { force: true }), rm(control, { force: true })]);
+    }
+    await startGateway();
     const key = join(root, 'key.pem'), cert = join(root, 'cert.pem');
     execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
       '-subj', '/CN=beardr.test.ts.net', '-keyout', key, '-out', cert], { stdio: 'ignore' });
@@ -149,16 +162,19 @@ print('\\r\\n19048375')
         socket.write('code\n');
       });
     }
-    const result = await run({ origin: `beardr.test.ts.net:${address.port}`, issueCode });
-    // The attach outlives its last viewer, so this exercises shutdown with a live PTY.
-    const exited = once(gateway, 'exit');
-    const stopped = execFileSync(gatewayBin, ['stop'], { env, cwd: repo, timeout: 6000, encoding: 'utf8' });
-    if (!stopped.includes('beardr gateway stopped')) throw new Error('Gateway did not confirm stop');
-    if (await Promise.race([exited.then(([code]) => code), pause(2500, 'timeout', { ref: false })]) !== 0
-        || await stat(backend).then(() => true, () => false)
-        || await stat(join(state, 'ctl.sock')).then(() => true, () => false)) {
-      throw new Error('Gateway did not exit cleanly or left socket paths behind');
+    async function stopGateway() {
+      const exited = once(gateway, 'exit');
+      const stopped = execFileSync(gatewayBin, ['stop'], { env, cwd: repo, timeout: 6000, encoding: 'utf8' });
+      if (!stopped.includes('beardr gateway stopped')) throw new Error('Gateway did not confirm stop');
+      if (await Promise.race([exited.then(([code]) => code), pause(2500, 'timeout', { ref: false })]) !== 0
+          || await stat(backend).then(() => true, () => false)
+          || await stat(control).then(() => true, () => false)) {
+        throw new Error('Gateway did not exit cleanly or left socket paths behind');
+      }
     }
+    const result = await run({ origin: `beardr.test.ts.net:${address.port}`, issueCode, killGateway, stopGateway, startGateway });
+    // The attach outlives its last viewer, so this exercises shutdown with a live PTY.
+    await stopGateway();
     console.log('stop: CLI stopped the gateway after a live attach and both sockets were cleaned up');
     return result;
   } finally {

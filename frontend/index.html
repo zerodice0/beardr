@@ -34,10 +34,7 @@
         <h2 id="pane-title">선택한 pane</h2>
         <p class="pane-meta"><span id="pane-path" class="path"></span><span class="profile"><span class="visually-hidden">키 바 프리셋 </span><span id="profile" class="profile-token"></span></span></p>
       </div>
-      <div class="connection-controls">
-        <p class="terminal-state"><span aria-hidden="true" class="status-dot"></span><span id="connection-status" role="status">불러오는 중</span><span id="dimensions"></span></p>
-        <button id="connection-action" type="button" hidden></button>
-      </div>
+      <p id="connection-indicator" class="terminal-state"><span aria-hidden="true" class="status-dot"></span><span id="dimensions"></span></p>
     </header>
     <nav id="pane-panel" aria-labelledby="panes-title">
       <header class="panel-head">
@@ -59,6 +56,10 @@
       </footer>
     </nav>
     <main aria-labelledby="pane-title">
+      <div id="connection-banner" class="connection-banner">
+        <p id="connection-status" role="status">불러오는 중</p>
+        <button id="connection-action" type="button" hidden></button>
+      </div>
       <div class="terminal-stage">
         <div id="terminal" role="region" aria-labelledby="pane-title"></div>
       </div>

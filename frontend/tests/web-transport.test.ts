@@ -1,3 +1,4 @@
+import { isTransientEnd } from '../src/reconnect.ts';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
@@ -104,6 +105,14 @@ test('PTY exit code, attach busy and invalid offsets are distinguished', async (
   invalid.socket.open();
   invalid.socket.receive({ ...snapshot, offset: 4 });
   assert.equal((await invalid.stream.ended).kind, 'error');
+});
+
+test('gateway shutdown and service restart close codes are retryable; clean close is not', async () => {
+  for (const code of [1000, 1001, 1012]) {
+    const { socket, stream } = attach();
+    socket.disconnect(code, code === 1000 ? 'normal' : 'gateway-stopping');
+    assert.equal(isTransientEnd(await stream.ended), code !== 1000);
+  }
 });
 
 test('pane_not_found ends the stream and preserves the reason from a close frame', async () => {

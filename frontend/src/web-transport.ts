@@ -82,6 +82,10 @@ function dimensions(cols: number, rows: number) {
 function endReason(reason: unknown, exitCode?: unknown): StreamEnd | undefined {
   switch (reason) {
     case 'normal': return { kind: 'normal' };
+    case 'attach_busy':
+    case 'pane_not_found':
+    case 'terminal_not_found':
+    case 'unauthenticated':
     case 'unknown_host':
     case 'machine_unavailable':
     case 'machine_auth_required':
@@ -137,8 +141,8 @@ export function webSocketStream(socket: WebSocket, attach: Attach): Stream {
   socket.addEventListener('close', event => {
     const reason = event.code === 4008 ? endReason('flow-control') : event.code === 4009 ? endReason('takeover')
       : event.code === 1000 ? endReason(event.reason === 'pty-exit' ? 'pty-exit' : 'normal') : undefined;
-    const code = event.reason === 'attach_busy' || event.reason === 'pane_not_found' ? event.reason : 'error';
-    finish(reason ?? { kind: 'error', error: new GatewayError(code) });
+    const detailedError = event.code === 1001 || event.code === 1012 ? undefined : endReason(event.reason);
+    finish(reason ?? (detailedError?.kind === 'error' ? detailedError : { kind: 'error', error: new GatewayError('error') }));
   });
   socket.addEventListener('message', event => {
     if (closed) return;

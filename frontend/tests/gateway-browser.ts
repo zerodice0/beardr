@@ -7,16 +7,19 @@ import { withGateway } from './gateway-fixture.ts';
 import { checkRenderedFont, recordTerminalFont } from './terminal-font-browser.ts';
 
 const evidence = fileURLToPath(new URL('../../spike/output/web-gateway/', import.meta.url));
+const reconnectEvidence = fileURLToPath(new URL('../../spike/output/reconnect/', import.meta.url));
 const fontEvidence = fileURLToPath(new URL('../../spike/output/font/', import.meta.url));
 type Frame = { type: string; id?: number; offset?: number; data?: string; keys?: string[]; cols?: number; rows?: number; role?: string };
-const ready = (page: Page) => page.getByText('연결됨', { exact: true }).waitFor();
+const ready = (page: Page) => page.locator('#connection-indicator[data-ready="true"]').waitFor();
 const observe = (page: Page) => {
   const sent: Frame[] = [], received: Frame[] = [];
+  let sockets = 0;
   page.on('websocket', ws => {
+    sockets++;
     ws.on('framesent', event => sent.push(JSON.parse(event.payload.toString())));
     ws.on('framereceived', event => received.push(JSON.parse(event.payload.toString())));
   });
-  return { sent, received, output(from = 0) {
+  return { sent, received, get sockets() { return sockets; }, output(from = 0) {
     return Buffer.concat(received.slice(from).filter(frame => frame.type === 'snapshot' || frame.type === 'pty-data')
       .map(frame => Buffer.from(frame.data ?? '', 'base64'))).toString('utf8');
   } };
@@ -60,7 +63,7 @@ async function paste(page: Page, text: string, source: 'paste' | 'beforeinput' =
   }, { text, source });
 }
 
-await withGateway(evidence, async ({ origin, issueCode }) => {
+await withGateway(evidence, async ({ origin, issueCode, killGateway, stopGateway, startGateway }) => {
   const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH || undefined,
     args: ['--no-proxy-server', '--host-resolver-rules=MAP *.beardr.test.ts.net 127.0.0.1', ...(process.platform === 'linux'
       ? ['--use-gl=angle', '--use-angle=gl-egl', '--ignore-gpu-blocklist', '--enable-gpu-rasterization'] : [])] });
@@ -273,6 +276,16 @@ await withGateway(evidence, async ({ origin, issueCode }) => {
     await owner.getByRole('button', { name: '다시 가져오기' }).click();
     await ready(owner);
     await mobile.getByText('다른 클라이언트가 연결을 가져갔습니다.').waitFor();
+    await mkdir(reconnectEvidence, { recursive: true });
+    const mobileBanner = mobile.locator('#connection-banner');
+    const takeover = mobileBanner.getByText('다른 클라이언트가 연결을 가져갔습니다.');
+    const takeoverSockets = deviceFrames.sockets;
+    await mobile.screenshot({ path: `${reconnectEvidence}takeover-390x844.png` });
+    await mobile.evaluate(() => window.dispatchEvent(new Event('online')));
+    await pause(750);
+    assert.equal(deviceFrames.sockets, takeoverSockets);
+    assert.equal(await takeover.isVisible(), true);
+    assert.equal(await mobileBanner.getByRole('button', { name: '다시 가져오기' }).isVisible(), true);
     assert.ok(frames.sent.some(frame => frame.type === 'take-over'));
     assert.ok(deviceFrames.sent.some(frame => frame.type === 'take-over'));
     console.log('pairing: 401 + 4 tries, QR removed, replay, 390×844, takeover in both directions');
@@ -333,6 +346,39 @@ await withGateway(evidence, async ({ origin, issueCode }) => {
 
     await mobile.getByRole('button', { name: '다시 가져오기' }).click();
     await ready(mobile);
+    assert.equal((await mobileBanner.boundingBox())?.height, 0, 'Connected banner must take no screen space');
+    await mobile.screenshot({ path: `${reconnectEvidence}connected-390x844.png` });
+    const beforeRestart = deviceFrames.sent.length;
+    const restartSockets = deviceFrames.sockets;
+    const ownerSockets = frames.sockets;
+    await killGateway();
+    await mobileBanner.getByText('다시 연결하는 중… (1번째)', { exact: true }).waitFor();
+    await mobileBanner.getByRole('button', { name: '다시 연결', exact: true }).waitFor();
+    assert.equal(await mobile.locator('#key-notice').isHidden(), true);
+    await mobile.screenshot({ path: `${reconnectEvidence}reconnecting-390x844.png` });
+    const lateAttempt = mobileBanner.getByText('다시 연결하는 중… (6번째)', { exact: true });
+    await lateAttempt.waitFor({ timeout: 30000 });
+    assert.ok(deviceFrames.sockets >= restartSockets + 5, 'Must keep trying while the gateway is down');
+    assert.equal(frames.sockets, ownerSockets, 'Takeover must not retry even through a gateway outage');
+    await mobile.screenshot({ path: `${reconnectEvidence}still-retrying-390x844.png` });
+    await startGateway();
+    // The online event bypasses the next backoff without using the manual button.
+    await mobile.evaluate(() => window.dispatchEvent(new Event('online')));
+    await ready(mobile);
+    assert.deepEqual(deviceFrames.sent.slice(beforeRestart).filter(frame => ['input', 'send-keys', 'take-over'].includes(frame.type)), []);
+    assert.equal(deviceFrames.sent.slice(beforeRestart).filter(frame => frame.type === 'attach').length, 1);
+    assert.equal((await mobileBanner.boundingBox())?.height, 0);
+    console.log('reconnect: SIGKILL, 5 failed retries, online bypasses backoff after restart; takeover stays stopped and no input replays');
+
+    const beforeStop = deviceFrames.sent.length;
+    await stopGateway();
+    await mobileBanner.getByText('다시 연결하는 중… (1번째)', { exact: true }).waitFor();
+    await startGateway();
+    await ready(mobile);
+    assert.equal(deviceFrames.sent.slice(beforeStop).filter(frame => frame.type === 'attach').length, 1);
+    assert.equal(frames.sockets, ownerSockets);
+    console.log('reconnect: CLI stop/start recovers without an online event or button; retry count reset');
+
     await owner.getByRole('button', { name: '페어링된 기기' }).click();
     const devices = owner.getByRole('dialog', { name: '페어링된 기기' });
     await devices.getByRole('button', { name: /기기 해지/ }).waitFor();

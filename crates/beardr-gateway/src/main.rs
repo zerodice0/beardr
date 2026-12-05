@@ -454,6 +454,7 @@ async fn run(config: Config) -> Result<()> {
         dist: config.dist,
         terminals: Terminals::new(shutdown.clone()),
         stop,
+        sockets: watch::channel(()).0,
         revocations,
     });
     let ctl_task = tokio::spawn(control(ctl, app.clone(), status));
@@ -473,7 +474,12 @@ async fn run(config: Config) -> Result<()> {
     server.abort();
     ctl_task.abort();
     // The terminal workers observe stop, close their PTYs and reap all attach children.
-    let _ = tokio::join!(app.terminals.wait_for_exit(), machine_task);
+    // Give upgraded sockets time to tell the browser that we are going away.
+    let _ = tokio::join!(
+        app.terminals.wait_for_exit(),
+        machine_task,
+        timeout(Duration::from_secs(1), app.sockets.closed()),
+    );
     drop(backend_path);
     drop(control_path);
     outcome

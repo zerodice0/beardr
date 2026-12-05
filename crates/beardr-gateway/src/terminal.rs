@@ -39,6 +39,8 @@ const FRAME: &[u8] = b"\x1b[?2026h";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum End {
     Normal,
+    GatewayStopping,
+    Unauthenticated,
     Takeover,
     Flow,
     Exited(Option<i32>),

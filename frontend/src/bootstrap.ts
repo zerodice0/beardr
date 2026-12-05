@@ -24,8 +24,10 @@ async function boot() {
   showWorkbench();
   if (access.role === 'owner') manageDevices();
   await start(new WebSocketTransport(), {
-    async onConnectionError() {
-      if (access.role === 'device' && await currentAccess() === null) location.reload();
+    async checkAccess() {
+      if (await currentAccess(AbortSignal.timeout(3000))) return true;
+      location.reload();
+      return false;
     },
   }).catch(showStartupError);
 }

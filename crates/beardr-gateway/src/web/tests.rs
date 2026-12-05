@@ -72,6 +72,7 @@ fn app(dir: &Path, socket: PathBuf) -> Arc<App> {
         dist: dir.into(),
         terminals: Terminals::new(rx),
         stop,
+        sockets: watch::channel(()).0,
         revocations: watch::channel(0).0,
     })
 }
@@ -414,8 +415,48 @@ async fn isolated_herdr_gateway_roundtrip() {
     }
     let close = first.next().await.unwrap().unwrap();
     assert!(matches!(close, WsMessage::Close(Some(frame)) if u16::from(frame.code) == 4009));
+    // Shutdown tells the active writer to reconnect, rather than reporting a normal PTY end.
     app.stop.send_replace(true);
+    let close = timeout(Duration::from_secs(2), async {
+        while let Some(frame) = takeover.next().await {
+            if let WsMessage::Close(close) = frame.unwrap() {
+                return close;
+            }
+        }
+        None
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(u16::from(close.code), 1001);
+    assert_eq!(close.reason, "gateway-stopping");
     app.terminals.wait_for_exit().await;
+    web.abort();
+    local.abort();
+}
+
+#[tokio::test]
+async fn gateway_shutdown_closes_a_socket_waiting_for_attach() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(dir.path(), dir.path().join("no-herdr.sock"));
+    let local = fake_local(&app.local.0).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let web = tokio::spawn(axum::serve(listener, router(app.clone())).into_future());
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_request(addr, ORIGIN))
+        .await
+        .unwrap();
+    app.stop.send_replace(true);
+    let frame = timeout(Duration::from_secs(1), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(frame, WsMessage::Close(Some(frame))
+        if u16::from(frame.code) == 1001 && frame.reason == "gateway-stopping"));
+    timeout(Duration::from_secs(1), app.sockets.closed())
+        .await
+        .unwrap();
     web.abort();
     local.abort();
 }
@@ -1482,7 +1523,14 @@ esac
             .status(),
         StatusCode::NO_CONTENT
     );
-    assert_eq!(non_output(&mut guest).await["code"], "error");
+    assert_eq!(non_output(&mut guest).await["code"], "unauthenticated");
+    let close = timeout(Duration::from_secs(2), guest.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(close, WsMessage::Close(Some(frame))
+        if u16::from(frame.code) == 1008 && frame.reason == "unauthenticated"));
     let attach_pid = std::fs::read_to_string(control.with_extension("attach"))
         .unwrap()
         .parse::<i32>()

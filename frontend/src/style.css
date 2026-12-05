@@ -105,14 +105,11 @@ button:not(:disabled):hover { border-color: rgba(255, 255, 255, .24); }
 .profile { flex: none; }
 .profile::before { content: '· '; }
 .profile-token { color: var(--dim); }
-.connection-controls { grid-row: 1; grid-column: 3; display: flex; align-items: center; justify-content: flex-end; gap: 8px; min-width: 0; }
-.terminal-state { display: flex; gap: 6px; align-items: center; min-width: 0; color: var(--dim); font-size: var(--text-meta); white-space: nowrap; }
-#connection-status { overflow: hidden; text-overflow: ellipsis; }
-.status-dot { flex: 0 0 6px; height: 6px; border-radius: 50%; background: var(--faint); }
+.terminal-state { grid-row: 1; grid-column: 3; display: flex; gap: 6px; align-items: center; min-width: 0; padding-inline: 6px; }
+.status-dot { flex: 0 0 6px; height: 6px; border-radius: 50%; background: var(--amber); }
 .terminal-state[data-ready='true'] .status-dot { background: var(--mint); }
-.topbar:has(#connection-action:not([hidden])) .status-dot { background: var(--amber); }
 #dimensions { font: var(--text-caption) var(--mono); font-variant-numeric: tabular-nums; color: var(--faint); }
-#connection-action { flex: none; min-height: 32px; padding-inline: 10px; font-size: var(--text-meta); font-weight: 600; color: var(--mint); border-color: rgba(145, 221, 203, .4); background: transparent; }
+
 
 /* Pane list: a drawer that opens on demand; a side rail on wide screens. */
 #pane-panel { display: none; flex-direction: column; background: var(--bezel); overflow: auto; }
@@ -150,7 +147,14 @@ button:not(:disabled):hover { border-color: rgba(255, 255, 255, .24); }
 .pane-choice[aria-current='true'] { background: var(--key); color: var(--glyph); font-weight: 600; box-shadow: inset 2px 0 var(--mint); }
 
 /* Terminal and key bar */
-.workbench > main { grid-row: 2; grid-column: -2; min-width: 0; min-height: 0; display: grid; grid-template-rows: minmax(0, 1fr) auto; }
+.workbench > main { grid-row: 2; grid-column: -2; min-width: 0; min-height: 0; display: grid; grid-template-rows: minmax(0, 1fr) auto; position: relative; isolation: isolate; }
+.connection-banner { position: absolute; inset: 0 0 auto; z-index: 1; display: flex; background: var(--bezel); align-items: center; justify-content: space-between; gap: 8px; min-width: 0; padding: 4px max(8px, env(safe-area-inset-right)) 4px max(8px, env(safe-area-inset-left)); border-bottom: 1px solid var(--seam); color: var(--amber); }
+#connection-status { padding-block: 6px; overflow-wrap: anywhere; text-wrap: pretty; font-variant-numeric: tabular-nums; }
+#connection-action { flex: none; min-height: var(--touch); padding-inline: 10px; font-size: var(--text-meta); font-weight: 600; color: var(--mint); border-color: rgba(145, 221, 203, .4); background: transparent; }
+#connection-action:disabled { color: var(--faint); }
+/* Collapse the strip but keep its live status available to assistive technology. */
+.connection-banner[data-ready='true'] { padding-block: 0; border: 0; }
+.connection-banner[data-ready='true'] #connection-status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; padding: 0; }
 .terminal-stage { min-height: 0; min-width: 0; padding: 6px 4px 2px max(8px, env(safe-area-inset-left)); overflow: hidden; background: var(--screen); }
 #terminal { height: 100%; width: 100%; position: relative; overflow: hidden; touch-action: pan-x pan-y; }
 .key-deck { min-width: 0; border-top: 1px solid var(--seam); background: var(--bezel); padding-bottom: env(safe-area-inset-bottom); }
@@ -238,8 +242,6 @@ input, select { min-height: 36px; padding: 6px 8px; width: 100%; min-width: 0; b
   .pane-choice { min-height: var(--touch); }
 }
 @media (max-width: 599px) {
-  /* Narrow screens wrap the take-over control under the title instead of squeezing it. */
-  .topbar:has(#connection-action:not([hidden])) .connection-controls { grid-row: 2; grid-column: 1 / -1; justify-content: space-between; padding: 4px 6px 4px 8px; }
   .keycap { padding-inline: 6px; }
 }
 @media (min-width: 600px) {

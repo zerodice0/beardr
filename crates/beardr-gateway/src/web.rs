@@ -47,6 +47,7 @@ pub struct App {
     pub dist: PathBuf,
     pub terminals: Terminals,
     pub stop: watch::Sender<bool>,
+    pub sockets: watch::Sender<()>,
     pub revocations: watch::Sender<u64>,
 }
 
@@ -528,10 +529,18 @@ async fn upgrade(State(app): State<Shared>, headers: HeaderMap, ws: WebSocketUpg
         Ok(access) => access,
         Err(err) => return err.response(),
     };
+    // Hold a receiver until the upgraded socket has sent its shutdown frame.
+    let socket_lifetime = app.sockets.subscribe();
+    if *app.stop.borrow() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     ws.max_message_size(256 * 1024)
         .max_frame_size(256 * 1024)
         .max_write_buffer_size(512 * 1024)
-        .on_upgrade(move |socket| serve_socket(socket, app, access))
+        .on_upgrade(move |socket| async move {
+            let _socket_lifetime = socket_lifetime;
+            serve_socket(socket, app, access).await;
+        })
 }
 
 #[derive(Deserialize)]
@@ -608,6 +617,8 @@ async fn output(ws: &mut WebSocket, name: &str, chunk: &Chunk) -> Result<(), End
 async fn close(ws: &mut WebSocket, end: End) {
     let (code, reason) = match &end {
         End::Normal => (1000, "normal"),
+        End::GatewayStopping => (1001, "gateway-stopping"),
+        End::Unauthenticated => (1008, "unauthenticated"),
         End::Takeover => (4009, "takeover"),
         End::Flow => (4008, "flow-control"),
         End::Exited(_) => (1000, "pty-exit"),
@@ -618,16 +629,19 @@ async fn close(ws: &mut WebSocket, end: End) {
     };
     let msg = match end {
         End::Exited(Some(exit_code)) => {
-            json!({"type":"pty-exit", "reason":reason, "exitCode":exit_code})
+            Some(json!({"type":"pty-exit", "reason":reason, "exitCode":exit_code}))
         }
-        End::Busy | End::PaneNotFound | End::Machine(_) | End::Error => {
-            json!({"type":"error", "code":reason})
+        End::GatewayStopping => None,
+        End::Unauthenticated | End::Busy | End::PaneNotFound | End::Machine(_) | End::Error => {
+            Some(json!({"type":"error", "code":reason}))
         }
-        _ => json!({"type":"pty-exit", "reason":reason}),
+        _ => Some(json!({"type":"pty-exit", "reason":reason})),
     };
     // A blocked write should not keep holding a PTY subscription during teardown.
     let _ = timeout(Duration::from_millis(250), async {
-        let _ = ws.send(Message::Text(msg.to_string().into())).await;
+        if let Some(msg) = msg {
+            let _ = ws.send(Message::Text(msg.to_string().into())).await;
+        }
         let _ = ws
             .send(Message::Close(Some(CloseFrame {
                 code,
@@ -665,9 +679,16 @@ async fn next(
 }
 
 async fn serve_socket(mut ws: WebSocket, app: Shared, access: Access) {
-    let end = socket(&mut ws, &app, &access)
-        .await
-        .unwrap_or_else(|reason| reason);
+    let mut stop = app.stop.subscribe();
+    let end = tokio::select! {
+        // The terminal workers also observe stop, and can end with Normal.
+        biased;
+        _ = stop.wait_for(|stopped| *stopped) => End::GatewayStopping,
+        result = socket(&mut ws, &app, &access) => {
+            let end = result.unwrap_or_else(|reason| reason);
+            if end == End::Normal && *app.stop.borrow() { End::GatewayStopping } else { end }
+        },
+    };
     close(&mut ws, end).await;
 }
 
@@ -710,9 +731,11 @@ async fn socket(ws: &mut WebSocket, app: &App, access: &Access) -> Result<End, E
         _ => return Err(End::Error),
     };
     let mut revoke = app.revocations.subscribe();
-    let mut stop = app.stop.subscribe();
-    if terminal_id.len() > 128 || !dimensions(cols, rows) || !app.active(access) {
+    if terminal_id.len() > 128 || !dimensions(cols, rows) {
         return Err(End::Error);
+    }
+    if !app.active(access) {
+        return Err(End::Unauthenticated);
     }
     let herdr = if host_id == "local" {
         app.herdr.clone()
@@ -726,8 +749,7 @@ async fn socket(ws: &mut WebSocket, app: &App, access: &Access) -> Result<End, E
     let sub = loop {
         tokio::select! {
             biased;
-            _ = revoke.changed() => if !app.active(access) { return Err(End::Error); },
-            _ = stop.wait_for(|stopped| *stopped) => return Ok(End::Normal),
+            _ = revoke.changed() => if !app.active(access) { return Err(End::Unauthenticated); },
             result = &mut attach => break result.map_err(|error| {
                 if let Some(error) = error.downcast_ref::<MachineError>() { End::Machine(*error) }
                 else if error.is::<PaneNotFound>() { End::PaneNotFound }
@@ -736,7 +758,7 @@ async fn socket(ws: &mut WebSocket, app: &App, access: &Access) -> Result<End, E
         }
     };
     if !app.active(access) {
-        return Err(End::Error);
+        return Err(End::Unauthenticated);
     }
     if let Some(end) = sub.stopped() {
         return Err(end);
@@ -752,19 +774,15 @@ async fn socket(ws: &mut WebSocket, app: &App, access: &Access) -> Result<End, E
     );
     let mut input: Option<Pending<'_>> = None;
     loop {
-        if *stop.borrow() {
-            return Ok(End::Normal);
-        }
         if let Some(reason) = sub.stopped() {
             return Err(reason);
         }
         if !app.active(access) {
-            return Err(End::Error);
+            return Err(End::Unauthenticated);
         }
         tokio::select! {
-            _ = revoke.changed() => if !app.active(access) { return Err(End::Error); },
-            _ = stop.changed() => {},
-            _ = expiry.tick() => if !app.active(access) { return Err(End::Error); },
+            _ = revoke.changed() => if !app.active(access) { return Err(End::Unauthenticated); },
+            _ = expiry.tick() => if !app.active(access) { return Err(End::Unauthenticated); },
             completed = async { match &mut input { Some((id, future)) => (*id, future.await), None => pending().await } } => {
                 input = None;
                 match completed {
@@ -778,7 +796,7 @@ async fn socket(ws: &mut WebSocket, app: &App, access: &Access) -> Result<End, E
                 }
             },
             message = ws.recv() => if let Some(message) = decode(message)? {
-                if !app.active(access) { return Err(End::Error); }
+                if !app.active(access) { return Err(End::Unauthenticated); }
                 let request = match message {
                     C::Detach => return Ok(End::Normal),
                     C::PtyAck { offset } => {

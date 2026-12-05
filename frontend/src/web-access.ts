@@ -20,9 +20,9 @@ export function takePairCode(): string | undefined {
   return code;
 }
 
-export async function currentAccess(): Promise<Access | null> {
+export async function currentAccess(signal?: AbortSignal): Promise<Access | null> {
   try {
-    const access: Access = await (await apiRequest('session')).json();
+    const access: Access = await (await apiRequest('session', { signal })).json();
     if (access?.role === 'owner' || (access?.role === 'device' && typeof access.deviceId === 'string')) return access;
     throw new Error('게이트웨이의 인증 응답을 확인할 수 없습니다.');
   } catch (error) {

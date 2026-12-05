@@ -163,7 +163,7 @@ export async function checkTerminalControls(browser: Browser, origin: string) {
     const errors: string[] = [];
     page.on('pageerror', error => errors.push(error.message));
     const capture = (name: string) => page.screenshot({ path: `${evidence}${viewport.width}x${viewport.height}-${name}.png` });
-    const ready = () => page.getByText('재생 중', { exact: true }).waitFor();
+    const ready = () => page.locator('#connection-indicator[data-ready="true"]').waitFor();
     const grid = async () => (await page.locator('#dimensions').textContent())!.split('×').map(Number);
     const chooser = page.getByRole('button', { name: 'pane 목록' });
     const smaller = page.getByRole('button', { name: '터미널 글꼴 줄이기' });

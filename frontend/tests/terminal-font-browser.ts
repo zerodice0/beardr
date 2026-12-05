@@ -58,7 +58,7 @@ export async function checkTerminalFontFallback(browser: Browser, origin: string
     });
     try {
       await page.goto(origin, { waitUntil: 'domcontentloaded' });
-      await page.getByText('재생 중', { exact: true }).waitFor({ timeout: 12000 });
+      await page.locator('#connection-indicator[data-ready="true"]').waitFor({ timeout: 12000 });
       assert.equal(requested, true);
       if (mode === 'late') {
         release();

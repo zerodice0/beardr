@@ -63,7 +63,7 @@ export async function checkKeyboardViewport(browser: Browser, origin: string) {
         start(new RecordingTransport(), { demo: true }).catch(showStartupError);` }));
       await page.clock.install();
       await page.goto(origin);
-      await page.getByText('재생 중', { exact: true }).waitFor();
+      await page.locator('#connection-indicator[data-ready="true"]').waitFor();
       assert.match((await page.locator('meta[name="viewport"]').getAttribute('content'))!, /interactive-widget=resizes-content/);
       const grid = async () => (await page.locator('#dimensions').textContent())!.split('×').map(Number);
       const resizes = () => page.evaluate(() => window.keyboardResizes);
