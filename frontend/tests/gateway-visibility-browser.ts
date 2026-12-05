@@ -170,7 +170,7 @@ export async function visibilityLifecycle(page: Page, pane: PaneInfo, probe: Awa
   assert.equal(sockets.sent.findLast(frame => frame.type === 'attach')?.terminalId, pane.terminalId);
   assert.equal(await status.getAttribute('data-reconnecting-seen'), null, 'Intentional resume must not flash a reconnect message');
 
-  const role = await page.evaluate(({ hostId, terminalId }) => new Promise<Subscriber['role']>((resolve, reject) => {
+  const subscribe = () => page.evaluate(({ hostId, terminalId }) => new Promise<Subscriber['role']>((resolve, reject) => {
     const socket = new WebSocket(new URL('/api/ws', location.href.replace(/^http/, 'ws')));
     const timeout = setTimeout(() => { socket.close(); reject(new Error('Observer did not attach')); }, 4000);
     const win = window as Window & { testSubscriber?: Subscriber };
@@ -186,7 +186,7 @@ export async function visibilityLifecycle(page: Page, pane: PaneInfo, probe: Awa
       }
     };
   }), { hostId: pane.host.id, terminalId: pane.terminalId });
-  assert.equal(role, 'observer');
+  assert.equal(await subscribe(), 'observer');
   const withObserver = counts();
   await show(page, true);
   await until(async () => sockets.terminal.closed === withObserver.terminal.closed + 1 &&
@@ -196,13 +196,23 @@ export async function visibilityLifecycle(page: Page, pane: PaneInfo, probe: Awa
   await page.evaluate(() => {
     const socket = (window as Window & { testSubscriber?: Subscriber }).testSubscriber?.socket;
     if (socket?.readyState !== WebSocket.OPEN) throw new Error('Observer disconnected with the writer');
+    socket.close(); // No detach frame: the gateway cannot infer an intentional departure.
+  });
+  await until(async () => sockets.terminal.closed === withObserver.terminal.closed + 2 ? true : undefined,
+    'The observer socket did not close', 2000);
+  await pause(500);
+  assert.equal(await probe.read(), mobileSize, 'An unexpected last disconnect must keep the attach in its grace period');
+  assert.equal(await subscribe(), 'writer');
+  await page.evaluate(() => {
+    const socket = (window as Window & { testSubscriber?: Subscriber }).testSubscriber!.socket;
+    socket.send(JSON.stringify({ type: 'detach' }));
     socket.close();
   });
   await matchSize(probe.initial, 2000);
   await show(page, false);
   await ready.waitFor();
   assert.equal(await status.textContent(), '연결됨');
-  console.log(`visibility ${pane.host.id === 'local' ? 'local' : 'SSH'}: retained both sockets before 5s; released ${mobileSize} back to ${probe.initial}, resumed the same pane; observer held the attach until it left`);
+  console.log(`visibility ${pane.host.id === 'local' ? 'local' : 'SSH'}: retained both sockets before 5s; released ${mobileSize} back to ${probe.initial}, resumed the same pane; observer and unannounced close preserved the attach until an explicit detach`);
 }
 
 export async function testGatewayVisibility() {

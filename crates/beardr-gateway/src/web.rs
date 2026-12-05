@@ -910,6 +910,7 @@ async fn socket(ws: &mut WebSocket, app: &App, access: &Access) -> Result<End, E
         }
     };
     if !app.active(access) {
+        sub.detach();
         return Err(End::Unauthenticated);
     }
     if let Some(end) = sub.stopped() {
@@ -930,11 +931,12 @@ async fn socket(ws: &mut WebSocket, app: &App, access: &Access) -> Result<End, E
             return Err(reason);
         }
         if !app.active(access) {
+            sub.detach();
             return Err(End::Unauthenticated);
         }
         tokio::select! {
-            _ = revoke.changed() => if !app.active(access) { return Err(End::Unauthenticated); },
-            _ = expiry.tick() => if !app.active(access) { return Err(End::Unauthenticated); },
+            _ = revoke.changed() => continue,
+            _ = expiry.tick() => continue,
             completed = async { match &mut input { Some((id, future)) => (*id, future.await), None => pending().await } } => {
                 input = None;
                 match completed {
@@ -952,9 +954,15 @@ async fn socket(ws: &mut WebSocket, app: &App, access: &Access) -> Result<End, E
                 }
             },
             message = ws.recv() => if let Some(message) = decode(message)? {
-                if !app.active(access) { return Err(End::Unauthenticated); }
+                if !app.active(access) {
+                    sub.detach();
+                    return Err(End::Unauthenticated);
+                }
                 let request = match message {
-                    C::Detach => return Ok(End::Normal),
+                    C::Detach => {
+                        sub.detach();
+                        return Ok(End::Normal);
+                    },
                     C::PtyAck { offset } => {
                         if !sub.ack(offset) { return Err(End::Error); }
                         None

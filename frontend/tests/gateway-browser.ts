@@ -667,8 +667,11 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, root, herdr, ki
     console.log('pairing: 401 + 4 tries, QR removed, replay, 390×844, takeover in both directions');
     console.log('paste on 390×844: beforeinput requires confirmation; touch cancels or sends CR after confirmation');
 
-    // Chromium headless does not consistently mark other tabs hidden. Deterministically simulate
-    // visibilitychange and rAF suspension. Both flood cases must finish within the attach grace period.
+    // Exercise hidden output and real server flow-control independently of the
+    // five-second browser timer (tested with real time in the visibility fixture).
+    // A loaded host may take longer to render the same PTY output.
+    await owner.clock.install();
+    await owner.clock.pauseAt(new Date(Date.now() + 1000));
     const beforeFlood = frames.received.length;
     const sentBeforeFlood = frames.sent.length;
     await owner.evaluate(() => {
@@ -679,7 +682,7 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, root, herdr, ki
       document.dispatchEvent(new Event('visibilitychange'));
     });
     await command('beardr-flood');
-    await until(() => frames.output(beforeFlood).includes('19048375'), 'Hidden tab stalled before the flood completed', 4400).catch(error => {
+    await until(() => frames.output(beforeFlood).includes('19048375'), 'Hidden tab stalled before the flood completed', 12000).catch(error => {
       console.error(JSON.stringify(frames.output(beforeFlood).slice(-1400)), frames.received.slice(-2).map(frame => frame.type));
       throw error;
     });
@@ -694,7 +697,7 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, root, herdr, ki
       Reflect.deleteProperty(document, 'visibilityState');
       document.dispatchEvent(new Event('visibilitychange'));
     });
-    console.log('hidden: suspended rAF, >256 KiB drained, ACK reached final offset within the grace period');
+    console.log('hidden: suspended rAF, >256 KiB drained, ACK reached final offset');
 
     const attachBefore = frames.sent.filter(frame => frame.type === 'attach').length;
     await owner.evaluate(() => {
@@ -708,7 +711,7 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, root, herdr, ki
       document.dispatchEvent(new Event('visibilitychange'));
     });
     await command('beardr-flood');
-    await owner.getByText('출력 확인 지연으로 연결이 끊겼습니다. (4008)').waitFor({ timeout: 4500 });
+    await owner.getByText('출력 확인 지연으로 연결이 끊겼습니다. (4008)').waitFor({ timeout: 12000 });
     assert.equal(frames.sent.filter(frame => frame.type === 'attach').length, attachBefore);
     await owner.evaluate(() => {
       Reflect.deleteProperty(document, 'hidden');
@@ -717,6 +720,7 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, root, herdr, ki
     });
     await ready(owner);
     assert.equal(frames.sent.filter(frame => frame.type === 'attach').length, attachBefore + 1);
+    await owner.clock.resume();
     console.log('hidden 4008: losing ACKs disconnects; returning to visible automatically attaches exactly once');
 
     await mobile.getByRole('button', { name: '다시 가져오기' }).click();

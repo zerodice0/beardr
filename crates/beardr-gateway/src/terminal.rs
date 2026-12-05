@@ -31,6 +31,7 @@ const REPLAY: usize = 128 * 1024;
 const CHUNK: usize = 8 * 1024;
 const PAUSE_MAX: Duration = Duration::from_secs(10);
 const STALL: Duration = Duration::from_secs(2);
+const IDLE: Duration = Duration::from_secs(30);
 const READY_MAX: Duration = Duration::from_secs(6);
 const SESSION_LIMIT: usize = 32;
 const REATTACH_WINDOW: Duration = Duration::from_millis(1200);
@@ -78,6 +79,7 @@ struct Output {
     paused: bool,
     pane_missing: bool,
     detached: bool,
+    idle_since: Option<Instant>,
     exit: Option<End>,
     finished_at: Option<Instant>,
     startup_suffix: Vec<u8>,
@@ -95,24 +97,39 @@ impl Output {
             paused: false,
             pane_missing: false,
             detached: false,
+            idle_since: None,
             exit: None,
             finished_at: None,
             startup_suffix: Vec::new(),
         }
     }
 
-    fn remove(&mut self, id: u64, reason: End) {
+    fn remove(&mut self, id: u64, reason: End, now: Instant) -> bool {
         let Some(client) = self.clients.remove(&id) else {
-            return;
+            return false;
         };
-        // Takeover replaces the writer in the same critical section.
-        if self.clients.is_empty() && reason != End::Takeover {
-            self.detached = true;
+        if self.clients.is_empty() {
+            self.idle_since = Some(now);
         }
         client.end.send_replace(Some(reason));
         if self.writer == Some(id) {
             self.writer = self.clients.keys().next().copied();
         }
+        true
+    }
+
+    fn detach(&mut self, id: u64) {
+        if self.remove(id, End::Normal, Instant::now()) && self.clients.is_empty() {
+            self.detached = true;
+        }
+    }
+
+    fn detach_expired(&mut self, now: Instant) -> bool {
+        // Keep the PTY and replay tail available after an unexpected disconnect.
+        self.detached |= self
+            .idle_since
+            .is_some_and(|since| now.duration_since(since) >= IDLE);
+        self.detached
     }
 
     fn ready_for(&self, id: u64) -> bool {
@@ -143,9 +160,10 @@ impl Output {
     fn join(&mut self, takeover: bool) -> (u64, watch::Receiver<Option<End>>, Chunk) {
         if takeover {
             if let Some(writer) = self.writer {
-                self.remove(writer, End::Takeover);
+                self.remove(writer, End::Takeover, Instant::now());
             }
         }
+        self.idle_since = None;
         self.next_id += 1;
         let id = self.next_id;
         let start = self.end_offset - self.tail.len() as u64;
@@ -276,7 +294,7 @@ impl Output {
                 })
                 .collect();
             for id in stalled {
-                self.remove(id, End::Flow);
+                self.remove(id, End::Flow, now);
             }
             if max(self) <= LOW {
                 self.paused = false;
@@ -413,11 +431,12 @@ impl Session {
                     break Some(End::PaneNotFound);
                 }
                 let count = out.clients.len();
-                let budget = out.budget(Instant::now());
+                let now = Instant::now();
+                let budget = out.budget(now);
                 if count != out.clients.len() {
                     self.changed();
                 }
-                if out.detached {
+                if out.detach_expired(now) {
                     break Some(End::Normal);
                 }
                 (budget, out.ready)
@@ -1123,6 +1142,13 @@ pub struct Subscription {
 }
 
 impl Subscription {
+    pub fn detach(&self) {
+        let mut out = self.session.out.lock().unwrap();
+        out.detach(self.id);
+        out.trim();
+        self.session.changed();
+    }
+
     pub fn ready(&self) -> bool {
         self.session.out.lock().unwrap().ready_for(self.id) && self.session.remote_error().is_none()
     }
@@ -1326,7 +1352,7 @@ impl Subscription {
 impl Drop for Subscription {
     fn drop(&mut self) {
         let mut out = self.session.out.lock().unwrap();
-        out.remove(self.id, End::Normal);
+        out.remove(self.id, End::Normal, Instant::now());
         out.trim();
         self.session.changed();
     }
@@ -1491,12 +1517,29 @@ mod tests {
         assert_eq!(*writer_end.borrow(), Some(End::Takeover));
         assert!(!out.detached);
         let (observer, _, _) = out.join(false);
-        out.remove(writer, End::Normal);
-        out.remove(replacement, End::Normal);
+        out.detach(writer);
+        out.detach(replacement);
         assert!(!out.detached);
         assert_eq!(out.writer, Some(observer));
-        out.remove(observer, End::Normal);
+        out.detach(observer);
         assert!(out.detached);
+    }
+
+    #[test]
+    fn unexpected_drop_and_flow_preserve_attach_until_the_idle_deadline() {
+        let mut out = Output::new();
+        let (writer, _, _) = out.join(false);
+        let now = Instant::now();
+        out.remove(writer, End::Normal, now);
+        assert!(!out.detach_expired(now + IDLE - Duration::from_millis(1)));
+        let (_, end, _) = out.join(false);
+        assert!(!out.detach_expired(now + IDLE));
+        out.publish(&vec![0; HIGH], now);
+        let stalled = now + STALL;
+        out.budget(stalled);
+        assert_eq!(*end.borrow(), Some(End::Flow));
+        assert!(!out.detach_expired(stalled + IDLE - Duration::from_millis(1)));
+        assert!(out.detach_expired(stalled + IDLE));
     }
 
     #[test]
