@@ -20,7 +20,7 @@ async function waitForSocket(path: string, process: ChildProcess) {
 }
 
 export async function withGateway<T>(evidence: string, run: (fixture: {
-  origin: string; root: string; issueCode(): Promise<string>; herdr(...args: string[]): string;
+  origin: string; root: string; paneCwd: string; issueCode(): Promise<string>; herdr(...args: string[]): string;
   rpc(method: string, params: object): Promise<unknown>;
   killGateway(): Promise<void>; stopGateway(): Promise<void>; startGateway(): Promise<void>;
 }) => Promise<T>) {
@@ -29,6 +29,7 @@ export async function withGateway<T>(evidence: string, run: (fixture: {
   await mkdir(evidence, { recursive: true });
   const root = await mkdtemp(join(tmpdir(), 'beardr-e2e-'));
   const config = join(root, 'config/herdr');
+  const paneCwd = join(root, '한글 work');
   const name = 'browser';
   const herdrSocket = join(config, 'sessions', name, 'herdr.sock');
   const state = join(root, 'gateway');
@@ -66,7 +67,14 @@ export async function withGateway<T>(evidence: string, run: (fixture: {
 
   try {
     await mkdir(config, { recursive: true });
-    await writeFile(join(config, 'shell'), '#!/bin/sh\nexport PS1="BEARDR_READY$ "\nexec /bin/bash --noprofile --norc -i\n', { mode: 0o700 });
+    await mkdir(paneCwd);
+    await writeFile(join(config, 'shell'), '#!/bin/sh\nexec /bin/bash --noprofile --rcfile "$HOME/config/herdr/bashrc" -i\n', { mode: 0o700 });
+    // Read the editor buffer without submitting it or depending on terminal wrapping.
+    await writeFile(join(config, 'bashrc'), `PS1='BEARDR_READY$ '
+record_line() { printf '%s' "$READLINE_LINE" > "$PWD/input-line.tmp"; mv "$PWD/input-line.tmp" "$PWD/input-line"; }
+bind -x '"\\C-g":record_line'
+printf '\\033]7;file://localhost%s\\a' "$HOME"
+`);
     await writeFile(join(root, 'beardr-order'), `#!/usr/bin/env python3
 import os, sys, termios, tty
 fd = sys.stdin.fileno()
@@ -101,7 +109,7 @@ print('\\r\\n19048375')
     await once(local, 'listening');
     const herdr = start('herdr', 'herdr', ['--session', name, 'server']);
     await waitForSocket(herdrSocket, herdr);
-    execFileSync('herdr', ['--session', name, 'workspace', 'create', '--cwd', root, '--label', 'Gateway test'], { env, timeout: 3000 });
+    execFileSync('herdr', ['--session', name, 'workspace', 'create', '--cwd', paneCwd, '--label', 'Gateway test'], { env, timeout: 3000 });
     const gatewayBin = join(repo, 'target/debug/beardr-gateway');
     const backend = join(state, 'http.sock');
     const control = join(state, 'ctl.sock');
@@ -195,7 +203,7 @@ print('\\r\\n19048375')
         socket.write(JSON.stringify({ id: 'graphics-fixture', method, params }) + '\n');
       });
     }
-    const result = await run({ origin: `beardr.test.ts.net:${address.port}`, root, issueCode, rpc, killGateway, stopGateway, startGateway,
+    const result = await run({ origin: `beardr.test.ts.net:${address.port}`, root, paneCwd, issueCode, rpc, killGateway, stopGateway, startGateway,
       herdr: (...args) => execFileSync('herdr', ['--session', name, ...args], { env, timeout: 3000, encoding: 'utf8' }) });
     // The attach outlives its last viewer, so this exercises shutdown with a live PTY.
     await stopGateway();

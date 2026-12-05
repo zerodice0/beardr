@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, readFile, realpath, rm } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as pause } from 'node:timers/promises';
 import { chromium, type Page } from 'playwright';
@@ -10,6 +11,8 @@ import { testGatewayGraphics } from './gateway-graphics-browser.ts';
 const evidence = fileURLToPath(new URL('../../spike/output/web-gateway/', import.meta.url));
 const reconnectEvidence = fileURLToPath(new URL('../../spike/output/reconnect/', import.meta.url));
 const fontEvidence = fileURLToPath(new URL('../../spike/output/font/', import.meta.url));
+const pasteEvidence = fileURLToPath(new URL('../../spike/output/paste/', import.meta.url));
+const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jaxsAAAAASUVORK5CYII=', 'base64');
 type Frame = { type: string; id?: number; offset?: number; data?: string; keys?: string[]; cols?: number; rows?: number; role?: string };
 const ready = (page: Page) => page.locator('#connection-indicator[data-ready="true"]').waitFor();
 const observe = (page: Page) => {
@@ -64,7 +67,47 @@ async function paste(page: Page, text: string, source: 'paste' | 'beforeinput' =
   }, { text, source });
 }
 
-await withGateway(evidence, async ({ origin, issueCode, killGateway, stopGateway, startGateway }) => {
+async function pasteImage(page: Page, source: 'paste' | 'beforeinput') {
+  await page.locator('#terminal textarea').evaluate((el, { bytes, source }) => {
+    el.focus();
+    const data = new DataTransfer();
+    data.items.add(new File([new Uint8Array(bytes)], 'clipboard.png', { type: 'image/png' }));
+    data.setData('text/plain', 'IMAGE_TEXT_MUST_NOT_BE_PASTED');
+    el.dispatchEvent(source === 'paste' ? new ClipboardEvent('paste', { clipboardData: data, cancelable: true, bubbles: true })
+      : new InputEvent('beforeinput', { inputType: 'insertFromPaste', dataTransfer: data, cancelable: true, bubbles: true }));
+  }, { bytes: [...image], source });
+}
+
+await withGateway(evidence, async ({ origin, issueCode, paneCwd, killGateway, stopGateway, startGateway }) => {
+  async function uploaded(page: Page, select: () => Promise<void>) {
+    const response = page.waitForResponse('**/api/pane/image?*');
+    const [result] = await Promise.all([response, select()]);
+    const payload = await result.json();
+    assert.equal(result.status(), 200, JSON.stringify(payload));
+    assert.equal(payload.usedFallback, false);
+    assert.equal(dirname(payload.path), join(await realpath(paneCwd), '.beardr'));
+    assert.match(payload.path, /\/paste-\d{8}-\d{6}-[a-f0-9]{12}\.png$/);
+    assert.deepEqual(await readFile(payload.path), image);
+    assert.equal(await readFile(join(dirname(payload.path), '.gitignore'), 'utf8'), '*\n');
+    await page.getByText('입력 줄에 이미지 경로를 넣었습니다.').waitFor();
+    return payload.path as string;
+  }
+  async function assertInputLine(page: Page, expected: string) {
+    const recorded = join(paneCwd, 'input-line');
+    await rm(recorded, { force: true });
+    await page.locator('#terminal textarea').press('Control+G');
+    for (let i = 0; i < 120; i++) {
+      const line = await readFile(recorded, 'utf8').catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+      if (line !== undefined) {
+        assert.equal(line, expected);
+        return;
+      }
+      await pause(25);
+    }
+    assert.fail('The isolated shell did not record its unsubmitted input line');
+  }
   const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH || undefined,
     args: ['--no-proxy-server', '--host-resolver-rules=MAP *.beardr.test.ts.net 127.0.0.1', ...(process.platform === 'linux'
       ? ['--use-gl=angle', '--use-angle=gl-egl', '--ignore-gpu-blocklist', '--enable-gpu-rasterization'] : [])] });
@@ -91,6 +134,28 @@ await withGateway(evidence, async ({ origin, issueCode, killGateway, stopGateway
       return gl && info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : 'unavailable';
     }));
     await owner.screenshot({ path: `${evidence}owner-1440x900.png` });
+
+    const clipSentAt = frames.sent.length;
+    const imageRoute = '**/api/pane/image?*';
+    let releaseImage!: () => void;
+    const heldImage = new Promise<void>(resolve => { releaseImage = resolve; });
+    await owner.route(imageRoute, async route => { await heldImage; await route.continue(); }, { times: 1 });
+    const clipboardPath = await uploaded(owner, async () => {
+      try {
+        await owner.locator('#terminal textarea').focus();
+        await owner.keyboard.insertText('before ');
+        await pasteImage(owner, 'paste');
+        await owner.getByText('이미지를 올리는 중입니다.').waitFor();
+        await pasteImage(owner, 'paste');
+        await owner.getByText('이미지를 올리는 중이어서 두 번째 이미지는 보내지 않았습니다.').waitFor();
+        await owner.keyboard.insertText('after');
+      } finally {
+        releaseImage();
+      }
+    });
+    assert.ok(frames.sent.slice(clipSentAt).every(frame => frame.type !== 'send-keys' && !frame.data?.includes('IMAGE_TEXT_MUST_NOT_BE_PASTED')));
+    await assertInputLine(owner, `before @"${clipboardPath}" after`);
+    await owner.locator('#terminal textarea').press('Control+U');
 
     const enter = owner.locator('#keybar').getByRole('button', { name: 'Enter', exact: true });
     async function command(text: string) {
@@ -238,6 +303,28 @@ await withGateway(evidence, async ({ origin, issueCode, killGateway, stopGateway
     await ready(mobile);
     await owner.getByText('다른 클라이언트가 연결을 가져갔습니다.').waitFor();
     await mobile.screenshot({ path: `${evidence}device-390x844.png` });
+
+    await mobile.locator('#terminal textarea').press('Control+U');
+    const phoneClipboardPath = await uploaded(mobile, () => pasteImage(mobile, 'beforeinput'));
+    await assertInputLine(mobile, `@"${phoneClipboardPath}" `);
+    await mobile.locator('#terminal textarea').press('Control+U');
+    const pickerAt = deviceFrames.sent.length;
+    const pickerSizeBefore = await mobile.locator('#dimensions').textContent();
+    const pickerPath = await uploaded(mobile, async () => {
+      const [chooser] = await Promise.all([
+        mobile.waitForEvent('filechooser', { timeout: 5000 }),
+        mobile.getByRole('button', { name: '이미지 첨부' }).tap({ timeout: 5000 }),
+      ]);
+      await chooser.setFiles({ name: 'chosen.png', mimeType: 'image/png', buffer: image });
+    });
+    assert.notEqual(pickerPath, phoneClipboardPath);
+    await assertInputLine(mobile, `@"${pickerPath}" `);
+    await mkdir(pasteEvidence, { recursive: true });
+    await mobile.screenshot({ path: join(pasteEvidence, 'attachment-390x844.png') });
+    await mobile.getByText('입력 줄에 이미지 경로를 넣었습니다.').waitFor({ state: 'hidden' });
+    assert.equal(await mobile.locator('#dimensions').textContent(), pickerSizeBefore);
+    assert.ok(!deviceFrames.sent.slice(pickerAt).some(frame => frame.type === 'resize'));
+    console.log('image: clipboard, mobile picker, quoted paths, busy notice and no resize on notice dismissal');
 
     // Print glyphs in the isolated shell rather than in the browser fixture.
     const mobileInput = mobile.locator('#terminal textarea');

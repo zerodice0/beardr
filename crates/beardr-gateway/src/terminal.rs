@@ -2,12 +2,14 @@ use std::{
     collections::{HashMap, VecDeque},
     future::pending,
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use anyhow::{bail, ensure, Context, Result};
+use axum::body::Bytes;
+use subtle::ConstantTimeEq;
 use tokio::{
     io::AsyncReadExt,
     process::{Child, Command},
@@ -16,7 +18,9 @@ use tokio::{
 };
 
 use crate::{
+    auth::Access,
     host::{pane_not_found, Herdr},
+    image::{self, ImageError, StoredImage, UploadPermit},
     machines::MachineError,
     pty::Pty,
 };
@@ -62,6 +66,7 @@ struct Client {
     last_progress: Instant,
     blocking_since: Option<Instant>,
     end: watch::Sender<Option<End>>,
+    image_token: Option<(String, Access)>,
 }
 
 struct Output {
@@ -111,6 +116,14 @@ impl Output {
         }
     }
 
+    fn ready_for(&self, id: u64) -> bool {
+        self.ready
+            && self.writer == Some(id)
+            && !self.pane_missing
+            && !self.detached
+            && self.exit.is_none()
+    }
+
     fn reattach_until(&self) -> Option<Instant> {
         self.finished_at
             .filter(|_| self.detached && self.exit == Some(End::Normal))
@@ -154,6 +167,7 @@ impl Output {
                 last_progress: Instant::now(),
                 blocking_since: None,
                 end,
+                image_token: None,
             },
         );
         if self.writer.is_none() || takeover {
@@ -543,6 +557,34 @@ impl Terminals {
         }
     }
 
+    pub async fn image_target(
+        &self,
+        terminal: &str,
+        token: &str,
+        access: &Access,
+    ) -> Option<ImageTarget> {
+        let key = ("local".into(), terminal.into(), None);
+        let session = self.sessions.lock().await.get(&key)?.clone();
+        let (writer, end) = {
+            let out = session.out.lock().unwrap();
+            let writer = out.writer?;
+            let client = out.clients.get(&writer)?;
+            let (expected, principal) = client.image_token.as_ref()?;
+            if !out.ready_for(writer)
+                || principal != access
+                || !bool::from(expected.as_bytes().ct_eq(token.as_bytes()))
+            {
+                return None;
+            }
+            (writer, client.end.subscribe())
+        };
+        Some(ImageTarget {
+            session,
+            writer,
+            end,
+        })
+    }
+
     pub async fn wait_for_exit(&self) {
         let _ = timeout(crate::TERMINAL_SHUTDOWN, async {
             let sessions = self.sessions.lock().await;
@@ -725,6 +767,87 @@ impl Terminals {
             writer_on_join: out.writer == Some(id),
             updates,
         }))
+    }
+}
+
+pub struct ImageTarget {
+    session: Arc<Session>,
+    writer: u64,
+    pub end: watch::Receiver<Option<End>>,
+}
+
+impl ImageTarget {
+    fn ready(&self, authorized: &impl Fn() -> bool) -> bool {
+        authorized() && self.session.out.lock().unwrap().ready_for(self.writer)
+    }
+
+    pub async fn paste(
+        self,
+        state_dir: &Path,
+        bytes: Bytes,
+        permit: UploadPermit,
+        authorized: impl Fn() -> bool,
+    ) -> Result<StoredImage, ImageError> {
+        let format = image::Format::detect(&bytes)?;
+        // Use the same serial lock as WebSocket text and key input, including
+        // across a takeover. Never retry a send whose outcome is unknown.
+        let serial = self.session.serial_input.lock().await;
+        if !self.ready(&authorized) {
+            return Err(ImageError::NotReady);
+        }
+        if serial.prefix {
+            // Do not bypass the attach CLI's pending prefix or feed it an image reference.
+            return Err(ImageError::PrefixPending);
+        }
+        let Session {
+            herdr, terminal, ..
+        } = &*self.session;
+        let input_error = |error: anyhow::Error| {
+            if pane_not_found(&error) {
+                ImageError::PaneGone
+            } else {
+                ImageError::Input
+            }
+        };
+        let pane = herdr
+            .pane_for_terminal(terminal)
+            .await
+            .map_err(input_error)?
+            .ok_or(ImageError::PaneGone)?
+            .pane_id;
+        let info = herdr
+            .input_pane(&pane, terminal)
+            .await
+            .map_err(input_error)?
+            .ok_or(ImageError::PaneGone)?;
+        // In herdr, `cwd` can be set by terminal output (OSC 7);
+        // `foreground_cwd` is taken from the actual PTY process group.
+        let cwd = info["foreground_cwd"].as_str().map(PathBuf::from);
+        if !self.ready(&authorized) {
+            return Err(ImageError::NotReady);
+        }
+        let state_dir = state_dir.to_owned();
+        let (stored, _permit) = tokio::task::spawn_blocking(move || {
+            (image::store(cwd, &state_dir, format, &bytes), permit)
+        })
+        .await
+        .map_err(|_| ImageError::Storage)?;
+        let stored = stored.map_err(|_| ImageError::Storage)?;
+        if !herdr
+            .prepare_input(&pane, terminal)
+            .await
+            .map_err(input_error)?
+        {
+            return Err(ImageError::PaneGone);
+        }
+        if !self.ready(&authorized) {
+            return Err(ImageError::NotReady);
+        }
+        herdr
+            .text(&pane, &stored.reference(), false)
+            .await
+            .map_err(input_error)?;
+        Ok(stored)
     }
 }
 
@@ -963,13 +1086,22 @@ pub struct Subscription {
 
 impl Subscription {
     pub fn ready(&self) -> bool {
-        let out = self.session.out.lock().unwrap();
-        out.ready
-            && out.writer == Some(self.id)
-            && !out.pane_missing
-            && !out.detached
-            && out.exit.is_none()
-            && self.session.remote_error().is_none()
+        self.session.out.lock().unwrap().ready_for(self.id) && self.session.remote_error().is_none()
+    }
+
+    pub fn image_token(&self, access: &Access) -> Option<String> {
+        if self.session.herdr.remote.is_some() {
+            return None;
+        }
+        let mut out = self.session.out.lock().unwrap();
+        if !out.ready_for(self.id) {
+            return None;
+        }
+        let client = out.clients.get_mut(&self.id)?;
+        let (token, _) = client
+            .image_token
+            .get_or_insert_with(|| (image::random_hex::<16>(), access.clone()));
+        Some(token.clone())
     }
 
     pub fn stopped(&self) -> Option<End> {

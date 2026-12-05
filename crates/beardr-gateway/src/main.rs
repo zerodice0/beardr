@@ -1,6 +1,7 @@
 mod auth;
 mod graphics;
 mod host;
+mod image;
 mod machines;
 mod plugin;
 mod pty;
@@ -436,9 +437,10 @@ async fn run(config: Config) -> Result<()> {
         let policy = config.machines;
         let binary = config.herdr.binary.clone();
         let stop = shutdown.clone();
+        let state = config.state.clone();
         tokio::spawn(async move {
             machines
-                .run(policy, binary, "ssh".into(), config.state, stop)
+                .run(policy, binary, "ssh".into(), state, stop)
                 .await
         })
     };
@@ -453,6 +455,8 @@ async fn run(config: Config) -> Result<()> {
         home: config.home,
         pi_dir: config.pi_dir,
         dist: config.dist,
+        state_dir: config.state,
+        image_uploads: Default::default(),
         terminals: Terminals::new(shutdown.clone()),
         stop,
         sockets: watch::channel(()).0,

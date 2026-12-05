@@ -79,6 +79,12 @@ pub enum PairError {
     Storage,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Access {
+    Owner,
+    Device(String),
+}
+
 pub struct Auth {
     path: PathBuf,
     devices: Vec<Stored>,
