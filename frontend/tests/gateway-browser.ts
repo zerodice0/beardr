@@ -176,6 +176,45 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, root, herdr, ki
       await enter.click();
       await until(() => frames.sent.slice(first).some(frame => frame.type === 'send-keys' && frame.keys?.[0] === 'enter'), 'Logical Enter missing');
     }
+    const editor = owner.locator('#terminal textarea');
+    const view = owner.locator('.ghostty-composition-view');
+    {
+      const cdp = await owner.context().newCDPSession(owner);
+      async function checkCompositionOrder(text: string, trigger: () => Promise<void>, line: string,
+        afterCommit: ['input', string] | ['send-keys', string[]]) {
+        await editor.focus();
+        const first = frames.sent.length;
+        const input = () => frames.sent.slice(first).filter(frame => frame.type === 'input' || frame.type === 'send-keys');
+        await cdp.send('Input.imeSetComposition', { text, selectionStart: text.length, selectionEnd: text.length });
+        await view.waitFor({ state: 'visible' });
+        assert.equal(await view.textContent(), text);
+        assert.deepEqual(input(), [], 'Preedit must stay in the browser');
+        await trigger();
+        await view.waitFor({ state: 'hidden' });
+        await cdp.send('Input.imeSetComposition', { text: '', selectionStart: 0, selectionEnd: 0 });
+        // Ctrl+G records the shell line through the same FIFO, so both actions and any duplicate have drained.
+        await assertInputLine(owner, line);
+        assert.deepEqual(input().map(({ type, data, keys }) => [type, data ?? keys]),
+          [['input', text], afterCommit, ['send-keys', ['ctrl+g']]]);
+        await editor.press('Control+E');
+        await editor.press('Control+U');
+      }
+      try {
+        const latch = owner.locator('#keybar').getByRole('button', { name: 'Ctrl', exact: true });
+        await latch.click();
+        assert.equal(await latch.getAttribute('aria-pressed'), 'true');
+        await checkCompositionOrder('한', async () => {
+          await owner.locator('#keybar').getByRole('button', { name: '왼쪽', exact: true }).click();
+          assert.equal(await latch.getAttribute('aria-pressed'), 'true');
+          await latch.click();
+        }, '한', ['send-keys', ['ctrl+left']]);
+        console.log('IME order: one plain commit before one latched Ctrl+Left');
+        await checkCompositionOrder('글', () => paste(owner, 'paste-ime'), '글paste-ime',
+          ['input', '\x1b[200~paste-ime\x1b[201~']);
+        console.log('IME order: one plain commit before one bracketed text paste');
+      } finally { await cdp.detach(); }
+    }
+
     // Save optional phone-size evidence from the real gateway and isolated herdr pane.
     const imeEvidence = process.env.BEARDR_IME_EVIDENCE;
     if (imeEvidence) {
@@ -183,8 +222,6 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, root, herdr, ki
       const desktopViewport = owner.viewportSize()!;
       const paneId = JSON.parse(herdr('api', 'snapshot')).result.snapshot.focused_pane_id as string;
       const readPane = () => herdr('pane', 'read', paneId, '--source', 'visible', '--raw');
-      const editor = owner.locator('#terminal textarea');
-      const view = owner.locator('.ghostty-composition-view');
       const requestedRow = Number(process.env.BEARDR_IME_ROW_HEIGHT ?? 0);
       const gridRowHeight = () => owner.locator('#terminal canvas').first().evaluate(canvas =>
         canvas.getBoundingClientRect().height / Number(document.querySelector('#dimensions')?.textContent?.split('×')[1]));
@@ -236,22 +273,6 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, root, herdr, ki
         await compose('shell');
         await assertInputLine(owner, '간다');
         await owner.screenshot({ path: join(imeEvidence, 'shell-committed.png') });
-        await editor.press('Control+U');
-
-        const latch = owner.locator('#keybar').getByRole('button', { name: 'Ctrl', exact: true });
-        await latch.click();
-        await editor.focus();
-        const orderAt = frames.sent.length;
-        await cdp.send('Input.imeSetComposition', { text: '한', selectionStart: 1, selectionEnd: 1 });
-        await view.waitFor({ state: 'visible' });
-        await owner.locator('#keybar').getByRole('button', { name: '왼쪽', exact: true }).click();
-        await cdp.send('Input.imeSetComposition', { text: '', selectionStart: 0, selectionEnd: 0 });
-        await until(() => frames.sent.slice(orderAt).some(frame => frame.type === 'send-keys'), 'Key bar chord not sent');
-        assert.deepEqual(frames.sent.slice(orderAt).filter(frame => frame.type === 'input' || frame.type === 'send-keys')
-          .map(({ type, data, keys }) => [type, data ?? keys?.[0]]), [['input', '한'], ['send-keys', 'ctrl+left']]);
-        assert.equal(await latch.getAttribute('aria-pressed'), 'true');
-        await latch.click();
-        await editor.press('Control+E');
         await editor.press('Control+U');
 
         const pi = process.env.BEARDR_IME_PI;
