@@ -1,6 +1,13 @@
 import type { Terminal } from '@zerodice0/ghostty-web';
 import type { TerminalPoint } from './terminal-links.ts';
 
+export function focusTerminalKeyboard(terminal: Terminal, input: HTMLTextAreaElement | null) {
+  // Android Back can hide the keyboard without blurring its editor. Make the
+  // explicit gesture focus it anew, but never interrupt a live IME composition.
+  if (input && document.activeElement === input && !terminal.isComposing) terminal.blur();
+  terminal.focus();
+}
+
 type Cursor = { x: number; y: number; visible: boolean };
 type Grid = { cols: number; rows: number; rect: Pick<DOMRect, 'left' | 'top' | 'width' | 'height'> };
 

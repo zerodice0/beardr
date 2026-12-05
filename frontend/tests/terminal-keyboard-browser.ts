@@ -195,11 +195,30 @@ export async function checkKeyboardOpen(browser: Browser, origin: string) {
     assert.equal(await open.isVisible(), false);
     await tap(10, 5);
     await editorFocused();
+    const focusEvents = () => editor.getAttribute('data-focus-events');
+    // Android Back leaves the native editor focused. Model that DOM state and
+    // verify both explicit gestures request a fresh focus without losing input.
+    await editor.evaluate(el => {
+      el.dataset.focusEvents = '';
+      for (const type of ['blur', 'focus']) {
+        el.addEventListener(type, () => { el.dataset.focusEvents += ` ${type}`; });
+      }
+    });
+    await tap(10, 5);
+    await editorFocused();
+    assert.equal(await focusEvents(), ' blur focus');
+    await toggle.tap();
+    await open.tap();
+    await editorFocused();
+    assert.equal(await focusEvents(), ' blur focus blur focus');
     await cdp.send('Input.imeSetComposition', { text: '한', selectionStart: 1, selectionEnd: 1 });
     const preedit = page.locator('.ghostty-composition-view');
     await preedit.waitFor();
     assert.equal(await preedit.textContent(), '한');
     const beforeTap = await inputs();
+    await tap(10, 5);
+    await open.tap();
+    assert.equal(await focusEvents(), ' blur focus blur focus', 'Opening the keyboard must not blur during IME');
     await tap(4, 6);
     assert.deepEqual(await openedLinks(page), [openArgs(oscUrl), openArgs(autoUrl), openArgs(autoUrl)]);
     await editorFocused();
@@ -216,7 +235,6 @@ export async function checkKeyboardOpen(browser: Browser, origin: string) {
     await tap(10, 5);
     await tap(12, 8);
     await noEditor('Neither the old cursor cell nor a hidden cursor cell is a target');
-    await toggle.tap();
     await open.tap();
     await editorFocused();
     await cdp.send('Input.insertText', { text: '버튼' });

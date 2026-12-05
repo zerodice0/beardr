@@ -12,7 +12,7 @@ import { agentStatus, displayText, headingStateNames, paneColor, paneHeading, st
 import { bindPaneHeadingGesture } from './pane-heading-gesture.ts';
 import { createPaneShortcuts, navigablePanes, paneKey } from './pane-shortcuts.ts';
 import './pane-shortcuts.css';
-import { visibleCursorHit } from './terminal-keyboard.ts';
+import { focusTerminalKeyboard, visibleCursorHit } from './terminal-keyboard.ts';
 import { terminalLinkHit } from './terminal-links.ts';
 import { bindTerminalPaste } from './terminal-paste.ts';
 import { bindTerminalPinch } from './terminal-pinch.ts';
@@ -271,7 +271,9 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     if (container.contains(document.activeElement)) event.preventDefault();
   });
   openKeyboard.addEventListener('click', () => {
-    if (ready && !preferences.keybarCollapsed) session?.terminal.focus();
+    if (ready && session && !preferences.keybarCollapsed) {
+      focusTerminalKeyboard(session.terminal, container.querySelector('textarea'));
+    }
   });
   const pathKey = (hostId: string) => `beardr.pi.path.v1:${hostId}`;
 
@@ -677,7 +679,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
       if (canvas && selection) bindTerminalTouch(container, canvas, current.events.signal, terminalLinkHit(terminal, canvas), selection, {
         hit: point => session === current && ready && !pinching() && (current.scroll?.atBottom() ?? true) &&
           visibleCursorHit(terminal, canvas, point),
-        open: () => terminal.focus(),
+        open: () => focusTerminalKeyboard(terminal, input),
       });
       syncGraphics();
       imageAttachment.setTarget(stream, pane.host.id !== 'local');
