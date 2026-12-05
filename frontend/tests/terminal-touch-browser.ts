@@ -125,7 +125,15 @@ export async function checkMobileLinks(browser: Browser, origin: string) {
       assert.deepEqual(await openedLinks(page), expected, `Redrawn link at ${col},${row}`);
       await noEditor(page);
     }
-    await tap(2, 7);
+    await write(page, `\x1b[8;1H${linkText('file:///tmp/fixture', 'Local file')}` +
+      '\x1b[35;1Htel:123456789\x1b[36;1Hssh://host.test/path');
+    for (const row of [7, 8, 35, 36]) {
+      await tap(2, row);
+      assert.deepEqual(await openedLinks(page), expected, `Unsupported link on row ${row} must not open`);
+      assert.equal(await page.locator('#terminal textarea').evaluate(el => document.activeElement === el), true,
+        'Unsupported link taps retain ordinary terminal focus');
+      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+    }
     const link = await position(10, 5);
     for (const moved of [{ ...link, y: link.y + 100 }, { ...link, x: link.x + 40 }]) {
       await touch('touchStart', [link]);

@@ -1,7 +1,15 @@
 import { UrlRegexProvider, type Terminal } from '@zerodice0/ghostty-web';
 
 export type TerminalPoint = { clientX: number; clientY: number };
-type LinkHit = { link: string | null; key: string };
+type LinkHit = { link: string; key: string };
+
+function httpUrl(link: string | null) {
+  if (!link) return;
+  try {
+    const url = new URL(link);
+    if (url.protocol === 'https:' || url.protocol === 'http:') return url.href;
+  } catch { /* Not a usable destination. */ }
+}
 
 export function terminalCell(terminal: Terminal, canvas: HTMLCanvasElement, point: TerminalPoint) {
   const { left, top, width, height } = canvas.getBoundingClientRect();
@@ -80,7 +88,8 @@ function inferredLink(terminal: Terminal, hitRow: number, hitCol: number): LinkH
       if (part.end < first.end) break;
     }
     if (added && containsHit) {
-      return { link: link.replace(/[.,;!?)\]]+$/, ''), key: `${buffer.type}:url:${y}:${urlCol}` };
+      const href = httpUrl(link.replace(/[.,;!?)\]]+$/, ''));
+      if (href) return { link: href, key: `${buffer.type}:url:${y}:${urlCol}` };
     }
   }
 }
@@ -108,8 +117,8 @@ export function terminalLinkHit(terminal: Terminal, canvas: HTMLCanvasElement) {
     const id = cell.getHyperlinkId();
     if (id) {
       // An explicit OSC 8 destination takes precedence even over a URL label.
-      return { key: `${buffer.type}:osc:${id}`,
-        link: activeRow < 0 ? wasm.getScrollbackHyperlinkUri(bufferRow, col) : wasm.getHyperlinkUri(activeRow, col) };
+      const link = httpUrl(activeRow < 0 ? wasm.getScrollbackHyperlinkUri(bufferRow, col) : wasm.getHyperlinkUri(activeRow, col));
+      return link ? { key: `${buffer.type}:osc:${id}`, link } : undefined;
     }
 
     // Prefer real VT wrap metadata; otherwise check whether a redraw left a
@@ -138,17 +147,14 @@ export function terminalLinkHit(terminal: Terminal, canvas: HTMLCanvasElement) {
     let hitLink: LinkHit | undefined;
     urls.provideLinks(start, links => {
       const match = links?.find(({ range }) => offset >= range.start.x && offset <= range.end.x);
-      if (match) hitLink = { link: match.text, key: `${buffer.type}:url:${start}:${match.range.start.x}` };
+      const link = match && httpUrl(match.text);
+      if (match && link) hitLink = { link, key: `${buffer.type}:url:${start}:${match.range.start.x}` };
     });
     return hitLink;
   };
 }
 
-export function openTerminalLink(link: string | null) {
-  if (!link) return;
-  let url: URL;
-  try { url = new URL(link); } catch { return; }
-  if (url.protocol === 'https:' || url.protocol === 'http:') {
-    window.open(url.href, '_blank', 'noopener,noreferrer');
-  }
+export function openTerminalLink(link: string) {
+  const url = httpUrl(link);
+  if (url) window.open(url, '_blank', 'noopener,noreferrer');
 }
