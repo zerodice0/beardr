@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { chromium, type Page } from 'playwright';
 import { createServer } from 'vite';
 import type { DemoInput } from '../src/fake-transport.ts';
+import { checkKeyboardViewport } from './keyboard-viewport-browser.ts';
 import { checkTerminalControls } from './terminal-controls-browser.ts';
 
 declare global { interface Window { demoInputs: DemoInput[] } }
@@ -295,5 +296,6 @@ try {
     console.log('Browser checks passed: navigation, bindings, soft/hardware input, macOS Option, repeat, storage and mobile reachability');
     await phone.close();
     await checkTerminalControls(browser, origin);
+    await checkKeyboardViewport(browser, origin);
   } finally { await browser.close(); }
 } finally { await server.close(); }
