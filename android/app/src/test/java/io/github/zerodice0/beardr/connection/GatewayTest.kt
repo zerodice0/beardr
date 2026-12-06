@@ -61,7 +61,7 @@ class GatewayTest {
             next("""[{"id":"local","status":"local","stale":false}]""")
             val input = if (field == "secret") Pairing.scan("${host.origin}/#pair=$value")!! else Pairing.manual(host.origin, value)!!
             val diagnostics = mutableListOf<Diagnostic>()
-            assertEquals(listOf(Pane("local", "t1", "test", "w1:p1")), gateway.list(input, diagnostics::add))
+            assertEquals(listOf(Pane("local", "t1", "test", "w1:p1", hostStatus = "local")), gateway.list(input, diagnostics::add))
             assertEquals(Stage.entries, diagnostics.map { it.stage })
             val request = server.takeRequest(2, SECONDS)!!
             assertEquals("/api/devices/pair", request.path)

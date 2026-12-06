@@ -125,7 +125,7 @@ class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, tra
                 val status = host.optString("status")
                 host.getString("id").takeIf { host.opt("stale") == false && (status == "local" || status == "connected") }
             }.toSet()
-            val statuses = hosts.associate { it.getString("id") to it.optString("status").takeUnless { status -> status == "local" }.orEmpty() }
+            val statuses = hosts.associate { it.getString("id") to it.optString("status") }
             val listed = panes.map { it.copy(selectable = it.host in selectableHosts, hostStatus = statuses[it.host].orEmpty()) }
             if (listed.none { it.selectable } && hosts.any { it.optString("status") == "local_unavailable" }) {
                 throw GatewayFailure("herdr_unavailable", "호스트에서 herdr 세션이 실행 중인지 확인하세요.")
