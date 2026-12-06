@@ -4,3 +4,6 @@
 /build/
 /app/build/
 /native/target/
+
+/app/google-services.json
+/app/src/**/google-services.json

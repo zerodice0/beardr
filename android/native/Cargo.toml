@@ -21,6 +21,7 @@ glow = "0.16"
 bindgen = "0.72"
 
 [profile.release]
-strip = "debuginfo"
+debug = 1
+strip = "none"
 
 [workspace]

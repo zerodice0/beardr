@@ -3,6 +3,22 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+buildscript {
+    if (file("google-services.json").isFile) {
+        repositories { google(); mavenCentral() }
+        dependencies {
+            classpath("com.google.gms:google-services:4.4.4")
+            classpath("com.google.firebase:firebase-crashlytics-gradle:3.0.8")
+        }
+    }
+}
+
+val firebaseConfigured = file("google-services.json").isFile
+if (firebaseConfigured) {
+    apply(plugin = "com.google.gms.google-services")
+    apply(plugin = "com.google.firebase.crashlytics")
+}
+
 android {
     namespace = "dev.zerodice0.beardr"
     buildFeatures { buildConfig = true }
@@ -13,7 +29,7 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = 1
-        versionName = "0.1.0-spike"
+        versionName = "0.1.0"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
     compileOptions {
@@ -23,10 +39,19 @@ android {
     kotlin { jvmToolchain(17) }
     packaging { jniLibs.useLegacyPackaging = false }
     sourceSets["main"].jniLibs.srcDir(rootProject.layout.buildDirectory.dir("native/jniLibs"))
+    sourceSets["main"].java.srcDir(if (firebaseConfigured) "src/firebase/java" else "src/noFirebase/java")
+    if (firebaseConfigured) buildTypes.configureEach {
+        sourceSets[name].manifest.srcFile("src/firebase/AndroidManifest.xml")
+    }
     sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/notices"))
 }
 
-dependencies { implementation("com.squareup.okhttp3:okhttp:4.12.0") }
+dependencies {
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+    if (firebaseConfigured) implementation("com.google.firebase:firebase-crashlytics-ndk:21.1.0")
+    testImplementation("junit:junit:4.13.2")
+}
 
 val buildNative by tasks.registering(Exec::class) {
     workingDir = rootProject.projectDir
@@ -40,3 +65,20 @@ val copyNotices by tasks.registering(Copy::class) {
     dependsOn(buildNative)
 }
 tasks.named("preBuild") { dependsOn(copyNotices) }
+
+// The Rust target directory contains the unstripped renderer, not cargo-ndk's packaged copy.
+if (firebaseConfigured) {
+    android.buildTypes.named("release") {
+        val crashlytics = (this as org.gradle.api.plugins.ExtensionAware).extensions.getByName("firebaseCrashlytics")
+        crashlytics.withGroovyBuilder {
+            setProperty("nativeSymbolUploadEnabled", true)
+            setProperty("unstrippedNativeLibsDir", files(
+                "../native/target/aarch64-linux-android/release/libbeardr_android.so",
+                "../native/target/x86_64-linux-android/release/libbeardr_android.so",
+                "../build/native/zig-arm64-v8a/lib/libghostty-vt.so",
+                "../build/native/zig-x86_64/lib/libghostty-vt.so"
+            ))
+        }
+    }
+    tasks.matching { it.name == "uploadCrashlyticsSymbolFileRelease" }.configureEach { dependsOn(buildNative) }
+}
