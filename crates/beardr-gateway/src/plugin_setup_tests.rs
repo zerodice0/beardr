@@ -16,15 +16,11 @@ use tokio::{
 const HOST: &str = "pc.example.ts.net";
 const QR: &str = "test_qr_secret_without_real_data";
 
-#[tokio::test]
-async fn phone_confirms_starts_applies_then_verifies_before_issuing_and_revoking_qr() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
+fn phone_fixture(root: &Path) -> Config {
     let state = root.join("state");
     fs::create_dir(&state).unwrap();
     fs::write(root.join("index.html"), "fixture").unwrap();
-    let local = UnixListener::bind(root.join("local.sock")).unwrap();
-    let config = Config {
+    Config {
         state,
         plugin_state_dir: None,
         devices: root.join("devices.json"),
@@ -47,7 +43,78 @@ async fn phone_confirms_starts_applies_then_verifies_before_issuing_and_revoking
             file: None,
             env_override: None,
         },
-    };
+    }
+}
+
+#[tokio::test]
+async fn phone_with_an_old_gateway_explains_how_to_restart_before_checking_serve() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = phone_fixture(dir.path());
+    config.plugin_state_dir = Some(dir.path().join("plugin-state"));
+    let control = UnixListener::bind(config.control()).unwrap();
+    let current = fingerprint().await.unwrap();
+    let old = if current == "0".repeat(64) { '1' } else { '0' };
+    let old = old.to_string().repeat(64);
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = control.accept().await.unwrap();
+        let mut command = String::new();
+        BufReader::new(&mut stream)
+            .read_line(&mut command)
+            .await
+            .unwrap();
+        assert_eq!(command, "status\n");
+        stream
+            .write_all(format!("running {old}\n").as_bytes())
+            .await
+            .unwrap();
+    });
+    let mut output = Vec::new();
+    let error = phone_with_io(
+        &config,
+        false,
+        true,
+        &mut &b""[..],
+        &mut output,
+        async |_: &Config| panic!("must not try to start over the old gateway"),
+        async |_: &PhoneEndpoint, _: &Path, _: &Path| panic!("must not probe HTTPS"),
+    )
+    .await
+    .unwrap_err();
+    assert!(output.is_empty(), "{output:?}");
+    let hint = error.to_string();
+    assert!(hint.starts_with("Restart the gateway:"), "{hint}");
+    for action in ["stop", "start"] {
+        assert!(
+            hint.contains(&format!(
+                "`herdr plugin action invoke {action} --plugin {PLUGIN}`"
+            )),
+            "{hint}"
+        );
+    }
+    assert_eq!(error.downcast_ref::<Issue>().unwrap().code, BUILD.code);
+    server.await.unwrap();
+
+    config.plugin_state_dir = None;
+    config.executable = Some(PathBuf::from("/fixture's path/beardr-gateway"));
+    let hint = check_phone_gateway_build(&config, "-", &current)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        hint.contains("`'/fixture'\\''s path/beardr-gateway' stop`"),
+        "{hint}"
+    );
+    assert!(
+        hint.contains("`'/fixture'\\''s path/beardr-gateway' start`"),
+        "{hint}"
+    );
+    check_phone_gateway_build(&config, &current, &current).unwrap();
+}
+
+#[tokio::test]
+async fn phone_confirms_starts_applies_then_verifies_before_issuing_and_revoking_qr() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = phone_fixture(dir.path());
+    let local = UnixListener::bind(&config.serve.local.0).unwrap();
     let applied = Arc::new(Mutex::new(Value::Null));
     let events = Arc::new(Mutex::new(Vec::new()));
     let listener = UnixListener::bind(config.control()).unwrap();
@@ -61,6 +128,7 @@ async fn phone_confirms_starts_applies_then_verifies_before_issuing_and_revoking
                 .await
                 .unwrap();
             let response = match cmd.trim_end() {
+                "status" => "stopped",
                 "qr" => {
                     control_events.lock().unwrap().push("qr");
                     QR

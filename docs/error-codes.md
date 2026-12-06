@@ -8,8 +8,8 @@
 | `plugin_config_invalid` | 플러그인 설정 또는 그 경로가 유효하지 않습니다. 설정 디렉터리의 소유권과 `env` 내용 및 파일 모드 `0600`을 확인하세요. |
 | `plugin_state_invalid` | 게이트웨이 상태 디렉터리가 없거나 권한이 올바르지 않습니다. 현재 사용자 소유인 보호된 경로를 사용하고, 전용 디렉터리의 모드가 `0700`인지 확인하세요. |
 | `gateway_not_running` | 게이트웨이가 실행 중인지 확인할 수 없습니다. herdr 플러그인 또는 `beardr-gateway start`로 실행하세요. |
-| `gateway_fingerprint_mismatch` | 실행 중인 게이트웨이의 지문이 다르거나 비교할 수 없습니다. `beardr-gateway stop`을 실행하고 현재 바이너리로 다시 시작하세요. |
-| `frontend_build_missing` | 프런트엔드 빌드를 찾을 수 없습니다. `frontend/`에서 `npm ci`와 `npm run build`를 실행하세요. |
+| `gateway_fingerprint_mismatch` | 실행 중인 게이트웨이에 다른 빌드가 쓰였거나 지문을 확인할 수 없습니다. herdr에서 게이트웨이를 중지한 뒤 다시 시작하세요. 소스 체크아웃에서 직접 실행했다면 현재 실행 파일로 `stop`을 실행한 뒤 `start`를 실행하세요. |
+| `frontend_build_missing` | 프런트엔드 빌드를 찾을 수 없습니다. 플러그인 디렉터리에서 `./scripts/install-plugin.sh`를 다시 실행하거나 플러그인을 재설치하세요. 소스 체크아웃에서 직접 게이트웨이를 실행한다면 `frontend/`에서 `npm ci`와 `npm run build`를 실행하세요. |
 | `machine_policy_invalid` | 원격 머신 허용 정책이 유효하지 않습니다. `BEARDR_ALLOWED_MACHINES`와 실행 중인 게이트웨이 상태를 확인하세요. |
 | `tailscale_not_installed` | LocalAPI 소켓이 없고 PATH에 `tailscale`이나 `tailscaled` 실행 파일도 없습니다. Tailscale을 설치하고 `tailscaled`를 시작하세요. |
 | `tailscale_localapi_unavailable` | Tailscale LocalAPI에 연결하거나 상태를 읽을 수 없습니다. 데몬을 시작하고 LocalAPI 소켓 경로와 권한을 확인하세요. |

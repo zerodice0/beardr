@@ -841,6 +841,27 @@ async fn apply_serve(local: &LocalApi, config: &Value, etag: &str) -> Result<()>
     }
 }
 
+fn check_phone_gateway_build(config: &Config, running: &str, current: &str) -> Result<()> {
+    if running == current {
+        return Ok(());
+    }
+    let (stop, start) = if config.plugin_state_dir.is_some() {
+        (
+            format!("herdr plugin action invoke stop --plugin {PLUGIN}"),
+            format!("herdr plugin action invoke start --plugin {PLUGIN}"),
+        )
+    } else {
+        let binary = config.executable.as_ref().map_or_else(
+            || "beardr-gateway".to_string(),
+            |path| format!("'{}'", path.to_string_lossy().replace('\'', "'\\''")),
+        );
+        (format!("{binary} stop"), format!("{binary} start"))
+    };
+    Err(BUILD).with_context(|| {
+        format!("Restart the gateway: run `{stop}`, wait for it to stop, then run `{start}`.")
+    })
+}
+
 async fn start_phone_gateway(config: &Config) -> Result<()> {
     let failed = || {
         GATEWAY.with_fix("The gateway could not be started or did not answer after startup. Check gateway.log and the herdr socket, then retry.")
@@ -848,8 +869,7 @@ async fn start_phone_gateway(config: &Config) -> Result<()> {
     start(config).await.with_context(failed)?;
     let status = ask(config, "status").await.with_context(failed)?;
     let (running, _) = running_status(&status).with_context(failed)?;
-    ensure!(running == fingerprint().await.context(BUILD)?, BUILD);
-    Ok(())
+    check_phone_gateway_build(config, running, &fingerprint().await.context(BUILD)?)
 }
 
 pub struct PhoneEndpoint {
@@ -1058,6 +1078,11 @@ async fn phone_with_io(
     start_gateway: impl AsyncFnOnce(&Config) -> Result<()>,
     verify: impl AsyncFnOnce(&PhoneEndpoint, &Path, &Path) -> Result<()>,
 ) -> Result<()> {
+    if let Ok(status) = ask(config, "status").await {
+        if let Some((running, _)) = running_status(&status) {
+            check_phone_gateway_build(config, running, &fingerprint().await.context(BUILD)?)?;
+        }
+    }
     let serve = &config.serve;
     let status = tailscale_status(&serve.local).await?;
     let host = tailscale_host(&status)?;

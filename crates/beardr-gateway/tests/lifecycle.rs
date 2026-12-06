@@ -162,26 +162,42 @@ async fn installed_gateway_diagnoses_bundled_assets_and_hints_at_the_active_path
     assert!(String::from_utf8_lossy(&output.stdout).contains(&active.display().to_string()));
 
     symlink("bundle.example", installs.join("current")).unwrap();
-    let report = Command::new(active)
-        .env_clear()
-        .env("HOME", fixture.root.path())
-        .env("BEARDR_HERDR_BIN", fixture.path("herdr"))
-        .env("BEARDR_HERDR_SOCKET", fixture.path("herdr.sock"))
-        .env(
-            "BEARDR_TAILSCALED_SOCKET",
-            fixture.path("no-tailscaled.sock"),
-        )
-        .current_dir(fixture.root.path())
-        .arg("doctor")
-        .output()
-        .await
-        .unwrap();
-    assert_eq!(report.status.code(), Some(1), "{report:?}");
-    let report = String::from_utf8(report.stdout).unwrap();
+    let doctor = async || {
+        let report = Command::new(&active)
+            .env_clear()
+            .env("HOME", fixture.root.path())
+            .env("BEARDR_HERDR_BIN", fixture.path("herdr"))
+            .env("BEARDR_HERDR_SOCKET", fixture.path("herdr.sock"))
+            .env(
+                "BEARDR_TAILSCALED_SOCKET",
+                fixture.path("no-tailscaled.sock"),
+            )
+            .current_dir(fixture.root.path())
+            .arg("doctor")
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(report.status.code(), Some(1), "{report:?}");
+        String::from_utf8(report.stdout).unwrap()
+    };
+    let report = doctor().await;
     assert!(
         report.lines().any(|line| line == "frontend_build: ok"),
         "{report}"
     );
+    fs::remove_file(dist.join("index.html")).unwrap();
+    let report = doctor().await;
+    let line = report
+        .lines()
+        .find(|line| line.starts_with("frontend_build: frontend_build_missing:"))
+        .unwrap();
+    for expected in [
+        "./scripts/install-plugin.sh",
+        "reinstall the plugin",
+        "npm ci and npm run build",
+    ] {
+        assert!(line.contains(expected), "{line}");
+    }
 }
 
 #[tokio::test]

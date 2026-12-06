@@ -83,7 +83,7 @@ pub const TS_VERIFY: Issue = Issue::new(
 );
 pub const FRONTEND: Issue = Issue::new(
     "frontend_build_missing",
-    "Build the frontend with npm ci and npm run build in frontend/.",
+    "For a plugin bundle, rerun ./scripts/install-plugin.sh from the plugin directory or reinstall the plugin. If running directly from a source checkout, run npm ci and npm run build in frontend/.",
 );
 pub const GATEWAY: Issue = Issue::new(
     "gateway_not_running",
@@ -103,7 +103,7 @@ pub const HERDR: Issue = Issue::new(
 );
 pub const BUILD: Issue = Issue::new(
     "gateway_fingerprint_mismatch",
-    "Run beardr-gateway stop, then start the gateway with this build.",
+    "The running gateway uses a different or unknown build. Stop it and start the current build.",
 );
 pub const MACHINES: Issue = Issue::new(
     "machine_policy_invalid",
