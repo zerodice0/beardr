@@ -1,0 +1,311 @@
+use std::{
+    env, fmt,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{ensure, Context, Result};
+
+use crate::{host::Herdr, machines, plugin};
+
+#[derive(Debug)]
+pub struct Issue {
+    pub code: &'static str,
+    fix: &'static str,
+}
+
+impl Issue {
+    pub const fn new(code: &'static str, fix: &'static str) -> Self {
+        Self { code, fix }
+    }
+}
+
+impl fmt::Display for Issue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.fix)
+    }
+}
+
+impl std::error::Error for Issue {}
+
+pub const TS_INSTALL: Issue = Issue::new(
+    "tailscale_not_installed",
+    "Install Tailscale and start tailscaled.",
+);
+pub const TS_LOCAL: Issue = Issue::new(
+    "tailscale_localapi_unavailable",
+    "Start tailscaled and check the LocalAPI socket path and permissions.",
+);
+pub const TS_LOGIN: Issue = Issue::new(
+    "tailscale_logged_out",
+    "Run tailscale up and finish signing in.",
+);
+pub const TS_HTTPS: Issue = Issue::new(
+    "tailscale_https_unavailable",
+    "Enable MagicDNS and HTTPS Certificates in the Tailscale admin console.",
+);
+pub const TS_WRITE: Issue = Issue::new(
+    "tailscale_serve_permission",
+    "Ask your administrator to allow this user to manage Tailscale Serve for a Unix socket.",
+);
+pub const TS_PORT: Issue = Issue::new(
+    "tailscale_serve_port_unavailable",
+    "Choose an unused BEARDR_HTTPS_PORT or review the existing Serve listeners.",
+);
+pub const TS_FUNNEL: Issue = Issue::new(
+    "tailscale_funnel_enabled",
+    "Disable Funnel for this gateway; use tailnet-only Tailscale Serve.",
+);
+pub const TS_CONFIG: Issue = Issue::new(
+    "tailscale_serve_unreadable",
+    "Check Tailscale LocalAPI access and review the Serve configuration.",
+);
+pub const TS_CHANGED: Issue = Issue::new(
+    "tailscale_serve_changed",
+    "Review the current Serve settings and rerun Phone setup.",
+);
+pub const TS_APPLY: Issue = Issue::new(
+    "tailscale_serve_apply_failed",
+    "Review Tailscale Serve settings and rerun Phone setup.",
+);
+pub const TS_ROUTE: Issue = Issue::new(
+    "tailscale_serve_not_configured",
+    "Open Phone setup and configure a tailnet-only route to this gateway.",
+);
+pub const TS_VERIFY: Issue = Issue::new("tailscale_https_probe_failed", "Check DNS, HTTPS certificates, tailnet access rules and the Serve route, then rerun Phone setup.");
+pub const FRONTEND: Issue = Issue::new(
+    "frontend_build_missing",
+    "Build the frontend with npm ci and npm run build in frontend/.",
+);
+pub const GATEWAY: Issue = Issue::new(
+    "gateway_not_running",
+    "Start the gateway with the herdr plugin or beardr-gateway start.",
+);
+pub const CONFIG: Issue = Issue::new(
+    "plugin_config_invalid",
+    "Check the plugin settings directory ownership and the env file contents and mode (0600).",
+);
+pub const STATE: Issue = Issue::new(
+    "plugin_state_invalid",
+    "Use a protected, user-owned state path and give private gateway directories mode 0700.",
+);
+pub const HERDR: Issue = Issue::new(
+    "herdr_version_unsupported",
+    "Install a supported herdr 0.9.x build and check the herdr executable path.",
+);
+pub const BUILD: Issue = Issue::new(
+    "gateway_fingerprint_mismatch",
+    "Run beardr-gateway stop, then start the gateway with this build.",
+);
+pub const MACHINES: Issue = Issue::new(
+    "machine_policy_invalid",
+    "Check BEARDR_ALLOWED_MACHINES and the running gateway status.",
+);
+
+#[derive(Default)]
+struct Checks {
+    failed: bool,
+}
+
+impl Checks {
+    fn report<T>(&mut self, item: &str, result: Result<T>, fallback: Issue) -> Option<T> {
+        match result {
+            Ok(value) => {
+                println!("{item}: ok");
+                Some(value)
+            }
+            Err(err) => {
+                self.failed = true;
+                println!(
+                    "{item}: {}",
+                    err.downcast_ref::<Issue>().unwrap_or(&fallback)
+                );
+                None
+            }
+        }
+    }
+}
+
+fn doctor_state(
+    home: &Path,
+    key: &std::ffi::OsStr,
+    plugin_dir: Option<&Path>,
+    get: &impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<PathBuf> {
+    let override_path = plugin::state_override(get)?;
+    let state = crate::state_path(home, key, override_path.as_deref())?;
+    crate::check_private_directory(&state)?;
+    if let Some(dir) = plugin_dir.filter(|_| override_path.is_none()) {
+        ensure!(dir.is_absolute(), STATE);
+        crate::check_private_directory(&crate::secure_child(&dir.join("beardr-private"))?)?;
+    }
+    Ok(state)
+}
+
+pub async fn doctor() -> bool {
+    let mut checks = Checks::default();
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute());
+    let settings = home.as_deref().map(plugin::plugin_env_path);
+    let values = checks
+        .report(
+            "plugin_config",
+            (|| {
+                ensure!(home.is_some(), CONFIG);
+                plugin::settings(settings.as_deref())
+            })(),
+            CONFIG,
+        )
+        .unwrap_or_default();
+    let get = |key: &str| env::var_os(key).or_else(|| values.get(key).map(Into::into));
+    let binary = get("BEARDR_HERDR_BIN")
+        .or_else(|| env::var_os("HERDR_BIN_PATH"))
+        .unwrap_or_else(|| "herdr".into());
+    checks.report(
+        "herdr_version",
+        Herdr::binary_version_warning(&binary)
+            .await
+            .map_or(Ok(()), |_| Err(HERDR.into())),
+        HERDR,
+    );
+    let installed = env::current_exe()
+        .ok()
+        .and_then(|path| plugin::installed_root(&path));
+    let root = env::var_os("HERDR_PLUGIN_ROOT")
+        .map(PathBuf::from)
+        .or_else(|| installed.clone())
+        .or_else(|| env::current_dir().ok());
+    let plugin_dir = env::var_os("HERDR_PLUGIN_STATE_DIR")
+        .or_else(|| env::var_os("HERDR_PLUGIN_CONFIG_DIR"))
+        .map(PathBuf::from)
+        .or_else(|| {
+            installed
+                .and(home.as_deref())
+                .map(plugin::default_plugin_state_dir)
+        });
+    let mut key = plugin_dir
+        .as_ref()
+        .map(|dir| dir.as_os_str().to_owned())
+        .or_else(|| get("BEARDR_HERDR_SOCKET"))
+        .or_else(|| env::var_os("HERDR_SOCKET_PATH"));
+    if key.is_none() && get("BEARDR_STATE_DIR").is_none() {
+        key = plugin::herdr_server_socket(&binary).await.ok();
+    }
+    let state = checks.report(
+        "plugin_state",
+        (|| {
+            let home = home.as_deref().context(STATE)?;
+            let key = key
+                .as_deref()
+                .or_else(|| root.as_deref().map(Path::as_os_str))
+                .context(STATE)?;
+            doctor_state(home, key, plugin_dir.as_deref(), &get)
+        })(),
+        STATE,
+    );
+    let running = checks.report(
+        "gateway_running",
+        async {
+            let socket = state.as_ref().context(GATEWAY)?.join("ctl.sock");
+            let status = crate::ask_at(&socket, "status").await?;
+            ensure!(plugin::is_running(&status), GATEWAY);
+            Ok(status)
+        }
+        .await,
+        GATEWAY,
+    );
+    checks.report(
+        "gateway_fingerprint",
+        async {
+            let status = running
+                .as_deref()
+                .and_then(plugin::running_status)
+                .context(GATEWAY)?;
+            ensure!(status.0 == crate::fingerprint().await?, BUILD);
+            Ok(())
+        }
+        .await,
+        BUILD,
+    );
+    let dist = get("BEARDR_DIST_DIR")
+        .map(PathBuf::from)
+        .or_else(|| root.map(|root| root.join("frontend/dist")));
+    checks.report(
+        "frontend_build",
+        (|| {
+            let dist = dist.as_deref().context(FRONTEND)?;
+            ensure!(
+                dist.is_absolute() && dist.join("index.html").is_file(),
+                FRONTEND
+            );
+            Ok(())
+        })(),
+        FRONTEND,
+    );
+    let policy = machines::Policy {
+        file: settings,
+        env_override: env::var_os(machines::ALLOW),
+    };
+    checks.report(
+        "machine_policy",
+        (|| {
+            policy.read()?;
+            ensure!(
+                !running.as_deref().is_some_and(|status| status
+                    .lines()
+                    .skip(1)
+                    .any(|line| line.starts_with("Machine policy error:"))),
+                MACHINES
+            );
+            Ok(())
+        })(),
+        MACHINES,
+    );
+
+    let serve = checks.report(
+        "tailscale_settings",
+        plugin::ServeAddressConfig::load(&get),
+        CONFIG,
+    );
+    let status = checks.report(
+        "tailscale_localapi",
+        async { plugin::tailscale_status(&serve.as_ref().context(TS_LOCAL)?.local).await }.await,
+        TS_LOCAL,
+    );
+    checks.report(
+        "tailscale_login",
+        (|| {
+            ensure!(
+                status.as_ref().context(TS_LOCAL)?.backend_state == "Running",
+                TS_LOGIN
+            );
+            Ok(())
+        })(),
+        TS_LOGIN,
+    );
+    let host = checks.report(
+        "tailscale_https",
+        (|| {
+            let status = status.as_ref().context(TS_LOCAL)?;
+            let host = plugin::tailscale_host(status)?;
+            plugin::check_https(status, &host)?;
+            Ok(host)
+        })(),
+        TS_HTTPS,
+    );
+    checks.report(
+        "tailscale_serve",
+        async {
+            let serve = serve.as_ref().context(TS_CONFIG)?;
+            let state = state.as_ref().context(STATE)?;
+            let host = host.as_deref().context(TS_HTTPS)?;
+            plugin::configured_url(serve, &state.join("http.sock"), host)
+                .await?
+                .context(TS_ROUTE)?;
+            Ok(())
+        }
+        .await,
+        TS_CONFIG,
+    );
+    !checks.failed
+}

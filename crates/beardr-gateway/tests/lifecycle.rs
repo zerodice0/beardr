@@ -213,13 +213,94 @@ async fn frontend_build_reports_address_and_setup_only_after_success() {
     assert_eq!(looked_up_on_failure, 0);
     assert!(built.status.success(), "{built:?}");
     assert!(offline.status.success(), "{offline:?}");
-    let hint = format!("On this PC, open the Phone setup plugin action in herdr to see the address, QR code, and pairing code.\n{}\n", phone_hint());
+    let hint = format!("On this PC, open the Phone setup plugin action in herdr to see the address and QR code.\n{}\n", phone_hint());
     assert_eq!(
         String::from_utf8(built.stdout).unwrap(),
         format!("Phone address: https://pc.example.ts.net:8443\n{hint}")
     );
     assert_eq!(String::from_utf8(offline.stdout).unwrap(), hint);
     assert!(!key.exists() && !backend.exists());
+}
+
+#[tokio::test]
+async fn doctor_reports_passes_and_stable_codes_without_changing_serve() {
+    use axum::{routing::get, Json, Router};
+    use serde_json::json;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    let fixture = Fixture::new("0.9.5");
+    let child = fixture.run(false).await;
+    let state = fixture.default_path();
+    let dist = fixture.path("dist");
+    fs::create_dir(&dist).unwrap();
+    fs::write(dist.join("index.html"), "test frontend").unwrap();
+    let local = fixture.path("local.sock");
+    let listener = tokio::net::UnixListener::bind(&local).unwrap();
+    let target = format!("unix:{}", state.join("http.sock").display());
+    let funnel = Arc::new(AtomicBool::new(false));
+    let allow_funnel = Arc::clone(&funnel);
+    let app = Router::new()
+        .route("/localapi/v0/status", get(|| async {
+            Json(json!({"BackendState":"Running","Self":{"DNSName":"pc.example.ts.net."},"CertDomains":["pc.example.ts.net"]}))
+        }))
+        .route("/localapi/v0/serve-config", get(move || async move {
+            Json(json!({"TCP":{"8443":{"HTTPS":true}}, "Web":{"pc.example.ts.net:8443":{"Handlers":{"/":{"Proxy":target}}}}, "AllowFunnel":{"pc.example.ts.net:8443":allow_funnel.load(Ordering::Relaxed)}}))
+        }));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut cmd = fixture.command("doctor");
+    cmd.env("BEARDR_DIST_DIR", &dist)
+        .env("BEARDR_TAILSCALED_SOCKET", &local);
+    let passed = cmd.output().await.unwrap();
+    funnel.store(true, Ordering::Relaxed);
+    let bad = cmd
+        .env("BEARDR_ALLOWED_MACHINES", "invalid")
+        .output()
+        .await
+        .unwrap();
+    server.abort();
+    let _ = server.await;
+    assert!(fixture
+        .command("stop")
+        .output()
+        .await
+        .unwrap()
+        .status
+        .success());
+    assert!(finish(child).await.status.success());
+
+    assert!(passed.status.success(), "{passed:?}");
+    let output = String::from_utf8(passed.stdout).unwrap();
+    for item in [
+        "herdr_version",
+        "plugin_config",
+        "plugin_state",
+        "gateway_running",
+        "gateway_fingerprint",
+        "frontend_build",
+        "machine_policy",
+        "tailscale_localapi",
+        "tailscale_login",
+        "tailscale_https",
+        "tailscale_serve",
+    ] {
+        assert!(
+            output.lines().any(|line| line == format!("{item}: ok")),
+            "{output}"
+        );
+    }
+    assert_eq!(bad.status.code(), Some(1));
+    let output = String::from_utf8(bad.stdout).unwrap();
+    assert!(
+        output.contains("machine_policy: machine_policy_invalid:"),
+        "{output}"
+    );
+    assert!(
+        output.contains("tailscale_serve: tailscale_funnel_enabled:"),
+        "{output}"
+    );
 }
 
 fn phone_hint() -> String {

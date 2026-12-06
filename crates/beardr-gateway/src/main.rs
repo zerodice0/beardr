@@ -1,4 +1,5 @@
 mod auth;
+mod diagnostic;
 mod graphics;
 mod host;
 mod image;
@@ -281,6 +282,10 @@ fn private_directory(path: &Path) -> Result<()> {
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
         Err(err) => return Err(err).context("create beardr state directory"),
     }
+    check_private_directory(path)
+}
+
+fn check_private_directory(path: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     ensure!(
         metadata.is_dir()
@@ -533,8 +538,12 @@ async fn run(config: Config) -> Result<()> {
 }
 
 async fn ask(config: &Config, command: &str) -> Result<String> {
+    ask_at(&config.control(), command).await
+}
+
+async fn ask_at(socket: &Path, command: &str) -> Result<String> {
     timeout(Duration::from_secs(2), async {
-        let mut stream = UnixStream::connect(config.control()).await?;
+        let mut stream = UnixStream::connect(socket).await?;
         ensure!(
             stream.peer_cred()?.uid() == geteuid().as_raw(),
             "untrusted gateway control socket"
@@ -594,11 +603,26 @@ async fn main() -> Result<()> {
     if command == "phone-auto-open" {
         return plugin::auto_phone_setup().await;
     }
+    if command == "doctor" {
+        let ok = diagnostic::doctor().await;
+        if !ok {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if command == "phone" && !plugin::phone_interactive() {
         plugin::report_noninteractive_phone();
         return Ok(());
     }
-    let config = Config::load(&command).await?;
+    let config = Config::load(&command).await.map_err(|err| {
+        if matches!(command.as_str(), "phone" | "phone-setup")
+            && err.downcast_ref::<diagnostic::Issue>().is_none()
+        {
+            err.context(diagnostic::CONFIG)
+        } else {
+            err
+        }
+    })?;
     match command.as_str() {
         "run" => run(config).await,
         "start" => {
@@ -627,7 +651,7 @@ async fn main() -> Result<()> {
         }
         "phone" => plugin::phone(&config, manual_code, false).await,
         "phone-setup" => plugin::phone_setup(&config).await,
-        _ => bail!("usage: beardr-gateway [run|start|stop|status|phone]"),
+        _ => bail!("usage: beardr-gateway [run|start|stop|status|phone [--code]|doctor]"),
     }
 }
 

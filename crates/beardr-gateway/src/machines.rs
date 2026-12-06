@@ -88,7 +88,7 @@ fn profile_id(id: &str) -> bool {
 }
 
 impl Policy {
-    fn read(&self) -> Result<BTreeSet<String>> {
+    pub(crate) fn read(&self) -> Result<BTreeSet<String>> {
         let values = match &self.env_override {
             Some(value) => value
                 .to_str()

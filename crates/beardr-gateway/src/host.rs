@@ -76,6 +76,8 @@ pub struct Status {
     pub local: Option<SelfNode>,
     #[serde(rename = "BackendState")]
     pub backend_state: String,
+    #[serde(rename = "CertDomains", default)]
+    pub cert_domains: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -129,7 +131,7 @@ impl LocalApi {
     pub async fn call(
         &self,
         path: &str,
-        update: Option<(Vec<u8>, &str)>,
+        update: Option<(Vec<u8>, Option<&str>)>,
     ) -> Result<(StatusCode, HeaderMap, Bytes)> {
         timeout(API_TIMEOUT, async {
             let stream = UnixStream::connect(&self.0).await?;
@@ -149,8 +151,10 @@ impl LocalApi {
             let body = if let Some((body, etag)) = update {
                 request = request
                     .method("POST")
-                    .header("content-type", "application/json")
-                    .header("if-match", etag);
+                    .header("content-type", "application/json");
+                if let Some(etag) = etag {
+                    request = request.header("if-match", etag);
+                }
                 Bytes::from(body)
             } else {
                 Bytes::new()
@@ -370,9 +374,13 @@ pub async fn connect_herdr_socket(path: &Path) -> Result<UnixStream> {
 
 impl Herdr {
     pub async fn version_warning(&self) -> Option<String> {
+        Self::binary_version_warning(&self.binary).await
+    }
+
+    pub async fn binary_version_warning(binary: &std::ffi::OsStr) -> Option<String> {
         let detected = timeout(
             Duration::from_secs(1),
-            tokio::process::Command::new(&self.binary)
+            tokio::process::Command::new(binary)
                 .arg("--version")
                 .kill_on_drop(true)
                 .output(),
