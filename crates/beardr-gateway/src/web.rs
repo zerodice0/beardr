@@ -716,10 +716,10 @@ async fn pane_image(
     else {
         return error(StatusCode::CONFLICT, "input_not_ready");
     };
-    if one(&headers, "content-type") != Some("application/octet-stream") {
+    if one(&request.headers, "content-type") != Some("application/octet-stream") {
         return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid_image_format");
     }
-    if one(&headers, "content-length")
+    if one(&request.headers, "content-length")
         .and_then(|length| length.parse::<u64>().ok())
         .is_some_and(|length| length > image::MAX_BYTES as u64)
     {
