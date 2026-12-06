@@ -11,6 +11,14 @@ use serde::{Deserialize, Serialize};
 
 pub const STATUS_PREFIX: &str = "Tailscale owner auto-auth: ";
 pub const RISK: &str = "Apps on eligible devices on the same Tailscale account, including phones and other computers, may gain shell access without pairing.";
+const DISABLE_UNCONFIRMED: &str = "disabled; warning: saved state is unconfirmed. Owner auto-auth may turn back on after a restart. Fix gateway state storage and run owner-auth disable again before restarting.";
+
+pub fn reported_status(reply: &str) -> Option<&str> {
+    reply.lines().find_map(|line| {
+        line.strip_prefix(STATUS_PREFIX)
+            .filter(|state| matches!(state.split(';').next(), Some("enabled" | "disabled")))
+    })
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -21,6 +29,7 @@ struct Saved {
 struct Policy {
     enabled: bool,
     generation: u64,
+    disable_unconfirmed: bool,
 }
 
 pub struct OwnerAuth {
@@ -45,6 +54,7 @@ impl OwnerAuth {
             policy: Mutex::new(Policy {
                 enabled,
                 generation: 0,
+                disable_unconfirmed: false,
             }),
         }
     }
@@ -59,10 +69,11 @@ impl OwnerAuth {
     }
 
     pub fn status(&self) -> &'static str {
-        if self.enabled() {
-            "enabled"
-        } else {
-            "disabled"
+        let policy = self.policy.lock().unwrap();
+        match (policy.enabled, policy.disable_unconfirmed) {
+            (true, _) => "enabled",
+            (false, true) => DISABLE_UNCONFIRMED,
+            (false, false) => "disabled",
         }
     }
 
@@ -74,6 +85,9 @@ impl OwnerAuth {
             policy.generation = policy.generation.wrapping_add(1);
             policy.enabled = enabled;
         }
+        // Disable takes effect before persistence. Keep reporting the saved
+        // state as unconfirmed until the replacement is durable.
+        policy.disable_unconfirmed = !enabled;
     }
 
     pub fn persist(&self, enabled: bool) -> Result<()> {
@@ -95,6 +109,9 @@ impl OwnerAuth {
                 eprintln!("Warning: could not confirm automatic owner authentication is disabled on disk; fix gateway state before restarting.");
             }
             return Err(err).context("sync gateway state directory");
+        }
+        if !enabled {
+            self.policy.lock().unwrap().disable_unconfirmed = false;
         }
         Ok(())
     }

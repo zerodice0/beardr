@@ -250,12 +250,7 @@ pub(crate) async fn doctor_with(
     );
     let owner_auth = running
         .as_deref()
-        .and_then(|status| {
-            status.lines().find_map(|line| {
-                line.strip_prefix(crate::owner_auth::STATUS_PREFIX)
-                    .filter(|state| matches!(*state, "enabled" | "disabled"))
-            })
-        })
+        .and_then(crate::owner_auth::reported_status)
         .unwrap_or(if running.is_some() {
             "unknown (check the running gateway version)"
         } else {

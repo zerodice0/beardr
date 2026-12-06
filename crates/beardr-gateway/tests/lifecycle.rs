@@ -355,6 +355,86 @@ async fn owner_auth_cli_rejects_piped_confirmation_and_non_yes_on_a_tty() {
 }
 
 #[tokio::test]
+async fn status_commands_warn_until_owner_disable_is_saved() {
+    let fixture = Fixture::new("0.9.5");
+    let state = fixture.default_path();
+    fs::create_dir(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let policy = state.join("owner-auth.json");
+    fs::write(&policy, b"{\"enabled\":true}\n").unwrap();
+    fs::set_permissions(&policy, fs::Permissions::from_mode(0o600)).unwrap();
+    let child = fixture.run(false).await;
+    let enabled = fixture
+        .command("owner-auth")
+        .arg("status")
+        .output()
+        .await
+        .unwrap();
+    assert!(enabled.status.success(), "{enabled:?}");
+    assert!(String::from_utf8_lossy(&enabled.stdout).contains("Tailscale owner auto-auth: enabled"));
+
+    let prior = state.join("saved-policy.json");
+    fs::rename(&policy, &prior).unwrap();
+    fs::create_dir(&policy).unwrap();
+    let disable = async || {
+        fixture
+            .command("owner-auth")
+            .arg("disable")
+            .output()
+            .await
+            .unwrap()
+    };
+    let failed = disable().await;
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("owner_auth_storage_unavailable"));
+    fs::remove_dir(&policy).unwrap();
+    fs::rename(prior, &policy).unwrap();
+
+    let check_status = async |warning| {
+        for command in ["status", "owner-auth", "doctor"] {
+            let mut cmd = fixture.command(command);
+            if command == "owner-auth" {
+                cmd.arg("status");
+            }
+            let output = cmd.output().await.unwrap();
+            if command != "doctor" {
+                assert!(output.status.success(), "{command}: {output:?}");
+            }
+            let text = String::from_utf8(output.stdout).unwrap();
+            let prefix = if command == "doctor" {
+                "owner_auto_auth: disabled"
+            } else {
+                "Tailscale owner auto-auth: disabled"
+            };
+            let line = text
+                .lines()
+                .find(|l| l.starts_with(prefix))
+                .unwrap_or_else(|| panic!("{command}: {text}"));
+            if warning {
+                assert!(line.contains("saved state is unconfirmed"), "{line}");
+                assert!(line.contains("after a restart"), "{line}");
+                assert!(line.contains("run owner-auth disable again"), "{line}");
+            } else {
+                assert_eq!(line, prefix, "{command}");
+            }
+        }
+    };
+    check_status(true).await;
+    assert!(disable().await.status.success());
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(policy).unwrap()).unwrap();
+    assert_eq!(saved["enabled"], false);
+    check_status(false).await;
+    assert!(fixture
+        .command("stop")
+        .output()
+        .await
+        .unwrap()
+        .status
+        .success());
+    assert!(finish(child).await.status.success());
+}
+
+#[tokio::test]
 async fn gateway_exits_if_socket_names_are_removed_or_replaced() {
     let fixture = Fixture::new("0.9.5");
     let state = fixture.path("sockets");

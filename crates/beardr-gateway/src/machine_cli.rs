@@ -258,7 +258,18 @@ pub async fn devices(config: &Config, mut args: impl Iterator<Item = String>) ->
 
 pub async fn owner_auth(config: &Config, mut args: impl Iterator<Item = String>) -> Result<()> {
     let action = match (args.next().as_deref(), args.next()) {
-        (Some("status"), None) => "status",
+        (Some("status"), None) => {
+            let reply = ask(config, "status")
+                .await
+                .context("could not contact the running beardr gateway")?;
+            let state = crate::owner_auth::reported_status(&reply)
+                .context("owner auto-auth status unavailable; check the running gateway version")?;
+            println!("{}{state}", crate::owner_auth::STATUS_PREFIX);
+            if state == "enabled" {
+                println!("Warning: {}", crate::owner_auth::RISK);
+            }
+            return Ok(());
+        }
         (Some("disable"), None) => "disable",
         (Some("enable"), None) => {
             if !confirm_owner_auth(
@@ -277,16 +288,11 @@ pub async fn owner_auth(config: &Config, mut args: impl Iterator<Item = String>)
         serde_json::from_value(request(config, &format!("owner-auth-{action}")).await?)?;
     let state = if enabled { "enabled" } else { "disabled" };
     println!("{}{state}.", crate::owner_auth::STATUS_PREFIX);
-    if enabled && action == "status" {
-        println!("Warning: {}", crate::owner_auth::RISK);
-    }
-    if action != "status" {
-        println!("Applied to the running gateway; no restart needed.");
-        if action == "disable" {
-            println!(
-                "Automatically authenticated connections are closed. Paired connections stay open."
-            );
-        }
+    println!("Applied to the running gateway; no restart needed.");
+    if action == "disable" {
+        println!(
+            "Automatically authenticated connections are closed. Paired connections stay open."
+        );
     }
     Ok(())
 }
