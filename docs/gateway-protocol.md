@@ -4,7 +4,7 @@
 
 ## 시작과 인증
 
-1. herdr 플러그인 `io.github.zerodice0.beardr`를 빌드하면 `target/release/beardr-gateway` 및 `frontend/dist`가 생성된다. herdr가 시작할 때 `beardr-gateway start`를 실행한다. 이미 해당 게이트웨이가 동작한다면 그대로 둔다. `start`와 `status`는 실행 중인 바이너리의 SHA-256 지문이 현재 바이너리와 다르거나 실행 중인 버전의 지문을 알 수 없으면 `stop` 후 `start`하라고 안내한다. 현재 바이너리의 지문을 읽지 못하면 비교할 수 없다고 안내하되 실행 중인 게이트웨이는 그대로 둔다. `terminal attach`의 출력 형식은 herdr 0.9.x를 기준으로 하므로, 시작할 때 `herdr --version`에서 0.9.x를 확인할 수 없으면 로그와 `status`에 경고를 남긴다. `start`, `stop`, `status`는 플러그인 동작이나 같은 이름의 CLI 명령으로도 실행할 수 있다. `run`은 포그라운드에서 실행한다. `stop`은 attach 하위 프로세스의 종료 시간(최대 3초)을 고려해 제어 소켓이 사라지기를 최대 4초 기다린다.
+1. herdr 플러그인 `io.github.zerodice0.beardr`를 설치하면 `target/beardr-install/current`에 `beardr-gateway`와 `frontend/dist`가 한 묶음으로 놓인다. herdr가 시작할 때 `beardr-gateway start`를 실행한다. 이미 해당 게이트웨이가 동작한다면 그대로 둔다. `start`와 `status`는 실행 중인 바이너리의 SHA-256 지문이 현재 바이너리와 다르거나 실행 중인 버전의 지문을 알 수 없으면 `stop` 후 `start`하라고 안내한다. 현재 바이너리의 지문을 읽지 못하면 비교할 수 없다고 안내하되 실행 중인 게이트웨이는 그대로 둔다. `terminal attach`의 출력 형식은 herdr 0.9.x를 기준으로 하므로, 시작할 때 `herdr --version`에서 0.9.x를 확인할 수 없으면 로그와 `status`에 경고를 남긴다. `start`, `stop`, `status`는 플러그인 동작이나 같은 이름의 CLI 명령으로도 실행할 수 있다. `run`은 포그라운드에서 실행한다. `stop`은 attach 하위 프로세스의 종료 시간(최대 3초)을 고려해 제어 소켓이 사라지기를 최대 4초 기다린다.
 2. herdr의 **Phone setup**과 대화형 터미널의 `beardr-gateway phone`은 Tailscale 설치와 LocalAPI 접근, 로그인, HTTPS 인증서 사용 여부, 빈 Serve 포트를 점검한다. 기존 경로가 없으면 추가할 주소와 대상을 보여 주고 `yes`를 받은 다음에만 설정을 바꾼다. 변경 권한은 설정을 쓰지 않는 LocalAPI 요청으로 먼저 확인하며, Unix 소켓을 연결할 최종 권한은 실제 적용 때 Tailscale이 검사한다. 적용에는 이전 설정의 ETag를 `If-Match`로 보낸다. 충돌한 설정, 다른 대상을 가리키는 리스너 및 다른 서비스의 설정은 덮어쓰지 않는다. 현재 게이트웨이를 Funnel로 공개하는 설정은 거부한다. 기존 경로는 그대로 사용한다. 새 경로와 기존 경로 모두 LocalAPI가 알려 준 노드 IP로 직접 연결하고, 원래 호스트 이름으로 TLS 인증서를 검증한다. HTTPS의 `/api/build?probe=` 응답이 로컬 프런트엔드 빌드와 일치하고 해당 인스턴스의 제어 소켓이 발급한 일회용 응답 값도 맞아야 QR이나 코드를 보여 준다. 확인에 최대 약 1분 동안 재시도하며, 첫 인증서 발급에는 더 걸릴 수 있다. 게이트웨이를 중지해도 Serve 설정은 남는다.
 3. 실행 중인 게이트웨이는 `unix:/…/http.sock`을 제공한다. Tailscale 1.104.7의 `tailscale serve --help`가 이 대상 형식을 지원한다. 게이트웨이는 네트워크 포트에서 수신하지 않는다. Unix 소켓 디렉터리는 `0700`, 소켓은 `0600`이고 게이트웨이는 커널이 보고한 접속자의 UID가 tailscaled UID와 일치하는지 확인한다. 기본값이며 권장하는 구성은 root 권한의 `tailscaled`다. 리스너는 UID 검사를 통과한 연결의 요청에 `Tailscale` 출처를 붙인다. 이 출처에서만 `X-Forwarded-*`와 `Tailscale-*`를 확인하거나 LocalAPI `whois`에 전달 주소를 넘길 수 있다. 출처가 없거나 LAN·Proxy로 표시된 요청은 전달 헤더의 값과 무관하게 401로 거부한다. 이번 단계에서는 LAN·Proxy 리스너를 열지 않는다. Tailscale 경로에서도 Funnel은 거부하고 `Tailscale-User-*` 헤더는 신원 확인에 쓰지 않는다.
 4. 게이트웨이는 LocalAPI `whois`로 원격 노드와 사용자 ID를 확인하고 로컬 노드 소유자와 비교한다. 양쪽 노드에 태그가 없고, 원격 피어의 `PrimaryRoutes`가 비어 있으며, 같은 사용자가 소유한 별도의 노드일 때만 코드 없이 주인으로 인증한다. `Self`와 StableID 또는 IP가 같은 피어(로컬 브라우저 포함)는 자동 인증하지 않는다. 그 밖의 식별 가능한 꼬리망 노드는 코드와 쿠키가 필요하다. 신원을 확인하지 못하면 거부한다. 신원 조회 한 번에 LocalAPI `whois`와 `status`를 각각 최대 한 번 호출한다. 주인으로 자동 인증할 수 없는 피어를 판정할 때만 `Self`를 2초간 재사용한다. 자동 인증 가능성이 있으면 항상 `status`를 다시 조회하므로 `Self`의 ID나 IP가 바뀌어도 캐시만으로는 자동 인증하지 않는다. Serve가 전달한 IP 하나당 최대 4건을 동시에 처리하고, 토큰 버킷은 최대 16건을 담으며 초당 8건을 보충한다. 여러 IP가 몰릴 때를 대비해 전체 상한도 둔다(동시 64건, 최대 256건, 초당 128건 보충).
@@ -26,7 +26,7 @@
 | `BEARDR_ALLOWED_MACHINES` | 기본값은 빈 목록이다. 쉼표로 구분한 herdr 저장 머신의 프로필 ID만 웹에 공유한다. 아래 설정 절차를 참고한다. |
 | `BEARDR_HOST_LABEL` | 시스템 호스트 이름의 첫 `.` 앞부분. 호스트 이름을 읽지 못하면 `localhost`. pane 목록과 상단 바에 표시할 이 PC의 이름이다. 저장 머신은 herdr 머신 라벨을 쓴다. |
 | `BEARDR_STATE_DIR` | 설정하면 소켓과 기기 목록을 지정한 절대 경로에 모두 둔다. 디렉터리와 부모 경로는 아래의 소유권·권한 조건을 충족해야 한다. |
-| `BEARDR_DIST_DIR` | 플러그인 루트의 `frontend/dist`. |
+| `BEARDR_DIST_DIR` | 설치한 실행 파일과 같은 묶음의 `frontend/dist`. 저장소에서 Cargo로 직접 빌드한 실행 파일은 플러그인 루트의 `frontend/dist`를 쓴다. |
 | `PI_CODING_AGENT_DIR` | `$HOME/.pi/agent`. |
 
 ### 연결 진단
