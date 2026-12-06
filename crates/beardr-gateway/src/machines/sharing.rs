@@ -87,13 +87,13 @@ impl Sharing {
         schedule: bool,
     ) -> MachineResult<Vec<ShareRow>> {
         // Only the registry's catalog snapshot is used by the web listing.
-        let (mut rows, saved, legacy, targets, policy_error, catalog_failed) = {
+        let (mut rows, saved, legacy, legacy_pins, policy_error, catalog_failed) = {
             let registry = machines.0.lock().unwrap();
             (
                 registry.known.clone(),
                 registry.policy.saved.clone(),
                 registry.policy.legacy.clone(),
-                registry.targets.clone(),
+                registry.legacy_pins.clone(),
                 registry.policy_error.is_some(),
                 registry.catalog_failures >= FAILURE_LIMIT,
             )
@@ -124,14 +124,12 @@ impl Sharing {
         let mut output = Vec::new();
         for row in rows {
             let legacy = legacy.contains(&row.id);
-            let pin = saved.get(&row.id);
-            let destination_changed = match pin {
-                Some(Some(pin)) => !row.matches(pin),
-                _ => targets
-                    .get(&row.id)
-                    .is_some_and(|target| *target != row.target),
-            };
-            let needs_approval = destination_changed || (!legacy && pin == Some(&None));
+            let saved_share = saved.get(&row.id);
+            let pin = legacy_pins
+                .get(&row.id)
+                .or_else(|| saved_share.and_then(Option::as_ref));
+            let destination_changed = row.enabled && pin.is_some_and(|pin| !row.matches(pin));
+            let needs_approval = destination_changed || (!legacy && saved_share == Some(&None));
             let shared = row.enabled && !needs_approval && (legacy || pin.is_some());
             let readiness = if !row.enabled {
                 Self::failed(MachineError::Disabled)
@@ -154,7 +152,7 @@ impl Sharing {
                 label: row.label,
                 enabled: row.enabled,
                 shared,
-                saved: pin.is_some(),
+                saved: saved_share.is_some(),
                 legacy,
                 readiness,
                 destination,
@@ -306,8 +304,18 @@ impl Sharing {
                 .snapshot()
                 .map_err(|_| MachineError::Policy)?;
             if let Some((dest, revision)) = share {
-                if machines.0.lock().unwrap().revision != revision {
+                let registry = machines.0.lock().unwrap();
+                if registry.revision != revision || registry.policy != policy {
                     return Err(MachineError::PolicyChanged);
+                }
+                drop(registry);
+                if policy.legacy.contains(&id) {
+                    // Renew consent for the running gateway without creating a second grant.
+                    return authorize(Box::new(move || {
+                        machines.0.lock().unwrap().approve_legacy(id, dest);
+                        sharing.changed.send_replace(());
+                        Ok(())
+                    }));
                 }
                 policy.saved.insert(id.clone(), Some(dest));
             } else {
@@ -327,7 +335,6 @@ impl Sharing {
                 // Hold the registry through both so no attach can see the old policy.
                 let mut registry = machines.0.lock().unwrap();
                 file.persist(path).map_err(|_| MachineError::Policy)?;
-                registry.targets.remove(&id);
                 registry.apply_policy(Ok(policy));
                 changed.send_replace(());
                 Ok(())
@@ -340,25 +347,43 @@ impl Sharing {
 }
 
 impl Registry {
+    pub(super) fn pin(&self, id: &str) -> Option<&Destination> {
+        self.legacy_pins.get(id).or_else(|| self.policy.pin(id))
+    }
+
+    fn approve_legacy(&mut self, id: String, dest: Destination) {
+        if self.pin(&id) != Some(&dest) {
+            self.revision = self.revision.wrapping_add(1);
+            if let Some(entry) = self.entries.remove(&id) {
+                entry.stop();
+            }
+        }
+        self.legacy_pins.insert(id, dest);
+    }
+
     pub(super) fn apply_policy(&mut self, policy: Result<SharePolicy>) {
         let (next, error) = match policy {
             Ok(policy) => (policy, None),
-            Err(error) => (SharePolicy::default(), Some(error.to_string())),
+            Err(error) => (SharePolicy::default(), Some(format!("{error:#}"))),
         };
         if self.policy != next || self.policy_error != error {
             self.revision = self.revision.wrapping_add(1);
         }
         self.allowed = next.allowed();
-        self.targets
-            .retain(|id, _| self.allowed.contains(id) && next.pin(id).is_none());
         self.entries.retain(|id, entry| {
             let allowed = self.allowed.contains(id);
-            let repinned = self.policy.pin(id) != next.pin(id);
+            let legacy_pin = self.legacy_pins.get(id);
+            let old_pin = legacy_pin.or_else(|| self.policy.pin(id));
+            let new_pin = legacy_pin
+                .filter(|_| next.legacy.contains(id))
+                .or_else(|| next.pin(id));
+            let repinned = old_pin != new_pin;
             if !allowed || repinned {
                 entry.stop();
             }
             allowed && !repinned
         });
+        self.legacy_pins.retain(|id, _| next.legacy.contains(id));
         self.policy = next;
         self.policy_error = error;
     }
@@ -484,12 +509,14 @@ mod tests {
         assert_eq!(policy.read().unwrap(), BTreeSet::from([A.into()]));
         assert_eq!(policy.saved().unwrap().get(B), Some(&None));
         let machines = Arc::new(Machines::default());
+        sharing.refresh_policy(&machines).await;
+        let revision = machines.0.lock().unwrap().revision;
         sharing
             .share(
                 machines.clone(),
                 CheckedProfile {
                     profile: profile(B, "first"),
-                    revision: 0,
+                    revision,
                 },
                 |commit| commit(),
             )
@@ -510,18 +537,127 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn env_reapproval_checks_the_session_without_creating_a_saved_share() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("env");
+        fs::write(&settings, format!("{ALLOW}={A}\n")).unwrap();
+        fs::set_permissions(&settings, fs::Permissions::from_mode(0o600)).unwrap();
+        let file = dir.path().join("machines.json");
+        let sharing = Arc::new(Sharing::new(
+            Policy {
+                file: Some(settings.clone()),
+                env_override: None,
+                saved: Some(file.clone()),
+            },
+            "herdr".into(),
+            "ssh".into(),
+            dir.path().to_owned(),
+        ));
+        let machines = Arc::new(Machines::default());
+        let before = profile(A, "same-target");
+        let mut after = before.clone();
+        after.session = "new-isolated-session".into();
+        sharing.refresh_policy(&machines).await;
+        assert_eq!(machines.reconcile(vec![before]).len(), 1);
+        machines.0.lock().unwrap().known = vec![after.clone()];
+        assert!(machines.reconcile(vec![after.clone()]).is_empty());
+        let row = sharing.list(&machines, false).unwrap().pop().unwrap();
+        assert!(row.legacy && row.destination_changed && !row.saved && !row.shared);
+        assert_eq!(
+            machines.route(&format!("{HOST_PREFIX}{A}")).err(),
+            Some(MachineError::TargetChanged)
+        );
+
+        let revision = machines.0.lock().unwrap().revision;
+        let checked = || CheckedProfile {
+            profile: after.clone(),
+            revision,
+        };
+        // A change not yet read by the polling loop must not turn an env approval into a saved one.
+        fs::write(&settings, "").unwrap();
+        assert_eq!(
+            sharing
+                .share(machines.clone(), checked(), |commit| commit())
+                .await,
+            Err(MachineError::PolicyChanged)
+        );
+        fs::write(&settings, format!("{ALLOW}={A}\n")).unwrap();
+        sharing
+            .share(machines.clone(), checked(), |commit| commit())
+            .await
+            .unwrap();
+        assert!(!file.exists());
+        let row = sharing.list(&machines, false).unwrap().pop().unwrap();
+        assert!(row.legacy && row.shared && !row.saved && !row.destination_changed);
+        let entry = machines.reconcile(vec![after]).pop().unwrap();
+        let (retire, retired) = watch::channel(None);
+        entry.cache.lock().unwrap().retire = Some(retire);
+        fs::write(&settings, "").unwrap();
+        sharing.refresh_policy(&machines).await;
+        assert_eq!(*retired.borrow(), Some(MachineError::Unknown));
+        assert!(machines.hosts().is_empty());
+        let restarted = Machines::default();
+        sharing.refresh_policy(&restarted).await;
+        assert!(restarted.0.lock().unwrap().allowed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn env_reapproval_leaves_an_independent_saved_destination_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let sharing = fixture(dir.path());
+        let before = profile(A, "saved-target");
+        let after = profile(A, "env-target");
+        let (file, _) = sharing
+            .policy
+            .prepare(&BTreeMap::from([(A.into(), Some(before.destination()))]))
+            .unwrap();
+        file.persist(sharing.policy.saved.as_ref().unwrap())
+            .unwrap();
+        let machines = Arc::new(Machines::default());
+        sharing.refresh_policy(&machines).await;
+        let revision = machines.0.lock().unwrap().revision;
+        sharing
+            .share(
+                machines.clone(),
+                CheckedProfile {
+                    profile: after.clone(),
+                    revision,
+                },
+                |commit| commit(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(machines.reconcile(vec![after.clone()]).len(), 1);
+        assert_eq!(
+            sharing.policy.snapshot().unwrap().pin(A),
+            Some(&before.destination())
+        );
+        machines.0.lock().unwrap().apply_policy(Ok(SharePolicy {
+            legacy: BTreeSet::new(),
+            saved: sharing.policy.saved().unwrap(),
+        }));
+        assert!(machines.reconcile(vec![after]).is_empty());
+        assert_eq!(
+            machines.route(&format!("{HOST_PREFIX}{A}")).err(),
+            Some(MachineError::TargetChanged)
+        );
+    }
+
+    #[tokio::test]
     async fn restart_keeps_pin_and_reapproval_replaces_it_and_unshare_removes_it() {
         let dir = tempfile::tempdir().unwrap();
         let sharing = fixture(dir.path());
         let machines = Arc::new(Machines::default());
         let before = profile(B, "before");
         let after = profile(B, "after");
+        sharing.refresh_policy(&machines).await;
+        let revision = machines.0.lock().unwrap().revision;
         sharing
             .share(
                 machines,
                 CheckedProfile {
                     profile: before.clone(),
-                    revision: 0,
+                    revision,
                 },
                 |commit| commit(),
             )

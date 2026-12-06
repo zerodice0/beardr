@@ -58,7 +58,7 @@ command = "io.github.zerodice0.beardr.phone"
 
 ### 원격 머신 공유
 
-호스트에서 `beardr-gateway machines list`를 실행하면 herdr에 저장한 머신의 공유 상태와 SSH 준비 조건을 확인할 수 있습니다. `beardr-gateway machines share <이름 또는 ID>`와 `beardr-gateway machines unshare <이름 또는 ID>`로 공유를 켜고 끄세요. 공유를 켜면 **페어링된 모든 기기가 해당 머신의 셸에 접근할 수 있습니다.** 공유한 SSH 대상이나 이름 있는 세션이 바뀌면 새 대상을 확인한 뒤 공유를 다시 켜야 합니다.
+호스트에서 `beardr-gateway machines list`를 실행하면 herdr에 저장한 머신의 공유 상태, 공유 출처와 SSH 준비 조건을 확인할 수 있습니다. `beardr-gateway machines share <이름 또는 ID>`와 `beardr-gateway machines unshare <이름 또는 ID>`로 공유를 켜고 끄세요. 공유를 켜면 **페어링된 모든 기기가 해당 머신의 셸에 접근할 수 있습니다.** 이전 `BEARDR_ALLOWED_MACHINES`로 허용한 머신을 다시 승인해도 상태 파일에 공유를 추가하지 않습니다. 이 허용을 끄려면 이전 설정에서 ID를 빼세요. 공유한 SSH 대상이나 이름 있는 세션이 바뀌면 새 대상을 확인한 뒤 공유를 다시 켜야 합니다.
 
 웹의 **설정 → 원격 머신**에서도 준비 조건을 점검하고 공유를 바꿀 수 있습니다. 공유를 바꾸려면 해당 브라우저에서 Phone setup의 QR을 열어 페어링한 뒤, 호스트에서 `beardr-gateway devices list`로 ID를 찾아 `beardr-gateway devices promote <기기 ID>`를 실행하세요. `demote`는 관리자 표시만 뗍니다. 이 표시는 실수로 설정을 바꾸지 않도록 하는 장치이며 셸 접근을 제한하지 않습니다. [자세한 준비 조건과 이전 설정을 옮기는 방법](docs/gateway-protocol.md#저장-머신-공유)도 확인하세요.
 

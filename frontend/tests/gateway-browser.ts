@@ -818,7 +818,10 @@ await withGateway(evidence, async ({ origin, issueCode, issueQr, revokeQr, issue
       calls.push(`${request.method()} ${path}`);
       if (path === '/api/machines' || path === '/api/machines/refresh') {
         const readiness = { status: lists++ === 0 ? 'pending' : 'ready' };
-        return route.fulfill({ json: { canManage: true, machines: [{ id: '1'.repeat(32), label: 'Remote fixture', enabled: true, shared, legacy: false, saved: shared, readiness, needsApproval: !shared, destinationChanged: !shared, destination: { target: 'fixture', session: 'test' } }] } });
+        return route.fulfill({ json: { canManage: true, machines: [
+          { id: '1'.repeat(32), label: 'Remote fixture', enabled: true, shared, legacy: false, saved: shared, readiness, needsApproval: !shared, destinationChanged: !shared, destination: { target: 'fixture', session: 'test' } },
+          { id: '2'.repeat(32), label: 'Env fixture', enabled: true, shared: false, legacy: true, saved: false, readiness: { status: 'unchecked' }, needsApproval: true, destinationChanged: true, destination: { target: 'env-fixture', session: 'test' } },
+        ] } });
       }
       if (request.method() === 'POST' && path.endsWith('/check')) {
         return route.fulfill({ status: 409, json: { error: { code: 'machine_auth_required', help: 'fixture' } } });
@@ -831,14 +834,20 @@ await withGateway(evidence, async ({ origin, issueCode, issueQr, revokeQr, issue
     await machines.getByText('Remote fixture').waitFor();
     await machines.getByText('준비 조건을 점검하고 있습니다.').waitFor();
     await machines.getByText('준비 조건을 모두 충족합니다.').waitFor();
-    await machines.getByRole('button', { name: '준비 조건 점검' }).click();
-    await machines.getByText(/machine_auth_required/).waitFor();
-    await machines.getByRole('button', { name: '다시 공유' }).click();
+    const envMachine = machines.getByRole('listitem').filter({ hasText: 'Env fixture' });
+    assert.match(await envMachine.innerText(), /호스트 설정에서 허용.*ID를 빼면 이 허용이 끝납니다/);
     const shareDialog = owner.getByRole('alertdialog', { name: '원격 머신 공유' });
+    await envMachine.getByRole('button', { name: '다시 공유' }).click();
+    assert.match(await shareDialog.innerText(), /재시작할 때까지만 적용되며 상태 파일은 바뀌지 않습니다/);
+    await owner.keyboard.press('Escape');
+    const savedMachine = machines.getByRole('listitem').filter({ hasText: 'Remote fixture' });
+    await savedMachine.getByRole('button', { name: '준비 조건 점검' }).click();
+    await savedMachine.getByText(/machine_auth_required/).waitFor();
+    await savedMachine.getByRole('button', { name: '다시 공유' }).click();
     assert.match(await shareDialog.innerText(), /모든 기기가 이 머신의 셸에 접근/);
     assert.match(await shareDialog.innerText(), /SSH 대상 또는 이름 있는 세션이 바뀌었습니다/);
     await shareDialog.getByRole('button', { name: '공유 켜기' }).click();
-    await machines.getByText('공유 중').waitFor();
+    await savedMachine.getByText('공유 중 · 상태 파일에 저장').waitFor();
     assert.ok(calls.includes('POST /api/machines/refresh'));
     assert.ok(calls.includes('POST /api/machines/' + '1'.repeat(32) + '/share'));
     await owner.screenshot({ path: `${evidence}machines-settings-1060x720.png` });

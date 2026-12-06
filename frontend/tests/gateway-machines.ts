@@ -146,7 +146,7 @@ await withGateway(evidence, async ({ root, origin, issueCode }) => {
     const dialog = page.getByRole('alertdialog', { name: '원격 머신 공유' });
     assert.match(await dialog.innerText(), /SSH 대상: beardr-loopback,/);
     await dialog.getByRole('button', { name: '공유 켜기' }).click();
-    await row.getByText('공유 중', { exact: true }).waitFor();
+    await row.getByText('공유 중 · 상태 파일에 저장', { exact: true }).waitFor();
     assert.equal(JSON.parse(await readFile(policy, 'utf8'))[sharedId].target, fixtures[0].target);
     await until(async () => (await panes()).find(p => p.host.id === hostId), 'Web-shared SSH pane did not appear');
 
@@ -163,7 +163,7 @@ await withGateway(evidence, async ({ root, origin, issueCode }) => {
     assert.match(await dialog.innerText(), /SSH 대상 또는 이름 있는 세션이 바뀌었습니다/);
     assert.match(await dialog.innerText(), /SSH 대상: beardr-loopback-updated,/);
     await dialog.getByRole('button', { name: '공유 켜기' }).click();
-    await row.getByText('공유 중', { exact: true }).waitFor();
+    await row.getByText('공유 중 · 상태 파일에 저장', { exact: true }).waitFor();
     assert.equal(JSON.parse(await readFile(policy, 'utf8'))[sharedId].target, newTarget);
     await until(async () => (await panes()).find(p => p.host.id === hostId), 'Reapproved SSH pane did not appear');
     await row.getByRole('button', { name: '공유 끄기' }).click();

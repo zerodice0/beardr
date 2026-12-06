@@ -86,9 +86,13 @@ export function bindMachineSettings() {
     const title = document.createElement('strong');
     title.textContent = machine.label;
     const summary = document.createElement('p');
-    const state = machine.shared ? '공유 중' : !machine.enabled && machine.saved ? '공유 일시 중지 · 프로필 비활성 또는 없음'
+    const state = machine.shared ? '공유 중' : !machine.enabled && (machine.saved || machine.legacy) ? '공유 일시 중지 · 프로필 비활성 또는 없음'
       : machine.needsApproval ? 'SSH 대상 또는 세션 확인 필요' : '공유 안 함';
-    summary.textContent = `${state}${machine.legacy ? ' · 이전 설정에서 허용' : ''}`;
+    const sources = [machine.legacy ? '호스트 설정에서 허용' : '', machine.saved ? '상태 파일에 저장' : ''].filter(Boolean);
+    summary.textContent = [state, ...sources].join(' · ');
+    if (machine.legacy) {
+      summary.textContent += ' · 호스트 설정에서 ID를 빼면 이 허용이 끝납니다.';
+    }
     const readiness = document.createElement('p');
     readiness.setAttribute('role', 'status');
     let readinessText = describeReadiness(machine.readiness);
@@ -145,7 +149,8 @@ export function bindMachineSettings() {
       const { target, session } = machine.destination;
       const changed = machine.destinationChanged ? 'SSH 대상 또는 이름 있는 세션이 바뀌었습니다. '
         : machine.needsApproval ? 'SSH 대상과 이름 있는 세션을 아직 승인하지 않았습니다. ' : '';
-      dialogInfo.textContent = `${changed}“${machine.label}”의 공유를 켜면 페어링된 모든 기기가 이 머신의 셸에 접근할 수 있습니다. SSH 대상: ${target}, 세션: ${session}`;
+      const legacy = machine.legacy ? ' 호스트 설정으로 허용한 머신입니다. 지금 확인한 대상은 게이트웨이를 재시작할 때까지만 적용되며 상태 파일은 바뀌지 않습니다.' : '';
+      dialogInfo.textContent = `${changed}“${machine.label}”의 공유를 켜면 페어링된 모든 기기가 이 머신의 셸에 접근할 수 있습니다. SSH 대상: ${target}, 세션: ${session}.${legacy}`;
       dialog.returnValue = '';
       dialog.addEventListener('close', () => {
         if (dialog.returnValue === 'confirm') void run('share');

@@ -132,8 +132,13 @@ pub async fn machines(config: &Config, mut args: impl Iterator<Item = String>) -
                 } else {
                     "not shared"
                 };
-                let legacy = if row.legacy { "; legacy allowlist" } else { "" };
-                println!("{}  {:?}  ({status}{legacy})", row.id, row.label);
+                let source = match (row.legacy, row.saved) {
+                    (true, true) => "; BEARDR_ALLOWED_MACHINES and machines.json",
+                    (true, false) => "; BEARDR_ALLOWED_MACHINES",
+                    (false, true) => "; machines.json",
+                    (false, false) => "",
+                };
+                println!("{}  {:?}  ({status}{source})", row.id, row.label);
                 let readiness = match row.readiness {
                     Readiness::Unchecked => "not checked".into(),
                     Readiness::Pending => "checking; rerun machines list for the result".into(),
@@ -160,6 +165,9 @@ pub async fn machines(config: &Config, mut args: impl Iterator<Item = String>) -
                     "Enable the profile and select a valid SSH target and named session first.",
                 )?;
                 println!("{SHARE_WARNING}");
+                if row.legacy {
+                    println!("BEARDR_ALLOWED_MACHINES controls this share. Approval lasts until the gateway restarts and does not change machines.json.");
+                }
                 if row.destination_changed {
                     println!("The SSH target or named session changed.");
                 } else if row.needs_approval {

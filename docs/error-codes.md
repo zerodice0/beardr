@@ -17,7 +17,7 @@
 | `machine_profile_disabled` | 비활성 프로필은 공유할 수 없습니다. herdr에서 프로필을 활성화하세요. |
 | `machine_name_ambiguous` | 같은 이름의 프로필이 여럿입니다. 프로필 ID를 쓰세요. |
 | `machine_catalog_unavailable` | `herdr machine list --json`을 읽지 못했습니다. 호스트의 herdr를 확인하세요. |
-| `machine_shared_by_env` | `BEARDR_ALLOWED_MACHINES`로 공유한 머신입니다. 그 설정에서 ID를 빼세요. |
+| `machine_shared_by_env` | `BEARDR_ALLOWED_MACHINES`로 공유한 머신입니다. 그 설정에서 ID를 빼세요. 상태 파일에도 별도로 저장한 공유가 있으면 그 뒤에 공유 끄기를 실행하세요. |
 | `machine_check_busy` | 다른 준비 점검이 실행 중입니다. 끝난 뒤 다시 시도하세요. |
 | `machine_check_timeout` | 준비 점검이 제한 시간 안에 끝나지 않았습니다. SSH 연결을 확인하세요. |
 | `machine_policy_changed` | 점검하는 동안 공유 설정이 바뀌었습니다. 현재 상태를 확인하고 다시 시도하세요. |

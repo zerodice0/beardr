@@ -869,7 +869,7 @@ impl Entry {
 #[derive(Default)]
 struct Registry {
     entries: BTreeMap<String, Arc<Entry>>,
-    targets: BTreeMap<String, String>,
+    legacy_pins: BTreeMap<String, Destination>,
     policy: SharePolicy,
     revision: u64,
     allowed: BTreeSet<String>,
@@ -950,6 +950,8 @@ impl Machines {
                 )
             } else if registry.allowed.contains(&row.id) {
                 "allowed; unavailable".into()
+            } else if registry.policy.saved.get(&row.id) == Some(&None) {
+                "approval required; run machines share".into()
             } else {
                 "not shared".into()
             };
@@ -1012,14 +1014,13 @@ impl Machines {
         desired
             .into_values()
             .filter_map(|profile| {
-                let changed = if let Some(pin) = registry.policy.pin(&profile.id) {
+                let changed = if let Some(pin) = registry.pin(&profile.id) {
                     !profile.matches(pin)
                 } else {
-                    let target = registry
-                        .targets
-                        .entry(profile.id.clone())
-                        .or_insert_with(|| profile.target.clone());
-                    *target != profile.target
+                    registry
+                        .legacy_pins
+                        .insert(profile.id.clone(), profile.destination());
+                    false
                 };
                 let (stop, _) = watch::channel(false);
                 let entry = Arc::new(Entry {
