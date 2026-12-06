@@ -147,6 +147,32 @@ class GatewayTest {
         }
     }
 
+    @Test fun disconnectReleasesPaneBeforeClosingWebSocket() = Fixture.run {
+        val events = LinkedBlockingQueue<String>()
+        server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                events.add(JSONObject(text).getString("type"))
+            }
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                events.add("close:$code")
+                webSocket.close(code, null)
+            }
+        }))
+        val ended = LinkedBlockingQueue<String>()
+        gateway.attach(Pane("local", "terminal", "test", "pane"), 80, 24, object : Gateway.Session.Callbacks {
+            override fun output(bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) = Unit
+            override fun status(code: String, guidance: String) { ended.add(code) }
+        }).use { session ->
+            assertEquals("attach", events.poll(2, SECONDS))
+            session.disconnect()
+            session.disconnect()
+            assertTrue(session.isClosed())
+            assertEquals("detach", events.poll(2, SECONDS))
+            assertEquals("close:1000", events.poll(2, SECONDS))
+            assertNull(ended.poll(100, TimeUnit.MILLISECONDS))
+        }
+    }
+
     @Test fun reportsSafeGatewayStreamErrorsAndRevokedSession() = Fixture.run {
         for (code in listOf("attach_busy", "pane_not_found", "machine_auth_required", "unauthenticated", "unknown-secret")) {
             server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {

@@ -181,7 +181,7 @@ class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, tra
     }
 
     companion object {
-        private val cleanup = Executors.newSingleThreadExecutor()
+        private val cleanup = Executors.newSingleThreadScheduledExecutor()
         internal const val MAX_IMAGE_BYTES = 32 * 1024 * 1024
     }
 
@@ -383,8 +383,14 @@ class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, tra
         @Synchronized fun disconnect() {
             stopped = true
             clearInputs()
-            socket?.cancel()
+            val previous = socket ?: return
             socket = null
+            // Release the pane at the gateway even if a bridge delays relaying TCP shutdown.
+            if (open && previous.send(json("type" to "detach").toString()) && previous.close(1000, null)) {
+                cleanup.schedule({ previous.cancel() }, 1, TimeUnit.SECONDS)
+            } else {
+                cleanup.execute { previous.cancel() }
+            }
         }
         private fun finish(code: String, guidance: String) {
             if (stopped) return
