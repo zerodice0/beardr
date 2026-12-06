@@ -84,7 +84,7 @@ async function pasteImage(page: Page, source: 'paste' | 'beforeinput') {
 
 const isImageUpload = (url: URL) => url.pathname === '/api/pane/image';
 
-await withGateway(evidence, async ({ origin, issueCode, issueQr, paneCwd, root, herdr, killGateway, stopGateway, startGateway }) => {
+await withGateway(evidence, async ({ origin, issueCode, issueQr, revokeQr, issueProbe, paneCwd, root, herdr, killGateway, stopGateway, startGateway }) => {
   async function uploaded(page: Page, select: () => Promise<void>) {
     const response = page.waitForResponse(response => response.request().method() === 'POST' &&
       isImageUpload(new URL(response.url())));
@@ -151,6 +151,21 @@ await withGateway(evidence, async ({ origin, issueCode, issueQr, paneCwd, root, 
     }));
     await owner.screenshot({ path: `${evidence}owner-1440x900.png` });
 
+    const [probeKey, probeNonce] = (await issueProbe()).split(' ');
+    assert.match(probeKey, /^[0-9a-f]{32}$/);
+    assert.match(probeNonce, /^[0-9a-f]{32}$/);
+    assert.notEqual(probeKey, probeNonce);
+    const buildProbes = await owner.evaluate(async key => {
+      const url = `/api/build?probe=${key}`;
+      const first = await fetch(url);
+      const replay = await fetch(url);
+      return { first: first.status, body: await first.json(), replay: replay.status };
+    }, probeKey);
+    assert.equal(buildProbes.first, 200);
+    assert.equal(buildProbes.body.nonce, probeNonce);
+    assert.equal(buildProbes.replay, 404);
+    console.log('HTTPS build probe: control-socket nonce matched once and replay was denied');
+
     assert.equal(await owner.evaluate(async () =>
       (await fetch('/manifest.webmanifest')).headers.get('content-type')), 'application/manifest+json');
     await openSettings(owner);
@@ -187,6 +202,7 @@ await withGateway(evidence, async ({ origin, issueCode, issueQr, paneCwd, root, 
     assert.ok(frames.sent.slice(clipSentAt).every(frame => frame.type !== 'send-keys' && !frame.data?.includes('IMAGE_TEXT_MUST_NOT_BE_PASTED')));
     await assertInputLine(owner, `before @"${clipboardPath}" after`);
     await owner.locator('#terminal textarea').press('Control+U');
+    await assertInputLine(owner, '');
     console.log('image paste: clipboard bytes saved and path inserted in input order');
 
     const enter = owner.locator('#keybar').getByRole('button', { name: 'Enter', exact: true });
@@ -469,14 +485,32 @@ await withGateway(evidence, async ({ origin, issueCode, issueQr, paneCwd, root, 
     await installPasteModeFixture(mobile, mobilePasteMarker);
     mobile.on('pageerror', error => errors.push(error.message));
     const deviceFrames = observe(mobile);
-    const secret = await issueQr();
-    assert.match(secret, /^[A-Za-z0-9_-]{32}$/);
+    const revokedSecret = await issueQr();
+    assert.match(revokedSecret, /^[A-Za-z0-9_-]{32}$/);
+    assert.equal(await revokeQr(revokedSecret), 'ok');
     const code = await issueCode();
     assert.match(code, /^\d{6}$/);
     const deviceUrl = `https://device.${origin}/`;
     await mobile.goto(`${deviceUrl}#pair=${code}`); // An old six-digit QR must not submit the live manual code.
     assert.equal(new URL(mobile.url()).hash, '');
     await mobile.getByRole('heading', { name: '기기 페어링' }).waitFor();
+    await mobile.goto(`${deviceUrl}#pair=${revokedSecret}`);
+    await mobile.getByText('QR을 더 이상 사용할 수 없습니다.', { exact: false }).waitFor();
+    assert.equal(await mobile.locator('#pair-code').inputValue(), '');
+    assert.notEqual(await mobile.locator('#pair-code').getAttribute('aria-invalid'), 'true');
+    const secret = await issueQr();
+    assert.match(secret, /^[A-Za-z0-9_-]{32}$/);
+    const pairEndpoint = '**/api/devices/pair';
+    await mobile.route(pairEndpoint, async route => {
+      const body = route.request().postDataJSON();
+      assert.equal(body.secret, secret);
+      assert.equal(body.code, undefined);
+      await route.fulfill({ status: 429, json: { error: { code: 'identity_rate_limited' } }, headers: { 'Retry-After': '60' } });
+    }, { times: 1 });
+    await mobile.goto(`${deviceUrl}#pair=${secret}`);
+    await mobile.getByText('Tailscale 신원 조회가 제한되었습니다.', { exact: false }).waitFor();
+    assert.equal(new URL(mobile.url()).hash, '');
+    assert.equal(await mobile.getByRole('button', { name: '기기 연결' }).isEnabled(), true);
     await mobile.locator('#pair-code').fill(code === '000000' ? '111111' : '000000');
     await mobile.getByRole('button', { name: '기기 연결' }).click();
     await mobile.getByText('코드가 틀렸습니다. 4회 더 시도할 수 있습니다.').waitFor();
@@ -680,7 +714,7 @@ await withGateway(evidence, async ({ origin, issueCode, issueQr, paneCwd, root, 
     assert.equal(await mobileBanner.getByRole('button', { name: '다시 가져오기' }).isVisible(), true);
     assert.ok(frames.sent.some(frame => frame.type === 'take-over'));
     assert.ok(deviceFrames.sent.some(frame => frame.type === 'take-over'));
-    console.log('pairing: 401 + 4 tries, QR removed, replay, 390×844, takeover in both directions');
+    console.log('pairing: invalid QR, QR whois 429, 401 + 4 manual tries, QR removed, replay, 390×844, takeover');
     console.log('paste on 390×844: beforeinput requires confirmation; touch cancels or sends CR after confirmation');
 
     // Exercise hidden output and real server flow-control independently of the

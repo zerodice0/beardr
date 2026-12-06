@@ -24,7 +24,8 @@ type PrepareGateway = (fixture: {
 }) => Promise<void>;
 
 export async function withGateway<T>(evidence: string, run: (fixture: {
-  origin: string; root: string; paneCwd: string; issueCode(): Promise<string>; issueQr(): Promise<string>; herdr(...args: string[]): string;
+  origin: string; root: string; paneCwd: string; issueCode(): Promise<string>; issueQr(): Promise<string>;
+  revokeQr(secret: string): Promise<string>; issueProbe(): Promise<string>; herdr(...args: string[]): string;
   rpc(method: string, params: object): Promise<unknown>;
   killGateway(): Promise<void>; stopGateway(): Promise<void>; startGateway(): Promise<void>;
 }) => Promise<T>, prepare?: PrepareGateway, temporaryDirectory = tmpdir()) {
@@ -191,7 +192,7 @@ print('\\r\\n19048375')
     await once(proxy, 'listening');
     const address = proxy.address();
     if (!address || typeof address === 'string') throw new Error('HTTPS fixture did not start');
-    function issueCredential(command: 'code' | 'qr') {
+    function controlRequest(command: 'code' | 'qr' | 'probe' | `qr-revoke ${string}`) {
       return new Promise<string>((resolve, reject) => {
         const socket = connect(join(state, 'ctl.sock'));
         track(socket);
@@ -235,7 +236,9 @@ print('\\r\\n19048375')
       });
     }
     const result = await run({ origin: `beardr.test.ts.net:${address.port}`, root, paneCwd,
-      issueCode: () => issueCredential('code'), issueQr: () => issueCredential('qr'), rpc, killGateway, stopGateway, startGateway,
+      issueCode: () => controlRequest('code'), issueQr: () => controlRequest('qr'),
+      revokeQr: secret => controlRequest(`qr-revoke ${secret}`), issueProbe: () => controlRequest('probe'),
+      rpc, killGateway, stopGateway, startGateway,
       herdr: (...args) => execFileSync('herdr', ['--session', name, ...args], { env, timeout: 3000, encoding: 'utf8' }) });
     // Verify the control command stops the gateway and removes its sockets.
     await stopGateway();

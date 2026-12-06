@@ -21,7 +21,7 @@ npm run dev
 ## 게이트웨이 연결
 
 1. [웹 게이트웨이 프로토콜](docs/gateway-protocol.md#시작과-인증)을 참고해 herdr 플러그인을 설치하고, PC에서 Tailscale에 로그인하세요. Tailscale 관리 콘솔에서 MagicDNS와 HTTPS 인증서를 사용하도록 설정해야 합니다.
-2. PC의 herdr에서 **Phone setup**을 열거나 PC 터미널에서 `beardr-gateway phone`을 실행하세요. herdr 시작 시 활성 pane이 있고 아직 연결 경로가 없으면 **Phone setup**이 한 번 자동으로 열립니다. 새 Serve 경로가 필요하면 마법사가 주소와 대상을 먼저 보여 줍니다. `yes`로 확인하기 전에는 설정을 바꾸지 않습니다.
+2. PC의 herdr에서 **Phone setup**을 열거나 PC 터미널에서 `beardr-gateway phone`을 실행하세요. herdr 시작 시 활성 pane이 있고 Serve에 기존 연결 경로가 없다는 점을 확인한 경우 **Phone setup**이 한 번 자동으로 열립니다. Serve를 읽을 수 없거나 이전 연결 경로가 남아 있으면 직접 여세요. 새 Serve 경로가 필요하면 마법사가 주소와 대상을 먼저 보여 줍니다. `yes`로 확인하기 전에는 설정을 바꾸지 않습니다.
 3. 휴대전화도 Tailscale에 연결한 뒤 QR을 스캔하세요. PC와 같은 소유자의 태그 없는 기기는 QR 없이 주소만 열어도 연결됩니다. QR을 스캔할 수 없다면 **Phone setup**에서 `code`를 입력하거나 `beardr-gateway phone --code`를 실행해 직접 입력 코드를 발급하세요. PC 소유자는 웹 화면의 **페어링된 기기**에서 연결을 해지할 수 있습니다.
 
 연결되지 않으면 PC 터미널에서 `beardr-gateway doctor`를 실행하세요. 실패한 점검마다 [오류 코드와 해결 방법](docs/error-codes.md)을 보여 줍니다. 이미 설정된 접속 주소 또는 `phone` 명령의 전체 경로는 `beardr-gateway status`에서 확인할 수 있습니다.
