@@ -2997,10 +2997,19 @@ mod signed_app {
             &json!({"secret":secret,"public_key":client.spki,"label":"Test app"}),
         )
         .unwrap();
-        let response =
-            call(client.request("POST", "/api/app/v1/pair", &payload, &pair_nonce, "pair"))
-                .await
-                .unwrap();
+        let store = dir.join("app-devices.json");
+        std::fs::create_dir(&store).unwrap();
+        let pair_request =
+            |nonce| client.request("POST", "/api/app/v1/pair", &payload, nonce, "pair");
+        let failed = json(
+            call(pair_request(&pair_nonce)).await.unwrap(),
+            StatusCode::SERVICE_UNAVAILABLE,
+        )
+        .await;
+        assert_eq!(failed["error"]["code"], "pairing_unavailable");
+        std::fs::remove_dir(&store).unwrap();
+        let retry_nonce = nonce(&router, &client, 2).await;
+        let response = call(pair_request(&retry_nonce)).await.unwrap();
         assert!(!response.headers().contains_key(header::SET_COOKIE));
         let paired = json(response, StatusCode::CREATED).await;
         assert_eq!(paired["idle_timeout_seconds"], 7_776_000);
@@ -3019,6 +3028,19 @@ mod signed_app {
         let stored = std::fs::read_to_string(dir.join("app-devices.json")).unwrap();
         assert!(!stored.contains(client.token.as_deref().unwrap()));
         assert!(stored.contains(id));
+        app.set_owner_auth(true).await.unwrap();
+        let owner = || {
+            req("GET", "/api/session", OWNER)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let response = json(call(owner()).await.unwrap(), StatusCode::OK).await;
+        assert_eq!(response["role"], "owner");
+        let mut marked = owner();
+        marked
+            .headers_mut()
+            .insert("signature", "invalid".parse().unwrap());
+        assert!(!call(marked).await.unwrap().status().is_success());
         let first = nonce(&router, &client, 3).await;
         let request = || client.request("GET", "/api/session", b"", &first, "http");
         let mut wrong_node = request();
