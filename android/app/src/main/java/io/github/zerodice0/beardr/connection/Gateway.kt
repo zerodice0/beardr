@@ -2,11 +2,15 @@ package io.github.zerodice0.beardr.connection
 
 import java.util.Base64
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import io.github.zerodice0.beardr.diagnostics.Diagnostic
 import io.github.zerodice0.beardr.diagnostics.Stage
 import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.EventListener
 import okhttp3.Handshake
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -34,7 +38,11 @@ private val HEX = Regex("[a-f0-9]{64}")
 private fun json(vararg values: Pair<String, Any>) = JSONObject(mapOf(*values))
 
 class GatewayFailure(val code: String, val guidance: String, val httpStatus: Int? = null) : IOException()
-data class Pane(val host: String, val terminal: String, val label: String, val id: String, val selectable: Boolean = true)
+data class Pane(val host: String, val terminal: String, val label: String, val id: String,
+    val selectable: Boolean = true, val machine: String = host, val workspace: String = "", val workspaceId: String = "",
+    val tab: String = "", val tabId: String = "", val agent: String = "", val agentStatus: String = "",
+    val summary: String = "", val color: String = "", val project: String = "", val linkedWorktree: Boolean = false,
+    val stateChange: Long = 0, val fullLabel: String = "", val cwdName: String = "", val hostStatus: String = "")
 
 class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, transport: OkHttpClient = OkHttpClient()) : AutoCloseable {
     private val base = host.origin.toHttpUrl()
@@ -93,8 +101,19 @@ class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, tra
                 val entries = JSONArray(body(it, 2 * 1024 * 1024))
                 List(entries.length()) { i ->
                     val item = entries.getJSONObject(i)
-                    Pane(item.getJSONObject("host").getString("id"), item.getString("terminalId"), item.getString("label"),
-                        item.getString("paneId"))
+                    val machine = item.getJSONObject("host")
+                    val workspace = item.optJSONObject("workspace")
+                    val tab = item.optJSONObject("tab")
+                    Pane(machine.getString("id"), item.getString("terminalId"), item.getString("label"),
+                        item.getString("paneId"), machine = machine.optString("label", machine.getString("id")),
+                        workspace = workspace?.optString("label").orEmpty(), workspaceId = workspace?.optString("id").orEmpty(),
+                        tab = tab?.optString("label").orEmpty(), tabId = tab?.optString("id").orEmpty(),
+                        agent = item.optString("agent"), agentStatus = item.optString("agentStatus"),
+                        summary = item.optString("summary"), color = item.optString("color"),
+                        project = workspace?.optString("repoName").orEmpty(),
+                        linkedWorktree = workspace?.optJSONObject("worktree")?.optBoolean("isLinkedWorktree") == true,
+                        stateChange = item.optLong("stateChangeSeq"), fullLabel = item.optString("fullLabel"),
+                        cwdName = item.optString("cwdName"))
                 }
             }
             val hosts = request("/api/hosts").use {
@@ -106,7 +125,8 @@ class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, tra
                 val status = host.optString("status")
                 host.getString("id").takeIf { host.opt("stale") == false && (status == "local" || status == "connected") }
             }.toSet()
-            val listed = panes.map { it.copy(selectable = it.host in selectableHosts) }
+            val statuses = hosts.associate { it.getString("id") to it.optString("status").takeUnless { status -> status == "local" }.orEmpty() }
+            val listed = panes.map { it.copy(selectable = it.host in selectableHosts, hostStatus = statuses[it.host].orEmpty()) }
             if (listed.none { it.selectable } && hosts.any { it.optString("status") == "local_unavailable" }) {
                 throw GatewayFailure("herdr_unavailable", "호스트에서 herdr 세션이 실행 중인지 확인하세요.")
             }
@@ -139,25 +159,39 @@ class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, tra
     }
 
     private fun builder(path: String) = Request.Builder().url(base.resolve(path)!!)
-    suspend fun attach(pane: Pane, cols: Int, rows: Int, callbacks: Session.Callbacks): Session =
+    suspend fun attach(pane: Pane, cols: Int, rows: Int, callbacks: Session.Callbacks, takeOver: Boolean = false): Session =
         withContext(Dispatchers.IO) { auth.authorize(builder("/api/ws")) }.let { request ->
             check(!closed.get())
-            Session(pane, cols, rows, callbacks).also { it.start(http, request) }
+            Session(pane, cols, rows, callbacks, takeOver).also { it.start(http, request) }
         }
+    internal suspend fun attachImage(pane: Pane, session: Session, bytes: ByteArray): Boolean {
+        val token = session.imageToken() ?: throw GatewayFailure("input_not_ready", "터미널에 연결된 뒤 이미지를 첨부하세요.")
+        if (bytes.size > MAX_IMAGE_BYTES) throw GatewayFailure("image_too_large", "이미지는 32 MiB 이하만 보낼 수 있습니다.")
+        val url = base.resolve("/api/pane/image")!!.newBuilder().addQueryParameter("hostId", pane.host)
+            .addQueryParameter("terminalId", pane.terminal).build()
+        val request = auth.authorize(Request.Builder().url(url).header("X-Beardr-Image-Token", token)
+            .post(bytes.toRequestBody("application/octet-stream".toMediaType())))
+        return session.enqueueImage(http.newCall(request)).await()
+    }
+
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         // TLS socket shutdown can send a close notification; never do it on the UI thread.
         cleanup.execute { http.dispatcher.cancelAll(); http.connectionPool.evictAll() }
     }
 
-    private companion object { val cleanup = Executors.newSingleThreadExecutor() }
+    companion object {
+        private val cleanup = Executors.newSingleThreadExecutor()
+        internal const val MAX_IMAGE_BYTES = 32 * 1024 * 1024
+    }
 
     class Session(private val pane: Pane, private var cols: Int, private var rows: Int,
-        private val callbacks: Callbacks) : WebSocketListener(), AutoCloseable {
+        private val callbacks: Callbacks, private val takeOver: Boolean) : WebSocketListener(), AutoCloseable {
         interface Callbacks {
             fun output(bytes: ByteArray, snapshot: Boolean, consume: () -> Unit)
             fun status(code: String, guidance: String)
             fun ended(code: String, guidance: String) = status(code, guidance)
+            fun inputReady(canAttachImage: Boolean) = Unit
         }
         private var socket: WebSocket? = null
         private var stopped = false
@@ -169,14 +203,29 @@ class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, tra
         private var nextId = 0L
         private var pending: Long? = null
         private var pendingSince = 0L
-        private val queue = ArrayDeque<JSONObject>()
+        private sealed interface Input {
+            data class Frame(val value: JSONObject) : Input
+            data class Image(val call: Call, val result: CompletableDeferred<Boolean>) : Input
+        }
+        private val queue = ArrayDeque<Input>()
+        private var uploading: Input.Image? = null
+        private var token: String? = null
+        @Synchronized internal fun imageToken() = token.takeIf { ready && !stopped }
+        @Synchronized internal fun enqueueImage(call: Call): CompletableDeferred<Boolean> {
+            check(ready && !stopped && token != null)
+            check(uploading == null && queue.none { it is Input.Image } && queue.size < 64)
+            val task = Input.Image(call, CompletableDeferred())
+            queue.add(task)
+            drain()
+            return task.result
+        }
         @Synchronized fun isClosed(): Boolean = stopped
         @Synchronized fun start(client: OkHttpClient, request: Request) { socket = client.newWebSocket(request, this) }
 
         @Synchronized override fun onOpen(webSocket: WebSocket, response: Response) {
             if (stopped) return
             open = true
-            send(json("type" to "attach", "hostId" to pane.host, "terminalId" to pane.terminal, "cols" to cols, "rows" to rows))
+            send(json("type" to if (takeOver) "take-over" else "attach", "hostId" to pane.host, "terminalId" to pane.terminal, "cols" to cols, "rows" to rows))
         }
 
         @Synchronized override fun onMessage(webSocket: WebSocket, text: String) {
@@ -199,7 +248,9 @@ class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, tra
                         require(snapshotSeen)
                         ready = true
                         resize(cols, rows)
+                        token = msg.optString("imageToken").takeIf { it.length == 32 }
                         callbacks.status("WS_READY", "연결됨")
+                        callbacks.inputReady(token != null)
                     }
                     "input-accepted", "error" -> {
                         if (type == "error" && !msg.has("id")) {
@@ -217,7 +268,7 @@ class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, tra
                         }
                         drain()
                     }
-                    "pty-exit" -> finish("WS_ENDED", "터미널 연결이 끝났습니다.")
+                    "pty-exit" -> endReason(msg.optString("reason", "pty-exit"), msg.optInt("exitCode").takeUnless { msg.isNull("exitCode") })
                     else -> throw IllegalArgumentException()
                 }
             } catch (_: Exception) { finish("WS_PROTOCOL", "게이트웨이와 터미널 메시지 형식이 맞지 않습니다.") }
@@ -248,15 +299,60 @@ class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, tra
                 callbacks.status("WS_INPUT_LIMIT", "처리할 수 있는 입력 크기 또는 대기 한도를 넘었습니다.")
                 return
             }
-            queue.add(frame)
+            queue.add(Input.Frame(frame))
             drain()
         }
         private fun drain() {
-            if (stopped || !ready || pending != null || queue.isEmpty()) return
-            nextId = (nextId + 1) and 0xffffffffL
-            pending = nextId
-            pendingSince = (System.nanoTime() / 1_000_000)
-            send(queue.removeFirst().put("id", nextId))
+            if (stopped || !ready || pending != null || uploading != null || queue.isEmpty()) return
+            when (val next = queue.removeFirst()) {
+                is Input.Frame -> {
+                    nextId = (nextId + 1) and 0xffffffffL
+                    pending = nextId
+                    pendingSince = (System.nanoTime() / 1_000_000)
+                    send(next.value.put("id", nextId))
+                }
+                is Input.Image -> {
+                    uploading = next
+                    next.call.enqueue(object : Callback {
+                        override fun onFailure(call: Call, e: IOException) = finishImage(next, Result.failure(e))
+                        override fun onResponse(call: Call, response: Response) = finishImage(next, runCatching {
+                            response.use {
+                                val source = it.body?.source() ?: throw IOException()
+                                if (source.request(8193)) throw IOException()
+                                val body = JSONObject(source.readUtf8())
+                                if (!it.isSuccessful) {
+                                    val code = body.optString("error").ifEmpty { body.optString("code") }
+                                    val guidance = when (code) {
+                                        "image_too_large" -> "이미지는 32 MiB 이하만 보낼 수 있습니다."
+                                        "invalid_image_format" -> "지원하지 않는 이미지 형식입니다."
+                                        "image_prefix_pending" -> "터미널 입력을 마친 뒤 이미지를 다시 첨부하세요."
+                                        else -> "이미지를 첨부하지 못했습니다. 연결 상태를 확인하세요."
+                                    }
+                                    throw GatewayFailure(code, guidance)
+                                }
+                                body.optBoolean("usedFallback")
+                            }
+                        })
+                    })
+                }
+            }
+        }
+
+        @Synchronized private fun finishImage(task: Input.Image, result: Result<Boolean>) {
+            if (uploading !== task) return
+            uploading = null
+            result.fold(task.result::complete, task.result::completeExceptionally)
+            drain()
+        }
+
+        private fun clearInputs() {
+            (queue.filterIsInstance<Input.Image>() + listOfNotNull(uploading)).forEach { task ->
+                task.call.cancel()
+                task.result.completeExceptionally(IOException("Terminal attachment ended"))
+            }
+            uploading = null
+            token = null
+            queue.clear()
         }
         private fun send(frame: JSONObject) {
             if (!stopped && socket?.send(frame.toString()) != true) finish("WS_SEND", "웹소켓에 메시지를 보내지 못했습니다.")
@@ -265,13 +361,19 @@ class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, tra
             when {
                 code == 1008 && reason == "unauthenticated" -> finishStreamError(reason)
                 code == 1011 && reason in streamErrorHelp -> finishStreamError(reason)
-                else -> finish("WS_CLOSED", "웹소켓 연결이 끝났습니다.")
+                else -> endReason(reason)
             }
         }
         @Synchronized override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
             if (t is SSLException) finish("TLS_WS", "웹소켓의 HTTPS 인증서를 확인하세요.")
             else if (response?.code == 401 || response?.code == 403) finish("AUTH_WS", REPAIR_GUIDANCE)
             else finish("WS_CONNECT", "웹소켓에 연결하지 못했습니다.")
+        }
+        private fun endReason(reason: String, exitCode: Int? = null) = when (reason) {
+            "pty-exit" -> finish("WS_ENDED", "터미널 종료" + (exitCode?.let { " ($it)" } ?: ""))
+            "takeover" -> finish("WS_TAKEOVER", "다른 클라이언트가 연결을 가져갔습니다.")
+            "flow-control" -> finish("WS_FLOW_CONTROL", "출력이 밀려 연결이 끊겼습니다.")
+            else -> finish("WS_CLOSED", "웹소켓 연결이 끝났습니다.")
         }
         private fun finishStreamError(code: String) {
             val guidance = streamErrorHelp[code]
@@ -280,7 +382,7 @@ class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, tra
         }
         @Synchronized fun disconnect() {
             stopped = true
-            queue.clear()
+            clearInputs()
             socket?.cancel()
             socket = null
         }
@@ -292,7 +394,7 @@ class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, tra
         @Synchronized override fun close() {
             if (stopped) return
             stopped = true
-            queue.clear()
+            clearInputs()
             socket?.close(1000, null)
         }
     }

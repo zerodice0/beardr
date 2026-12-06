@@ -1,19 +1,22 @@
 package io.github.zerodice0.beardr
 
 import android.Manifest
-import android.app.Activity
-import android.app.AlertDialog
 import android.content.res.Configuration
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.os.Build
 import android.os.Bundle
-import android.view.View
-import android.view.WindowInsets
-import android.widget.FrameLayout
-import android.widget.LinearLayout
-import android.widget.TextView
-import com.google.zxing.integration.android.IntentIntegrator
+import android.view.MotionEvent
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import io.github.zerodice0.beardr.connection.Gateway
 import io.github.zerodice0.beardr.connection.HostIdentity
 import io.github.zerodice0.beardr.connection.Pane
@@ -27,11 +30,7 @@ import io.github.zerodice0.beardr.diagnostics.Stage
 import io.github.zerodice0.beardr.storage.IdentityStore
 import io.github.zerodice0.beardr.storage.LastPane
 import io.github.zerodice0.beardr.storage.launchPaneTarget
-import io.github.zerodice0.beardr.ui.CrashReporting
-import io.github.zerodice0.beardr.ui.CrashConsent
-import io.github.zerodice0.beardr.ui.CrashChange
-import io.github.zerodice0.beardr.ui.Screens
-import io.github.zerodice0.beardr.ui.TerminalScreen
+import io.github.zerodice0.beardr.ui.*
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -39,63 +38,71 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-class MainActivity : Activity() {
-    private enum class Page { HOSTS, ADD, MANUAL, CONFIRM, HELP, DIAGNOSIS, PANES, TERMINAL, SETTINGS }
-    private var page = Page.HOSTS
+class MainActivity : ComponentActivity() {
+    private enum class Route { FIRST, HOSTS, ADD, SCAN, MANUAL, CONFIRM, HELP, DIAGNOSIS, TERMINAL }
+    private var route by mutableStateOf(Route.HOSTS)
+    private var settings by mutableStateOf(false)
+    private var licenses by mutableStateOf(false)
+    private var dialog by mutableStateOf<(@Composable () -> Unit)?>(null)
+    private var notice by mutableStateOf<Pair<String, String>?>(null)
+    private var manualHost: HostIdentity? = null
+    private var manualExternal = false
+    private var pairing: PairingInput? = null
+    private var pendingLaunch: Intent? = null
+    private var resumed by mutableStateOf(false)
     private val work = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private lateinit var screens: Screens
     private lateinit var terminal: TerminalScreen
     private lateinit var diagnostics: Diagnostics
     private lateinit var reporting: CrashReporting
     private lateinit var store: IdentityStore
-    private lateinit var status: TextView
-    private lateinit var frame: FrameLayout
+    private lateinit var keys: KeyPreferences
     private var gateway: Gateway? = null
     private var currentHost: HostIdentity? = null
-    private var panes = emptyList<Pane>()
+    private var panes by mutableStateOf(emptyList<Pane>())
     private var epoch = 0
     private var addAddress: HostIdentity? = null
-    private val steps = mutableMapOf<Stage, Diagnostic>()
-    private var running = false
-    private var ready = false
+    private val steps = mutableStateMapOf<Stage, Diagnostic>()
+    private var running by mutableStateOf(false)
+    private var ready by mutableStateOf(false)
+    private var consent by mutableStateOf(CrashConsent.OFF)
+    private var drawer by mutableStateOf(false)
+    private var agentPicker by mutableStateOf(false)
+    private var selected by mutableStateOf<Pane?>(null)
+    private var previous by mutableStateOf<Pane?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        screens = Screens(this)
+        enableEdgeToEdge(SystemBarStyle.dark(android.graphics.Color.TRANSPARENT), SystemBarStyle.dark(android.graphics.Color.TRANSPARENT))
+        if (android.os.Build.VERSION.SDK_INT >= 29) window.isNavigationBarContrastEnforced = false
         store = IdentityStore(this)
+        keys = KeyPreferences(this)
         diagnostics = Diagnostics(applicationContext)
         work.launch(Dispatchers.IO) { runCatching { store.cleanSpikeCredentials() } }
         reporting = CrashReporting(applicationContext)
         runCatching { reporting.restore() }
-        terminal = TerminalScreen(this, ::setStatus, { diagnostics.record(it) })
-        status = screens.text("").apply { visibility = View.GONE; accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
-        frame = FrameLayout(this)
-        setContentView(LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            if (Build.VERSION.SDK_INT >= 30) setOnApplyWindowInsetsListener { view, insets ->
-                val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
-                val ime = insets.getInsets(WindowInsets.Type.ime())
-                view.setPadding(bars.left, bars.top, bars.right, maxOf(bars.bottom, ime.bottom))
-                insets
-            }
-            addView(frame, LinearLayout.LayoutParams(-1, 0, 1f))
-            addView(status)
-        })
-        if (!receiveLink(intent)) {
-            val hosts = store.hosts()
-            val target = launchPaneTarget(notification = null, remembered = store.rememberedPane())
-            val host = target?.gateway(hosts)
-            when {
-                host != null -> connect(host, null, target)
-                hosts.isEmpty() -> showAdd()
-                else -> showHosts()
-            }
+        consent = reporting.consent
+        terminal = TerminalScreen(this, { diagnostics.record(it) })
+        val preferences = getSharedPreferences("local_settings", MODE_PRIVATE)
+        if (preferences.contains("crash_consent") || preferences.getBoolean("crash_prompt_seen", false)) boot(intent)
+        else {
+            pendingLaunch = intent
+            setIntent(Intent(Intent.ACTION_MAIN))
+            route = Route.FIRST
         }
+        setContent { BeardrTheme { Content() } }
+    }
+
+    private fun boot(launch: Intent) {
+        if (receiveLink(launch)) return
+        val hosts = store.hosts()
+        val target = launchPaneTarget(notification = null, remembered = store.rememberedPane())
+        val host = target?.gateway(hosts)
+        if (host != null) connect(host, null, target) else showHosts()
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        receiveLink(intent)
+        if (route == Route.FIRST) pendingLaunch = intent else receiveLink(intent)
     }
 
     private fun receiveLink(intent: Intent): Boolean {
@@ -104,25 +111,30 @@ class MainActivity : Activity() {
         setIntent(Intent(Intent.ACTION_MAIN))
         val address = intent.dataString?.let(Pairing::addLink)
         if (address == null) {
-            if (page != Page.TERMINAL) setStatus("address_invalid", "호스트 추가 링크가 올바르지 않습니다.")
-            return page == Page.TERMINAL || frame.childCount > 0
+            if (route != Route.TERMINAL) {
+                if (store.hosts().isEmpty() && route == Route.HOSTS) showAdd()
+                setStatus("address_invalid", "호스트 추가 링크가 올바르지 않습니다.")
+            }
+            return true
         }
         val go = { addAddress = address; showAdd() }
-        if (page == Page.TERMINAL) {
-            val dialog = AlertDialog.Builder(this).setTitle("외부에서 받은 주소")
-                .setMessage("${address.origin}\nPhone setup에 표시된 주소와 같을 때만 계속하세요. 계속하면 현재 터미널을 닫습니다.")
-                .setNegativeButton("현재 터미널 유지", null).setPositiveButton("호스트 추가") { _, _ -> go() }.show()
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).filterTouchesWhenObscured = true
+        if (route == Route.TERMINAL) {
+            ask("외부에서 받은 주소", "${address.origin}\nPhone setup에 표시된 주소와 같을 때만 계속하세요. 계속하면 현재 터미널을 닫습니다.",
+                "현재 터미널 유지", "호스트 추가", go)
         } else go()
         return true
     }
 
-    private fun render(next: Page, view: View) {
-        if (page == Page.TERMINAL && next != Page.TERMINAL) terminal.close()
-        page = next
-        status.visibility = View.GONE
-        frame.removeAllViews()
-        frame.addView(view, FrameLayout.LayoutParams(-1, -1))
+    private fun navigate(next: Route) {
+        if (route == Route.TERMINAL && next != Route.TERMINAL) {
+            terminal.close(); previous = null; selected = null; drawer = false; agentPicker = false
+        }
+        if (next != Route.CONFIRM) pairing = null
+        route = next
+        notice = null
+        licenses = false
+        settings = false
+        dialog = null
     }
 
     private fun clearConnection() {
@@ -132,26 +144,37 @@ class MainActivity : Activity() {
     }
 
     private fun showHosts() {
-        clearConnection()
         addAddress = null
-        render(Page.HOSTS, screens.screen("호스트 목록") {
-            val hosts = store.hosts()
-            if (hosts.isEmpty()) addView(screens.text("아직 추가한 호스트가 없습니다."))
-            hosts.forEach { host ->
-                addView(screens.button(host.origin) { connect(host, null) })
-                addView(screens.button("호스트 관리: ${host.origin}") { manageHost(host) })
-            }
-            addView(screens.button("호스트 추가", ::showAdd))
-            addView(screens.button("설정", ::showSettings))
-        })
+        if (store.hosts().isEmpty()) showAdd() else { navigate(Route.HOSTS); clearConnection() }
     }
 
     private fun manageHost(host: HostIdentity) {
-        AlertDialog.Builder(this).setTitle(host.origin)
-            .setMessage("이 앱에 저장한 자격만 삭제합니다. 호스트에 등록된 기기를 해지하려면 호스트에서 삭제하세요.")
-            .setNeutralButton("취소", null)
-            .setNegativeButton("삭제") { _, _ -> forgetHost(host, false) }
-            .setPositiveButton("삭제하고 다시 페어링") { _, _ -> forgetHost(host, true) }.show()
+        dialog = {
+            Modal({ dialog = null }) {
+                Heading(host.origin, 15)
+                Copy("이 앱에 저장한 자격만 삭제합니다. 호스트에 등록된 기기를 해지하려면 호스트에서 삭제하세요.", color = Ink.dim)
+                Seam()
+                Action("삭제하고 다시 페어링", Modifier.fillMaxWidth(), primary = true) { dialog = null; forgetHost(host, true) }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Action("취소") { dialog = null }
+                    Action("삭제") { dialog = null; forgetHost(host, false) }
+                }
+            }
+        }
+    }
+
+    private fun ask(title: String, body: String, cancel: String, confirm: String, proceed: () -> Unit) {
+        dialog = {
+            Modal({ dialog = null }) {
+                Heading(title, 15)
+                Copy(body, color = Ink.dim)
+                Seam()
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Action(cancel, Modifier.weight(1f)) { dialog = null }
+                    Action(confirm, Modifier.weight(1f), primary = true) { dialog = null; proceed() }
+                }
+            }
+        }
     }
 
     private fun forgetHost(host: HostIdentity, pairAgain: Boolean) = work.launch {
@@ -162,42 +185,30 @@ class MainActivity : Activity() {
     }
 
     private fun showManual(prefill: HostIdentity?, external: Boolean) {
-        render(Page.MANUAL, screens.manual(prefill, external, ::confirm, ::showAdd))
+        manualHost = prefill; manualExternal = external
+        navigate(Route.MANUAL)
     }
 
-    private fun showAdd() {
-        clearConnection()
-        render(Page.ADD, screens.add(addAddress, ::requestScan, { prefill ->
-            showManual(prefill, external = prefill != null)
-        }, { render(Page.HELP, screens.help(::showAdd)) }, ::showHosts))
-    }
+    private fun showAdd() { navigate(Route.ADD); clearConnection() }
 
-    private fun confirm(input: PairingInput) {
-        render(Page.CONFIRM, screens.confirm(input, { connect(input.host, input) }, ::showAdd))
-    }
+    private fun confirm(input: PairingInput) { pairing = input; navigate(Route.CONFIRM) }
 
     private fun requestScan() {
         if (!packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
             setStatus("pairing_input_invalid", "카메라를 사용할 수 없습니다. 직접 입력으로 연결하세요.")
-        } else if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) scan()
-        else requestPermissions(arrayOf(Manifest.permission.CAMERA), CAMERA_REQUEST)
+        } else if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) navigate(Route.SCAN)
+        else cameraPermission.launch(Manifest.permission.CAMERA)
     }
 
-    private fun scan() = IntentIntegrator(this).setDesiredBarcodeFormats(IntentIntegrator.QR_CODE)
-        .setPrompt("Phone setup의 QR을 스캔하세요.").setBeepEnabled(false).setOrientationLocked(false).initiateScan()
-
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode != CAMERA_REQUEST || page != Page.ADD) return
-        if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) scan()
-        else setStatus("pairing_input_invalid", "카메라를 허용하지 않았습니다. 직접 입력으로 연결할 수 있습니다.")
+    private val cameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (route == Route.ADD) {
+            if (granted) navigate(Route.SCAN)
+            else setStatus("pairing_input_invalid", "카메라를 허용하지 않았습니다. 직접 입력으로 연결할 수 있습니다.")
+        }
     }
 
-    @Suppress("DEPRECATION")
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        super.onActivityResult(requestCode, resultCode, data)
-        val result = IntentIntegrator.parseActivityResult(requestCode, resultCode, data) ?: return
-        val text = result.contents ?: return
+    private fun scanResult(text: String) {
+        if (route != Route.SCAN) return
         when (val result = Pairing.classifyQr(text)) {
             is QrResult.Accepted -> confirm(result.input)
             QrResult.Legacy -> setStatus("pairing_qr_legacy", "이 QR 형식은 더 이상 지원하지 않습니다. 게이트웨이를 업데이트하세요.")
@@ -206,6 +217,7 @@ class MainActivity : Activity() {
     }
 
     private fun connect(host: HostIdentity, input: PairingInput?, restore: LastPane? = null) {
+        navigate(Route.DIAGNOSIS)
         clearConnection()
         val ticket = epoch
         steps.clear(); running = true; ready = false
@@ -239,74 +251,84 @@ class MainActivity : Activity() {
                     if (error != null) setStatus(error.code!!, error.guidance.orEmpty())
                 } else {
                     val pane = restore.select(panes)
-                    if (pane == null) showPanes() else showTerminal(pane, restoring = true)
+                    if (pane == null) openWorkbench() else showTerminal(pane, restoring = true)
                 }
             }
         }
     }
 
-    private fun showDiagnosis() = render(Page.DIAGNOSIS, screens.diagnosis(steps, running, ready, ::showPanes, ::share, ::showHosts))
+    private fun showDiagnosis() { if (route != Route.DIAGNOSIS) navigate(Route.DIAGNOSIS) }
 
-    private fun showPanes() = render(Page.PANES, screens.screen("pane 목록") {
-        if (panes.isEmpty()) addView(screens.text("열린 pane이 없습니다."))
-        panes.forEach { pane -> addView(screens.button(pane.label) { showTerminal(pane) }) }
-        addView(screens.button("연결 진단", ::showDiagnosis))
-        addView(screens.button("호스트 목록", ::showHosts))
-    })
+    private fun openWorkbench() {
+        val first = currentHost?.let { host -> store.rememberedPane()?.takeIf { it.gateway(listOf(host)) != null } }
+            ?.select(panes) ?: panes.firstOrNull { it.selectable }
+        if (first == null) {
+            navigate(Route.TERMINAL)
+            drawer = true
+        } else showTerminal(first, openPanel = true)
+    }
 
-    private fun showTerminal(pane: Pane, restoring: Boolean = false) {
+    private fun showTerminal(pane: Pane, restoring: Boolean = false, openPanel: Boolean = false) {
         val client = gateway ?: return
         val host = currentHost ?: return
+        if (!pane.selectable) return
         fun failure(code: String, guidance: String) {
             if (restoring) showHosts()
             setStatus(code, guidance)
         }
         try {
-            render(Page.TERMINAL, terminal.open(client, pane, ::showPanes,
-                viewed = { store.remember(host, pane.host, pane.id) },
-                initialFailure = if (restoring) ::failure else null))
-            terminal.start()
+            if (route != Route.TERMINAL) navigate(Route.TERMINAL)
+            if (selected?.terminal != pane.terminal || selected?.host != pane.host) {
+                previous = selected
+                selected = pane
+                terminal.open(client, pane, viewed = { store.remember(host, pane.host, pane.id) },
+                    initialFailure = if (restoring) ::failure else null)
+            }
+            drawer = openPanel
+            agentPicker = false
         } catch (_: LinkageError) {
+            selected = null
             failure("native_link", "네이티브 라이브러리를 불러오지 못했습니다.")
         } catch (_: Exception) {
+            selected = null
             failure("native_init", "터미널을 열지 못했습니다.")
         }
     }
 
-    private fun showSettings(): Unit = render(Page.SETTINGS, screens.screen("설정") {
-        addView(screens.text("크래시 보고는 기본적으로 꺼져 있습니다. 동의하면 Firebase에 크래시와 기기 정보를 보냅니다. 앱은 터미널 내용, 주소, 토큰을 보고에 직접 추가하지 않습니다."))
-        if (!reporting.available) addView(screens.text("이 빌드에는 Firebase 설정이 없어 전송할 수 없습니다."))
-        else {
-            addView(screens.button(if (reporting.consent == CrashConsent.OFF) "동의하고 앱 크래시 보고 켜기" else "크래시 보고 모두 끄기") {
-                changeCrashConsent(if (reporting.consent == CrashConsent.OFF) CrashConsent.MANAGED else CrashConsent.OFF)
-            })
-            addView(screens.text("네이티브 크래시 보고는 별도 동의가 필요합니다. 스택 등 프로세스 메모리 일부를 담은 미니덤프에 터미널 내용, 주소 또는 토큰이 섞일 수 있습니다."))
-            if (reporting.consent != CrashConsent.OFF) addView(screens.button(
-                if (reporting.consent == CrashConsent.NATIVE) "네이티브 크래시 보고 끄기" else "동의하고 네이티브 크래시 보고 켜기"
-            ) { changeCrashConsent(if (reporting.consent == CrashConsent.NATIVE) CrashConsent.MANAGED else CrashConsent.NATIVE) })
+    private fun refreshPanes() {
+        val client = gateway ?: return
+        val ticket = epoch
+        work.launch {
+            val updated = runCatching { client.list(null) {} }.getOrNull() ?: return@launch
+            if (ticket == epoch && route == Route.TERMINAL) panes = updated
         }
-        addView(screens.button("진단 정보 공유", ::share))
-        addView(screens.button("호스트 목록", ::showHosts))
-    })
-
-    private fun changeCrashConsent(consent: CrashConsent) {
-        if (reporting.consent != CrashConsent.OFF && reporting.consent != consent) {
-            val dialog = AlertDialog.Builder(this).setTitle("크래시 보고 모드 변경")
-                .setMessage("변경을 적용하려면 앱을 종료한 뒤 다시 열어야 합니다. 계속할까요?")
-                .setNegativeButton("취소", null)
-                .setPositiveButton("변경하고 앱 종료") { _, _ -> applyCrashConsent(consent) }.show()
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).filterTouchesWhenObscured = true
-        } else applyCrashConsent(consent)
     }
 
-    private fun applyCrashConsent(consent: CrashConsent) {
-        when (reporting.change(consent)) {
+    private fun showSettings() { terminal.closeEditor(); settings = true }
+
+    private fun changeCrashConsent(next: CrashConsent) {
+        if (reporting.consent != CrashConsent.OFF && reporting.consent != next) {
+            ask("크래시 보고 모드 변경", "변경을 적용하려면 앱을 종료한 뒤 다시 열어야 합니다. 계속할까요?",
+                "취소", "변경하고 앱 종료") { applyCrashConsent(next) }
+        } else applyCrashConsent(next)
+    }
+
+    private fun firstConsent(next: CrashConsent) {
+        getSharedPreferences("local_settings", MODE_PRIVATE).edit().putBoolean("crash_prompt_seen", true).apply()
+        val launch = pendingLaunch ?: Intent(Intent.ACTION_MAIN)
+        pendingLaunch = null
+        boot(launch)
+        if (next != CrashConsent.OFF) applyCrashConsent(next)
+    }
+
+    private fun applyCrashConsent(next: CrashConsent) {
+        when (reporting.change(next)) {
             CrashChange.FAILED -> setStatus("crash_reporting_failed", "크래시 보고 설정을 적용하지 못했습니다.")
             CrashChange.RESTART_REQUIRED -> {
                 finishAffinity()
                 android.os.Process.killProcess(android.os.Process.myPid())
             }
-            CrashChange.APPLIED -> showSettings()
+            CrashChange.APPLIED -> consent = reporting.consent
         }
     }
 
@@ -316,34 +338,72 @@ class MainActivity : Activity() {
     }, "진단 정보 공유"))
 
     private fun setStatus(code: String, guidance: String) {
-        status.text = "$guidance\n${code.lowercase()}"
-        status.visibility = View.VISIBLE
-        diagnostics.record(code)
+        val next = code to guidance
+        if (notice != next) diagnostics.record(code)
+        notice = next
     }
 
-    @Deprecated("Activity back callback; required for supported pre-API 33 devices")
-    override fun onBackPressed() {
-        when (page) {
-            Page.TERMINAL -> showPanes()
-            Page.MANUAL, Page.CONFIRM, Page.HELP -> showAdd()
-            Page.HOSTS -> super.onBackPressed()
+    private fun back() {
+        when {
+            dialog != null -> dialog = null
+            licenses -> licenses = false
+            settings -> settings = false
+            agentPicker -> agentPicker = false
+            drawer -> drawer = false
+            route in setOf(Route.MANUAL, Route.CONFIRM, Route.HELP, Route.SCAN) -> showAdd()
+            route == Route.FIRST -> firstConsent(CrashConsent.OFF)
+            route == Route.ADD && store.hosts().isEmpty() -> finish()
+            route == Route.HOSTS -> finish()
             else -> showHosts()
         }
     }
 
+    @Composable
+    private fun Content() {
+        BackHandler(route != Route.HOSTS || settings || dialog != null, ::back)
+        val showNotice: @Composable () -> Unit = { notice?.let { Notice(it.first, it.second) } }
+        Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).imePadding()) {
+            when (route) {
+                Route.FIRST -> FirstConsent(reporting.available, ::firstConsent)
+                Route.HOSTS -> HostList(store.hosts(), { connect(it, null) }, ::manageHost, ::showAdd, ::showSettings, showNotice)
+                Route.ADD -> HostAdd(store.hosts().isEmpty(), addAddress, ::requestScan,
+                    { showManual(addAddress, external = addAddress != null) }, { navigate(Route.HELP) }, ::back, showNotice)
+                Route.SCAN -> ScanScreen(resumed, ::scanResult, { showAdd(); setStatus("pairing_input_invalid", "카메라를 열 수 없습니다. 직접 입력으로 연결하세요.") }, ::back, showNotice)
+                Route.MANUAL -> ManualPair(manualHost, manualExternal, ::confirm, ::back)
+                Route.CONFIRM -> pairing?.let { input -> ConfirmPair(input, { connect(input.host, input) }, ::back) }
+                Route.HELP -> Install(::back)
+                Route.DIAGNOSIS -> Diagnosis(steps, running, ready, ::openWorkbench, ::share, ::showHosts)
+                Route.TERMINAL -> Workbench(terminal, keys, selected, previous, panes, drawer && !settings, agentPicker && !settings,
+                    toggleDrawer = {
+                        terminal.closeEditor()
+                        drawer = !drawer
+                        if (drawer) refreshPanes()
+                    }, closeDrawer = { drawer = false }, openAgents = { terminal.closeEditor(); agentPicker = true; refreshPanes() },
+                    closeAgents = { agentPicker = false }, choose = { showTerminal(it) }, settings = ::showSettings, notice = showNotice)
+            }
+            if (settings) Box(Modifier.fillMaxSize().background(Ink.bezel)) {
+                if (licenses) LicenseScreen { licenses = false }
+                else SettingsScreen(keys, selected, reporting.available, consent, ::changeCrashConsent,
+                    { licenses = true }, ::share, ::back, showNotice)
+            }
+            dialog?.invoke()
+        }
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (route == Route.CONFIRM && event.flags and MotionEvent.FLAG_WINDOW_IS_OBSCURED != 0) return false
+        return super.dispatchTouchEvent(event)
+    }
+
     override fun onStart() { super.onStart(); terminal.foreground() }
     override fun onStop() { terminal.background(); super.onStop() }
-    override fun onPause() { terminal.pause(); super.onPause() }
-    override fun onResume() { super.onResume(); terminal.resume() }
+    override fun onPause() { resumed = false; terminal.pause(); super.onPause() }
+    override fun onResume() { super.onResume(); terminal.resume(); resumed = true }
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        // Keep the live GLSurfaceView, its native terminal and composing editor attached.
-        // The fixed dark programmatic UI has no alternate layouts for these configurations.
-        frame.requestLayout()
         terminal.configurationChanged()
     }
 
     override fun onDestroy() { terminal.destroy(); clearConnection(); work.cancel(); super.onDestroy() }
 
-    private companion object { const val CAMERA_REQUEST = 50 }
 }

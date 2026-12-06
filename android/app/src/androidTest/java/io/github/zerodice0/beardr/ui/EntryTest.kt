@@ -1,0 +1,34 @@
+package io.github.zerodice0.beardr.ui
+
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import io.github.zerodice0.beardr.connection.Pairing
+import org.junit.Assert.assertEquals
+import org.junit.Rule
+import org.junit.Test
+
+class EntryTest {
+    @get:Rule val ui = createComposeRule()
+
+    @Test fun externalPairingRequiresAddressConfirmation() {
+        var confirmed = false
+        val input = requireNotNull(Pairing.manual("https://example.org", "012345", external = true))
+        ui.setContent { BeardrTheme { ConfirmPair(input, { confirmed = true }, {}) } }
+        ui.onNodeWithText("확인하고 연결").assertIsNotEnabled()
+        ui.onNodeWithText("Phone setup의 주소와 일치합니다").performClick()
+        ui.onNodeWithText("확인하고 연결").assertIsEnabled().performClick()
+        ui.runOnIdle { assertEquals(true, confirmed) }
+    }
+
+    @Test fun nativeCrashConsentRequiresSeparateChoice() {
+        var chosen: CrashConsent? = null
+        ui.setContent { BeardrTheme { FirstConsent(true) { chosen = it } } }
+        ui.onNodeWithText("네이티브 크래시 보고에 동의합니다").assertDoesNotExist()
+        ui.onNodeWithText("앱 크래시 보고에 동의합니다").performClick()
+        ui.onNodeWithText("동의하고 계속").performClick()
+        ui.runOnIdle { assertEquals(CrashConsent.MANAGED, chosen) }
+    }
+}

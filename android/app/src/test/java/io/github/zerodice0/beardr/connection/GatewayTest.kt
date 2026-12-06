@@ -6,6 +6,9 @@ import io.github.zerodice0.beardr.storage.CredentialStore
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeUnit.SECONDS
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import okhttp3.Response
@@ -27,11 +30,16 @@ class GatewayTest {
             override fun save(host: HostIdentity, value: String) { saved = value }
             override fun load(host: HostIdentity) = saved
         }
+        private val auth = WebCookieAuth(host, store)
         private val trusted = HandshakeCertificates.Builder().addTrustedCertificate(cert.certificate).build()
-        val gateway = Gateway(host, WebCookieAuth(host, store), OkHttpClient.Builder()
+        val gateway = Gateway(host, auth, OkHttpClient.Builder()
             .sslSocketFactory(trusted.sslSocketFactory(), trusted.trustManager).build())
 
         fun next(body: String, status: Int = 200) { server.enqueue(MockResponse().setResponseCode(status).setBody(body)) }
+        suspend fun saveCookie(value: String) {
+            store.save(host, value)
+            auth.restore()
+        }
 
         companion object {
             fun run(block: suspend Fixture.() -> Unit) = MockWebServer().use { server ->
@@ -159,6 +167,52 @@ class GatewayTest {
                 assertFalse(guidance.contains("unknown-secret"))
                 if (code == "unauthenticated") assertTrue(guidance.contains("다시 페어링"))
                 assertTrue(session.isClosed())
+            }
+        }
+    }
+
+    @Test fun uploadsAnImageForTheAttachedPaneBeforeSendingNewInput() = Fixture.run {
+        val cookie = "T".repeat(43)
+        val token = "I".repeat(32)
+        saveCookie(cookie)
+        val ready = LinkedBlockingQueue<Boolean>()
+        val frames = LinkedBlockingQueue<JSONObject>()
+        server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                val frame = JSONObject(text)
+                frames.add(frame)
+                if (frame.getString("type") == "attach") {
+                    webSocket.send("""{"type":"snapshot","data":"","offset":0}""")
+                    webSocket.send("""{"type":"input-ready","imageToken":"$token"}""")
+                }
+            }
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
+        }))
+        server.enqueue(MockResponse().setBody("""{"usedFallback":true}""").setBodyDelay(400, TimeUnit.MILLISECONDS))
+        val pane = Pane("local", "t1", "test", "w1:p1")
+        val bytes = byteArrayOf(1, 2, 3)
+        gateway.attach(pane, 80, 24, object : Gateway.Session.Callbacks {
+            override fun output(bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) { consume() }
+            override fun status(code: String, guidance: String) = Unit
+            override fun inputReady(canAttachImage: Boolean) { ready.add(canAttachImage) }
+        }).use { session ->
+            assertEquals("/api/ws", server.takeRequest(2, SECONDS)?.path)
+            assertEquals(true, ready.poll(2, SECONDS))
+            assertEquals("attach", frames.poll(2, SECONDS)?.getString("type"))
+            assertEquals("pty-ack", frames.poll(2, SECONDS)?.getString("type"))
+            assertEquals("resize", frames.poll(2, SECONDS)?.getString("type"))
+            coroutineScope {
+                val upload = async(start = CoroutineStart.UNDISPATCHED) { gateway.attachImage(pane, session, bytes) }
+                val request = requireNotNull(server.takeRequest(2, SECONDS))
+                assertEquals("POST", request.method)
+                assertEquals("/api/pane/image?hostId=local&terminalId=t1", request.path)
+                assertEquals("__Host-beardr_device=$cookie", request.getHeader("Cookie"))
+                assertEquals(token, request.getHeader("X-Beardr-Image-Token"))
+                assertArrayEquals(bytes, request.body.readByteArray())
+                session.text("next")
+                assertNull(frames.poll(100, TimeUnit.MILLISECONDS))
+                assertTrue(upload.await())
+                assertEquals("next", frames.poll(2, SECONDS)?.getString("data"))
             }
         }
     }

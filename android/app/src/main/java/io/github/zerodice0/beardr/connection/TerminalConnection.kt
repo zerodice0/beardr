@@ -6,6 +6,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /** Connection state runs on Main. The renderer acknowledges output after consuming it. */
@@ -14,6 +15,7 @@ internal class TerminalConnection(private val listener: Listener) {
         fun invalidated(generation: Int)
         fun output(generation: Int, bytes: ByteArray, snapshot: Boolean, consume: () -> Unit)
         fun status(code: String, guidance: String, retry: Boolean)
+        fun inputReady(canAttachImage: Boolean)
     }
 
     private data class Target(val gateway: Gateway, val pane: Pane, val viewed: () -> Unit,
@@ -23,6 +25,7 @@ internal class TerminalConnection(private val listener: Listener) {
     private var target: Target? = null
     private var restorePending = false
     private var attaching: Job? = null
+    private var resizing: Job? = null
     private var session: Gateway.Session? = null
     private var size: Pair<Int, Int>? = null
     private var generation = 0
@@ -47,8 +50,17 @@ internal class TerminalConnection(private val listener: Listener) {
     }
 
     fun resize(cols: Int, rows: Int) {
-        size = cols to rows
-        if (!start()) session?.resize(cols, rows)
+        val next = cols to rows
+        if (cols <= 0 || rows <= 0 || next == size) return
+        size = next
+        if (start()) return
+        val attached = session ?: return
+        // Keep the editor viewport responsive while coalescing IME-driven PTY resizes.
+        resizing?.cancel()
+        resizing = scope.launch {
+            delay(150)
+            if (session === attached) attached.resize(cols, rows)
+        }
     }
 
     fun text(text: String) { session?.text(text) }
@@ -58,9 +70,15 @@ internal class TerminalConnection(private val listener: Listener) {
         if (cols > 0 && rows > 0) session?.scroll(steps, col.coerceIn(0, cols - 1), row.coerceIn(0, rows - 1))
     }
 
-    fun retry() { detach(); start() }
+    fun retry(takeOver: Boolean = false) { detach(); start(takeOver) }
 
-    fun start(): Boolean {
+    fun imageTarget(): (suspend (ByteArray) -> Boolean)? {
+        val selected = target ?: return null
+        val attached = session?.takeIf { it.imageToken() != null } ?: return null
+        return { bytes -> selected.gateway.attachImage(selected.pane, attached, bytes) }
+    }
+
+    fun start(takeOver: Boolean = false): Boolean {
         if (!visible || !rendererReady || session != null || attaching?.isActive == true) return false
         val (cols, rows) = size ?: return false
         val selection = target ?: return false
@@ -80,13 +98,16 @@ internal class TerminalConnection(private val listener: Listener) {
                             }
                         }
                     }
+                    override fun inputReady(canAttachImage: Boolean) {
+                        scope.launch { if (ticket == generation) listener.inputReady(canAttachImage) }
+                    }
                     override fun status(code: String, guidance: String) {
                         scope.launch { if (ticket == generation) listener.status(code, guidance, false) }
                     }
                     override fun ended(code: String, guidance: String) {
                         scope.launch { if (ticket == generation) failed(code, guidance) }
                     }
-                })
+                }, takeOver = takeOver)
                 size?.let { (w, h) -> session?.resize(w, h) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -107,6 +128,7 @@ internal class TerminalConnection(private val listener: Listener) {
     private fun detach() {
         generation++
         attaching?.cancel(); attaching = null
+        resizing?.cancel(); resizing = null
         session?.disconnect(); session = null
         listener.invalidated(generation)
     }

@@ -1,75 +1,84 @@
 package io.github.zerodice0.beardr.ui
 
 import android.app.Activity
-import android.view.View
-import android.view.ViewGroup
-import android.widget.Button
-import android.widget.LinearLayout
+import androidx.compose.runtime.*
 import io.github.zerodice0.beardr.TerminalInputView
-import io.github.zerodice0.beardr.TerminalKeyBar
 import io.github.zerodice0.beardr.TerminalSurface
 import io.github.zerodice0.beardr.connection.Gateway
 import io.github.zerodice0.beardr.connection.Pane
 import io.github.zerodice0.beardr.connection.TerminalConnection
 
-internal class TerminalScreen(
-    private val activity: Activity, private val status: (String, String) -> Unit,
-    private val record: (String) -> Unit,
-) {
-    private lateinit var view: LinearLayout
+internal data class TerminalStatus(val code: String, val guidance: String, val retry: Boolean)
+
+/** Owns the native renderer and editor independently of Compose's layout and hierarchy. */
+internal class TerminalScreen(private val activity: Activity, private val record: (String) -> Unit) {
     private lateinit var surface: TerminalSurface
-    private lateinit var input: TerminalInputView
-    private lateinit var retry: Button
+    lateinit var input: TerminalInputView
+        private set
     private var open = false
-    private var paused = false
+    private var paused = true
+    var status by mutableStateOf(TerminalStatus("ws_connecting", "연결 중", false))
+        private set
+    var inputReady by mutableStateOf(false)
+        private set
+    var canAttachImage by mutableStateOf(false)
+        private set
+    var grid by mutableStateOf(0 to 0)
+        private set
     private val connection = TerminalConnection(object : TerminalConnection.Listener {
         override fun output(generation: Int, bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) =
             surface.receive(generation, bytes, snapshot, consume)
 
         override fun status(code: String, guidance: String, retry: Boolean) {
-            this@TerminalScreen.retry.visibility = if (retry) View.VISIBLE else View.GONE
-            this@TerminalScreen.status(code, guidance)
+            if (retry) { inputReady = false; canAttachImage = false }
+            this@TerminalScreen.status = TerminalStatus(code.lowercase(), guidance, retry)
+            record(code)
+        }
+
+        override fun inputReady(canAttachImage: Boolean) {
+            this@TerminalScreen.inputReady = true
+            this@TerminalScreen.canAttachImage = canAttachImage
         }
 
         override fun invalidated(generation: Int) {
+            inputReady = false
+            canAttachImage = false
             surface.generation = generation
-            // Discard preedit at detach without committing it into either session.
             input.closeEditor()
         }
     })
 
-    fun open(gateway: Gateway, pane: Pane, back: () -> Unit, viewed: () -> Unit,
-        initialFailure: ((String, String) -> Unit)?): LinearLayout {
-        if (!::view.isInitialized) {
+    fun open(gateway: Gateway, pane: Pane, viewed: () -> Unit, initialFailure: ((String, String) -> Unit)?) {
+        if (!::input.isInitialized) {
             surface = TerminalSurface(activity, { result ->
                 input.cellSize = result.copyOfRange(2, 4)
+                grid = result[0] to result[1]
                 connection.resize(result[0], result[1])
             }, { input.cursor(it) }, { event ->
                 record(event)
-                if (event == "NATIVE_RENDER_ERROR") status(event, "네이티브 렌더러가 화면을 그리지 못했습니다.")
+                if (event == "NATIVE_RENDER_ERROR") {
+                    status = TerminalStatus(event.lowercase(), "네이티브 렌더러가 화면을 그리지 못했습니다.", true)
+                }
             })
             input = TerminalInputView(activity, surface, connection::text, connection::keys, connection::scroll)
-            view = LinearLayout(activity).apply {
-                orientation = LinearLayout.VERTICAL
-                addView(Screens(activity).button("pane 목록", back))
-                addView(input, LinearLayout.LayoutParams(-1, 0, 1f))
-                addView(TerminalKeyBar(activity, input))
-                retry = Screens(activity).button("다시 연결", connection::retry).apply { visibility = View.GONE }
-                addView(retry)
-            }
         }
         open = true
+        status = TerminalStatus("ws_connecting", "연결 중", false)
         connection.select(gateway, pane, viewed, initialFailure)
-        return view
+        // The next AndroidView layout reports the grid before any first attach.
+        if (input.isAttachedToWindow) connection.start()
     }
 
-    fun start() { connection.start() }
+    fun font(size: Int) { if (::surface.isInitialized) surface.setTerminalFontSize(size) }
+    fun closeEditor() { if (open) input.closeEditor() }
+    fun retry() = connection.retry()
+    fun takeOver() = connection.retry(takeOver = true)
+    fun imageTarget() = connection.imageTarget()
     fun foreground() { connection.setForeground(true) }
     fun background() { connection.setForeground(false) }
 
     fun close() {
         connection.clear()
-        if (open) (view.parent as? ViewGroup)?.removeView(view)
         open = false
     }
 

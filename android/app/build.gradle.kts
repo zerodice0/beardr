@@ -1,6 +1,7 @@
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
 }
 
 buildscript {
@@ -21,7 +22,7 @@ if (firebaseConfigured) {
 
 android {
     namespace = "io.github.zerodice0.beardr"
-    buildFeatures { buildConfig = true }
+    buildFeatures { buildConfig = true; compose = true }
     compileSdk = 35
     ndkVersion = "28.2.13676358"
     defaultConfig {
@@ -30,6 +31,7 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.0"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
     compileOptions {
@@ -47,10 +49,17 @@ android {
 }
 
 dependencies {
+    implementation(platform("androidx.compose:compose-bom:2025.05.01"))
+    implementation("androidx.activity:activity-compose:1.10.1")
+    implementation("androidx.compose.material3:material3")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     if (firebaseConfigured) implementation("com.google.firebase:firebase-crashlytics-ndk:21.1.0")
+    androidTestImplementation(platform("androidx.compose:compose-bom:2025.05.01"))
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
     testImplementation("junit:junit:4.13.2")
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
     testImplementation("com.squareup.okhttp3:okhttp-tls:4.12.0")
@@ -65,7 +74,7 @@ val buildNative by tasks.registering(Exec::class) {
 val copyNotices by tasks.registering(Sync::class) {
     from(rootProject.file("../THIRD_PARTY_NOTICES.md"), rootProject.file("../LICENSE"), rootProject.file("licenses"))
     from(rootProject.layout.buildDirectory.file("native/ghostty/LICENSE")) { rename { "Ghostty-LICENSE.txt" } }
-    into(layout.buildDirectory.dir("generated/notices"))
+    into(layout.buildDirectory.dir("generated/notices/licenses"))
     dependsOn(buildNative)
 }
 tasks.named("preBuild") { dependsOn(copyNotices) }

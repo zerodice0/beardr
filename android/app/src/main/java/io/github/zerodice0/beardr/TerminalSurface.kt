@@ -19,7 +19,14 @@ internal object NativeBridge {
 internal class TerminalSurface(context: Context, private val onSize: (IntArray) -> Unit,
     private val onCursor: (IntArray) -> Unit, private val onDiagnostic: (String) -> Unit) : GLSurfaceView(context) {
     @Volatile var generation = 0
-    private fun fontPx() = (13 * resources.displayMetrics.density).coerceIn(14f, 100f)
+    @Volatile private var fontDp = 15
+    private fun fontPx() = (fontDp * resources.displayMetrics.density).coerceIn(10f, 100f)
+
+    fun setTerminalFontSize(size: Int) {
+        if (fontDp == size) return
+        fontDp = size.coerceIn(10, 26)
+        configurationChanged()
+    }
     private var count = 0
     private var duration = 0L
     private var longest = 0L
