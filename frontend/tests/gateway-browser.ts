@@ -962,7 +962,7 @@ await withGateway(evidence, async ({ origin, issueCode, issueQr, revokeQr, issue
     const adminLabel = 'Test administrator';
     const pairStatus = await owner.evaluate(async ({ code, label }) => (await fetch('/api/devices/pair', {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code, label }),
-    })).status, { code: await issueCode(), label: adminLabel });
+    })).status, { code: await issueCode('owner'), label: adminLabel });
     assert.equal(pairStatus, 204);
     const pairedDevices = JSON.parse(gatewayCli('devices', 'list')) as { id: string; label: string }[];
     const administrator = pairedDevices.find(device => device.label === adminLabel);
@@ -995,7 +995,7 @@ await withGateway(join(evidence, 'owner-auth-off'), async ({ origin, issueCode, 
     await page.addInitScript(() => { Reflect.deleteProperty(AbortSignal, 'any'); });
     await page.goto(`https://owner.${origin}/`);
     await page.getByRole('heading', { name: '기기 페어링' }).waitFor();
-    await page.locator('#pair-code').fill(await issueCode());
+    await page.locator('#pair-code').fill(await issueCode('owner'));
     await page.getByRole('button', { name: '기기 연결', exact: true }).click();
     await ready(page);
     await openSettings(page);

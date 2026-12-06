@@ -24,7 +24,7 @@ export type PrepareGateway = (fixture: {
 }) => Promise<void>;
 
 export async function withGateway<T>(evidence: string, run: (fixture: {
-  origin: string; root: string; paneCwd: string; issueCode(): Promise<string>; issueQr(): Promise<string>;
+  origin: string; root: string; paneCwd: string; issueCode(peer?: 'device' | 'owner'): Promise<string>; issueQr(): Promise<string>;
   revokeQr(secret: string): Promise<string>; issueProbe(): Promise<string>; herdr(...args: string[]): string;
   rpc(method: string, params: object): Promise<unknown>;
   gatewayCli(...args: string[]): string;
@@ -202,7 +202,7 @@ print('\\r\\n19048375')
     await once(proxy, 'listening');
     const address = proxy.address();
     if (!address || typeof address === 'string') throw new Error('HTTPS fixture did not start');
-    function controlRequest(command: 'code' | 'qr' | 'probe' | `qr-revoke ${string}`) {
+    function controlRequest(command: `code ${string}` | `qr ${string}` | 'probe' | `qr-revoke ${string}`) {
       return new Promise<string>((resolve, reject) => {
         const socket = connect(join(state, 'ctl.sock'));
         track(socket);
@@ -246,7 +246,8 @@ print('\\r\\n19048375')
       });
     }
     const result = await run({ origin: `beardr.test.ts.net:${address.port}`, root, paneCwd,
-      issueCode: () => controlRequest('code'), issueQr: () => controlRequest('qr'),
+      issueCode: (peer: 'device' | 'owner' = 'device') => controlRequest(`code https://${peer}.beardr.test.ts.net:${address.port}`),
+      issueQr: () => controlRequest(`qr https://device.beardr.test.ts.net:${address.port}`),
       revokeQr: secret => controlRequest(`qr-revoke ${secret}`), issueProbe: () => controlRequest('probe'),
       rpc, killGateway, stopGateway, startGateway,
       gatewayCli: (...args) => execFileSync(gatewayBin, args, { env, cwd: repo, timeout: 6000, encoding: 'utf8' }),

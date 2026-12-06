@@ -5,7 +5,14 @@ export type Access = ({ role: 'owner' } | { role: 'device'; deviceId: string }) 
   ownerAutoAuth?: boolean;
   canManageDevices?: boolean;
 };
-interface Device { id: string; label: string; createdAt: number }
+interface Device {
+  id: string;
+  label: string;
+  createdAt: number;
+  kind?: 'app' | 'web';
+  path?: 'tailscale' | 'lan' | 'proxy';
+  lastUsedAt?: number;
+}
 
 export function normalizeCode(text: string): string | undefined {
   const code = text.replace(/[\s-]/g, '');
@@ -185,6 +192,18 @@ export function manageDevices() {
     const created = document.createElement('small');
     created.textContent = `연결한 날: ${dates.format(device.createdAt * 1000)}`;
     info.append(name, created);
+    if (device.kind) {
+      const scope = document.createElement('small');
+      const paths = { tailscale: 'Tailscale', lan: 'LAN', proxy: '프록시' };
+      const kind = device.kind === 'app' ? '앱' : '웹';
+      scope.textContent = device.path ? `${kind} · ${paths[device.path]}` : kind;
+      info.append(scope);
+    }
+    if (device.lastUsedAt !== undefined) {
+      const used = document.createElement('small');
+      used.textContent = `마지막 사용: ${dates.format(device.lastUsedAt * 1000)}`;
+      info.append(used);
+    }
     const button = document.createElement('button');
     button.type = 'button';
     button.textContent = '해지';
