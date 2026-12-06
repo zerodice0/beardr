@@ -1,0 +1,27 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "beardr-push-relay",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-06",
+  "workers_dev": true,
+  "preview_urls": false,
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "beardr-push-relay",
+      // Local-only placeholder; replace before running any remote command.
+      "database_id": "00000000-0000-0000-0000-000000000000"
+    }
+  ],
+  "vars": {
+    "FCM_PROJECT_ID": "replace-with-firebase-project-id"
+  },
+  "secrets": {
+    "required": ["FCM_CLIENT_EMAIL", "FCM_PRIVATE_KEY", "FCM_REGISTRATION_KEY"]
+  },
+  "observability": {
+    "enabled": true,
+    "logs": { "enabled": true, "invocation_logs": false },
+    "traces": { "enabled": true, "head_sampling_rate": 0.01 }
+  }
+}

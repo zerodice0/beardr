@@ -1,0 +1,19 @@
+{
+  "name": "beardr-push-relay",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.12.0" },
+  "scripts": {
+    "types": "wrangler types --strict-vars=false",
+    "typecheck": "npm run types && tsc --noEmit",
+    "test": "vitest run",
+    "bench:crypto": "node scripts/bench-crypto.mjs sign && node scripts/bench-crypto.mjs forward"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "1.10.3",
+    "esbuild": "0.28.2",
+    "typescript": "6.0.3",
+    "vitest": "5.1.2",
+    "wrangler": "4.171.0"
+  }
+}
