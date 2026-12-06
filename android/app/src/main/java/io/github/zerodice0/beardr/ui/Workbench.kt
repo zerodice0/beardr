@@ -144,7 +144,8 @@ internal fun Workbench(terminal: TerminalScreen, keys: KeyPreferences, pane: Pan
         val profile = KeyProfile.forPane(current)
         val caps = keys.bars[profile].orEmpty()
         val enabled = pane != null && terminal.inputReady
-        var held by remember(pane?.identity, enabled, keys.collapsed) { mutableStateOf(emptySet<String>()) }
+        var held by remember(pane?.identity, profile, enabled, keys.collapsed) { mutableStateOf(emptySet<String>()) }
+        LaunchedEffect(caps) { held = retainKeyBarLatches(held, caps) }
         val dpadAvailable = enabled && !keys.collapsed && caps.any { it.isDpad } && !drawer && !picking && !covered
         var dpadOpen by remember(pane?.identity, profile, dpadAvailable) { mutableStateOf(false) }
         val sendChord: (String, Boolean) -> Unit = { chord, action ->
@@ -155,7 +156,6 @@ internal fun Workbench(terminal: TerminalScreen, keys: KeyPreferences, pane: Pan
                 else -> actual.takeIf { it.length == 1 }
             }
             terminal.input.sendKey(actual, raw)
-            held = emptySet()
         }
         val sendDpad: (String) -> Unit = { sendChord(it, false) }
         DpadBackHandler(dpadOpen) { dpadOpen = false }
@@ -421,16 +421,16 @@ private fun TerminalBar(terminal: TerminalScreen, keys: KeyPreferences, pane: Pa
                         if (cap.isDpad) {
                             DpadControl(label = "방향키", enabled = dpadAvailable, expanded = dpadOpen,
                                 send = sendDpad, tap = toggleDpad) { pressed, direction ->
-                                KeyFace(DpadDirection.entries.firstOrNull { it.chord == direction }?.symbol ?: cap.name, wide, dpadAvailable, pressed || dpadOpen,
-                                    latched = direction != null)
+                                val arrow = DpadDirection.entries.firstOrNull { it.chord == direction }?.symbol
+                                KeyFace(arrow ?: cap.name, wide, dpadAvailable, pressed,
+                                    latched = arrow != null, outlined = dpadOpen || arrow != null)
                             }
                             return@forEach
                         }
                         val latched = cap.value in held && cap.latch
                         val chord = if (cap.action) bindings.chord(cap.value, pane?.hostPlatform.orEmpty()) else cap.value
                         val keyEnabled = enabled && chord != null
-                        val repeatable = chord?.substringAfterLast('+') in setOf("left", "right", "up", "down", "backspace",
-                            "delete", "home", "end", "pageup", "pagedown")
+                        val repeatable = chord != null && keyBarRepeats(chord)
                         var repeated by remember(cap) { mutableStateOf(false) }
                         val send by rememberUpdatedState(sendChord)
                         fun sendCap() { if (chord != null) send(chord, cap.action) }
@@ -479,8 +479,13 @@ private fun TerminalBar(terminal: TerminalScreen, keys: KeyPreferences, pane: Pa
 internal fun keyBarChord(chord: String, action: Boolean, held: Set<String>): String =
     if (action || '+' in chord) chord else (held.sorted() + chord).joinToString("+")
 
+private val repeatableKeys = setOf("left", "right", "up", "down", "backspace", "delete", "home", "end", "pageup", "pagedown")
+internal fun keyBarRepeats(chord: String) = chord.substringAfterLast('+') in repeatableKeys
+internal fun retainKeyBarLatches(held: Set<String>, caps: List<KeyCap>): Set<String> =
+    held.intersect(caps.filter { it.latch }.map { it.value })
+
 @Composable
-private fun KeyFace(name: String, wide: Boolean, enabled: Boolean, pressed: Boolean, latched: Boolean) {
+private fun KeyFace(name: String, wide: Boolean, enabled: Boolean, pressed: Boolean, latched: Boolean, outlined: Boolean = false) {
     val fill = when {
         !enabled -> Color.Transparent
         latched -> Ink.mint.copy(alpha = .16f)
@@ -489,7 +494,11 @@ private fun KeyFace(name: String, wide: Boolean, enabled: Boolean, pressed: Bool
     }
     val shape = RoundedCornerShape(5.dp)
     Box(Modifier.heightIn(min = 28.dp).widthIn(min = 36.dp).background(fill, shape)
-        .then(if (latched) Modifier.border(1.dp, Ink.mint.copy(alpha = .6f), shape) else Modifier)
+        .then(when {
+            outlined -> Modifier.border(1.dp, Ink.mint, shape)
+            latched -> Modifier.border(1.dp, Ink.mint.copy(alpha = .6f), shape)
+            else -> Modifier
+        })
         .then(if (!enabled) Modifier.drawBehind {
             val line = 1.dp.toPx()
             drawRoundRect(Ink.edge, Offset(line / 2, line / 2), size.copy(width = size.width - line, height = size.height - line),

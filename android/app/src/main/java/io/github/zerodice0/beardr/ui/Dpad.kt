@@ -132,13 +132,15 @@ internal fun DpadOverlay(corners: Map<DpadCorner, String?>, send: (String) -> Un
 
 @Composable
 private fun DpadCell(column: Int, row: Int, chord: String, symbol: String, label: String, send: (String) -> Unit) {
+    // Clear is part of the selector, but herdr does not support sending it.
+    val enabled = chord != "clear"
     DpadControl(Modifier.absoluteOffset((CellSize + CellGap) * column, (CellSize + CellGap) * row),
-        label, enabled = true, fixed = chord, send = send, tap = { send(chord) }) { pressed, _ ->
+        label, enabled = enabled, fixed = chord, send = send, tap = { send(chord) }) { pressed, _ ->
         val shape = RoundedCornerShape(6.dp)
         Box(Modifier.size(CellSize)
             .background(if (pressed) Ink.keyPressed.copy(alpha = .82f) else Ink.key.copy(alpha = .82f), shape)
             .border(1.dp, if (pressed) Ink.mint else Ink.edge, shape), contentAlignment = Alignment.Center) {
-            Copy(symbol, size = 13, color = if (pressed) Ink.mint else Ink.glyph, lines = 1)
+            Copy(symbol, size = 13, color = if (!enabled) Ink.faint else if (pressed) Ink.mint else Ink.glyph, lines = 1)
         }
     }
 }
@@ -170,7 +172,7 @@ internal fun DpadControl(modifier: Modifier = Modifier, label: String, enabled: 
                     var released = false
                     pressed = true
                     try {
-                        if (fixed != null && fixed != "enter") gesture.hold(fixed)
+                        fixed?.takeIf(::keyBarRepeats)?.let(gesture::hold)
                         while (true) {
                             val changes = awaitPointerEvent().changes
                             val change = changes.firstOrNull { it.id == down.id } ?: break

@@ -45,6 +45,7 @@ class DpadTest {
         assertNull(loadDpadCorner(DpadCorner.BOTTOM_RIGHT, null))
         assertNull(loadDpadCorner(DpadCorner.TOP_LEFT, ""))
         assertEquals("delete", loadDpadCorner(DpadCorner.BOTTOM_RIGHT, "delete"))
+        assertEquals("clear", loadDpadCorner(DpadCorner.BOTTOM_RIGHT, "clear"))
         assertEquals("esc", loadDpadCorner(DpadCorner.TOP_LEFT, "dpad"))
         assertEquals("Backspace", specialKeyLabel("backspace"))
     }
@@ -110,6 +111,45 @@ class DpadTest {
         hold.finish(released = true)
         assertEquals(listOf(down, down), output)
         assertEquals(2, taps)
+    }
+
+    @Test fun heldCellsShareTheKeyBarRepeatPolicy() = runTest {
+        assertFalse(keyBarRepeats("clear"))
+        for (key in listOf("esc", "tab", "enter", "f1", "shift+tab")) {
+            val output = mutableListOf<String>()
+            val gesture = DpadGesture(this, output::add, { output += key })
+            assertFalse(key, keyBarRepeats(key))
+            delay(650)
+            assertTrue(output.isEmpty())
+            gesture.finish(released = true)
+            assertEquals(listOf(key), output)
+        }
+        listOf("up", "down", "left", "right", "backspace", "delete", "home", "end", "pageup", "pagedown",
+            "ctrl+backspace").forEach { assertTrue(it, keyBarRepeats(it)) }
+        val output = mutableListOf<String>()
+        val backspace = DpadGesture<String>(this, { output += keyBarChord(it, false, setOf("alt")) }, { fail("Repeat must not tap") })
+        backspace.hold("backspace")
+        delay(450); yield()
+        backspace.finish(released = true)
+        assertEquals(listOf("alt+backspace", "alt+backspace"), output)
+    }
+
+    @Test fun joystickKeepsModifiersOnEachRepeatUntilToggledOff() = runTest {
+        val output = mutableListOf<String>()
+        var held = setOf("ctrl")
+        val drag = DpadGesture<String>(this, { output += keyBarChord(it, false, held) }, { fail("Unexpected tap") })
+        drag.move("right")
+        delay(450); yield()
+        assertEquals(List(3) { "ctrl+right" }, output)
+        held = emptySet()
+        delay(50); yield()
+        assertEquals("right", output.last())
+        drag.finish(released = true)
+    }
+
+    @Test fun modifiersRemovedFromLayoutCannotRemainLatched() {
+        val caps = listOf(KeyCap("Ctrl", "ctrl", latch = true), KeyCap("Alt+Enter", "alt+enter"))
+        assertEquals(setOf("ctrl"), retainKeyBarLatches(setOf("ctrl", "alt"), caps))
     }
 
     @Test fun arrowsUseTheSameModifierChordAsIndividualKeys() {

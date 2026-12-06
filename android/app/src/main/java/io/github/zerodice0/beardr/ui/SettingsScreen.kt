@@ -124,7 +124,7 @@ private val specialGroups = linkedMapOf(
 private val specials = specialGroups.values.flatMap { it.entries }.associate { it.key to it.value }
 private val specialLabels = specials.entries.associate { it.value to it.key }
 private const val emptyCorner = "비움"
-private val dpadCornerKeys = specialLabels.keys - setOf(DPAD_KEY, "clear")
+private val dpadCornerKeys = specialLabels.keys - DPAD_KEY
 private val dpadCornerGroups = specialGroups.mapValues { (_, group) -> group.filterValues { it in dpadCornerKeys }.keys.toList() }
 internal fun loadDpadCorner(corner: DpadCorner, raw: String?): String? = when (raw) {
     "" -> null
@@ -275,6 +275,21 @@ internal fun EditKeys(keys: KeyPreferences, profile: KeyProfile, bindingPath: St
             val shape = RoundedCornerShape(8.dp)
             Column(Modifier.fillMaxWidth().background(Ink.screen, shape).border(1.dp, Ink.edge, shape).padding(10.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Heading(dpadLabel, 14)
+                val corners = keys.corners[profile].orEmpty()
+                DpadCorner.entries.chunked(2).forEach { row ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        row.forEach { corner ->
+                            Select(corner.label, corners[corner]?.let(::specialKeyLabel) ?: emptyCorner, listOf(emptyCorner),
+                                Modifier.weight(1f), groups = dpadCornerGroups) { label ->
+                                keys.saveCorner(profile, corner, specials[label])
+                            }
+                        }
+                    }
+                }
+            }
+            Column(Modifier.fillMaxWidth().background(Ink.screen, shape).border(1.dp, Ink.edge, shape).padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Heading("새 키", 14)
                     val kinds = listOf(chordKind, latchKind) + if (profile == KeyProfile.PI) listOf(actionKind) else emptyList()
@@ -347,18 +362,6 @@ internal fun EditKeys(keys: KeyPreferences, profile: KeyProfile, bindingPath: St
                         else {
                             keys.save(profile, entries + entry)
                             selected = ""; letter = ""; name = ""; action = ""; mods = emptySet(); attempted = false
-                        }
-                    }
-                }
-            }
-            Heading(dpadLabel, 14)
-            val corners = keys.corners[profile].orEmpty()
-            DpadCorner.entries.chunked(2).forEach { row ->
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    row.forEach { corner ->
-                        Select(corner.label, corners[corner]?.let(::specialKeyLabel) ?: emptyCorner, listOf(emptyCorner),
-                            Modifier.weight(1f), groups = dpadCornerGroups) { label ->
-                            keys.saveCorner(profile, corner, specials[label])
                         }
                     }
                 }
