@@ -38,3 +38,35 @@
 | `tailscale_https_probe_failed` | 이 노드의 IP로 보낸 HTTPS 요청이 실패했거나, 응답이 실행 중인 게이트웨이에서 왔는지 확인하지 못했습니다. 출력에 표시된 원인에 따라 Tailscale 연결·접근 규칙, 인증서 또는 Serve 대상을 확인하세요. Tailscale을 사용자 공간 네트워킹(userspace-networking) 모드로 실행하면 호스트가 자기 Tailscale IP에 접속하지 못할 수 있습니다. 처음 설정할 때는 인증서 발급을 기다린 뒤 다시 시도하세요. |
 
 Serve 적용 뒤 HTTPS 확인만 실패했다면 QR이나 직접 입력 코드는 발급하지 않지만, Tailscale에 적용된 Serve 설정은 그대로 남습니다. 수정한 뒤 **beardr: Phone setup**을 다시 열면 기존 경로를 먼저 검사합니다. 추가한 리스너를 지우려면 `tailscale serve status`로 대상을 확인한 다음 해당 포트에만 `tailscale serve --https=<포트> off`를 실행하세요. 다른 리스너까지 지우는 `reset`은 실행하지 마세요.
+
+## Android 앱
+
+Android는 성공한 단계를 `dns_ok`, `tcp_ok`, `tls_ok`, `auth_ok`, `version_ok`, `herdr_ok`로 기록합니다. 알려지지 않은 응답은 본문을 공유하지 않고 HTTP 상태만 남깁니다. `herdr_unavailable`은 herdr 세션에 연결할 수 없다는 뜻이며, 위의 `herdr_version_unsupported`와 다릅니다.
+
+| 코드 | 뜻과 해결 방법 |
+| --- | --- |
+| `address_invalid` | 호스트 추가 링크의 HTTPS 주소가 잘못되었습니다. Phone setup에 표시된 주소와 비교하세요. |
+| `pairing_input_invalid` | 지원하지 않는 QR이거나 카메라를 사용할 수 없습니다. 새 QR 또는 직접 입력 코드를 사용하세요. |
+| `pairing_qr_legacy` | 웹 QR에 구형 6자리 코드가 들어 있습니다. 게이트웨이를 업데이트한 뒤 새 QR을 발급하세요. |
+| `lan_not_supported` | LAN QR의 형식은 확인했지만 앱에서 LAN 연결을 지원하지 않습니다. 웹 QR을 사용하세요. |
+| `dns_failed`, `tcp_failed`, `tls_failed` | 각각 주소 해석, 접속, 인증서 확인에 실패했습니다. 주소와 네트워크, 방화벽, 인증서와 기기 시간을 차례로 확인하세요. |
+| `gateway_version_unsupported` | 앱이 기대하는 게이트웨이 응답 형식과 다릅니다. 앱과 게이트웨이 버전을 확인하세요. |
+| `gateway_request_failed`, `connection_failed` | HTTP 교환이 중단되었거나 예상하지 못한 연결 오류가 발생했습니다. 호스트 상태를 확인한 뒤 다시 시도하세요. |
+| `gateway_http_error` | 게이트웨이에서 리디렉션이나 예상하지 못한 HTTP 오류를 보냈습니다. 최종 HTTPS 주소와 게이트웨이 실행 상태를 확인하세요. |
+| `invalid_code`, `invalid_qr_secret` | 각각 직접 입력 코드 또는 QR 비밀이 만료되었거나 유효하지 않습니다. 호스트에서 해당 자격을 다시 발급하세요. |
+| `invalid_pairing_credential` | 게이트웨이가 페어링 요청 형식을 거부했습니다. 호스트와 앱을 업데이트한 뒤 새 자격을 받아 다시 시도하세요. |
+| `unauthenticated`, `invalid_origin` | 인증이 없거나 요청 출처가 허용되지 않았습니다. 게이트웨이 주소와 페어링 상태를 확인하세요. |
+| `rate_limited` | 직접 입력 코드의 시도 한도를 넘었습니다. 잠시 뒤 다시 시도하세요. |
+| `identity_rate_limited` | 게이트웨이가 해당 원격 신원의 요청 속도를 제한했습니다. 잠시 뒤 다시 시도하세요. |
+| `pairing_unavailable` | 게이트웨이가 페어링을 처리하지 못했습니다. 호스트의 상태 디렉터리와 권한을 확인하세요. |
+| `pairing_cookie_missing` | 페어링 응답에 사용할 수 있는 기기 인증 쿠키가 없습니다. 호스트 설정을 확인하세요. |
+| `credential_store_failed` | 기기 저장소에서 자격을 읽거나 쓰거나 삭제할 수 없습니다. 호스트를 다시 페어링하세요. |
+| `herdr_unavailable` | 게이트웨이가 herdr 세션에 연결할 수 없습니다. 호스트에서 herdr가 실행 중인지 확인하세요. |
+| `ws_ready`, `ws_observer` | 터미널 입력이 준비되었거나 다른 화면이 입력 권한을 사용 중입니다. |
+| `ws_protocol`, `ws_gateway_error` | 메시지 형식이 맞지 않거나 게이트웨이가 연결을 종료했습니다. 호환 버전을 확인하고 다시 연결하세요. |
+| `ws_ended`, `ws_closed` | 터미널 또는 WebSocket 연결이 끝났습니다. 필요하면 다시 연결하세요. |
+| `ws_input_rejected`, `ws_input_timeout`, `ws_input_limit` | 입력을 처리하지 못했습니다. 앱은 이전 입력을 자동 재전송하지 않습니다. |
+| `ws_send`, `ws_connect`, `tls_ws`, `auth_ws` | 각각 WebSocket 전송, 접속, 인증서 확인, 인증에 실패했습니다. 원인을 확인한 뒤 다시 연결하세요. |
+| `native_link`, `native_init`, `native_render_error` | 터미널 렌더러를 불러오거나 실행할 수 없습니다. 지원 ABI인지 확인하고 진단을 공유하세요. |
+| `native_started` | 앱이 네이티브 터미널을 초기화했습니다. |
+| `crash_reporting_failed` | 앱이 크래시 보고 동의 변경을 적용하지 못했습니다. 앱을 다시 연 뒤 설정을 확인하세요. |

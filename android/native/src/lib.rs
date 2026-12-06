@@ -19,7 +19,7 @@ fn surface(body: impl FnOnce(&mut Surface) -> Result<(), String>) -> Result<(), 
     SURFACE.with_borrow_mut(|surface| body(surface.as_mut().ok_or("GL surface not initialized")?))
 }
 #[no_mangle]
-extern "system" fn Java_dev_zerodice0_beardr_NativeBridge_install(mut env: JNIEnv, _: JClass,
+extern "system" fn Java_io_github_zerodice0_beardr_NativeBridge_install(mut env: JNIEnv, _: JClass,
     regular: JByteArray, bold: JByteArray, symbols: JByteArray) {
     let result = color_font::initialize(&mut env).and_then(|_| fonts::install_bundled_fonts(|| {
         let read = |bytes| env.convert_byte_array(bytes).map_err(|e| e.to_string());
@@ -28,7 +28,7 @@ extern "system" fn Java_dev_zerodice0_beardr_NativeBridge_install(mut env: JNIEn
     report(&mut env, result);
 }
 #[no_mangle]
-extern "system" fn Java_dev_zerodice0_beardr_NativeBridge_create(mut env: JNIEnv, _: JClass) {
+extern "system" fn Java_io_github_zerodice0_beardr_NativeBridge_create(mut env: JNIEnv, _: JClass) {
     let result = SURFACE.with_borrow_mut(|surface| {
         let gl = unsafe { glow::Context::from_loader_function(|symbol| {
             let name = CString::new(symbol).unwrap();
@@ -46,7 +46,7 @@ extern "system" fn Java_dev_zerodice0_beardr_NativeBridge_create(mut env: JNIEnv
     report(&mut env, result);
 }
 #[no_mangle]
-extern "system" fn Java_dev_zerodice0_beardr_NativeBridge_resize(mut env: JNIEnv, _: JClass,
+extern "system" fn Java_io_github_zerodice0_beardr_NativeBridge_resize(mut env: JNIEnv, _: JClass,
     width: jint, height: jint, font: jfloat) -> jintArray {
     let [cw, ch, ..] = cell_metrics(font);
     let cols = ((width as f32 / cw) as i32).clamp(1, 500);
@@ -60,14 +60,14 @@ extern "system" fn Java_dev_zerodice0_beardr_NativeBridge_resize(mut env: JNIEnv
     ints(&env, &[cols, rows, cw as i32, ch as i32])
 }
 #[no_mangle]
-extern "system" fn Java_dev_zerodice0_beardr_NativeBridge_feed(mut env: JNIEnv, _: JClass, bytes: JByteArray) {
+extern "system" fn Java_io_github_zerodice0_beardr_NativeBridge_feed(mut env: JNIEnv, _: JClass, bytes: JByteArray) {
     let result = env.convert_byte_array(bytes).map_err(|e| e.to_string()).and_then(|bytes| {
         surface(|s| { s.terminal.consume(&bytes); Ok(()) })
     });
     report(&mut env, result);
 }
 #[no_mangle]
-extern "system" fn Java_dev_zerodice0_beardr_NativeBridge_reset(mut env: JNIEnv, _: JClass) {
+extern "system" fn Java_io_github_zerodice0_beardr_NativeBridge_reset(mut env: JNIEnv, _: JClass) {
     let result = surface(|s| {
         let mut terminal = Terminal::new(s.terminal.frame.revision.wrapping_add(1))?;
         let [cols, rows, cw, ch] = s.size;
@@ -78,12 +78,12 @@ extern "system" fn Java_dev_zerodice0_beardr_NativeBridge_reset(mut env: JNIEnv,
     report(&mut env, result);
 }
 #[no_mangle]
-extern "system" fn Java_dev_zerodice0_beardr_NativeBridge_scroll(mut env: JNIEnv, _: JClass, delta: jint) {
+extern "system" fn Java_io_github_zerodice0_beardr_NativeBridge_scroll(mut env: JNIEnv, _: JClass, delta: jint) {
     let result = surface(|s| { s.terminal.scroll(delta); Ok(()) });
     report(&mut env, result);
 }
 #[no_mangle]
-extern "system" fn Java_dev_zerodice0_beardr_NativeBridge_draw(mut env: JNIEnv, _: JClass) -> jintArray {
+extern "system" fn Java_io_github_zerodice0_beardr_NativeBridge_draw(mut env: JNIEnv, _: JClass) -> jintArray {
     let mut rect = [-1; 4];
     let result = surface(|s| {
         s.terminal.snapshot()?;

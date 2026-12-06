@@ -20,12 +20,12 @@ if (firebaseConfigured) {
 }
 
 android {
-    namespace = "dev.zerodice0.beardr"
+    namespace = "io.github.zerodice0.beardr"
     buildFeatures { buildConfig = true }
     compileSdk = 35
     ndkVersion = "28.2.13676358"
     defaultConfig {
-        applicationId = "dev.zerodice0.beardr"
+        applicationId = "io.github.zerodice0.beardr"
         minSdk = 26
         targetSdk = 35
         versionCode = 1
@@ -48,9 +48,13 @@ android {
 
 dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     if (firebaseConfigured) implementation("com.google.firebase:firebase-crashlytics-ndk:21.1.0")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
+    testImplementation("com.squareup.okhttp3:okhttp-tls:4.12.0")
+    testImplementation("org.json:json:20240303")
 }
 
 val buildNative by tasks.registering(Exec::class) {
@@ -59,6 +63,7 @@ val buildNative by tasks.registering(Exec::class) {
     commandLine("bash", "build-native.sh")
 }
 val copyNotices by tasks.registering(Copy::class) {
+    from(rootProject.file("../docs/onboarding.ko.md"))
     from(rootProject.file("../THIRD_PARTY_NOTICES.md"), rootProject.file("../LICENSE"), rootProject.file("licenses"))
     from(rootProject.layout.buildDirectory.file("native/ghostty/LICENSE")) { rename { "Ghostty-LICENSE.txt" } }
     into(layout.buildDirectory.dir("generated/notices"))

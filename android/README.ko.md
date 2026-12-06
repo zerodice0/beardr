@@ -19,14 +19,22 @@ Gradle은 `build-native.sh`를 실행한다. 이 스크립트는 고정 커밋�
 
 ZXing Android Embedded를 선택한 이유는 스캔이 무료이며 기기 안에서 끝나고, Google Play Services나 네트워크가 필요하지 않기 때문이다. Apache-2.0 고지는 APK에 함께 들어간다. 앱은 QR 스캔을 선택했을 때만 카메라 권한을 요청한다.
 
-연결 진단의 게이트웨이 버전 항목은 현재 `/api/build` 응답으로 호환 여부를 확인한다. 이 값은 웹 프런트엔드의 빌드 ID이며 프로토콜 버전은 아니다. 진단 공유에는 알려진 오류 코드, 앱 버전, Android API 수준, ABI와 이전 앱 종료 사유만 포함한다.
+연결 진단의 게이트웨이 버전 항목은 현재 `/api/build` 응답으로 호환 여부를 확인한다. 이 값은 웹 프런트엔드의 빌드 ID이며 프로토콜 버전은 아니다. 진단 공유에는 알려진 오류 코드와 HTTP 상태, 앱 버전, Android API 수준, ABI, 이전 앱 종료 사유와 시각만 포함한다. Android 8~10에서는 이전 앱 종료 정보를 읽을 수 없다.
 
 ## 선택형 크래시 보고
 
-`app/google-services.json`이 없으면 Firebase SDK와 Gradle 플러그인 없이 빌드한다. 파일은 버전 관리에 넣지 않는다. Firebase 프로젝트를 연결한 빌드에서도 초기화와 전송은 기본으로 꺼져 있다. 사용자가 설정에서 동의하면 활성화한다. 앱은 Crashlytics에 사용자 ID, 터미널 내용, 호스트 주소나 토큰을 추가하지 않는다.
+`app/google-services.json`이 없으면 Firebase SDK와 Gradle 플러그인 없이 빌드한다. 파일은 버전 관리에 넣지 않는다. Firebase 프로젝트를 연결한 빌드에서도 초기화와 전송은 기본으로 꺼져 있다. 사용자가 설정에서 동의하면 활성화한다. 앱은 Crashlytics에 사용자 ID, 터미널 내용, 호스트 주소나 토큰을 직접 추가하지 않는다. NDK 보고는 별도로 동의해야 한다. 네이티브 미니덤프에 스레드의 스택 메모리가 들어가므로 터미널 내용, 주소 또는 토큰이 섞일 수 있다. 모드 변경에 앱 재시작이 필요할 수 있다.
+
+[Firebase NDK 보고 문서](https://firebase.google.com/docs/crashlytics/ndk-reports)와 [Crashpad 미니덤프 설계](https://chromium.googlesource.com/crashpad/crashpad/+/HEAD/doc/overview_design.md)를 참고한다.
 
 Firebase 프로젝트가 있는 빌드에서 배포용 AAB를 만든 뒤 같은 빌드의 NDK 심볼을 `./gradlew :app:uploadCrashlyticsSymbolFileRelease`로 업로드한다. Firebase 콘솔에서 심볼이 해석되는지 배포 전에 확인한다.
 
 ## 게이트웨이의 다음 인증 인터페이스
 
 현재 `GatewayAuth` 구현은 `/api/devices/pair`가 돌려주는 웹용 기기 쿠키를 사용한다. 앱과 게이트웨이는 다음 단계에서 QR 비밀과 6자리 코드의 분리, 공개키 등록, 재사용을 막는 challenge와 서명할 바이트의 형식, 경로에 묶이는 토큰의 발급·만료·폐기, HTTP와 WebSocket 업그레이드의 검증 방법을 정해야 한다. LAN은 연결을 켜기 전에 양쪽 전송 경로 모두에서 SPKI SHA-256 고정을 적용해야 한다.
+
+## Android 설정 변경과 자격 보호
+
+회전, 창·화면 크기, 다크 모드 및 물리 키보드 변경은 Activity가 직접 처리한다. 이 변경에 따른 별도 리소스가 없는 고정 다크 화면이며, 진행 중인 터미널의 네이티브 렌더러와 IME 조합을 화면에서 떼지 않는 것이 목적이다. 화면이 다시 배치되면 새 크기를 터미널에 전달한다. 프로세스 종료 후에는 저장한 호스트만 복구하며 이전 터미널에는 자동으로 입력을 보내지 않는다.
+
+`setUnlockedDeviceRequired`는 아직 적용하지 않았다. Android 12~14의 키 동작 관련 알려진 문제를 피하고, 잠긴 동안 푸시를 수신하는 경로와 대화형 인증 자격을 어떻게 분리할지 푸시 구현 때 정한다. 자격은 Android Keystore 키로 암호화하며, 알림에 터미널 자격을 담지 않는다. [Android 키 설정 제약](https://developer.android.com/reference/android/security/keystore/KeyGenParameterSpec.Builder#setUnlockedDeviceRequired(boolean))을 참고한다.

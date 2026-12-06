@@ -1,0 +1,77 @@
+package io.github.zerodice0.beardr
+
+import android.content.Context
+import android.opengl.GLSurfaceView
+import android.os.SystemClock
+import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.opengles.GL10
+
+internal object NativeBridge {
+    init { System.loadLibrary("beardr_android") }
+    external fun install(regular: ByteArray, bold: ByteArray, symbols: ByteArray)
+    external fun create()
+    external fun resize(width: Int, height: Int, font: Float): IntArray
+    external fun reset()
+    external fun feed(bytes: ByteArray)
+    external fun draw(): IntArray
+}
+
+internal class TerminalSurface(context: Context, private val onSize: (IntArray) -> Unit,
+    private val onCursor: (IntArray) -> Unit, private val onDiagnostic: (String) -> Unit) : GLSurfaceView(context) {
+    @Volatile var generation = 0
+    private fun fontPx() = (13 * resources.displayMetrics.density).coerceIn(14f, 100f)
+    private var count = 0
+    private var duration = 0L
+    private var longest = 0L
+    private var lastReport = SystemClock.elapsedRealtime()
+    private var failed = false
+    private var lastCursor = IntArray(4)
+
+    init {
+        fun font(id: Int) = resources.openRawResource(id).use { it.readBytes() }
+        NativeBridge.install(font(R.font.d2coding_regular), font(R.font.d2coding_bold), font(R.font.herdr_symbols))
+        setEGLContextClientVersion(3)
+        preserveEGLContextOnPause = true
+        setRenderer(object : Renderer {
+            override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) { guard { NativeBridge.create() } }
+            override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) = guard {
+                val size = NativeBridge.resize(width, height, fontPx())
+                post { onSize(size) }
+            }
+            override fun onDrawFrame(gl: GL10?) = guard {
+                val start = SystemClock.elapsedRealtimeNanos()
+                val rect = NativeBridge.draw()
+                if (!lastCursor.contentEquals(rect)) { lastCursor = rect; post { onCursor(rect) } }
+                val took = SystemClock.elapsedRealtimeNanos() - start
+                count++; duration += took; longest = maxOf(longest, took)
+                val now = SystemClock.elapsedRealtime()
+                val since = now - lastReport
+                if (since >= 1000 && count >= 10) {
+                    val line = "GL_FRAMES n=$count wallMs=$since meanUs=${duration / count / 1000} maxUs=${longest / 1000}"
+                    post { onDiagnostic(line) }
+                    count = 0; duration = 0; longest = 0; lastReport = now
+                } else if (since >= 3000) { count = 0; duration = 0; longest = 0; lastReport = now }
+            }
+        })
+        renderMode = RENDERMODE_WHEN_DIRTY
+    }
+    fun configurationChanged() {
+        val w = width; val h = height
+        if (w <= 0 || h <= 0) return
+        queueEvent { guard { val size = NativeBridge.resize(w, h, fontPx()); post { onSize(size) } } }
+        requestRender()
+    }
+    fun receive(epoch: Int, bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) {
+        queueEvent { guard {
+            if (epoch != generation) return@guard
+            if (snapshot) NativeBridge.reset()
+            NativeBridge.feed(bytes)
+            consume()
+        } }
+        requestRender()
+    }
+    private inline fun guard(action: () -> Unit) {
+        if (failed) return
+        try { action() } catch (_: Exception) { failed = true; post { onDiagnostic("NATIVE_RENDER_ERROR") } }
+    }
+}

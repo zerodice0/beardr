@@ -1,0 +1,475 @@
+package io.github.zerodice0.beardr
+
+import android.content.Context
+import android.graphics.Color
+import android.os.Handler
+import android.os.Looper
+import android.text.Editable
+import android.text.InputType
+import android.text.Selection
+import android.os.Build
+import android.text.SpannableStringBuilder
+import android.util.TypedValue
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.ViewConfiguration
+import android.view.inputmethod.BaseInputConnection
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.ExtractedText
+import android.view.inputmethod.ExtractedTextRequest
+import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputMethodManager
+import android.view.inputmethod.SurroundingText
+import android.view.inputmethod.TextAttribute
+import android.widget.FrameLayout
+import android.widget.TextView
+import kotlin.math.abs
+
+/** Mirrors only the editable input suffix. Preedit stays on the phone until committed. */
+internal class TerminalInputView(context: Context, surface: TerminalSurface, private val onText: (String) -> Unit,
+    private val onKeys: (String) -> Unit, private val onScroll: (Int, Int, Int) -> Unit) : FrameLayout(context) {
+    private val imm = context.getSystemService(InputMethodManager::class.java)
+    private val preedit = TextView(context).apply {
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        setTextColor(Color.BLACK); setBackgroundColor(0xff91ddcb.toInt())
+        typeface = resources.getFont(R.font.d2coding_regular)
+        isSingleLine = true
+        visibility = GONE
+    }
+    private var connection: TerminalConnection? = null
+    private var cursor = intArrayOf(-1, -1, 0, 0)
+    var cellSize = intArrayOf(1, 1)
+    private var startX = 0f
+    private var startY = 0f
+    private var lastY = 0f
+    private var dragging = false
+    private val slop = ViewConfiguration.get(context).scaledTouchSlop
+    init { addView(surface, LayoutParams(-1, -1)); addView(preedit, LayoutParams(-2, -2)) }
+    fun cursor(rect: IntArray) { cursor = rect; updateCursor() }
+    private fun updateCursor() {
+        val composition = connection?.preedit().orEmpty()
+        preedit.text = composition
+        preedit.visibility = if (composition.isNotEmpty() && cursor[0] >= 0) VISIBLE else GONE
+        preedit.translationX = cursor[0].coerceAtLeast(0).toFloat()
+        preedit.translationY = cursor[1].coerceAtLeast(0).toFloat()
+        connection?.publish()
+    }
+    fun showKeyboard() {
+        isFocusableInTouchMode = true
+        requestFocus()
+        imm.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+    }
+    fun closeEditor() {
+        connection?.discard(); connection = null
+        imm.hideSoftInputFromWindow(windowToken, 0)
+        clearFocus()
+    }
+    override fun onCheckIsTextEditor() = true
+    override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
+        outAttrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+        outAttrs.initialSelStart = 0; outAttrs.initialSelEnd = 0
+        connection?.discard()
+        return TerminalConnection().also { connection = it }
+    }
+    override fun onInterceptTouchEvent(ev: MotionEvent) = true
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> { startX = event.x; startY = event.y; lastY = event.y; dragging = false }
+            MotionEvent.ACTION_MOVE -> {
+                if (abs(event.y - startY) > slop || abs(event.x - startX) > slop) dragging = true
+                if (dragging) {
+                    val steps = ((lastY - event.y) / cellSize[1].coerceAtLeast(1)).toInt().coerceIn(-32, 32)
+                    if (steps != 0) {
+                        lastY -= steps * cellSize[1]
+                        // Dragging the content down reveals older rows (wheel up).
+                        onScroll(-steps, (event.x / cellSize[0]).toInt().coerceAtLeast(0), (event.y / cellSize[1]).toInt().coerceAtLeast(0))
+                    }
+                }
+            }
+            MotionEvent.ACTION_UP -> if (!dragging && abs(event.y - startY) <= slop && abs(event.x - startX) <= slop &&
+                event.x >= cursor[0] && event.x <= cursor[0] + cursor[2] &&
+                event.y >= cursor[1] && event.y <= cursor[1] + cursor[3]) performClick()
+        }
+        return true
+    }
+    override fun performClick(): Boolean { super.performClick(); showKeyboard(); return true }
+    fun sendKey(key: String) { connection?.externalInput { emitKey(key) } ?: emitKey(key) }
+    private fun emitKey(key: String) = onKeys(key)
+    private fun handleKey(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_UP) return true
+        if (event.action != KeyEvent.ACTION_DOWN) return false
+        val key = when (event.keyCode) {
+            KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> "enter"
+            KeyEvent.KEYCODE_DEL -> {
+                if (connection?.preedit()?.isNotEmpty() == true) { connection?.deleteSurroundingTextInCodePoints(1, 0); return true }
+                "backspace"
+            }
+            KeyEvent.KEYCODE_FORWARD_DEL -> "delete"
+            KeyEvent.KEYCODE_TAB -> "tab"
+            KeyEvent.KEYCODE_ESCAPE -> "esc"
+            KeyEvent.KEYCODE_DPAD_UP -> "up"
+            KeyEvent.KEYCODE_DPAD_DOWN -> "down"
+            KeyEvent.KEYCODE_DPAD_LEFT -> "left"
+            KeyEvent.KEYCODE_DPAD_RIGHT -> "right"
+            KeyEvent.KEYCODE_C -> if (event.isCtrlPressed) "ctrl+c" else null
+            else -> null
+        }
+        if (key != null) { sendKey(key); return true }
+        val cp = event.unicodeChar
+        if (cp <= 0 || !Character.isValidCodePoint(cp)) return false
+        val text = String(Character.toChars(cp))
+        connection?.commitText(text, 1) ?: onText(text)
+        return true
+    }
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean = handleKey(event) || super.dispatchKeyEvent(event)
+
+    private inner class TerminalConnection : BaseInputConnection(this@TerminalInputView, true) {
+        private val buffer = SpannableStringBuilder()
+        // The known remote suffix, not a queue: retaining it must never resend it.
+        private var delivered = ""
+        // The IME can read submitted lines, but the terminal cannot edit them.
+        private var submittedEnd = 0
+        // Recomposition may replace delivered text. Keep its original remotely
+        // until commit; newly inserted preedit has an empty original.
+        private var composingOriginal = ""
+        private var valid = true
+        private var batchDepth = 0
+        private var operationDepth = 0
+        private var batchDelivery: Pair<String, String>? = null
+
+
+        init { Selection.setSelection(buffer, 0) }
+        private fun live() = valid && connection === this
+        private fun adopt() = live()
+        fun isEditing() = operationDepth > 0 || batchDepth > 0
+        fun publish() {
+            imm.updateSelection(this@TerminalInputView, Selection.getSelectionStart(buffer), Selection.getSelectionEnd(buffer),
+                getComposingSpanStart(buffer), getComposingSpanEnd(buffer))
+        }
+        override fun getEditable(): Editable = buffer
+        override fun getHandler(): Handler = Handler(Looper.getMainLooper())
+        fun preedit(): String {
+            val start = getComposingSpanStart(buffer)
+            return if (start >= 0 && getComposingSpanEnd(buffer) > start) buffer.substring(start, getComposingSpanEnd(buffer)) else ""
+        }
+
+        private inline fun edit(body: () -> Boolean): Boolean {
+            if (!adopt()) return false
+            operationDepth++
+            try {
+                return body()
+            } finally {
+                operationDepth--
+                if (!isEditing() && live()) {
+                    trimContext()
+                    updateCursor()
+                }
+            }
+        }
+
+        private fun duplicate(source: String, value: String): Boolean {
+            if (batchDepth == 0 || value.isEmpty()) return false
+            val previous = batchDelivery
+            if (previous != null && previous.first != source && previous.second == value) {
+                batchDelivery = null
+                return true
+            }
+            batchDelivery = source to value
+            return false
+        }
+
+        override fun beginBatchEdit(): Boolean {
+            if (!adopt()) return false
+            if (batchDepth++ == 0) batchDelivery = null
+            return true
+        }
+
+        override fun endBatchEdit(): Boolean {
+            if (!live() || batchDepth == 0) return false
+            if (--batchDepth == 0) batchDelivery = null
+            if (!isEditing()) {
+                trimContext()
+                updateCursor()
+            }
+            return true
+        }
+
+        private fun clearContext() {
+            removeComposingSpans(buffer)
+            buffer.clear()
+            Selection.setSelection(buffer, 0)
+            delivered = ""
+            submittedEnd = 0
+            composingOriginal = ""
+        }
+
+        private fun clearCommittedContext() {
+            // IMM suppresses unchanged selections. Report the intermediate postcommit
+            // state so clearing back to its cached selection still notifies the IME.
+            imm.updateSelection(this@TerminalInputView,
+                Selection.getSelectionStart(buffer), Selection.getSelectionEnd(buffer),
+                getComposingSpanStart(buffer), getComposingSpanEnd(buffer))
+            clearContext()
+        }
+
+        fun discard() {
+            valid = false
+            batchDepth = 0
+            batchDelivery = null
+            clearContext()
+            if (connection === this) {
+                preedit.text = ""
+                preedit.visibility = GONE
+            }
+        }
+
+        fun externalInput(action: () -> Unit) {
+            edit {
+                finishComposingText()
+                // Raw keys, paste and external insertion may move the terminal
+                // cursor or run commands; they are not editable terminal history.
+                clearContext()
+                action()
+                true
+            }
+        }
+
+        private fun boundaryBefore(text: CharSequence, offset: Int): Int =
+            if (offset > 0 && offset < text.length &&
+                Character.isHighSurrogate(text[offset - 1]) && Character.isLowSurrogate(text[offset])) offset - 1
+            else offset
+
+        private fun boundaryAfter(text: CharSequence, offset: Int): Int =
+            if (boundaryBefore(text, offset) != offset) offset + 1 else offset
+
+        private fun normalizeSelection() {
+            val start = Selection.getSelectionStart(buffer).coerceIn(submittedEnd, buffer.length)
+            val end = Selection.getSelectionEnd(buffer).coerceIn(submittedEnd, buffer.length)
+            if (start == end) Selection.setSelection(buffer, boundaryBefore(buffer, start))
+            else if (start < end) Selection.setSelection(buffer,
+                boundaryBefore(buffer, start), boundaryAfter(buffer, end))
+            else Selection.setSelection(buffer, boundaryAfter(buffer, start), boundaryBefore(buffer, end))
+        }
+
+        private fun committedText(): String {
+            val start = getComposingSpanStart(buffer)
+            val end = getComposingSpanEnd(buffer)
+            if (start < 0 || end < start) return buffer.toString()
+            return buildString(buffer.length - (end - start) + composingOriginal.length) {
+                append(buffer, 0, start)
+                append(composingOriginal)
+                append(buffer, end, buffer.length)
+            }
+        }
+
+        private fun reconcile(unknownBefore: Int = 0, unknownAfter: Int = 0) {
+            val target = committedText()
+            var common = submittedEnd
+            if (unknownBefore == 0) {
+                val limit = minOf(delivered.length, target.length)
+                while (common < limit && delivered[common] == target[common]) common++
+                common = boundaryBefore(delivered, common)
+                common = boundaryBefore(target, common)
+            }
+            // The physical cursor stays at the end of the known suffix. An edit
+            // inside it rewrites only the changed suffix, one BS per codepoint.
+            repeat(Character.codePointCount(delivered, common, delivered.length) + unknownBefore) {
+                onKeys("backspace")
+            }
+            repeat(unknownAfter) { onKeys("delete") }
+            if (common < target.length) {
+                val suffix = target.substring(common)
+                onText(suffix)
+            }
+            delivered = target
+        }
+
+        private fun trimContext() {
+            // Never shift coordinates under an active composition. Retain
+            // headroom so a long command does not rebase after every syllable.
+            if (getComposingSpanStart(buffer) >= 0 || buffer.length <= 4096) return
+            val cut = boundaryAfter(buffer, buffer.length - 2048)
+            val start = Selection.getSelectionStart(buffer)
+            val end = Selection.getSelectionEnd(buffer)
+            buffer.delete(0, cut)
+            delivered = delivered.substring(cut)
+            submittedEnd = (submittedEnd - cut).coerceAtLeast(0)
+            Selection.setSelection(buffer, (start - cut).coerceAtLeast(0), (end - cut).coerceAtLeast(0))
+        }
+
+        override fun getExtractedText(request: ExtractedTextRequest?, flags: Int): ExtractedText? {
+            if (!live()) return null
+            return ExtractedText().apply {
+                text = if (request != null && request.flags and InputConnection.GET_TEXT_WITH_STYLES != 0)
+                    SpannableStringBuilder(buffer) else buffer.toString()
+                startOffset = 0
+                partialStartOffset = -1
+                partialEndOffset = -1
+                selectionStart = Selection.getSelectionStart(buffer)
+                selectionEnd = Selection.getSelectionEnd(buffer)
+                this.flags = if (selectionStart != selectionEnd) ExtractedText.FLAG_SELECTING else 0
+            }
+        }
+
+        override fun getSurroundingText(beforeLength: Int, afterLength: Int, flags: Int): SurroundingText? {
+            if (Build.VERSION.SDK_INT < 31 || !live() || beforeLength < 0 || afterLength < 0) return null
+            val selectionStart = Selection.getSelectionStart(buffer)
+            val selectionEnd = Selection.getSelectionEnd(buffer)
+            val left = minOf(selectionStart, selectionEnd)
+            val right = maxOf(selectionStart, selectionEnd)
+            val start = boundaryBefore(buffer, left - minOf(beforeLength, left))
+            val end = boundaryAfter(buffer, right + minOf(afterLength, buffer.length - right))
+            val text = if (flags and InputConnection.GET_TEXT_WITH_STYLES != 0)
+                SpannableStringBuilder(buffer, start, end) else buffer.substring(start, end)
+            return SurroundingText(text, selectionStart - start, selectionEnd - start, start)
+        }
+
+        override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean = edit {
+            if (getComposingSpanStart(buffer) < 0) {
+                val start = minOf(Selection.getSelectionStart(buffer), Selection.getSelectionEnd(buffer))
+                val end = maxOf(Selection.getSelectionStart(buffer), Selection.getSelectionEnd(buffer))
+                composingOriginal = buffer.substring(start, end)
+            }
+            super.setComposingText(text ?: "", newCursorPosition)
+            normalizeSelection()
+            if (getComposingSpanStart(buffer) < 0) {
+                composingOriginal = ""
+                reconcile()
+            }
+            true
+        }
+
+        override fun setComposingRegion(start: Int, end: Int): Boolean = edit {
+            if (start !in submittedEnd..buffer.length || end !in submittedEnd..buffer.length) return@edit false
+            val left = boundaryBefore(buffer, minOf(start, end))
+            val right = boundaryAfter(buffer, maxOf(start, end))
+            val oldStart = getComposingSpanStart(buffer)
+            val oldEnd = getComposingSpanEnd(buffer)
+            // Moving/extending the span must not deliver preedit that remains
+            // inside it. Only text left outside the new composing region commits.
+            val overlaps = oldStart >= 0 &&
+                ((left < oldEnd && right > oldStart) ||
+                    (oldStart == oldEnd && left <= oldStart && right >= oldEnd))
+            composingOriginal = if (overlaps) buildString {
+                if (left < oldStart) append(buffer, left, minOf(right, oldStart))
+                append(composingOriginal)
+                if (right > oldEnd) append(buffer, maxOf(left, oldEnd), right)
+            } else buffer.substring(left, right)
+            val result = super.setComposingRegion(left, right)
+            reconcile()
+            result
+        }
+
+        override fun setSelection(start: Int, end: Int): Boolean = edit {
+            if (start !in 0..buffer.length || end !in 0..buffer.length ||
+                boundaryBefore(buffer, start) != start || boundaryBefore(buffer, end) != end) return@edit false
+            super.setSelection(start, end)
+        }
+
+        override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean = edit {
+            val value = text?.toString().orEmpty()
+            if (value == "\n" || value == "\r\n") {
+                if (!duplicate("commit", "\n")) submitLine()
+                return@edit true
+            }
+            if (duplicate("commit", value)) return@edit true
+            commitReplacement(value, newCursorPosition)
+        }
+
+        private fun submitLine() {
+            finishComposingText()
+            // A soft IME expects a newline insertion, not a jump back to zero.
+            // Keep matching local coordinates without sending the newline twice.
+            buffer.append('\n')
+            Selection.setSelection(buffer, buffer.length)
+            delivered = buffer.toString()
+            submittedEnd = buffer.length
+            emitKey("enter")
+        }
+
+        private fun commitReplacement(value: String, newCursorPosition: Int): Boolean {
+            super.commitText(value, newCursorPosition)
+            composingOriginal = ""
+            normalizeSelection()
+            val literal = value.none { it.isISOControl() }
+            reconcile()
+            if (!literal) clearCommittedContext()
+            return true
+        }
+
+        override fun finishComposingText(): Boolean = edit {
+            if (getComposingSpanStart(buffer) < 0) return@edit true
+            val literal = (submittedEnd until buffer.length).none { buffer[it].isISOControl() }
+            super.finishComposingText()
+            composingOriginal = ""
+            reconcile()
+            if (!literal) clearCommittedContext()
+            true
+        }
+
+        // Attribute overloads have the same atomic legacy behavior. Base.replaceText
+        // must not finish and deliver the old preedit before replacing it.
+        override fun setComposingText(text: CharSequence, newCursorPosition: Int, textAttribute: TextAttribute?): Boolean =
+            setComposingText(text, newCursorPosition)
+        override fun setComposingRegion(start: Int, end: Int, textAttribute: TextAttribute?): Boolean =
+            setComposingRegion(start, end)
+        override fun commitText(text: CharSequence, newCursorPosition: Int, textAttribute: TextAttribute?): Boolean =
+            commitText(text, newCursorPosition)
+        override fun replaceText(start: Int, end: Int, text: CharSequence, newCursorPosition: Int,
+            textAttribute: TextAttribute?): Boolean = edit {
+            if (start !in submittedEnd..buffer.length || end !in submittedEnd..buffer.length) return@edit false
+            val value = text.toString()
+            val enter = value == "\n" || value == "\r\n"
+            if (duplicate("commit", if (enter) "\n" else value)) return@edit true
+            removeComposingSpans(buffer)
+            composingOriginal = ""
+            val left = boundaryBefore(buffer, minOf(start, end))
+            val right = boundaryAfter(buffer, maxOf(start, end))
+            Selection.setSelection(buffer, left, right)
+            if (enter) {
+                buffer.delete(left, right)
+                reconcile()
+                submitLine()
+                true
+            } else commitReplacement(value, newCursorPosition)
+        }
+
+        override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean =
+            delete(beforeLength, afterLength, false)
+        override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean =
+            delete(beforeLength, afterLength, true)
+
+        private fun delete(before: Int, after: Int, points: Boolean): Boolean = edit {
+            if (before < 0 || after < 0) return@edit false
+            if (before == 0 && after == 0) return@edit true
+            val left = minOf(Selection.getSelectionStart(buffer), Selection.getSelectionEnd(buffer))
+            val right = maxOf(Selection.getSelectionStart(buffer), Selection.getSelectionEnd(buffer))
+            val availableBefore = if (points) Character.codePointCount(buffer, submittedEnd, left) else left - submittedEnd
+            val availableAfter = if (points) Character.codePointCount(buffer, right, buffer.length) else buffer.length - right
+            val start = if (points) Character.offsetByCodePoints(buffer, left, -minOf(before, availableBefore))
+                else boundaryBefore(buffer, left - minOf(before, availableBefore))
+            val end = if (points) Character.offsetByCodePoints(buffer, right, minOf(after, availableAfter))
+                else boundaryAfter(buffer, right + minOf(after, availableAfter))
+            // Delete around, not through, selection. Unlike Base's terminal-
+            // unsuitable implementation, a composing span is locally editable too.
+            buffer.delete(right, end)
+            buffer.delete(start, left)
+            normalizeSelection()
+            reconcile((before - availableBefore).coerceAtLeast(0), (after - availableAfter).coerceAtLeast(0))
+            if (getComposingSpanStart(buffer) < 0) composingOriginal = ""
+            true
+        }
+
+        override fun sendKeyEvent(event: KeyEvent): Boolean = handleKey(event)
+        override fun performEditorAction(editorAction: Int): Boolean = edit {
+            if (!duplicate("action", "\n")) submitLine()
+            true
+        }
+        override fun closeConnection() {
+            discard()
+            if (connection === this) connection = null
+            super.closeConnection()
+        }
+    }
+}

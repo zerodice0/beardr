@@ -1,5 +1,11 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
     <application>
+        <service android:name="com.google.firebase.components.ComponentDiscoveryService" android:exported="false">
+            <meta-data android:name="com.google.firebase.components:com.google.firebase.crashlytics.ndk.CrashlyticsNdkRegistrar"
+                tools:node="remove" />
+            <meta-data android:name="com.google.firebase.components:io.github.zerodice0.beardr.ui.ConsentedNdkRegistrar"
+                android:value="com.google.firebase.components.ComponentRegistrar" />
+        </service>
         <provider android:name="com.google.firebase.provider.FirebaseInitProvider" tools:node="remove" />
     </application>
 </manifest>

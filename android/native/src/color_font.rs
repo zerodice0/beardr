@@ -7,7 +7,7 @@ static PLATFORM: OnceLock<(JavaVM, GlobalRef)> = OnceLock::new();
 pub fn initialize(env: &mut JNIEnv<'_>) -> Result<(), String> {
     if PLATFORM.get().is_none() {
         let vm = env.get_java_vm().map_err(|e| e.to_string())?;
-        let class = env.find_class("dev/zerodice0/beardr/SystemFontRasterizer").map_err(|e| e.to_string())?;
+        let class = env.find_class("io/github/zerodice0/beardr/SystemFontRasterizer").map_err(|e| e.to_string())?;
         let class = env.new_global_ref(class).map_err(|e| e.to_string())?;
         let _ = PLATFORM.set((vm, class));
     }
