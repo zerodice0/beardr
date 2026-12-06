@@ -1,15 +1,17 @@
-import { defaultEntries, dpadEntry, piDefaults, profileNames, type KeyEntry, type Profile } from './keybar-model.ts';
+import { cornerLabels, defaultDpadCorners, defaultEntries, dpadEntry, isCornerValue, piDefaults, profileNames,
+  specialKeyLabel, specialKeys, type DpadCorner, type DpadCorners, type KeyEntry, type Profile } from './keybar-model.ts';
 import { chordCaption, chordName, parseChord, resolveChord, type Latch } from './keys.ts';
 
-const specialKeys = [
-  ['기본 및 편집', ['esc', 'tab', 'enter', 'backspace', 'delete', 'insert', 'space', 'plus', 'clear']],
-  ['이동', ['dpad', 'up', 'down', 'left', 'right', 'home', 'end', 'pageup', 'pagedown']],
-  ['기능 키', Array.from({ length: 12 }, (_, i) => `f${i + 1}`)],
-] as const;
-const specialLabels = new Map([
-  ['up', '↑ 위'], ['down', '↓ 아래'], ['left', '← 왼쪽'], ['right', '→ 오른쪽'],
-  ['dpad', '십자키'], ['backspace', 'Backspace'], ['clear', 'Clear (전송 불가)'],
-]);
+function appendSpecialKeys(select: HTMLSelectElement, allowDpad: boolean) {
+  for (const [name, keys] of specialKeys) {
+    const group = document.createElement('optgroup');
+    group.label = name;
+    for (const key of keys) {
+      if (allowDpad || key !== 'dpad') group.append(new Option(specialKeyLabel(key), key));
+    }
+    select.append(group);
+  }
+}
 
 export function byId<T extends HTMLElement>(id: string): T {
   const element = document.getElementById(id);
@@ -21,8 +23,9 @@ interface EditorOptions {
   profile: Profile;
   trigger: HTMLButtonElement;
   items: KeyEntry[];
+  corners: DpadCorners;
   bindingPath: string;
-  save(items: KeyEntry[]): boolean;
+  save(items: KeyEntry[] | undefined, corners?: DpadCorners): boolean;
   refresh?(path: string): Promise<string>;
 }
 
@@ -61,15 +64,33 @@ export function createEditor() {
 
   const actions = byId<HTMLDataListElement>('pi-actions');
   for (const name of piDefaults.keys()) actions.append(new Option(name, name));
-  for (const [name, keys] of specialKeys) {
-    const group = document.createElement('optgroup');
-    group.label = name;
-    for (const key of keys) group.append(new Option(specialLabels.get(key) ?? chordCaption({ key, mods: [] }), key));
-    special.append(group);
+  appendSpecialKeys(special, true);
+  const cornerFields = byId('dpad-corner-fields');
+  const cornerInputs = (Object.entries(cornerLabels) as [DpadCorner, string][]).map(([position, name]) => {
+    const label = document.createElement('label');
+    label.textContent = name;
+    const select = document.createElement('select');
+    select.append(new Option('비움', ''));
+    appendSpecialKeys(select, false);
+    select.addEventListener('change', () => {
+      if (!isCornerValue(select.value)) return;
+      options.corners = { ...options.corners, [position]: select.value };
+      reportSave(options.save(undefined, options.corners));
+    });
+    label.append(select);
+    cornerFields.append(label);
+    return { position, select };
+  });
+
+  function renderCorners() {
+    for (const { position, select } of cornerInputs) select.value = options.corners[position];
   }
 
-  function save() {
-    const stored = options.save(items.map(item => ({ ...item })));
+  function save(corners?: DpadCorners) {
+    reportSave(options.save(items.map(item => ({ ...item })), corners));
+  }
+
+  function reportSave(stored: boolean) {
     saving.textContent = stored ? '변경 사항을 이 브라우저에 저장했습니다.' : '브라우저에 저장할 수 없습니다. 이 페이지에서만 변경 사항을 유지합니다.';
   }
 
@@ -219,8 +240,10 @@ export function createEditor() {
   });
   reset.addEventListener('click', () => {
     items = defaultEntries(options.profile);
-    save();
+    options.corners = { ...defaultDpadCorners };
+    save(options.corners);
     render();
+    renderCorners();
   });
   kind.addEventListener('change', updateKind);
   value.addEventListener('input', clearError);
@@ -260,6 +283,7 @@ export function createEditor() {
     resetChord();
     updateKind();
     render();
+    renderCorners();
     dialog.showModal();
     dialog.scrollTop = 0;
   };

@@ -10,6 +10,9 @@ export async function checkDpad(page: Page) {
   const pad = key('방향키');
   const overlay = page.locator('#direction-pad');
   const logical = () => page.evaluate(() => window.demoInputs.flatMap(input => input.kind === 'logical' ? input.keys : []));
+  const awaitDirection = (from: number, value: string) => page.waitForFunction(({ from, value }) =>
+    window.demoInputs.flatMap(input => input.kind === 'logical' ? input.keys : []).slice(from).includes(value),
+  { from, value }, { timeout: 3000 });
   const noKeyboard = async () => assert.equal(await page.locator('#terminal textarea').evaluate(el => document.activeElement === el), false);
   const expanded = async (expected: boolean) => {
     assert.equal(await pad.getAttribute('aria-expanded'), String(expected));
@@ -23,10 +26,19 @@ export async function checkDpad(page: Page) {
   await expanded(true);
   await noKeyboard();
   assert.deepEqual(await logical(), []);
-  assert.ok(await overlay.getByRole('button').evaluateAll(buttons => buttons.length === 4 && buttons.every(button => {
+  assert.deepEqual(await overlay.getByRole('button').evaluateAll(buttons => buttons.map(button => button.getAttribute('aria-label'))),
+    ['Esc', '위', 'Backspace', '왼쪽', 'Enter', '오른쪽', 'Tab', '아래']);
+  const panelBox = await overlay.boundingBox();
+  assert.ok(panelBox);
+  assert.deepEqual([panelBox.width, panelBox.height], [140, 140]);
+  assert.ok(await overlay.getByRole('button').evaluateAll(buttons => buttons.every(button => {
     const box = button.getBoundingClientRect();
-    return box.width >= 44 && box.height >= 44;
+    return box.width === 44 && box.height === 44;
   })));
+  assert.equal(await overlay.evaluate(el => {
+    const { right, bottom } = el.getBoundingClientRect();
+    return el.contains(document.elementFromPoint(right - 20, bottom - 20));
+  }), false, 'The empty corner must let taps reach the terminal');
   await page.screenshot({ path: `${evidence}open-390x844.png` });
   await overlay.getByRole('button', { name: '오른쪽', exact: true }).tap();
   assert.deepEqual(await logical(), ['right']);
@@ -47,6 +59,28 @@ export async function checkDpad(page: Page) {
   const x = box.x + box.width / 2, y = box.y + box.height / 2;
   const readScroll = () => page.locator('#keybar').evaluate(el => el.scrollLeft);
   try {
+    await pad.tap();
+    const hold = async (name: string, expected: string, repeat: boolean) => {
+      const target = await overlay.getByRole('button', { name, exact: true }).boundingBox();
+      assert.ok(target);
+      const before = (await logical()).length;
+      await touch('touchStart', target.x + target.width / 2, target.y + target.height / 2);
+      try {
+        if (repeat) await page.waitForFunction(count => window.demoInputs.flatMap(input =>
+          input.kind === 'logical' ? input.keys : []).length >= count + 2, before, { timeout: 3000 });
+        else {
+          await page.waitForTimeout(525);
+          assert.equal((await logical()).length, before);
+        }
+      } finally { await touch('touchEnd'); }
+      const sent = (await logical()).slice(before);
+      assert.ok(repeat ? sent.length >= 2 : sent.length === 1);
+      assert.ok(sent.every(value => value === expected));
+    };
+    await hold('위', 'up', true);
+    await hold('Backspace', 'backspace', true);
+    await hold('Enter', 'enter', false);
+    await pad.tap();
     const scrollBefore = await readScroll();
     const beforeDrag = (await logical()).length;
     await touch('touchStart', x, y);
@@ -62,8 +96,9 @@ export async function checkDpad(page: Page) {
       await page.waitForFunction(before => window.demoInputs.flatMap(input => input.kind === 'logical' ? input.keys : []).length >= before + 2,
         beforeDrag, { timeout: 3000 });
       assert.ok((await logical()).slice(beforeDrag).every(direction => direction === 'right'));
+      const beforeTurn = (await logical()).length;
       await touch('touchMove', x, y - 45);
-      assert.equal((await logical()).at(-1), 'up');
+      await awaitDirection(beforeTurn, 'up');
       await touch('touchMove', x, y);
       await page.locator('.dpad-hint').waitFor({ state: 'hidden' });
       const stopped = await logical();
@@ -77,37 +112,56 @@ export async function checkDpad(page: Page) {
     await pad.tap();
     await touch('touchStart', x, y);
     try {
+      const beforeDrag = (await logical()).length;
       await touch('touchMove', x, y - 45);
-      assert.equal((await logical()).at(-1), 'up');
+      await awaitDirection(beforeDrag, 'up');
     } finally { await touch('touchEnd'); }
     await expanded(true);
-    await page.locator('#toggle-keybar').tap();
-    assert.equal(await overlay.isHidden(), true);
-    await page.locator('#toggle-keybar').tap();
+    // Chromium may suppress a synthesized click immediately after a swipe.
+    // Exercise the collapse controls here with a precise pointer instead.
+    await page.getByRole('button', { name: '키 바 접기', exact: true }).click();
+    await overlay.waitFor({ state: 'hidden', timeout: 3000 });
+    await page.getByRole('button', { name: '키 바 펼치기', exact: true }).click();
+    await pad.waitFor();
     await expanded(false);
   } finally { await cdp.detach(); }
 
   await openSettings(page);
-  await page.getByRole('button', { name: '키 바 편집', exact: true }).tap();
+  await page.getByRole('button', { name: '키 바 편집', exact: true }).click();
   const dialog = page.getByRole('dialog');
   const special = dialog.getByRole('combobox', { name: '특수키' });
   const add = dialog.getByRole('button', { name: '키 추가', exact: true });
   const remove = dialog.getByRole('button', { name: '✥ 삭제', exact: true });
   assert.equal(await special.locator('optgroup[label="이동"] option[value="dpad"]').textContent(), '십자키');
-  await special.selectOption('dpad');
-  await special.scrollIntoViewIfNeeded();
+  const settings = dialog.getByRole('group', { name: '십자키', exact: true });
+  const corner = settings.getByRole('combobox', { name: '오른쪽 아래', exact: true });
+  assert.deepEqual(await settings.getByRole('combobox').evaluateAll(selects =>
+    selects.map(select => (select as HTMLSelectElement).value)), ['esc', 'backspace', 'tab', '']);
   await page.screenshot({ path: `${evidence}editor-390x844.png` });
+  await corner.selectOption('f2');
+  await special.selectOption('dpad');
   assert.equal(await dialog.locator('#chord-preview > span').textContent(), '✥');
-  await add.tap();
+  await add.click();
   assert.match(await dialog.getByRole('alert').textContent() ?? '', /하나만/);
   assert.equal(await remove.count(), 1);
-  await remove.tap();
+  await remove.click();
   assert.equal(await remove.count(), 0);
-  await add.tap();
+  await add.click();
   assert.equal(await remove.count(), 1);
-  await dialog.getByRole('button', { name: '닫기', exact: true }).tap();
+  await dialog.getByRole('button', { name: '닫기', exact: true }).click();
   await closeSettings(page);
   await pad.waitFor();
   assert.equal(await pad.count(), 1);
-  console.log('Directional pad: mobile toggle, taps, drag, indicator, key strip, editor and captures');
+  await page.reload();
+  await pad.waitFor();
+  await key('Ctrl').tap();
+  await pad.tap();
+  await overlay.getByRole('button', { name: 'F2', exact: true }).tap();
+  assert.equal((await logical()).at(-1), 'ctrl+f2');
+  await pad.tap();
+  await openSettings(page);
+  await page.getByRole('button', { name: '키 바 편집', exact: true }).click();
+  await dialog.getByRole('button', { name: '기본값으로 되돌리기', exact: true }).click();
+  assert.equal(await corner.inputValue(), '');
+  console.log('Directional pad: mobile toggle, taps, repeat, drag, modifier latch, profile settings and captures');
 }

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { FakeTransport } from '../src/fake-transport.ts';
-import { defaultEntries, dpadEntry, keyFace, loadEntries, parseKeybindings, resolveEntry, saveEntries, type KeyEntry } from '../src/keybar-model.ts';
+import { defaultDpadCorners, defaultEntries, dpadEntry, keyFace, loadDpadCorners, loadEntries, parseKeybindings, resolveEntry,
+  saveDpadCorners, saveEntries, type KeyEntry } from '../src/keybar-model.ts';
 import { chordCaption, chordFromData, chordName, parseChord, physicalChord, physicalOptionText, resolveChord, type Latch } from '../src/keys.ts';
 
 const thinking = { type: 'action', value: 'app.thinking.cycle', id: 'thinking', label: '생각 수준' } as const;
@@ -197,6 +198,21 @@ test('soft keyboard data uses only held modifiers and never treats a text run as
   }
   assert.equal(chordFromData('two', fixed), null);
   assert.equal(chordFromData('c', held), null);
+});
+
+test('directional pad corners retain empty slots and are stored per profile without rewriting the key list', () => {
+  const values = new Map<string, string>();
+  const storage = { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => { values.set(key, value); } };
+  assert.deepEqual(loadDpadCorners(storage, 'pi'), defaultDpadCorners);
+  const customized = { nw: '', ne: 'f2', sw: 'tab', se: 'right' };
+  assert.equal(saveDpadCorners(storage, 'pi', customized), true);
+  assert.deepEqual(loadDpadCorners(storage, 'pi'), customized);
+  assert.deepEqual(loadDpadCorners(storage, 'shell'), defaultDpadCorners);
+  assert.equal(values.size, 1);
+  storage.setItem('beardr.keybar.dpad.v1:pi', '{"nw":"dpad","ne":"delete","sw":null,"se":""}');
+  assert.deepEqual(loadDpadCorners(storage, 'pi'), { ...defaultDpadCorners, ne: 'delete' });
+  assert.equal(saveDpadCorners(storage, 'pi', { ...defaultDpadCorners }), true);
+  assert.deepEqual(loadDpadCorners(storage, 'pi'), defaultDpadCorners);
 });
 
 test('the pi and shell presets use a single directional pad instead of arrows', () => {

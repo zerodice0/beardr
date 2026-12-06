@@ -1,33 +1,61 @@
 import { bindDpadGesture, directions, type Direction } from './dpad-gesture.ts';
 import { bindKeyGesture } from './key-gesture.ts';
+import { directionKey, specialKey, specialKeyLabel, type DpadCorner, type DpadCorners, type SendableEntry } from './keybar-model.ts';
+import type { ResolvedKey } from './keys.ts';
+
+const cells: readonly (Direction | DpadCorner | 'enter')[] = ['nw', 'up', 'ne', 'left', 'enter', 'right', 'sw', 'down', 'se'];
+const isDirection = (value: string): value is Direction => Object.hasOwn(directions, value);
 
 export function bindDpad(panel: HTMLElement, options: {
   enabled: () => boolean;
-  press: (direction: Direction) => void | Promise<void>;
+  resolve: (item: SendableEntry) => ResolvedKey;
+  press: (key: ResolvedKey) => void | Promise<void>;
 }) {
   let trigger: HTMLButtonElement | undefined;
-  const keys = (Object.entries(directions) as [Direction, typeof directions[Direction]][]).map(([direction, { glyph, label }]) => {
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.dataset.direction = direction;
-    button.setAttribute('aria-label', label);
-    const face = document.createElement('span');
-    face.textContent = glyph;
-    face.setAttribute('aria-hidden', 'true');
-    button.append(face);
-    const cancel = bindKeyGesture(button, () => {
-      if (options.enabled() && !panel.hidden) return options.press(direction);
-    }, () => options.enabled() && !panel.hidden);
-    panel.append(button);
-    return { cancel, button };
-  });
+  let keys: ReturnType<typeof bindKeyGesture>[] = [];
+
+  function configure(corners: DpadCorners) {
+    keys.forEach(cancel => cancel());
+    keys = [];
+    panel.replaceChildren();
+    for (const [index, cell] of cells.entries()) {
+      const direction = isDirection(cell);
+      const value = direction || cell === 'enter' ? cell : corners[cell];
+      if (!value) continue;
+      const item = direction ? directionKey(cell) : specialKey(value);
+      const name = isDirection(value) ? directions[value].label : specialKeyLabel(value);
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.classList.toggle('dpad-glyph', isDirection(value) || value === 'backspace');
+      button.dataset.cell = cell;
+      button.style.gridArea = `${Math.floor(index / 3) + 1} / ${index % 3 + 1}`;
+      button.setAttribute('aria-label', name);
+      const resolved = options.resolve(item);
+      if (resolved.kind === 'disabled' && options.enabled()) {
+        button.setAttribute('aria-disabled', 'true');
+        button.title = resolved.reason;
+      }
+      const face = document.createElement('span');
+      face.textContent = item.label;
+      face.setAttribute('aria-hidden', 'true');
+      button.append(face);
+      keys.push(bindKeyGesture(button, () => {
+        if (options.enabled() && !panel.hidden) return options.press(options.resolve(item));
+      }, () => {
+        if (!options.enabled() || panel.hidden) return false;
+        const key = options.resolve(item);
+        return key.kind !== 'disabled' && key.repeats;
+      }));
+      panel.append(button);
+    }
+  }
 
   function close(restoreFocus = false) {
     if (panel.hidden) return;
     const wasFocused = panel.contains(document.activeElement);
     panel.hidden = true;
     trigger?.setAttribute('aria-expanded', 'false');
-    keys.forEach(({ cancel }) => cancel());
+    keys.forEach(cancel => cancel());
     if (wasFocused && restoreFocus) trigger?.focus({ preventScroll: true });
   }
   function escape(event: KeyboardEvent) {
@@ -40,7 +68,8 @@ export function bindDpad(panel: HTMLElement, options: {
 
   return {
     close,
-    cancel: () => keys.forEach(({ cancel }) => cancel()),
+    configure,
+    cancel: () => keys.forEach(cancel => cancel()),
     install(button: HTMLButtonElement) {
       trigger = button;
       button.classList.add('dpad-trigger');
@@ -54,13 +83,13 @@ export function bindDpad(panel: HTMLElement, options: {
       button.append(hint);
       return bindDpadGesture(button, {
         enabled: options.enabled,
-        press: options.press,
+        press: direction => options.press(options.resolve(directionKey(direction))),
         toggle(fromKeyboard) {
           if (!panel.hidden) close(true);
           else {
             panel.hidden = false;
             button.setAttribute('aria-expanded', 'true');
-            if (fromKeyboard) keys[0].button.focus({ preventScroll: true });
+            if (fromKeyboard) panel.querySelector<HTMLButtonElement>('[data-cell="up"]')?.focus({ preventScroll: true });
           }
         },
         indicate(direction) {

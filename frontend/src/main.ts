@@ -7,8 +7,8 @@ import { bindImageAttachment } from './image-attachment.ts';
 import { bindKeyGesture } from './key-gesture.ts';
 import { findSelectablePane, initialPane, rememberPane } from './last-pane.ts';
 import { bindMachineSettings } from './machine-settings.ts';
-import { directionKey, dpadEntry, keyFace, loadEntries, paneProfile, parseKeybindings, profileNames, resolveEntry, saveEntries,
-  type Keybindings, type KeyEntry, type Profile, type SendableEntry } from './keybar-model.ts';
+import { dpadEntry, keyFace, loadDpadCorners, loadEntries, paneProfile, parseKeybindings, profileNames, resolveEntry,
+  saveDpadCorners, saveEntries, type DpadCorners, type Keybindings, type KeyEntry, type Profile, type SendableEntry } from './keybar-model.ts';
 import { chordFromData, physicalChord, physicalOptionText, resolveChord, type Latch, type ResolvedKey } from './keys.ts';
 import { connectTerminalGraphics, graphicsPreference, graphicsReplaced, type GraphicsViewer } from './terminal-graphics.ts';
 import { agentStatus, displayText, headingStateNames, paneColor, paneHeading, statusNames, tabName, terminalRowName, workspaceName } from './pane-display.ts';
@@ -350,6 +350,12 @@ export async function start(transport: Transport, options: {
   window.addEventListener('online', reconnectNow);
   const reconnecting = '다시 연결하는 중…';
   const damagedProfiles = new Set<Profile>();
+  const cornerMemory = new Map<Profile, DpadCorners>();
+  function profileCorners(profile: Profile) {
+    const corners = cornerMemory.get(profile) ?? loadDpadCorners(storage, profile);
+    cornerMemory.set(profile, corners);
+    return corners;
+  }
   function profileEntries(profile: Profile) {
     const cached = memory.get(profile);
     if (cached) return cached;
@@ -371,7 +377,8 @@ export async function start(transport: Transport, options: {
   let refreshButtons: (() => void)[] = [];
   const dpad = bindDpad(byId('direction-pad'), {
     enabled: () => ready && !preferences.keybarCollapsed,
-    press: direction => pressKey(resolve(directionKey(direction))),
+    resolve,
+    press: pressKey,
   });
   const closeDpad = () => dpad.close();
   container.addEventListener('click', closeDpad, true);
@@ -592,6 +599,7 @@ export async function start(transport: Transport, options: {
         label.setAttribute('aria-hidden', 'true');
         button.setAttribute('aria-disabled', String(!ready));
         button.title = name;
+        dpad.configure(profileCorners(paneProfile(session?.pane.agent)));
         cancelGestures.push(dpad.install(button));
       } else {
         let resolved = resolve(item);
@@ -1125,21 +1133,32 @@ export async function start(transport: Transport, options: {
     const hostId = session?.pane.host.id;
     dpad.close();
     cancelGestures.forEach(cancel => cancel());
-    openEditor({ profile, trigger: settingsEdit, items: profileEntries(profile), bindingPath: hostId ? readPath(hostId) : '', save(items) {
-      memory.set(profile, items);
-      const stored = saveEntries(storage, profile, items);
-      const recovered = stored && damagedProfiles.delete(profile);
-      if (session && paneProfile(session.pane.agent) === profile) {
-        if (recovered) {
-          storageNotice.hidden = false;
-          storageNotice.textContent = '읽을 수 없던 키 바 원본을 따로 보관했습니다.';
+    openEditor({ profile, trigger: settingsEdit, items: profileEntries(profile), corners: profileCorners(profile),
+      bindingPath: hostId ? readPath(hostId) : '', save(items, corners) {
+        let stored = true;
+        let recovered = false;
+        if (items) {
+          memory.set(profile, items);
+          stored = saveEntries(storage, profile, items);
+          recovered = stored && damagedProfiles.delete(profile);
         }
-        entries = items;
-        for (const mod of held) if (!items.some(item => item.type === 'latch' && item.value === mod)) held.delete(mod);
-        renderBar();
-        showNotice();
-      }
-      return stored;
+        if (corners) {
+          cornerMemory.set(profile, corners);
+          stored = saveDpadCorners(storage, profile, corners) && stored;
+        }
+        if (session && paneProfile(session.pane.agent) === profile) {
+          if (recovered) {
+            storageNotice.hidden = false;
+            storageNotice.textContent = '읽을 수 없던 키 바 원본을 따로 보관했습니다.';
+          }
+          if (items) {
+            entries = items;
+            for (const mod of held) if (!items.some(item => item.type === 'latch' && item.value === mod)) held.delete(mod);
+          }
+          renderBar();
+          showNotice();
+        }
+        return stored;
     }, refresh: hostId ? async bindingPath => {
       paths.set(hostId, bindingPath);
       let saved = false;

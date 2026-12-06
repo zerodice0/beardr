@@ -246,6 +246,21 @@ button:not(:disabled):hover { border-color: rgba(255, 255, 255, .24); }
 .terminal-touch-highlight { position: absolute; z-index: 1; pointer-events: none; background: color-mix(in srgb, var(--mint) 29%, transparent); }
 #terminal-copy { position: fixed; z-index: 2; min-width: var(--touch); min-height: var(--touch); background: var(--bezel); color: var(--mint); font-size: var(--text-meta); }
 #terminal-bottom { position: absolute; z-index: 1; inset: auto max(8px, env(safe-area-inset-right)) 6px auto; min-height: var(--touch); padding-inline: 10px; background: var(--bezel); border-color: var(--seam-strong); color: var(--mint); font-size: var(--text-meta); }
+#direction-pad {
+  position: absolute; z-index: 2; inset: auto max(8px, env(safe-area-inset-right)) 6px auto;
+  display: grid; grid-template: repeat(3, 44px) / repeat(3, 44px); gap: 4px; pointer-events: none;
+}
+#direction-pad button {
+  min-height: 0; padding: 0; border-radius: 6px; pointer-events: auto;
+  background: color-mix(in srgb, var(--key) 82%, transparent);
+  color: var(--glyph); font: 600 var(--text-caption) var(--mono);
+  user-select: none; touch-action: manipulation;
+}
+#direction-pad button:focus-visible { outline-offset: -2px; }
+#direction-pad button:not([aria-disabled='true']):active { color: var(--mint); background: var(--key-pressed); }
+#direction-pad button[aria-disabled='true'] { color: var(--faint); cursor: help; }
+#direction-pad .dpad-glyph { font-size: 18px; }
+.terminal-stage:has(#direction-pad:not([hidden])) #terminal-bottom { right: calc(max(8px, env(safe-area-inset-right)) + 148px); }
 /* The key bar is an aid, so it shares the terminal background and stays quieter
    than the text above it. Rows keep 44px touch targets; the drawn caps are 28px. */
 .key-deck { --cap-height: 28px; --cap-fill: rgba(255, 255, 255, .045); position: relative; min-width: 0; border-top: 1px solid var(--seam); background: var(--screen); padding-bottom: env(safe-area-inset-bottom); }
@@ -322,6 +337,9 @@ button:not(:disabled):hover { border-color: rgba(255, 255, 255, .24); }
 #editor-saving, #key-help, #editor-empty, #chord-preview-label { color: var(--dim); font-size: var(--text-meta); text-wrap: pretty; }
 #key-error { color: var(--amber); font-size: var(--text-meta); text-wrap: pretty; }
 #editor-saving { margin-block: 8px; }
+#dpad-settings { min-inline-size: 0; margin: 0 0 12px; padding: 4px 10px 10px; border: 1px solid var(--seam-strong); border-radius: 8px; }
+#dpad-settings legend { padding-inline: 4px; font-size: var(--text-body); font-weight: 650; }
+#dpad-corner-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 #add-key { background: var(--screen); border: 1px solid var(--seam-strong); border-radius: 8px; padding: 10px; }
 .editor-form-heading, .editor-form-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .editor-form-heading select { width: auto; }

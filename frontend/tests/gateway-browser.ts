@@ -682,10 +682,16 @@ await withGateway(evidence, async ({ origin, issueCode, issueQr, revokeQr, issue
     assert.equal(await pad.getAttribute('aria-expanded'), 'false');
     await until(() => deviceFrames.sent.slice(directionAt).some(frame => frame.type === 'send-keys' && frame.keys?.[0] === 'left'),
       'Dragging the pad did not send a logical Left to the gateway');
+    await pad.tap();
+    const overlay = mobile.locator('#direction-pad');
+    for (const name of ['Esc', 'Tab', 'Enter']) {
+      await overlay.getByRole('button', { name, exact: true }).tap();
+    }
+    await pad.tap();
     const padInput = join(paneCwd, 'dpad-input');
-    await until(() => stat(padInput).then(() => true, () => false), 'The isolated pane did not capture the drag');
-    assert.deepEqual(await readFile(padInput), Buffer.from('\x1b[D'));
-    console.log('Directional pad: dragging left reached the isolated pane as ESC [ D');
+    await until(() => stat(padInput).then(() => true, () => false), 'The isolated pane did not capture the pad input');
+    assert.deepEqual(await readFile(padInput), Buffer.from('\x1b[D\x1b\t\r'));
+    console.log('Directional pad: isolated pane received Left, Esc, Tab and Enter bytes');
     await runScrollFixture('beardr-history', 'SCROLLBACK_FIXTURE_READY');
     const screen = mobile.locator('#terminal canvas');
     const livePixels = await screen.screenshot();

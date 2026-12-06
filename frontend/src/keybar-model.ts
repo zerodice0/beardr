@@ -14,6 +14,27 @@ const entry = (type: 'key' | 'action', value: string, label: string): SendableEn
 const key = (value: string, label: string) => entry('key', value, label);
 const action = (value: string, label: string) => entry('action', value, label);
 export const directionKey = (direction: Direction) => key(direction, directions[direction].glyph);
+export const specialKey = (value: string) => key(value, chordCaption({ key: value, mods: [] }));
+export const specialKeys = [
+  ['기본 및 편집', ['esc', 'tab', 'enter', 'backspace', 'delete', 'insert', 'space', 'plus', 'clear']],
+  ['이동', ['dpad', 'up', 'down', 'left', 'right', 'home', 'end', 'pageup', 'pagedown']],
+  ['기능 키', Array.from({ length: 12 }, (_, i) => `f${i + 1}`)],
+] as const;
+const specialLabels = new Map([
+  ['up', '↑ 위'], ['down', '↓ 아래'], ['left', '← 왼쪽'], ['right', '→ 오른쪽'],
+  ['dpad', '십자키'], ['backspace', 'Backspace'], ['clear', 'Clear (전송 불가)'],
+]);
+export const specialKeyLabel = (value: string) => specialLabels.get(value) ?? specialKey(value).label;
+
+export const cornerLabels = { nw: '왼쪽 위', ne: '오른쪽 위', sw: '왼쪽 아래', se: '오른쪽 아래' } as const;
+export type DpadCorner = keyof typeof cornerLabels;
+export type DpadCorners = Record<DpadCorner, string>;
+export const defaultDpadCorners: Readonly<DpadCorners> = { nw: 'esc', ne: 'backspace', sw: 'tab', se: '' };
+const cornerValues = new Set(specialKeys.flatMap(([, values]) => [...values]).filter(value => value !== 'dpad'));
+
+export function isCornerValue(value: unknown): value is string {
+  return typeof value === 'string' && (value === '' || cornerValues.has(value));
+}
 const arrows = (['left', 'down', 'up', 'right'] as const).map(directionKey);
 const latches = (['ctrl', 'alt', 'shift'] as const).map((value): KeyEntry =>
   ({ id: `latch-${value}`, label: value[0].toUpperCase() + value.slice(1), type: 'latch', value }));
@@ -144,6 +165,29 @@ export function keyFace(item: KeyEntry): { text: string; mono: boolean } {
 
 const storageKey = 'beardr.keybar.v1:';
 export type BarStorage = Pick<Storage, 'getItem' | 'setItem'>;
+const cornersKey = 'beardr.keybar.dpad.v1:';
+
+export function loadDpadCorners(storage: BarStorage | undefined, profile: Profile): DpadCorners {
+  const corners = { ...defaultDpadCorners };
+  try {
+    const stored: unknown = JSON.parse(storage?.getItem(cornersKey + profile) ?? 'null');
+    if (stored && typeof stored === 'object' && !Array.isArray(stored)) {
+      for (const position of Object.keys(corners) as DpadCorner[]) {
+        const value = (stored as Record<string, unknown>)[position];
+        if (isCornerValue(value)) corners[position] = value;
+      }
+    }
+  } catch { /* Keep defaults if storage is missing or unreadable. */ }
+  return corners;
+}
+
+export function saveDpadCorners(storage: BarStorage | undefined, profile: Profile, corners: DpadCorners): boolean {
+  if (!storage) return false;
+  try {
+    storage.setItem(cornersKey + profile, JSON.stringify(corners));
+    return true;
+  } catch { return false; }
+}
 
 function validEntry(value: unknown, profile: Profile): value is KeyEntry {
   if (!value || typeof value !== 'object') return false;

@@ -136,7 +136,7 @@ try:
     os.write(1, b'\\x1b[?1lDPAD_CAPTURE_READY\\r\\n')
     data = b''
     deadline = time.monotonic() + 5
-    while len(data) < 3 and time.monotonic() < deadline:
+    while len(data) < 6 and time.monotonic() < deadline:
         if select.select([fd], [], [], 0.25)[0]: data += os.read(fd, 4096)
 finally:
     termios.tcsetattr(fd, termios.TCSADRAIN, state)
