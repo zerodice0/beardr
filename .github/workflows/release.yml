@@ -32,25 +32,26 @@ jobs:
             platform: macos-x86_64
     runs-on: ${{ matrix.runner }}
     env:
-      RUSTUP_TOOLCHAIN: stable
       RUST_TARGET: ${{ matrix.target }}
       PLATFORM: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          fetch-depth: 0
           persist-credentials: false
       - name: Check release tag
         shell: bash
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
           plugin_version=$(awk -F '"' '/^version = / {print $2; exit}' herdr-plugin.toml)
           cargo_version=$(awk -F '"' '/^version = / {print $2; exit}' Cargo.toml)
           [[ "$GITHUB_REF_NAME" == "v$plugin_version" && "$plugin_version" == "$cargo_version" ]]
-          test -s scripts/release-minisign.pub
-          ! grep -qx BEARDR_RELEASE_PUBLIC_KEY_NOT_CONFIGURED scripts/release-minisign.pub
+          git merge-base --is-ancestor HEAD "refs/remotes/origin/$DEFAULT_BRANCH"
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
-          node-version: '24'
+          node-version: '24.16.0'
           package-manager-cache: false
       - name: Build frontend
         working-directory: frontend
@@ -81,6 +82,18 @@ jobs:
             [[ $(lipo -archs "$binary") == "${PLATFORM#macos-}" ]]
             otool -L "$binary" | awk 'NR > 1 && $1 !~ /^\/(usr\/lib|System\/Library)\// {print; bad=1} END {exit bad}'
           fi
+      - name: Generate Rust dependency notices
+        shell: bash
+        run: |
+          tools=$(mktemp -d)
+          trap 'rm -rf "$tools"' EXIT
+          cargo install --locked --features cli --version 0.9.3 --root "$tools" cargo-about
+          mkdir -p release
+          "$tools/bin/cargo-about" about generate --locked --fail \
+            --manifest-path crates/beardr-gateway/Cargo.toml --config scripts/release-about.toml \
+            --target "$RUST_TARGET" --features vendored-openssl \
+            --output-file release/BUNDLED-RUST-LICENSES.md scripts/release-about.hbs
+          test -s release/BUNDLED-RUST-LICENSES.md
       - name: Package gateway and web assets
         shell: bash
         run: |
@@ -89,14 +102,23 @@ jobs:
           mkdir -p "$staging/frontend" release
           cp "target/$RUST_TARGET/release/beardr-gateway" "$staging/beardr-gateway"
           cp -R frontend/dist "$staging/frontend/dist"
-          cp LICENSE THIRD_PARTY_NOTICES.md "$staging/"
+          cp LICENSE THIRD_PARTY_NOTICES.md release/BUNDLED-RUST-LICENSES.md "$staging/"
+          cp frontend/node_modules/@zerodice0/ghostty-web/THIRD_PARTY_NOTICES.md "$staging/GHOSTTY-WEB-NOTICES.md"
           openssl_version=$(awk -F '"' '/^name = "openssl-src"$/ {getline; print $2; exit}' Cargo.lock)
           openssl_license=$(find "${CARGO_HOME:-$HOME/.cargo}/registry/src" \
             -path "*/openssl-src-$openssl_version/openssl/LICENSE.txt" -print -quit)
           cp "$openssl_license" "$staging/OPENSSL-LICENSE.txt"
+          format=bsd
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            format=gnu
+            cp /usr/share/doc/musl/copyright "$staging/MUSL-COPYRIGHT.txt"
+          fi
           test -f "$staging/frontend/dist/index.html"
+          grep -Fq '@zerodice0/ghostty-web' "$staging/frontend/dist/BUNDLED-NPM-LICENSES.md"
           archive="beardr-gateway-$GITHUB_REF_NAME-$PLATFORM.tar.gz"
-          tar -czf "release/$archive" -C "$staging" beardr-gateway frontend LICENSE THIRD_PARTY_NOTICES.md OPENSSL-LICENSE.txt
+          SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)
+          export SOURCE_DATE_EPOCH
+          bash scripts/pack-release.sh "$staging" "release/$archive" "$format"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: ${{ matrix.platform }}
@@ -104,10 +126,27 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-  publish:
+  attest:
     if: github.repository == 'zerodice0/beardr'
     needs: build
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          path: release
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: 'release/*/*.tar.gz'
+
+  publish:
+    if: github.repository == 'zerodice0/beardr'
+    needs: [build, attest]
+    runs-on: ubuntu-24.04
+    environment: release
     permissions:
       contents: write
     steps:
@@ -120,7 +159,15 @@ jobs:
       - name: Install minisign
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y minisign
+          sudo apt-get install --no-install-recommends -y minisign=0.11-1
+      - name: Check committed public key
+        shell: bash
+        run: |
+          test -s scripts/release-minisign.pub
+          if grep -qx BEARDR_RELEASE_PUBLIC_KEY_NOT_CONFIGURED scripts/release-minisign.pub; then
+            echo 'Configure the release public key before publishing.' >&2
+            exit 1
+          fi
       - name: Sign and verify each checksum
         shell: bash
         env:

@@ -1,0 +1,16 @@
+# Rust dependency licenses
+
+This report includes dependencies selected for the release target and build features.
+
+{{#each licenses}}
+## {{name}} ({{id}})
+
+{{#each used_by}}
+- {{crate.name}} {{crate.version}}{{#if crate.source}} ([source](https://crates.io/api/v1/crates/{{crate.name}}/{{crate.version}}/download)){{/if}}
+{{/each}}
+
+```text
+{{{text}}}
+```
+
+{{/each}}
