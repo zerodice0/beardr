@@ -1,5 +1,6 @@
 package io.github.zerodice0.beardr.connection
 
+import io.github.zerodice0.beardr.GraphicsResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -17,12 +18,16 @@ internal class TerminalConnection(private val listener: Listener) {
         fun status(code: String, guidance: String, retry: Boolean)
         fun inputReady(canAttachImage: Boolean)
         fun scrollOffset(offset: Long)
+        fun clearGraphics(epoch: Long)
+        fun renderGraphics(epoch: Long, frame: GraphicsFrame, consumed: (GraphicsResult?) -> Unit)
+        fun graphicsStatus(message: String)
     }
 
     private data class Target(val gateway: Gateway, val pane: Pane, val viewed: () -> Unit,
         val restoreFailed: ((String, String) -> Unit)?)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val graphics = GraphicsConnection(scope, listener::clearGraphics, listener::renderGraphics, listener::graphicsStatus)
     private var target: Target? = null
     private var restorePending = false
     private var attaching: Job? = null
@@ -38,13 +43,14 @@ internal class TerminalConnection(private val listener: Listener) {
     fun select(gateway: Gateway, pane: Pane, viewed: () -> Unit, restoreFailed: ((String, String) -> Unit)?) {
         if (target != null) detach()
         target = Target(gateway, pane, viewed, restoreFailed)
+        graphics.select(gateway, pane)
         restorePending = restoreFailed != null
     }
 
     fun setForeground(value: Boolean) {
         if (value == visible) return
         visible = value
-        if (value) start() else if (target != null) detach()
+        if (value) { interact(); start() } else if (target != null) detach()
     }
 
     fun setRendererReady(value: Boolean) {
@@ -66,8 +72,13 @@ internal class TerminalConnection(private val listener: Listener) {
         }
     }
 
-    fun text(text: String) { session?.text(text) }
-    fun keys(key: String) { session?.keys(key) }
+    fun graphicsEnabled(value: Boolean) = graphics.enabled(value)
+    fun graphicsResize(geometry: GraphicsGeometry) = graphics.resize(geometry)
+    fun graphicsContextLost() = graphics.contextLost()
+    fun interact() = graphics.interact()
+
+    fun text(text: String) { interact(); session?.text(text) }
+    fun keys(key: String) { interact(); session?.keys(key) }
     fun scroll(steps: Int, col: Int, row: Int) {
         val (cols, rows) = size ?: return
         if (cols > 0 && rows > 0) session?.scroll(steps, col.coerceIn(0, cols - 1), row.coerceIn(0, rows - 1))
@@ -112,6 +123,7 @@ internal class TerminalConnection(private val listener: Listener) {
                                 if (snapshot) {
                                     restorePending = false
                                     selection.viewed()
+                                    graphics.attached()
                                 }
                                 if (!atBottom) refreshScroll()
                             }
@@ -149,6 +161,7 @@ internal class TerminalConnection(private val listener: Listener) {
     }
 
     private fun failed(code: String, guidance: String) {
+        graphics.detach()
         val fallback = target?.restoreFailed.takeIf { restorePending }
         restorePending = false
         if (fallback != null && code != "attach_busy") fallback(code, guidance)
@@ -161,6 +174,7 @@ internal class TerminalConnection(private val listener: Listener) {
         resizing?.cancel(); resizing = null
         readingScroll?.cancel(); readingScroll = null
         atBottom = false
+        graphics.detach()
         session?.disconnect(); session = null
         listener.invalidated(generation)
     }
@@ -168,6 +182,7 @@ internal class TerminalConnection(private val listener: Listener) {
     fun clear() {
         if (target != null) detach()
         target = null
+        graphics.clearTarget()
         restorePending = false
     }
 

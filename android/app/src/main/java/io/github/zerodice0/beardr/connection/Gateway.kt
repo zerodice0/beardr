@@ -164,6 +164,12 @@ class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, tra
             check(!closed.get())
             Session(pane, cols, rows, callbacks, takeOver).also { it.start(http, request) }
         }
+    internal suspend fun graphics(listener: WebSocketListener): WebSocket =
+        withContext(Dispatchers.IO) { auth.authorize(builder("/api/graphics")) }.let { request ->
+            check(!closed.get())
+            http.newWebSocket(request, listener)
+        }
+
     internal suspend fun attachImage(pane: Pane, session: Session, bytes: ByteArray): Boolean {
         val token = session.imageToken() ?: throw GatewayFailure("input_not_ready", "터미널에 연결된 뒤 이미지를 첨부하세요.")
         if (bytes.size > MAX_IMAGE_BYTES) throw GatewayFailure("image_too_large", "이미지는 32 MiB 이하만 보낼 수 있습니다.")

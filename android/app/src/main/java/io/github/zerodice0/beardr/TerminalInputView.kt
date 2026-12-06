@@ -30,7 +30,7 @@ import kotlin.math.roundToInt
 /** Mirrors only the editable input suffix. Preedit stays on the phone until committed. */
 internal class TerminalInputView(context: Context, private val surface: TerminalSurface, private val onText: (String) -> Unit,
     private val onKeys: (String) -> Unit, private val onScroll: (Int, Int, Int) -> Unit,
-    private val onPinch: (Int?) -> Unit, private val onFont: (Int) -> Unit) : FrameLayout(context) {
+    private val onPinch: (Int?) -> Unit, private val onFont: (Int) -> Unit, private val onInteract: () -> Unit) : FrameLayout(context) {
     private val imm = context.getSystemService(InputMethodManager::class.java)
     private val preedit = TextView(context).apply {
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
@@ -82,7 +82,7 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
     }
     override fun onInterceptTouchEvent(ev: MotionEvent) = true
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (event.actionMasked == MotionEvent.ACTION_DOWN) cancelPinch()
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) { cancelPinch(); onInteract() }
         if (handlePinch(event)) return true
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> { startX = event.x; startY = event.y; lastY = event.y; dragging = false }

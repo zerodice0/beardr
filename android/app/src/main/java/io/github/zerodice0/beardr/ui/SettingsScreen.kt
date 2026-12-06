@@ -11,6 +11,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import io.github.zerodice0.beardr.connection.Pane
 import kotlinx.coroutines.Dispatchers
@@ -83,7 +86,8 @@ private fun validChord(value: String): Boolean {
 @Composable
 internal fun SettingsScreen(keys: KeyPreferences, pane: Pane?, available: Boolean, consent: CrashConsent,
     changeConsent: (CrashConsent) -> Unit, licenses: () -> Unit, share: () -> Unit, back: () -> Unit,
-    notice: @Composable () -> Unit) {
+    notice: @Composable () -> Unit, inlineImages: Boolean, graphicsMessage: String, changeImages: (Boolean) -> Unit) {
+    var imageDetails by remember { mutableStateOf(false) }
     var profile by remember(pane) { mutableStateOf(KeyProfile.forPane(pane)) }
     var editor by remember { mutableStateOf(false) }
     Page("설정", back) {
@@ -99,6 +103,15 @@ internal fun SettingsScreen(keys: KeyPreferences, pane: Pane?, available: Boolea
                 IconTap("−", "글꼴 작게", enabled = keys.font > 10) { keys.size(keys.font - 1) }
                 Copy("${keys.font} px", size = 12, mono = true)
                 IconTap("+", "글꼴 크게", enabled = keys.font < 26) { keys.size(keys.font + 1) }
+            }
+            Action(if (imageDetails) "▾ 인라인 이미지 (실험 기능)" else "▸ 인라인 이미지 (실험 기능)") {
+                imageDetails = !imageDetails
+            }
+            if (imageDetails) {
+                Copy("로컬과 허용된 원격 머신에 적용됩니다. 기능을 켤 때뿐 아니라 화면 크기 조절, pane 전환, 재접속 때도 해당 머신의 herdr 데스크톱 화면과 다른 탭의 터미널 크기(행·열과 픽셀)가 바뀔 수 있습니다. 프로그램이 화면을 다시 그리거나 활성 탭 알림이 생략될 수 있습니다. 기능을 꺼도 다른 herdr 앱이 크기를 다시 맞출 때까지 바뀐 터미널 크기가 남을 수 있습니다. 연결할 때 해당 머신의 herdr에서 열린 탭에 선택한 pane이 없으면 이미지가 보이지 않습니다. beardr는 그 탭을 자동으로 열지 않습니다.", size = 12, color = Ink.dim)
+                CheckLine("인라인 이미지 표시", inlineImages, changeImages)
+                if (graphicsMessage.isNotEmpty()) Copy(graphicsMessage, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    size = 12, color = Ink.dim)
             }
         }
         Seam()

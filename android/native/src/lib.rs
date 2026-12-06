@@ -5,7 +5,7 @@ mod procedural;
 mod renderer;
 mod terminal;
 
-use jni::{objects::{JByteArray, JClass}, sys::{jfloat, jint, jintArray}, JNIEnv};
+use jni::{objects::{JByteArray, JClass, JIntArray}, sys::{jfloat, jint, jintArray}, JNIEnv};
 use std::{cell::RefCell, ffi::{c_char, c_void, CString}, ptr::null_mut};
 use crate::{paint::cell_metrics, renderer::Renderer, terminal::{Terminal, BACKGROUND}};
 
@@ -53,6 +53,7 @@ extern "system" fn Java_io_github_zerodice0_beardr_NativeBridge_resize(mut env: 
     let rows = ((height as f32 / ch) as i32).clamp(1, 300);
     let result = surface(|s| {
         s.renderer.resize(width, height, font);
+        s.renderer.grid = [cols, rows];
         s.size = [cols, rows, cw as i32, ch as i32];
         s.terminal.resize(cols as u16, rows as u16, cw as u32, ch as u32)
     });
@@ -83,11 +84,26 @@ extern "system" fn Java_io_github_zerodice0_beardr_NativeBridge_scroll(mut env: 
     report(&mut env, result);
 }
 #[no_mangle]
+extern "system" fn Java_io_github_zerodice0_beardr_NativeBridge_graphics(mut env: JNIEnv, _: JClass, values: JIntArray) {
+    let result = (|| {
+        let len = env.get_array_length(&values).map_err(|e| e.to_string())? as usize;
+        if len % 17 != 0 || len > 4096 * 17 { return Err("invalid graphics buffer length".into()); }
+        let mut packed = vec![0; len];
+        env.get_int_array_region(&values, 0, &mut packed).map_err(|e| e.to_string())?;
+        surface(|s| {
+            s.renderer.graphics = packed.chunks_exact(17).map(|p| p.try_into().unwrap()).collect();
+            Ok(())
+        })
+    })();
+    report(&mut env, result);
+}
+#[no_mangle]
 extern "system" fn Java_io_github_zerodice0_beardr_NativeBridge_draw(mut env: JNIEnv, _: JClass,
-    scale: jfloat, pivot_x: jfloat, pivot_y: jfloat) -> jintArray {
+    scale: jfloat, pivot_x: jfloat, pivot_y: jfloat, scroll: jint) -> jintArray {
     let mut rect = [-1; 4];
     let result = surface(|s| {
         s.renderer.preview_zoom = [scale, pivot_x, pivot_y];
+        s.renderer.graphics_scroll = scroll;
         s.terminal.snapshot()?;
         if s.terminal.frame.width == 0 { s.renderer.redraw(BACKGROUND); return Ok(()); }
         s.renderer.render(&s.terminal.frame)?;

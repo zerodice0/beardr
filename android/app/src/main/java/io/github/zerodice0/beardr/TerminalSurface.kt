@@ -3,6 +3,7 @@ package io.github.zerodice0.beardr
 import android.content.Context
 import android.opengl.GLSurfaceView
 import android.os.SystemClock
+import io.github.zerodice0.beardr.connection.GraphicsFrame
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 
@@ -13,12 +14,32 @@ internal object NativeBridge {
     external fun resize(width: Int, height: Int, font: Float): IntArray
     external fun reset()
     external fun feed(bytes: ByteArray)
-    external fun draw(scale: Float, pivotX: Float, pivotY: Float): IntArray
+    external fun graphics(values: IntArray)
+    external fun draw(scale: Float, pivotX: Float, pivotY: Float, scroll: Int): IntArray
 }
 
 internal class TerminalSurface(context: Context, private val onSize: (IntArray, Int) -> Unit,
-    private val onCursor: (IntArray) -> Unit, private val onDiagnostic: (String) -> Unit) : GLSurfaceView(context) {
+    private val onCursor: (IntArray) -> Unit, private val onDiagnostic: (String) -> Unit,
+    private val onGraphicsContextLost: () -> Unit) : GLSurfaceView(context) {
     @Volatile var generation = 0
+    @Volatile private var graphicsEpoch = 0L
+    private val graphics = TerminalGraphics()
+    private var hadContext = false
+    private var drawnEpoch = 0L
+    private data class PendingGraphics(val epoch: Long, val frame: GraphicsFrame, val consumed: (GraphicsResult?) -> Unit)
+    private val pendingGraphics = java.util.concurrent.atomic.AtomicReference<PendingGraphics?>()
+    @Volatile var graphicsScroll = 0L
+        set(value) { field = value; requestRender() }
+    fun clearGraphics(epoch: Long) {
+        graphicsEpoch = epoch
+        pendingGraphics.set(null)
+        requestRender()
+    }
+    fun receiveGraphics(epoch: Long, frame: GraphicsFrame, consumed: (GraphicsResult?) -> Unit) {
+        if (failed) { consumed(null); return }
+        pendingGraphics.set(PendingGraphics(epoch, frame, consumed))
+        requestRender()
+    }
     @Volatile var fontDp = 15
         private set
     private fun resizeNative(width: Int, height: Int) {
@@ -43,7 +64,7 @@ internal class TerminalSurface(context: Context, private val onSize: (IntArray, 
     private var duration = 0L
     private var longest = 0L
     private var lastReport = SystemClock.elapsedRealtime()
-    private var failed = false
+    @Volatile private var failed = false
     private var lastCursor = IntArray(4)
 
     init {
@@ -52,14 +73,27 @@ internal class TerminalSurface(context: Context, private val onSize: (IntArray, 
         setEGLContextClientVersion(3)
         preserveEGLContextOnPause = true
         setRenderer(object : Renderer {
-            override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) { guard { NativeBridge.create() } }
+            override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) = guard {
+                NativeBridge.create()
+                if (hadContext) {
+                    graphics.clear(delete = false)
+                    post(onGraphicsContextLost)
+                }
+                hadContext = true
+            }
             override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) = guard {
                 resizeNative(width, height)
             }
             override fun onDrawFrame(gl: GL10?) = guard {
                 val start = SystemClock.elapsedRealtimeNanos()
+                val pending = pendingGraphics.getAndSet(null)
+                val epoch = graphicsEpoch
+                if (drawnEpoch != epoch) { graphics.clear(); drawnEpoch = epoch }
+                if (pending != null && pending.epoch == epoch) {
+                    pending.consumed(runCatching { graphics.apply(pending.frame) }.getOrNull())
+                }
                 val zoom = preview
-                val rect = NativeBridge.draw(zoom.scale, zoom.x, zoom.y)
+                val rect = NativeBridge.draw(zoom.scale, zoom.x, zoom.y, graphicsScroll.coerceIn(0, Int.MAX_VALUE.toLong()).toInt())
                 if (!lastCursor.contentEquals(rect)) { lastCursor = rect; post { onCursor(rect) } }
                 val took = SystemClock.elapsedRealtimeNanos() - start
                 count++; duration += took; longest = maxOf(longest, took)

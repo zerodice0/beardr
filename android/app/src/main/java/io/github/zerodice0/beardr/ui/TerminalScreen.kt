@@ -2,9 +2,14 @@ package io.github.zerodice0.beardr.ui
 
 import android.app.Activity
 import androidx.compose.runtime.*
+import io.github.zerodice0.beardr.GraphicsResult
 import io.github.zerodice0.beardr.TerminalInputView
 import io.github.zerodice0.beardr.TerminalSurface
+import io.github.zerodice0.beardr.connection.GRAPHICS_IDLE
 import io.github.zerodice0.beardr.connection.Gateway
+import io.github.zerodice0.beardr.connection.GraphicsFrame
+import io.github.zerodice0.beardr.connection.GraphicsGeometry
+import kotlin.math.roundToInt
 import io.github.zerodice0.beardr.connection.Pane
 import io.github.zerodice0.beardr.connection.TerminalConnection
 
@@ -32,6 +37,8 @@ internal class TerminalScreen(private val activity: Activity, private val record
         private set
     var scrolledBack by mutableStateOf(false)
         private set
+    var graphicsMessage by mutableStateOf(GRAPHICS_IDLE)
+        private set
     private val connection = TerminalConnection(object : TerminalConnection.Listener {
         override fun output(generation: Int, bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) =
             surface.receive(generation, bytes, snapshot, consume)
@@ -47,13 +54,21 @@ internal class TerminalScreen(private val activity: Activity, private val record
             this@TerminalScreen.canAttachImage = canAttachImage
         }
 
-        override fun scrollOffset(offset: Long) { scrolledBack = offset > 0 }
+        override fun scrollOffset(offset: Long) {
+            scrolledBack = offset > 0
+            if (::surface.isInitialized) surface.graphicsScroll = offset
+        }
+        override fun clearGraphics(epoch: Long) { if (::surface.isInitialized) surface.clearGraphics(epoch) }
+        override fun renderGraphics(epoch: Long, frame: GraphicsFrame, consumed: (GraphicsResult?) -> Unit) =
+            surface.receiveGraphics(epoch, frame, consumed)
+        override fun graphicsStatus(message: String) { graphicsMessage = message }
 
         override fun invalidated(generation: Int) {
             scrolledBack = false
             inputReady = false
             canAttachImage = false
             surface.generation = generation
+            surface.graphicsScroll = 0
             input.closeEditor()
         }
     })
@@ -64,15 +79,18 @@ internal class TerminalScreen(private val activity: Activity, private val record
                 input.cellSize = result.copyOfRange(2, 4)
                 grid = result[0] to result[1]
                 gridFont = font
+                val density = activity.resources.displayMetrics.density
+                connection.graphicsResize(GraphicsGeometry(result[0], result[1],
+                    (result[2] / density).roundToInt().coerceIn(1, 256), (result[3] / density).roundToInt().coerceIn(1, 256)))
                 connection.resize(result[0], result[1])
             }, { input.cursor(it) }, { event ->
                 record(event)
                 if (event == "NATIVE_RENDER_ERROR") {
                     status = TerminalStatus(event.lowercase(), "네이티브 렌더러가 화면을 그리지 못했습니다.", true)
                 }
-            })
+            }, connection::graphicsContextLost)
             input = TerminalInputView(activity, surface, connection::text, connection::keys, connection::scroll,
-                { pinchFont = it }, setFont)
+                { pinchFont = it }, setFont, connection::interact)
         }
         open = true
         status = TerminalStatus("ws_connecting", "연결 중", false)
@@ -82,6 +100,7 @@ internal class TerminalScreen(private val activity: Activity, private val record
     }
 
     fun font(size: Int) { if (::surface.isInitialized) surface.setTerminalFontSize(size) }
+    fun graphicsEnabled(enabled: Boolean) = connection.graphicsEnabled(enabled)
     fun closeEditor() { if (open) input.closeEditor() }
     fun retry() = connection.retry()
     fun takeOver() = connection.retry(takeOver = true)

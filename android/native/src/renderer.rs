@@ -12,6 +12,11 @@ pub struct Renderer {
     vao: glow::VertexArray,
     buffer: glow::Buffer,
     texture: glow::Texture,
+    graphics_buffer: glow::Buffer,
+    graphics_vao: glow::VertexArray,
+    pub graphics: Vec<[i32; 17]>,
+    pub grid: [i32; 2],
+    pub graphics_scroll: i32,
     texture_size: usize,
     viewport_uniform: Option<glow::UniformLocation>,
     zoom_uniform: Option<glow::UniformLocation>,
@@ -51,10 +56,14 @@ impl Renderer {
         let vao = gl.create_vertex_array()?;
         let buffer = gl.create_buffer()?;
         let texture = gl.create_texture()?;
-        gl.bind_vertex_array(Some(vao)); gl.bind_buffer(glow::ARRAY_BUFFER, Some(buffer));
-        for (index, size, offset) in [(0, 2, 0), (1, 2, 8), (2, 4, 16)] {
-            gl.enable_vertex_attrib_array(index);
-            gl.vertex_attrib_pointer_f32(index, size, glow::FLOAT, false, 32, offset);
+        let graphics_buffer = gl.create_buffer()?;
+        let graphics_vao = gl.create_vertex_array()?;
+        for (vao, buffer) in [(vao, buffer), (graphics_vao, graphics_buffer)] {
+            gl.bind_vertex_array(Some(vao)); gl.bind_buffer(glow::ARRAY_BUFFER, Some(buffer));
+            for (index, size, offset) in [(0, 2, 0), (1, 2, 8), (2, 4, 16)] {
+                gl.enable_vertex_attrib_array(index);
+                gl.vertex_attrib_pointer_f32(index, size, glow::FLOAT, false, 32, offset);
+            }
         }
         gl.active_texture(glow::TEXTURE0); gl.bind_texture(glow::TEXTURE_2D, Some(texture));
         gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
@@ -65,7 +74,8 @@ impl Renderer {
         let viewport_uniform = gl.get_uniform_location(program, "viewport");
         let zoom_uniform = gl.get_uniform_location(program, "zoom");
         gl.enable(glow::BLEND); gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
-        Ok(Self { gl, program, vao, buffer, texture, texture_size: 0, viewport_uniform, zoom_uniform,
+        Ok(Self { gl, program, vao, buffer, texture, graphics_buffer, graphics_vao,
+            graphics: Vec::new(), grid: [0, 0], graphics_scroll: 0, texture_size: 0, viewport_uniform, zoom_uniform,
             preview_zoom: [1.0, 0.0, 0.0], vertices: Vec::new(), run: String::new(), clusters: Vec::new(),
             shape_buffer: Some(rustybuzz::UnicodeBuffer::new()), uploaded_vertex_count: 0, background_vertex_count: 0, atlas, fonts,
             width: 1, height: 1, font_size: 32.0, ligatures: true, focused: true, cached: None })
@@ -84,6 +94,7 @@ impl Renderer {
     pub fn destroy(self) { unsafe {
         self.gl.delete_texture(self.texture); self.gl.delete_buffer(self.buffer);
         self.gl.delete_vertex_array(self.vao); self.gl.delete_program(self.program);
+        self.gl.delete_vertex_array(self.graphics_vao); self.gl.delete_buffer(self.graphics_buffer);
     } }
     pub fn render(&mut self, frame: &Frame) -> Result<(), String> {
         if self.cached != Some(frame.revision) {
@@ -128,13 +139,48 @@ impl Renderer {
                 gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
             }
         }
+        const BELOW_BACKGROUND: i32 = -1073741824;
+        self.draw_graphics(|z| z < BELOW_BACKGROUND);
         gl.bind_vertex_array(Some(self.vao)); gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
         gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
         gl.draw_arrays(glow::TRIANGLES, 0, self.background_vertex_count);
+        self.draw_graphics(|z| (BELOW_BACKGROUND..0).contains(&z));
         gl.bind_vertex_array(Some(self.vao)); gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
         gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
         gl.draw_arrays(glow::TRIANGLES, self.background_vertex_count, self.uploaded_vertex_count-self.background_vertex_count);
+        self.draw_graphics(|z| z >= 0);
     } }
+
+    unsafe fn draw_graphics(&self, in_layer: impl Fn(i32) -> bool) {
+        let [grid_cols, grid_rows] = self.grid;
+        if self.graphics.is_empty() || self.graphics_scroll >= grid_rows { return; }
+        let gl = &self.gl;
+        let (cw, ch) = (self.cw(), self.ch());
+        gl.bind_vertex_array(Some(self.graphics_vao));
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.graphics_buffer));
+        let mut vertices = Vec::with_capacity(48);
+        for &[texture, format, z, col, row, cols, rows, sx, sy, sw, sh, ox, oy, cell_w, cell_h, iw, ih] in &self.graphics {
+            let row = row + self.graphics_scroll;
+            let Some(name) = std::num::NonZeroU32::new(texture as u32) else { continue; };
+            if !in_layer(z) || col >= grid_cols || row >= grid_rows { continue; }
+            let x = col as f32 * cw + (ox as f32 * cw / cell_w as f32).round();
+            let y = row as f32 * ch + (oy as f32 * ch / cell_h as f32).round();
+            let (width, height) = (cols as f32 * cw, rows as f32 * ch);
+            let w = (width * (iw - sx).min(sw) as f32 / sw as f32).min(grid_cols as f32 * cw - x);
+            let h = (height * (ih - sy).min(sh) as f32 / sh as f32).min(grid_rows as f32 * ch - y);
+            if w <= 0.0 || h <= 0.0 { continue; }
+            let uv = [sx as f32 / iw as f32, sy as f32 / ih as f32,
+                (sx as f32 + sw as f32 * w / width) / iw as f32,
+                (sy as f32 + sh as f32 * h / height) / ih as f32];
+            vertices.clear();
+            quad(&mut vertices, [x, y, w, h], uv, [1.0; 4]);
+            let data = std::slice::from_raw_parts(vertices.as_ptr().cast::<u8>(), vertices.len() * 4);
+            gl.bind_texture(glow::TEXTURE_2D, Some(glow::NativeTexture(name)));
+            gl.blend_func(if format == 2 { glow::ONE } else { glow::SRC_ALPHA }, glow::ONE_MINUS_SRC_ALPHA);
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, data, glow::STREAM_DRAW);
+            gl.draw_arrays(glow::TRIANGLES, 0, 6);
+        }
+    }
     fn solid(&mut self, rect: [f32; 4], fg: [f32; 4]) {
         quad(&mut self.vertices, rect, [0.5 / self.atlas.size as f32; 4], fg);
     }

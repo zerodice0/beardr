@@ -1,0 +1,89 @@
+package io.github.zerodice0.beardr.connection
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+internal const val GRAPHICS_CACHE_BYTES = 64 * 1024 * 1024
+internal const val GRAPHICS_CACHE_ASSETS = 256
+private const val FRAME_BYTES = 30 * 1024 * 1024
+private const val METADATA_BYTES = 3 * 1024 * 1024
+private const val LIMIT = 4096
+
+internal data class GraphicsGeometry(val cols: Int, val rows: Int, val cellWidth: Int, val cellHeight: Int) {
+    fun json(): JSONObject = JSONObject().put("cols", cols).put("rows", rows)
+        .put("cellWidth", cellWidth).put("cellHeight", cellHeight)
+}
+
+internal data class GraphicsAsset(val id: String, val width: Int, val height: Int, val format: Int,
+    val offset: Int, val length: Int) {
+    val cost get() = width * height * 4
+    fun hasPngHeader(bytes: ByteArray): Boolean {
+        if (length < 33) return false
+        val header = ByteBuffer.wrap(bytes, offset, 24)
+        return header.int == 0x89504e47.toInt() && header.int == 0x0d0a1a0a && header.int == 13 &&
+            header.int == 0x49484452 && header.int == width && header.int == height
+    }
+}
+
+internal data class GraphicsPlacement(val id: String, val col: Int, val row: Int, val cols: Int, val rows: Int,
+    val sourceX: Int, val sourceY: Int, val sourceWidth: Int, val sourceHeight: Int, val offsetX: Int,
+    val offsetY: Int, val z: Int)
+
+internal data class GraphicsFrame(val scene: GraphicsGeometry, val visible: Boolean, val more: Boolean,
+    val assets: List<GraphicsAsset>, val placements: List<GraphicsPlacement>, val retained: Set<String>,
+    val omitted: Set<String>, val bytes: ByteArray) {
+    companion object {
+        const val MAX_BYTES = 4 + METADATA_BYTES + FRAME_BYTES
+
+        fun parse(bytes: ByteArray): GraphicsFrame {
+            require(bytes.size in 4..MAX_BYTES)
+            val metadata = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).int
+            require(metadata in 0..minOf(METADATA_BYTES, bytes.size - 4))
+            var offset = metadata + 4
+            require(bytes.size - offset <= FRAME_BYTES)
+            val scene = JSONObject(String(bytes, 4, metadata, Charsets.UTF_8))
+            val grid = GraphicsGeometry(scene.int("cols", 0, 1000), scene.int("rows", 0, 600),
+                scene.int("cellWidth", 0, 256), scene.int("cellHeight", 0, 256))
+            val ids = hashSetOf<String>()
+            var decoded = 0
+            val assets = scene.array("assets", 64) { i -> getJSONObject(i).run {
+                val asset = GraphicsAsset(id(get("id")), int("width", 1, LIMIT), int("height", 1, LIMIT),
+                    int("format", 0, 2), offset, int("byteLength", 1, bytes.size - offset))
+                require(ids.add(asset.id))
+                require(asset.format == 2 || asset.length == asset.width * asset.height * (3 + asset.format))
+                offset += asset.length
+                decoded += asset.cost
+                require(decoded <= FRAME_BYTES)
+                asset
+            } }
+            require(offset == bytes.size)
+            val placements = scene.array("placements", LIMIT) { i -> getJSONObject(i).run {
+                val col = int("col", 0, grid.cols - 1)
+                val row = int("row", 0, grid.rows - 1)
+                val x = int("sourceX", 0, LIMIT - 1)
+                val y = int("sourceY", 0, LIMIT - 1)
+                GraphicsPlacement(id(get("id")), col, row, int("cols", 1, grid.cols - col),
+                    int("rows", 1, grid.rows - row), x, y, int("sourceWidth", 1, LIMIT - x),
+                    int("sourceHeight", 1, LIMIT - y), int("offsetX", 0, grid.cellWidth - 1),
+                    int("offsetY", 0, grid.cellHeight - 1), int("z", Int.MIN_VALUE, Int.MAX_VALUE))
+            } }
+            return GraphicsFrame(grid, scene.get("visible") as Boolean, scene.get("more") as Boolean, assets,
+                placements, scene.array("retained", LIMIT) { id(get(it)) }.toSet(),
+                scene.array("omitted", LIMIT) { id(get(it)) }.toSet(), bytes)
+        }
+
+        private fun id(value: Any): String = (value as String).also { require(it.length in 1..128) }
+        private fun JSONObject.int(key: String, min: Int, max: Int): Int {
+            val number = (get(key) as Number).toDouble()
+            require(number >= min && number <= max && number == number.toInt().toDouble())
+            return number.toInt()
+        }
+        private fun <T> JSONObject.array(key: String, max: Int, read: JSONArray.(Int) -> T): List<T> =
+            getJSONArray(key).let { array ->
+                require(array.length() <= max)
+                List(array.length()) { array.read(it) }
+            }
+    }
+}

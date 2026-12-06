@@ -43,6 +43,7 @@ class MainActivity : ComponentActivity() {
     private var route by mutableStateOf(Route.HOSTS)
     private var settings by mutableStateOf(false)
     private var licenses by mutableStateOf(false)
+    private var inlineImages by mutableStateOf(true)
     private var dialog by mutableStateOf<(@Composable () -> Unit)?>(null)
     private var notice by mutableStateOf<Pair<String, String>?>(null)
     private var manualHost: HostIdentity? = null
@@ -83,6 +84,8 @@ class MainActivity : ComponentActivity() {
         consent = reporting.consent
         terminal = TerminalScreen(this, diagnostics::record, keys::size)
         val preferences = getSharedPreferences("local_settings", MODE_PRIVATE)
+        inlineImages = preferences.getBoolean("beardr.inline-images.v1", true)
+        terminal.graphicsEnabled(inlineImages)
         if (preferences.contains("crash_consent") || preferences.getBoolean("crash_prompt_seen", false)) boot(intent)
         else {
             pendingLaunch = intent
@@ -306,6 +309,12 @@ class MainActivity : ComponentActivity() {
 
     private fun showSettings() { terminal.closeEditor(); settings = true }
 
+    private fun changeInlineImages(enabled: Boolean) {
+        inlineImages = enabled
+        getSharedPreferences("local_settings", MODE_PRIVATE).edit().putBoolean("beardr.inline-images.v1", enabled).apply()
+        terminal.graphicsEnabled(enabled)
+    }
+
     private fun changeCrashConsent(next: CrashConsent) {
         if (reporting.consent != CrashConsent.OFF && reporting.consent != next) {
             ask("크래시 보고 모드 변경", "변경을 적용하려면 앱을 종료한 뒤 다시 열어야 합니다. 계속할까요?",
@@ -384,7 +393,7 @@ class MainActivity : ComponentActivity() {
             if (settings) Box(Modifier.fillMaxSize().background(Ink.bezel)) {
                 if (licenses) LicenseScreen { licenses = false }
                 else SettingsScreen(keys, selected, reporting.available, consent, ::changeCrashConsent,
-                    { licenses = true }, ::share, ::back, showNotice)
+                    { licenses = true }, ::share, ::back, showNotice, inlineImages, terminal.graphicsMessage, ::changeInlineImages)
             }
             dialog?.invoke()
         }
