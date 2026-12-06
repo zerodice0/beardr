@@ -28,20 +28,48 @@ export async function hashCapability(purpose: "send" | "manage", token: string):
   return hex(new Uint8Array(await crypto.subtle.digest("SHA-256", utf8.encode(`${purpose}:${token}`))));
 }
 
-async function registrationKey(secret: string): Promise<CryptoKey> {
-  if (!/^[0-9a-f]{64}$/.test(secret)) throw new Error("invalid registration key");
+function registrationSecret(keyring: string, version: string): string {
+  if (!/^[a-zA-Z0-9_-]{1,32}$/.test(version)) throw new Error("invalid key version");
+  const keys: unknown = JSON.parse(keyring);
+  if (typeof keys !== "object" || keys === null || !Object.hasOwn(keys, version)) throw new Error("missing key version");
+  const secret = (keys as Record<string, unknown>)[version];
+  if (typeof secret !== "string" || !/^[0-9a-f]{64}$/.test(secret)) throw new Error("invalid registration key");
+  return secret;
+}
+
+async function registrationKey(keyring: string, version: string): Promise<CryptoKey> {
+  const secret = registrationSecret(keyring, version);
   const bytes = Uint8Array.from(secret.match(/../g)!, (pair) => Number.parseInt(pair, 16));
   return crypto.subtle.importKey("raw", bytes, "AES-GCM", false, ["encrypt", "decrypt"]);
 }
 
-export async function protectToken(token: string, secret: string): Promise<string> {
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const encrypted = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await registrationKey(secret), utf8.encode(token));
-  return `${base64url(iv)}.${base64url(new Uint8Array(encrypted))}`;
+export async function registrationBucket(ip: string, day: number, keyring: string, version: string): Promise<string> {
+  const secret = registrationSecret(keyring, version);
+  // Derive domain-separated HMAC key material so raw IPs are not stored in D1.
+  const material = await crypto.subtle.digest("SHA-256", utf8.encode(`beardr/ip-budget/v1:${secret}`));
+  const key = await crypto.subtle.importKey("raw", material, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return hex(new Uint8Array(await crypto.subtle.sign("HMAC", key, utf8.encode(`${day}:${ip}`))));
 }
 
-export async function recoverToken(stored: string, secret: string): Promise<string> {
-  const [iv, encrypted] = stored.split(".");
-  const data = await crypto.subtle.decrypt({ name: "AES-GCM", iv: decodeBase64(iv) }, await registrationKey(secret), decodeBase64(encrypted));
+function tokenAAD(version: string, sendHash: string): Uint8Array {
+  return utf8.encode(`beardr/fcm-token/v1:${version}:${sendHash}`);
+}
+
+export async function protectToken(token: string, keyring: string, version: string, sendHash: string): Promise<string> {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const encrypted = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv, additionalData: tokenAAD(version, sendHash) },
+    await registrationKey(keyring, version), utf8.encode(token),
+  );
+  return `${version}.${base64url(iv)}.${base64url(new Uint8Array(encrypted))}`;
+}
+
+export async function recoverToken(stored: string, keyring: string, sendHash: string): Promise<string> {
+  const [version, iv, encrypted, extra] = stored.split(".");
+  if (!iv || !encrypted || extra !== undefined) throw new Error("invalid stored token");
+  const data = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: decodeBase64(iv), additionalData: tokenAAD(version, sendHash) },
+    await registrationKey(keyring, version), decodeBase64(encrypted),
+  );
   return new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(data);
 }

@@ -1,4 +1,4 @@
-import { applyD1Migrations, type D1Migration } from "cloudflare:test";
+import { applyD1Migrations, createScheduledController, type D1Migration } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import worker from "../src/index";
@@ -24,6 +24,9 @@ let testEnv: Env;
 let key: CryptoKeyPair;
 let pem: string;
 let accountNumber = 0;
+const dayMs = 86_400_000;
+const key1 = "01".repeat(32);
+const key2 = "02".repeat(32);
 
 beforeAll(async () => {
   await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
@@ -40,18 +43,21 @@ beforeAll(async () => {
 });
 
 beforeEach(async () => {
-  await env.DB.prepare("DELETE FROM registrations").run();
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM registrations"), env.DB.prepare("DELETE FROM registration_budgets"),
+  ]);
   testEnv = {
     DB: env.DB,
     FCM_CLIENT_EMAIL: `test-${++accountNumber}@example.invalid`,
     FCM_PRIVATE_KEY: pem,
     FCM_PROJECT_ID: "test-project",
-    FCM_REGISTRATION_KEY: "01".repeat(32),
+    FCM_REGISTRATION_KEYS: JSON.stringify({ v1: key1 }),
+    FCM_REGISTRATION_KEY_VERSION: "v1",
   };
   stubFcm();
 });
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 function accessToken() {
   return Response.json({ access_token: "fake-google-access-token", token_type: "Bearer", expires_in: 3600 });
@@ -69,8 +75,8 @@ function stubFcm(reply = (_init: RequestInit) => Response.json({ name: "fake-mes
   return fetch;
 }
 
-function handle(method: string, path: string, data?: unknown, token?: string): Promise<Response> {
-  const headers = new Headers();
+function handle(method: string, path: string, data?: unknown, token?: string, ip = "192.0.2.1"): Promise<Response> {
+  const headers = new Headers({ "CF-Connecting-IP": ip });
   if (data !== undefined) headers.set("Content-Type", "application/json");
   if (token !== undefined) headers.set("Authorization", `Bearer ${token}`);
   return worker.fetch(new Request(`https://relay.example.invalid${path}`, {
@@ -78,7 +84,7 @@ function handle(method: string, path: string, data?: unknown, token?: string): P
   }), testEnv);
 }
 
-async function register(token = fcmToken): Promise<{ send_token: string; manage_token: string }> {
+async function register(token = fcmToken): Promise<{ send_token: string; manage_token: string; registration_id: string }> {
   const response = await handle("POST", "/v1/registrations", { fcm_token: token });
   expect(response.status).toBe(201);
   expect(response.headers.get("Cache-Control")).toBe("no-store");
@@ -110,7 +116,8 @@ describe("push relay", () => {
 
   it("verifies the OAuth assertion, caches the token and forwards unchanged data only", async () => {
     const fetch = stubFcm();
-    const { send_token } = await register();
+    const { send_token, registration_id } = await register();
+    expect(registration_id).toMatch(/^[0-9a-f]{32}$/);
     for (let i = 0; i < 2; i++) {
       const response = await send(send_token);
       expect(response.status).toBe(202);
@@ -128,7 +135,7 @@ describe("push relay", () => {
     expect(await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key.publicKey, decodeBase64(signature), utf8.encode(`${header}.${claims}`))).toBe(true);
     const outbound = fetch.mock.calls[1][1];
     expect(new Headers(outbound.headers).get("Authorization")).toBe("Bearer fake-google-access-token");
-    expect(JSON.parse(String(outbound.body))).toEqual({ message: { token: fcmToken, data: message, android: { ttl: "300s" } } });
+    expect(JSON.parse(String(outbound.body))).toEqual({ message: { token: fcmToken, data: { ...message, registration_id }, android: { ttl: "300s" } } });
   });
 
   it("requires the app credential for refresh and allows both parties to revoke their grant", async () => {
@@ -150,10 +157,10 @@ describe("push relay", () => {
   });
 
   it("limits concurrent sends per grant atomically and resets in the next minute", async () => {
-    const first = await register();
-    const other = await register();
     const now = Date.UTC(2026, 0, 1, 0, 0, 15);
     const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    const first = await register();
+    const other = await register();
     try {
       const responses = await Promise.all(Array.from({ length: 15 }, () => send(first.send_token)));
       expect(responses.filter((response) => response.status === 202)).toHaveLength(10);
@@ -178,6 +185,7 @@ describe("push relay", () => {
     await status(await send(send_token, { ciphertext: "A".repeat(4001) }), 413, "ciphertext_too_large");
     await status(await send(send_token, { ciphertext: "A".repeat(9000) }), 413, "too_large");
     await status(await handle("POST", "/v1/registrations", { fcm_token: "" }), 400, "invalid_fcm_token");
+    await status(await handle("POST", "/v1/registrations", { fcm_token: "x".repeat(513) }), 400, "invalid_fcm_token");
     await status(await handle("POST", "/v1/registrations", { fcm_token: "x", auth: "never-forwarded" }), 400, "invalid_fcm_token");
     const streaming = new ReadableStream<Uint8Array>({ start(controller) {
       controller.enqueue(utf8.encode(" ".repeat(5000)));
@@ -229,6 +237,162 @@ describe("push relay", () => {
     const fetch = stubFcm();
     expect((await send(send_token)).status).toBe(202);
     expect(JSON.parse(String(fetch.mock.calls[0][1].body)).message.token).toBe("rotated");
+  });
+
+  it("rejects unknown routes, wrong methods, content types and Bearer formats", async () => {
+    await status(await handle("POST", "/missing"), 404, "not_found");
+    const method = await handle("GET", "/v1/send");
+    expect(method.headers.get("Allow")).toBe("POST");
+    await status(method, 405, "method_not_allowed");
+    const request = new Request("https://relay.example.invalid/v1/registrations", {
+      method: "POST", headers: { "Content-Type": "text/plain" }, body: "invalid",
+    });
+    await status(await worker.fetch(request, testEnv), 415, "unsupported_media_type");
+    for (const authorization of ["Basic " + "a".repeat(64), "Bearer short", "Bearer " + "A".repeat(64)]) {
+      const req = new Request("https://relay.example.invalid/v1/send", { method: "POST", headers: { authorization } });
+      const response = await worker.fetch(req, testEnv);
+      expect(response.headers.get("WWW-Authenticate")).toBe("Bearer");
+      await status(response, 401, "invalid_token");
+    }
+  });
+
+  it("classifies D1 daily row exhaustion separately without leaking query errors", async () => {
+    const query = vi.spyOn(env.DB, "prepare");
+    for (const [message, detail] of [
+      ["D1_ERROR: Your account has exceeded D1's free tier daily row write limit.", "daily_quota"],
+      ["D1_ERROR: Exceeded maximum DB size.", "storage_full"],
+      ["D1_ERROR: Network connection lost.", "other"],
+    ]) {
+      query.mockImplementationOnce(() => { throw new Error(message); });
+      const response = await send("a".repeat(64));
+      expect(response.status).toBe(503);
+      expect(response.headers.has("Retry-After")).toBe(detail === "daily_quota");
+      expect(await response.json()).toEqual({ error: "storage_unavailable", detail });
+    }
+  });
+
+  it("enforces atomic IP and global registration budgets without blocking existing sends", async () => {
+    const batches = vi.spyOn(env.DB, "batch");
+    const existing = await register();
+    const attempts = await Promise.all(Array.from({ length: 13 }, () =>
+      handle("POST", "/v1/registrations", { fcm_token: fcmToken })));
+    expect(attempts.filter((response) => response.status === 201)).toHaveLength(9);
+    const denied = attempts.filter((response) => response.status === 429);
+    expect(denied).toHaveLength(4);
+    expect(denied[0].headers.has("Retry-After")).toBe(true);
+    await status(denied[0], 429, "registration_limited");
+    const writes = await Promise.all(batches.mock.results.map(async ({ value }) =>
+      (await value as D1Result[]).reduce((sum, row) => sum + row.meta.rows_written, 0)));
+    expect(writes.filter((count) => count === 0)).toHaveLength(4);
+    expect(writes.filter((count) => count > 0 && count <= 5)).toHaveLength(10);
+    const day = Math.floor(Date.now() / dayMs);
+    await env.DB.prepare("UPDATE registration_budgets SET count=999 WHERE day=? AND bucket=''").bind(day).run();
+    const lastSlots = await Promise.all([2, 3].map((ip) =>
+      handle("POST", "/v1/registrations", { fcm_token: fcmToken }, undefined, `192.0.2.${ip}`)));
+    expect(lastSlots.map((response) => response.status).sort()).toEqual([201, 429]);
+    expect((await send(existing.send_token)).status).toBe(202);
+    expect(await env.DB.prepare("SELECT count FROM registration_budgets WHERE day=? AND bucket='' ")
+      .bind(day).first("count")).toBe(1000);
+    vi.spyOn(Date, "now").mockReturnValue((day + 1) * dayMs);
+    await register();
+  });
+
+  it("expires unseen and idle registrations, preserves used grants and purges old IP counters", async () => {
+    const base = Date.UTC(2026, 0, 1);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(base);
+    const never = await register();
+    const seen = await register();
+    const active = await register();
+    const stale = await register();
+    expect((await send(seen.send_token)).status).toBe(202);
+    expect((await send(active.send_token)).status).toBe(202);
+    expect((await send(stale.send_token)).status).toBe(202);
+    clock.mockReturnValue(base + 2 * dayMs);
+    for (const grant of [never, seen]) {
+      expect((await handle("PATCH", "/v1/registrations", { fcm_token: "update" }, grant.manage_token)).status).toBe(204);
+    }
+    clock.mockReturnValue(base + 3 * dayMs);
+    await status(await send(never.send_token), 401, "invalid_token");
+    expect((await send(active.send_token)).status).toBe(202);
+    await worker.scheduled(createScheduledController({ scheduledTime: Date.now() }), testEnv);
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM registrations").first("n")).toBe(3);
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM registration_budgets").first("n")).toBe(0);
+    clock.mockReturnValue(base + 90 * dayMs);
+    await worker.scheduled(createScheduledController({ scheduledTime: Date.now() }), testEnv);
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM registrations").first("n")).toBe(2);
+    await status(await send(stale.send_token), 401, "invalid_token");
+    expect((await send(seen.send_token)).status).toBe(202);
+    expect((await send(active.send_token)).status).toBe(202);
+  });
+
+  it("authenticates ciphertext against its grant, and supports rolling the keyring", async () => {
+    const first = await register();
+    const other = await register();
+    const firstHash = await hashCapability("send", first.send_token);
+    const otherHash = await hashCapability("send", other.send_token);
+    const encrypted = await env.DB.prepare("SELECT fcm_ciphertext FROM registrations WHERE send_hash=?")
+      .bind(otherHash).first("fcm_ciphertext");
+    await env.DB.prepare("UPDATE registrations SET fcm_ciphertext=?1 WHERE send_hash=?2").bind(encrypted, firstHash).run();
+    await status(await send(first.send_token), 500, "internal_error");
+    expect(await env.DB.prepare("SELECT minute_count FROM registrations WHERE send_hash=?")
+      .bind(firstHash).first("minute_count")).toBe(1);
+    testEnv.FCM_REGISTRATION_KEYS = JSON.stringify({ v1: key1, v2: key2 });
+    testEnv.FCM_REGISTRATION_KEY_VERSION = "v2";
+    expect((await send(other.send_token)).status).toBe(202);
+    expect((await handle("PATCH", "/v1/registrations", { fcm_token: "renewed" }, first.manage_token)).status).toBe(204);
+    testEnv.FCM_REGISTRATION_KEYS = JSON.stringify({ v2: key2 });
+    await status(await send(other.send_token), 500, "internal_error");
+    expect(await env.DB.prepare("SELECT minute_count FROM registrations WHERE send_hash=?")
+      .bind(otherHash).first("minute_count")).toBe(2);
+    expect((await send(first.send_token)).status).toBe(202);
+  });
+
+  it("maps permanent configuration and OAuth errors to 500 and clamps OAuth cache age", async () => {
+    const { send_token } = await register();
+    const project = testEnv.FCM_PROJECT_ID;
+    const fail = stubFcm(undefined, () => Response.json({ error: "invalid_grant" }, { status: 400 }));
+    Reflect.deleteProperty(testEnv, "FCM_PROJECT_ID");
+    await status(await send(send_token), 500, "fcm_configuration_error");
+    testEnv.FCM_PROJECT_ID = "replace-with-firebase-project-id";
+    await status(await send(send_token), 500, "fcm_configuration_error");
+    expect(fail).not.toHaveBeenCalled();
+    testEnv.FCM_PROJECT_ID = project;
+    await status(await send(send_token), 500, "fcm_configuration_error");
+    expect(fail.mock.calls.map(([url]) => url)).toEqual([oauth]);
+    const start = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    const success = stubFcm(undefined, () => Response.json({ access_token: "fake", expires_in: 7200, token_type: "Bearer" }));
+    expect((await send(send_token)).status).toBe(202);
+    clock.mockReturnValue(start + 3_539_999);
+    expect((await send(send_token)).status).toBe(202);
+    clock.mockReturnValue(start + 3_540_000);
+    expect((await send(send_token)).status).toBe(202);
+    expect(success.mock.calls.map(([url]) => url)).toEqual([oauth, fcm, fcm, oauth, fcm]);
+  });
+
+  it("maps plain 404, forwards Retry-After, handles timeout and deletes only explicit invalid tokens", async () => {
+    const { send_token } = await register();
+    stubFcm(() => new Response("missing", { status: 404 }));
+    await status(await send(send_token), 502, "fcm_rejected");
+    for (const retryAfter of ["65", "Wed, 09 Dec 2026 12:00:00 GMT"]) {
+      stubFcm(() => new Response(null, { status: 429, headers: { "Retry-After": retryAfter } }));
+      const limited = await send(send_token);
+      expect(limited.headers.get("Retry-After")).toBe(retryAfter);
+      await status(limited, 503, "fcm_unavailable");
+    }
+    const timer = vi.spyOn(AbortSignal, "timeout").mockImplementation(() => AbortSignal.abort(new DOMException("timeout", "TimeoutError")));
+    stubFcm((init) => { init.signal?.throwIfAborted(); throw new Error("expected a timeout signal"); });
+    await status(await send(send_token), 503, "fcm_unavailable");
+    expect(timer).toHaveBeenCalledWith(5000);
+    timer.mockRestore();
+    const invalidToken = (message: string) => Response.json({ error: { message, details: [{
+      "@type": "type.googleapis.com/google.firebase.fcm.v1.FcmError", errorCode: "INVALID_ARGUMENT",
+    }] } }, { status: 400 });
+    stubFcm(() => invalidToken("Generic FCM invalid argument"));
+    await status(await send(send_token), 502, "fcm_rejected");
+    stubFcm(() => invalidToken("The registration token is not a valid FCM registration token"));
+    await status(await send(send_token), 410, "invalid_registration");
+    await status(await send(send_token), 401, "invalid_token");
   });
 
   it("fails without sending on OAuth errors, and remints after FCM rejects the cached token", async () => {

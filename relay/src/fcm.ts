@@ -13,6 +13,7 @@ interface ServiceAccount {
 
 // Only completed credential data is reusable across requests. Never cache fetch promises.
 let cached: { account: ServiceAccount; value: string; expiresAt: number } | undefined;
+class OAuthConfigurationError extends Error {}
 
 export async function signAssertion(email: string, pem: string, now: number): Promise<string> {
   const match = /^-----BEGIN PRIVATE KEY-----\s+([A-Za-z0-9+/=\s]+)-----END PRIVATE KEY-----\s*$/.exec(pem);
@@ -32,7 +33,12 @@ async function getAccessToken(account: ServiceAccount): Promise<string> {
   if (cached && cached.expiresAt > now + refreshMarginMs && cached.account.email === account.email &&
       cached.account.privateKey === account.privateKey) return cached.value;
 
-  const assertion = await signAssertion(account.email, account.privateKey, now);
+  let assertion: string;
+  try {
+    assertion = await signAssertion(account.email, account.privateKey, now);
+  } catch {
+    throw new OAuthConfigurationError();
+  }
   const response = await fetch(oauthUrl, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -41,50 +47,80 @@ async function getAccessToken(account: ServiceAccount): Promise<string> {
     signal: AbortSignal.timeout(timeoutMs),
   });
   if (!response.ok) {
-    await response.body?.cancel();
+    if (response.status === 400 || response.status === 401 || response.status === 403) {
+      const data = await boundedJson(response, 8192).catch(() => undefined);
+      if (response.status !== 400 || (typeof data?.error === "string" && [
+        "invalid_grant", "invalid_client", "unauthorized_client", "invalid_scope", "unsupported_grant_type", "invalid_request",
+      ].includes(data.error))) throw new OAuthConfigurationError();
+    } else {
+      await response.body?.cancel();
+    }
     throw new Error("oauth rejected assertion");
   }
   const data = await boundedJson(response, 8192);
   const value = data.access_token;
   const seconds = data.expires_in;
   if (typeof value !== "string" || !/^[A-Za-z0-9_~.+/=-]+$/.test(value) || value.length > 4096 ||
-      typeof seconds !== "number" || !Number.isSafeInteger(seconds) || seconds < 1 || seconds > 3600 ||
+      typeof seconds !== "number" || !Number.isSafeInteger(seconds) || seconds < 1 ||
       typeof data.token_type !== "string" || data.token_type.toLowerCase() !== "bearer") {
     throw new Error("invalid oauth response");
   }
-  cached = { account, value, expiresAt: now + seconds * 1000 };
+  cached = { account, value, expiresAt: now + Math.min(seconds, 3600) * 1000 };
   return value;
 }
 
-type FcmResult = "accepted" | "unregistered" | "unavailable" | "rejected";
+type FcmResult = { kind: "accepted" | "unregistered" | "invalid_registration" | "rejected" | "configuration_error" } |
+  { kind: "unavailable"; retryAfter?: string };
 
-export async function deliverFcm(env: Env, token: string, ciphertext: string): Promise<FcmResult> {
-  const project = env.FCM_PROJECT_ID;
-  if (project === "replace-with-firebase-project-id" || !/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(project) ||
-      !env.FCM_CLIENT_EMAIL || !env.FCM_PRIVATE_KEY) return "unavailable";
+export function fcmConfigured(env: Env): boolean {
+  return typeof env.FCM_PROJECT_ID === "string" && env.FCM_PROJECT_ID !== "replace-with-firebase-project-id" &&
+    /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(env.FCM_PROJECT_ID) &&
+    /^[^@\s]+@[^@\s]+$/.test(env.FCM_CLIENT_EMAIL ?? "") && Boolean(env.FCM_PRIVATE_KEY);
+}
+
+function retryAfterHeader(value: string | null): string | undefined {
+  if (!value) return;
+  if (/^\d{1,10}$/.test(value)) return value;
+  if (!/^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(value)) return;
+  const date = new Date(value);
+  if (Number.isFinite(date.getTime()) && date.toUTCString() === value) return value;
+}
+
+export async function deliverFcm(env: Env, token: string, ciphertext: string, registrationId: string): Promise<FcmResult> {
+  if (!fcmConfigured(env)) return { kind: "configuration_error" };
 
   try {
     const accessToken = await getAccessToken({ email: env.FCM_CLIENT_EMAIL, privateKey: env.FCM_PRIVATE_KEY });
-    const response = await fetch(`https://fcm.googleapis.com/v1/projects/${project}/messages:send`, {
+    const signal = AbortSignal.timeout(timeoutMs);
+    const response = await fetch(`https://fcm.googleapis.com/v1/projects/${env.FCM_PROJECT_ID}/messages:send`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${accessToken}` },
-      body: JSON.stringify({ message: { token, data: { ciphertext }, android: { ttl: "300s" } } }),
+      body: JSON.stringify({ message: { token, data: { ciphertext, registration_id: registrationId }, android: { ttl: "300s" } } }),
       redirect: "error",
-      signal: AbortSignal.timeout(timeoutMs),
+      signal,
     });
-    if (response.status === 404) {
-      const { error } = await boundedJson(response, 8192);
-      if (isObject(error) && Array.isArray(error.details) && error.details.some((detail: unknown) =>
-        isObject(detail) && detail["@type"] === "type.googleapis.com/google.firebase.fcm.v1.FcmError" &&
-        detail.errorCode === "UNREGISTERED")) return "unregistered";
-      return "rejected";
+    if (response.status === 404 || response.status === 400) {
+      const data = await boundedJson(response, 8192).catch(() => undefined);
+      signal.throwIfAborted();
+      const error = data?.error;
+      const hasCode = (code: string) => isObject(error) && Array.isArray(error.details) &&
+        error.details.some((detail: unknown) => isObject(detail) &&
+          detail["@type"] === "type.googleapis.com/google.firebase.fcm.v1.FcmError" && detail.errorCode === code);
+      if (response.status === 404 && hasCode("UNREGISTERED")) return { kind: "unregistered" };
+      // INVALID_ARGUMENT alone can refer to the message; delete only for Google's explicit invalid-token response.
+      if (response.status === 400 && hasCode("INVALID_ARGUMENT") && isObject(error) &&
+        error.message === "The registration token is not a valid FCM registration token") {
+        return { kind: "invalid_registration" };
+      }
+      return { kind: "rejected" };
     }
     await response.body?.cancel();
-    if (response.ok) return "accepted";
+    if (response.ok) return { kind: "accepted" };
     if (response.status === 401 && cached?.value === accessToken) cached = undefined;
-    if (response.status === 401 || response.status === 429 || response.status >= 500) return "unavailable";
-    return "rejected";
-  } catch {
-    return "unavailable";
+    if (response.status === 429) return { kind: "unavailable", retryAfter: retryAfterHeader(response.headers.get("Retry-After")) };
+    if (response.status === 401 || response.status >= 500) return { kind: "unavailable" };
+    return { kind: "rejected" };
+  } catch (err) {
+    return { kind: err instanceof OAuthConfigurationError ? "configuration_error" : "unavailable" };
   }
 }

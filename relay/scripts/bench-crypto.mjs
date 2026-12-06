@@ -61,7 +61,8 @@ if (process.argv[2] === "sign") {
       throw new Error("Unexpected destination");
     };
     async function forward(account) {
-      if (await deliverFcm(account, "test-registration", "A".repeat(4000)) !== "accepted") throw new Error("Benchmark failed");
+      const result = await deliverFcm(account, "test-registration", "A".repeat(4000), "a".repeat(32));
+      if (result.kind !== "accepted") throw new Error("Benchmark failed");
     }
     const cold = [];
     const cached = [];

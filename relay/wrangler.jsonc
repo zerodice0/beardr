@@ -14,14 +14,16 @@
     }
   ],
   "vars": {
-    "FCM_PROJECT_ID": "replace-with-firebase-project-id"
+    "FCM_PROJECT_ID": "replace-with-firebase-project-id",
+    "FCM_REGISTRATION_KEY_VERSION": "v1"
   },
   "secrets": {
-    "required": ["FCM_CLIENT_EMAIL", "FCM_PRIVATE_KEY", "FCM_REGISTRATION_KEY"]
+    "required": ["FCM_CLIENT_EMAIL", "FCM_PRIVATE_KEY", "FCM_REGISTRATION_KEYS"]
   },
+  "triggers": { "crons": ["7 * * * *"] },
   "observability": {
     "enabled": true,
     "logs": { "enabled": true, "invocation_logs": false },
-    "traces": { "enabled": true, "head_sampling_rate": 0.01 }
+    "traces": { "enabled": false }
   }
 }
