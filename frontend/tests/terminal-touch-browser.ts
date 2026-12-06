@@ -298,6 +298,29 @@ export async function checkMobileLinks(browser: Browser, origin: string) {
     await dialog.waitFor({ state: 'hidden' });
     assert.deepEqual(await openedLinks(page), [...expected, openArgs(popupUrl)]);
     assert.deepEqual(await focusWithoutKeyboard(), [true, 'none']);
+
+    await page.evaluate(() => { window.allowTerminalPopup = false; });
+    const currentCols = Number((await page.locator('#dimensions').textContent())?.split('×')[0]);
+    const prefix = 'https://clip.test/#';
+    const clippedUrl = `${prefix}https://docs.test/`;
+    await write(page, `\x1b[2J\x1b[1;${currentCols - prefix.length + 1}H${linkText(clippedUrl, clippedUrl)}`);
+    await tap(3, 2);
+    const beforeScroll = [...expected, openArgs(popupUrl), openArgs(clippedUrl)];
+    assert.deepEqual(await openedLinks(page), beforeScroll, 'A fully visible matching label opens immediately');
+    await write(page, '\x1b[999;1H\r\n'); // Move the prefix into scrollback without modifying the rest of the hyperlink.
+    await tap(3, 1);
+    await dialog.waitFor();
+    assert.equal(await dialog.locator('strong').textContent(), 'clip.test');
+    assert.deepEqual(await openedLinks(page), beforeScroll, 'An offscreen part of the label cannot suppress confirmation');
+    await cancel.tap();
+
+    const ipv4Url = 'https://0x7f.1/guide';
+    await write(page, `\x1b[2J\x1b[6;1H${linkText(ipv4Url, 'https://127.0.0.1/guide')}`);
+    await tap(3, 6);
+    await dialog.waitFor();
+    assert.equal(await dialog.locator('strong').textContent(), '127.0.0.1');
+    assert.deepEqual(await openedLinks(page), beforeScroll, 'A raw ambiguous destination cannot bypass confirmation');
+    await cancel.tap();
   } finally {
     await cdp.detach();
     await page.close();

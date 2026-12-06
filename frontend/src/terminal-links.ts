@@ -3,22 +3,43 @@ import { UrlRegexProvider, type Terminal } from '@zerodice0/ghostty-web';
 export type TerminalPoint = { clientX: number; clientY: number };
 export type LinkHit = { link: string; key: string; confirmHost?: string };
 
-function httpUrl(link: string | null) {
+function parseHttpUrl(link: string | null) {
   if (!link) return;
   try {
     const url = new URL(link);
-    if (url.protocol === 'https:' || url.protocol === 'http:') return url.href;
+    if (url.protocol === 'https:' || url.protocol === 'http:') return url;
   } catch { /* Not a usable destination. */ }
+}
+
+const httpUrl = (link: string | null) => parseHttpUrl(link)?.href;
+
+function comparisonHref(source: string, parsed: URL) {
+  const parts = /^https?:\/\/([^/?#\\]+)([\s\S]*)$/i.exec(source);
+  if (!parts || /[\uFEFF\\\t\r\n]/u.test(source)) return;
+  const [, authority, suffix] = parts;
+  const rawHost = authority.slice(authority.lastIndexOf('@') + 1).replace(/:\d*$/, '');
+  // Legacy IPv4 spellings and transitional IDNA mappings can send different
+  // clients to different hosts. Don't use these spellings to skip confirmation.
+  if (/^\d+(?:\.\d+){3}$/.test(parsed.hostname) && rawHost !== parsed.hostname) return;
+  if (/[ßẞς\u200C\u200D]/u.test(decodeURIComponent(rawHost))) return;
+  // Clients disagree on whether to encode these literal path/fragment characters.
+  const fragment = suffix.indexOf('#');
+  if (/[|^]/.test(suffix.split(/[?#]/, 1)[0]) || fragment !== -1 && /[^\p{ASCII}]/u.test(suffix.slice(fragment + 1))) return;
+  // Checking the serialized delimiters also preserves an empty query or fragment.
+  return /[?#]/.test(parsed.href) ? parsed.href : parsed.href.replace(/\/$/, '');
 }
 
 export function osc8ConfirmationHost(label: string | undefined, destination: string): string | undefined {
   const actual = new URL(destination);
+  if (label?.includes('\uFEFF') || destination.includes('\uFEFF')) return actual.hostname;
   const text = label?.trim();
   if (text) {
     const scheme = /^[a-z][a-z\d+.-]*:/i.test(text);
     const hostWithPort = /^[^/?#:@]+:\d+(?:[/?#]|$)/.test(text) && !/^https?:/i.test(text);
-    const visible = httpUrl(scheme && !hostWithPort ? text : `https://${text}`);
-    if (visible && visible.replace(/\/$/, '') === actual.href.replace(/\/$/, '')) return;
+    const source = scheme && !hostWithPort ? text : `https://${text}`;
+    const visible = parseHttpUrl(source);
+    const comparable = visible && comparisonHref(source, visible);
+    if (comparable && comparable === comparisonHref(destination.trim(), actual)) return;
   }
   return actual.hostname;
 }
@@ -151,7 +172,7 @@ function inferredLink(terminal: Terminal, hitRow: number, hitCol: number): LinkH
   return result;
 }
 
-function osc8Link(terminal: Terminal, row: number, col: number, line: BufferLine): LinkHit | undefined {
+function osc8Link(terminal: Terminal, row: number, col: number, line: BufferLine, viewportStart: number): LinkHit | undefined {
   const wasm = terminal.wasmTerm!;
   const buffer = terminal.buffer.active;
   const history = buffer.length - terminal.rows;
@@ -159,8 +180,10 @@ function osc8Link(terminal: Terminal, row: number, col: number, line: BufferLine
     ? wasm.getScrollbackHyperlinkUri(y, x) : wasm.getHyperlinkUri(y - history, x);
   const id = line.getCell(col)?.getHyperlinkId();
   const uri = uriAt(row, col);
+  if (!uri) return;
   const link = httpUrl(uri);
   if (!link) return;
+  const viewportEnd = viewportStart + terminal.rows;
 
   // Ghostty currently exposes hyperlink IDs as a flag, so also compare the
   // raw URI to keep neighboring links with different destinations separate.
@@ -183,7 +206,7 @@ function osc8Link(terminal: Terminal, row: number, col: number, line: BufferLine
       if (x > 0 && part?.getCell(x - 1)?.getWidth() === 2) x--;
       const cell = part?.getCell(x);
       if (!cell || cell.getHyperlinkId() !== id || uriAt(y, x) !== uri) break;
-      if (--remaining < 0 || cell.isInvisible()) { remaining = -1; break; }
+      if (--remaining < 0 || y < viewportStart || y >= viewportEnd || cell.isInvisible()) { remaining = -1; break; }
       if (direction < 0 || y !== row || x !== col) {
         text.push(y < history ? wasm.getScrollbackGraphemeString(y, x) : wasm.getGraphemeString(y - history, x));
       }
@@ -192,7 +215,7 @@ function osc8Link(terminal: Terminal, row: number, col: number, line: BufferLine
     return direction === -1 ? text.reverse().join('') : text.join('');
   }
   const label = read(-1) + read(1);
-  return { link, key: `${buffer.type}:osc:${id}`, confirmHost: osc8ConfirmationHost(remaining < 0 ? undefined : label, link) };
+  return { link, key: `${buffer.type}:osc:${id}`, confirmHost: osc8ConfirmationHost(remaining < 0 ? undefined : label, uri) };
 }
 
 export function terminalLinkHit(terminal: Terminal, canvas: HTMLCanvasElement) {
@@ -210,12 +233,13 @@ export function terminalLinkHit(terminal: Terminal, canvas: HTMLCanvasElement) {
     if (!hit) return;
     const { col, row } = hit;
     const buffer = terminal.buffer.active;
-    const bufferRow = terminalBufferStart(terminal) + row;
+    const viewportStart = terminalBufferStart(terminal);
+    const bufferRow = viewportStart + row;
     const line = buffer.getLine(bufferRow);
     if (!line?.getCell(col)) return;
     const oscCol = col > 0 && line.getCell(col - 1)?.getWidth() === 2 ? col - 1 : col;
     // An explicit OSC 8 destination takes precedence even over a URL label.
-    if (line.getCell(oscCol)?.getHyperlinkId()) return osc8Link(terminal, bufferRow, oscCol, line);
+    if (line.getCell(oscCol)?.getHyperlinkId()) return osc8Link(terminal, bufferRow, oscCol, line, viewportStart);
 
     // Prefer real VT wrap metadata; otherwise check whether a redraw left a
     // URL at the edge with a plausible continuation on the next physical row.
