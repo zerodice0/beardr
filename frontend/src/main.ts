@@ -12,7 +12,7 @@ import { agentStatus, displayText, headingStateNames, paneColor, paneHeading, st
 import { bindPaneHeadingGesture } from './pane-heading-gesture.ts';
 import { createPaneShortcuts, paneKey } from './pane-shortcuts.ts';
 import './pane-shortcuts.css';
-import { focusTerminalKeyboard, keyboardTargetHit } from './terminal-keyboard.ts';
+import { bindTerminalKeyboard, keyboardTargetHit } from './terminal-keyboard.ts';
 import { terminalLinkHit } from './terminal-links.ts';
 import { bindTerminalPaste } from './terminal-paste.ts';
 import { bindTerminalPinch } from './terminal-pinch.ts';
@@ -169,7 +169,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     try { graphicsCheckbox.checked = storage?.getItem(graphicsPreference) !== 'false'; } catch { /* Keep the default if storage is blocked. */ }
   }
   let session: { pane: PaneInfo; terminal: Terminal; events: AbortController; stream?: Stream; cancelPaste?: () => void;
-    checkSelection?: () => void;
+    checkSelection?: () => void; focusKeyboard?: () => void;
     graphics?: ReturnType<typeof connectTerminalGraphics>; graphicsViewer?: GraphicsViewer; connected?: boolean;
     scroll?: ReturnType<typeof bindTerminalScroll>;
     observer?: ResizeObserver; fitToContainer?: () => void; finished?: boolean; attempt: number } | undefined;
@@ -357,7 +357,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
   });
   openKeyboard.addEventListener('click', () => {
     if (ready && session && !preferences.keybarCollapsed) {
-      focusTerminalKeyboard(session.terminal, container.querySelector('textarea'));
+      session.focusKeyboard?.();
     }
   });
   const pathKey = (hostId: string) => `beardr.pi.path.v1:${hostId}`;
@@ -728,6 +728,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
       terminal.open(container);
       const input = container.querySelector('textarea');
       input?.setAttribute('aria-label', `${displayText(pane.label, 80) || pane.paneId} 터미널 입력`);
+      const focusKeyboard = current.focusKeyboard = bindTerminalKeyboard(terminal, container, input, current.events.signal);
       const canvas = container.querySelector('canvas');
       const selection = canvas && createTerminalSelection(terminal, canvas, container, terminalCopy, current.events.signal,
         () => showNotice('선택한 텍스트를 복사하지 못했습니다. 클립보드 권한을 확인하세요.'));
@@ -768,7 +769,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
       if (canvas && selection) bindTerminalTouch(container, canvas, current.events.signal, terminalLinkHit(terminal, canvas), selection, {
         hit: point => session === current && ready && !pinching() && (current.scroll?.atBottom() ?? true) &&
           keyboardTargetHit(terminal, canvas, point, paneProfile(current.pane.agent) === 'pi'),
-        open: () => focusTerminalKeyboard(terminal, input),
+        open: focusKeyboard,
       });
       syncGraphics();
       imageAttachment.setTarget(stream);

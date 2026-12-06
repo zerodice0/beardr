@@ -98,7 +98,8 @@ export async function checkKeyboardViewport(browser: Browser, origin: string) {
         assert.deepEqual(await grid(), initialGrid, 'page zoom must not be mistaken for the keyboard');
         await setVisualViewport(page, phone.height);
       }
-      await input.focus();
+      await page.getByRole('button', { name: '키보드 열기', exact: true }).tap();
+      assert.equal(await input.getAttribute('inputmode'), 'text');
       async function resize(height: number) {
         if (visualOnly) return setVisualViewport(page, height);
         // setViewportSize updates layout before Chromium delivers the native resize event.
@@ -165,6 +166,8 @@ export async function checkKeyboardViewport(browser: Browser, origin: string) {
       assert.deepEqual(await grid(), initialGrid);
       assert.deepEqual(await resizes(), [opened, collapsed, opened, initialGrid]);
       assert.ok(await cursorInLastRow(initialGrid[1]) <= (await deck.boundingBox())!.y);
+      assert.equal(await input.getAttribute('inputmode'), 'none', 'Restoring the viewport clears the soft keyboard mode');
+      assert.equal(await input.evaluate(el => document.activeElement === el), true);
       assert.deepEqual(errors, []);
     } finally { await page.close(); }
   }

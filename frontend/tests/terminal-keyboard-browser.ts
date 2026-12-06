@@ -12,6 +12,7 @@ declare global {
     keyboardFixtureAgent?: 'pi';
     openedTerminalLinks: unknown[][];
     allowTerminalPopup: boolean;
+    terminalKeyboardViewport: EventTarget & { height: number; offsetTop: number; scale: number };
   }
 }
 
@@ -63,6 +64,17 @@ async function setupFixture(page: Page, agent?: 'pi') {
       start(new KeyboardTransport()).catch(showStartupError);` }));
 }
 
+async function mockKeyboardViewport(page: Page) {
+  await page.addInitScript(() => {
+    window.terminalKeyboardViewport = Object.assign(new EventTarget(), { height: 844, offsetTop: 0, scale: 1 });
+    Object.defineProperty(window, 'visualViewport', { value: window.terminalKeyboardViewport });
+  });
+  return (height: number) => page.evaluate(value => {
+    window.terminalKeyboardViewport.height = value;
+    window.terminalKeyboardViewport.dispatchEvent(new Event('resize'));
+  }, height);
+}
+
 const oscUrl = 'https://osc.test/destination';
 const autoUrl = 'http://auto.test/m';
 const openArgs = (url: string) => [url, '_blank', 'noopener,noreferrer'];
@@ -81,6 +93,7 @@ export async function checkKeyboardOpen(browser: Browser, origin: string) {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   const cdp = await page.context().newCDPSession(page);
   try {
+    const setKeyboardHeight = await mockKeyboardViewport(page);
     await setupFixture(page);
     const canvas = page.locator('#terminal canvas');
     const editor = page.locator('#terminal textarea');
@@ -98,7 +111,10 @@ export async function checkKeyboardOpen(browser: Browser, origin: string) {
       const active = document.activeElement;
       return active instanceof HTMLElement && (active.isContentEditable || active.matches('textarea, input'));
     }), false, reason);
-    const editorFocused = async () => assert.equal(await editor.evaluate(el => document.activeElement === el), true);
+    const mode = () => editor.getAttribute('inputmode');
+    const keyboardEnabled = async () => assert.deepEqual(
+      await editor.evaluate(el => [el.getAttribute('inputmode'), document.activeElement === el]), ['text', true]);
+    const keyboardSuppressed = async (reason: string) => assert.equal(await mode(), 'none', reason);
     const inputs = () => page.evaluate(() => window.keyboardFixture.inputs);
 
     await page.goto(origin);
@@ -115,6 +131,7 @@ export async function checkKeyboardOpen(browser: Browser, origin: string) {
     await page.evaluate(() => window.keyboardFixture.ready(true));
     await ready();
     await noEditor('A writable attach does not open the keyboard automatically');
+    await keyboardSuppressed('The idle editor suppresses the soft keyboard');
     await tap(19, 5);
     await tap(10, 9);
     await noEditor('Other cells on the cursor row and column must stay closed');
@@ -129,8 +146,28 @@ export async function checkKeyboardOpen(browser: Browser, origin: string) {
     await noEditor('A normal key bar action should send a key without focusing the editor');
     await page.waitForFunction(() => window.keyboardFixture.inputs.length === 1);
 
-    const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd', points: { x: number; y: number }[]) =>
+    const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd' | 'touchCancel', points: { x: number; y: number }[]) =>
       cdp.send('Input.dispatchTouchEvent', { type, touchPoints: points.map((point, id) => ({ ...point, id })) });
+    const cursor = await position(10, 5);
+    for (const [dx, dy, label] of [[0, 140, 'scroll'], [0, 12, 'short flick'], [40, 0, 'horizontal drag']] as const) {
+      await touch('touchStart', [cursor]);
+      await touch('touchMove', [{ x: cursor.x + dx, y: cursor.y + dy }]);
+      await touch('touchEnd', []);
+      await keyboardSuppressed(label);
+    }
+    await touch('touchStart', [cursor]);
+    await touch('touchCancel', []);
+    await keyboardSuppressed('Cancelled cursor tap');
+    // Simulate leaked renderer/compatibility focus on either package version.
+    await canvas.evaluate(target => {
+      target.dispatchEvent(new Event('touchend', { bubbles: true, cancelable: true }));
+      target.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+    });
+    assert.equal(await editor.evaluate(el => document.activeElement === el), true);
+    await keyboardSuppressed('Renderer focus cannot open a soft keyboard');
+    await page.keyboard.press('x');
+    await page.waitForFunction(() => window.keyboardFixture.inputs.some(input => input.kind === 'raw' && input.data === 'x'));
+    await editor.blur();
     await page.evaluate(text => window.keyboardFixture.write(text),
       `\x1b[5;10H${linkText(oscUrl, 'Open docs')}\x1b[6;1H😀 ${autoUrl}\x1b[7;1H${linkText('mailto:a@example.test', 'https://cover.test/label')}\x1b[5;10H`);
     await settle();
@@ -183,6 +220,7 @@ export async function checkKeyboardOpen(browser: Browser, origin: string) {
     await touch('touchMove', [start, { ...second, x: second.x + 20 }]);
     await touch('touchEnd', []);
     await noEditor('A pinch starting at the cursor cannot open the keyboard');
+    await keyboardSuppressed('Two fingers must never arm the editor');
     await touch('touchStart', [await position(10, 5)]);
     await page.waitForTimeout(650);
     await touch('touchEnd', []);
@@ -207,40 +245,47 @@ export async function checkKeyboardOpen(browser: Browser, origin: string) {
     await toggle.tap();
     assert.equal(await open.isVisible(), false);
     await tap(10, 5);
-    await editorFocused();
+    await keyboardEnabled();
     const focusEvents = () => editor.getAttribute('data-focus-events');
-    // Android Back leaves the native editor focused. Model that DOM state and
-    // verify both explicit gestures request a fresh focus without losing input.
+    // Android Back restores the viewport while the editor can remain focused.
     await editor.evaluate(el => {
       el.dataset.focusEvents = '';
       for (const type of ['blur', 'focus']) {
         el.addEventListener(type, () => { el.dataset.focusEvents += ` ${type}`; });
       }
     });
+    await setKeyboardHeight(540);
+    await setKeyboardHeight(844);
+    await keyboardSuppressed('Back clears text mode without blurring');
+    assert.equal(await focusEvents(), '');
     await tap(10, 5);
-    await editorFocused();
+    await keyboardEnabled();
     assert.equal(await focusEvents(), ' blur focus');
     await toggle.tap();
     await open.tap();
-    await editorFocused();
+    await keyboardEnabled();
     assert.equal(await focusEvents(), ' blur focus blur focus');
     await cdp.send('Input.imeSetComposition', { text: '한', selectionStart: 1, selectionEnd: 1 });
     const preedit = page.locator('.ghostty-composition-view');
     await preedit.waitFor();
     assert.equal(await preedit.textContent(), '한');
+    await setKeyboardHeight(540);
+    await setKeyboardHeight(844);
+    assert.equal(await mode(), 'text', 'Viewport restoration must not change the mode during IME');
     const beforeTap = await inputs();
     await tap(10, 5);
     await open.tap();
     assert.equal(await focusEvents(), ' blur focus blur focus', 'Opening the keyboard must not blur during IME');
     await tap(4, 6);
     assert.deepEqual(await openedLinks(page), [openArgs(oscUrl), openArgs(autoUrl), openArgs(autoUrl)]);
-    await editorFocused();
+    await keyboardEnabled();
     assert.equal(await preedit.textContent(), '한');
     assert.deepEqual(await inputs(), beforeTap, 'A link tap must not send or discard an in-progress composition');
     await cdp.send('Input.insertText', { text: '한글' });
     await preedit.waitFor({ state: 'hidden' });
     await page.waitForFunction(() => window.keyboardFixture.inputs.some(input => input.kind === 'raw' && input.data === '한글'));
     assert.deepEqual((await inputs()).slice(beforeTap.length), [{ kind: 'raw', data: '한글' }]);
+    await page.waitForFunction(() => document.querySelector('textarea')?.inputMode === 'none');
 
     await editor.blur();
     await page.evaluate(() => window.keyboardFixture.write('\x1b[8;12H\x1b[?25l'));
@@ -249,17 +294,18 @@ export async function checkKeyboardOpen(browser: Browser, origin: string) {
     await tap(12, 8);
     await noEditor('Neither the old cursor cell nor a hidden cursor cell is a target');
     await open.tap();
-    await editorFocused();
+    await keyboardEnabled();
     await cdp.send('Input.insertText', { text: '버튼' });
     await page.waitForFunction(() => window.keyboardFixture.inputs.some(input => input.kind === 'raw' && input.data === '버튼'));
 
     await editor.blur();
+    await keyboardSuppressed('A native blur clears text mode');
     await page.evaluate(() => window.keyboardFixture.write('\x1b[?25h'));
     await settle();
     await tap(10, 5);
     await noEditor('Moving the cursor must remove the old hit target');
     await tap(12, 8);
-    await editorFocused();
+    await keyboardEnabled();
     await editor.blur();
     await page.evaluate(() => window.keyboardFixture.end());
     await open.locator('xpath=self::*[@disabled]').waitFor();
@@ -283,6 +329,7 @@ export async function checkKeyboardOpen(browser: Browser, origin: string) {
 export async function checkPiKeyboardOpen(browser: Browser, origin: string) {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   try {
+    const setKeyboardHeight = await mockKeyboardViewport(page);
     await setupFixture(page, 'pi');
     await page.goto(origin);
     await page.locator('#terminal canvas').waitFor();
@@ -313,13 +360,19 @@ export async function checkPiKeyboardOpen(browser: Browser, origin: string) {
     assert.equal(await tap(2, 6), false, 'A link inside the editor takes priority');
     assert.deepEqual(await openedLinks(page), [openArgs(oscUrl)]);
     assert.equal(await tap(20, 6), true, 'The entire enclosed second row is input');
+    assert.equal(await input.getAttribute('inputmode'), 'text');
     await input.blur();
+    assert.equal(await input.getAttribute('inputmode'), 'none');
     await input.evaluate(el => {
       el.dataset.focusEvents = '';
       for (const type of ['blur', 'focus']) el.addEventListener(type, () => { el.dataset.focusEvents += ` ${type}`; });
     });
     assert.equal(await tap(20, 5), true, 'The entire hidden-caret row is input');
+    await setKeyboardHeight(540);
+    await setKeyboardHeight(844);
+    assert.equal(await input.getAttribute('inputmode'), 'none');
     assert.equal(await tap(22, 6), true, 'A second tap can renew focus after Android Back');
+    assert.equal(await input.getAttribute('inputmode'), 'text');
     assert.equal(await input.getAttribute('data-focus-events'), ' focus blur focus');
     await input.blur();
     await page.evaluate(() => new Promise<void>(done => {
@@ -366,7 +419,10 @@ export async function checkDesktopLinks(browser: Browser, origin: string) {
     const osc = await cellPosition(page, 3, 5);
     const auto = await cellPosition(page, 3, 6);
     const click = (point: { x: number; y: number }) => page.mouse.click(point.x, point.y);
+    const editor = page.locator('#terminal textarea');
+    await editor.blur();
     await click(osc);
+    assert.deepEqual(await editor.evaluate(el => [el.getAttribute('inputmode'), document.activeElement === el]), [null, true]);
     await click(auto);
     await settle();
     assert.deepEqual(await openedLinks(page), [], 'Plain desktop clicks must not open links');

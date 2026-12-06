@@ -377,7 +377,27 @@ export async function checkMobileSelection(browser: Browser, origin: string) {
       assert.equal(await editor.evaluate(el => document.activeElement === el && el.dataset.copyBlur === 'false'), true,
         'Tapping copy does not blur an already focused terminal editor');
     }
-    await editor.evaluate(el => el.blur());
+    await page.getByRole('button', { name: '키보드 열기', exact: true }).tap();
+    assert.equal(await editor.getAttribute('inputmode'), 'text');
+    // Deny direct copy as well so the fallback must blur and restore the editor.
+    await editor.evaluate(el => {
+      const exec = document.execCommand.bind(document);
+      document.execCommand = (command, ...args) => {
+        if (command === 'copy' && document.activeElement === el) return false;
+        if (command === 'copy' && document.activeElement instanceof HTMLTextAreaElement) {
+          el.dataset.copyFallbackMode = document.activeElement.inputMode;
+        }
+        return exec(command, ...args);
+      };
+    });
+    await hold(8, 5);
+    await touch('touchEnd', []);
+    await copy.tap();
+    await page.waitForFunction(() => navigator.clipboard.readText().then(value => value === '한글'));
+    assert.equal(await editor.getAttribute('data-copy-fallback-mode'), 'none');
+    assert.deepEqual(await editor.evaluate(el => [el.getAttribute('inputmode'), document.activeElement === el]), ['none', true],
+      'Restoring the terminal editor after copy must not arm the keyboard');
+    await editor.blur();
 
     await write(page, `\x1b[7;1H${linkText(oscUrl, 'Open docs')}`);
     await hold(1, 7);

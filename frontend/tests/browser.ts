@@ -152,7 +152,7 @@ async function checkMobileIme(page: Page) {
   assert.deepEqual(await inputState(), closed, 'A key bar tap must not focus an editor');
   const openKeyboard = page.getByRole('button', { name: '키보드 열기' });
   await openKeyboard.tap();
-  assert.deepEqual(await inputState(), { editor: true, editable: true, mode: '' }, 'The keyboard button must focus the real editor');
+  assert.deepEqual(await inputState(), { editor: true, editable: true, mode: 'text' }, 'The keyboard button must focus the real editor');
 
   // Android Back can dismiss the keyboard without blurring. Chromium's mobile
   // emulation has no OS keyboard, so observe the cancellation at the DOM edge.

@@ -1,11 +1,81 @@
 import type { Terminal } from '@zerodice0/ghostty-web';
 import type { TerminalPoint } from './terminal-links.ts';
 
-export function focusTerminalKeyboard(terminal: Terminal, input: HTMLTextAreaElement | null) {
-  // Android Back can hide the keyboard without blurring its editor. Make the
-  // explicit gesture focus it anew, but never interrupt a live IME composition.
-  if (input && document.activeElement === input && !terminal.isComposing) terminal.blur();
-  terminal.focus();
+const KEYBOARD_INSET = 100;
+const VIEWPORT_TOLERANCE = 48;
+
+export function bindTerminalKeyboard(terminal: Terminal, host: HTMLElement, input: HTMLTextAreaElement | null,
+  signal: AbortSignal) {
+  const mobile = window.matchMedia('(pointer: coarse)').matches;
+  const viewport = window.visualViewport;
+  let closedHeight: number | undefined;
+  let occluded = false;
+  let renewing = false;
+  let resetPending = false;
+  let resetTimer: number | undefined;
+  const height = () => !viewport || viewport.scale === 1 ? viewport?.height ?? window.innerHeight : undefined;
+
+  function resetMode() {
+    if (!input || terminal.isComposing) return;
+    input.inputMode = 'none';
+    resetPending = false;
+    closedHeight = undefined;
+    occluded = false;
+  }
+
+  function afterComposition() {
+    if (!resetPending) return;
+    // Ghostty processes compositionend on the host and may commit the last
+    // syllable in a timer. Let it finish before changing the native editor.
+    window.clearTimeout(resetTimer);
+    resetTimer = window.setTimeout(resetMode, 0);
+  }
+
+  function closeKeyboard() {
+    resetPending = true;
+    resetMode();
+    afterComposition();
+  }
+
+  if (mobile && input) {
+    resetMode();
+    // Ghostty's host is also contenteditable and can receive native focus.
+    host.inputMode = 'none';
+    input.addEventListener('blur', () => { if (!renewing) closeKeyboard(); }, { signal });
+    host.addEventListener('compositionend', afterComposition, { signal });
+    const resized = () => {
+      const visibleHeight = height();
+      if (closedHeight === undefined || visibleHeight === undefined) return;
+      const inset = closedHeight - visibleHeight;
+      if (inset >= KEYBOARD_INSET) occluded = true;
+      // Back restores the viewport without necessarily blurring the textarea.
+      // Ignore page zoom and small changes such as browser chrome moving.
+      if (occluded && inset <= VIEWPORT_TOLERANCE) closeKeyboard();
+    };
+    viewport?.addEventListener('resize', resized, { signal });
+    window.addEventListener('resize', resized, { signal });
+    signal.addEventListener('abort', () => {
+      window.clearTimeout(resetTimer);
+      host.removeAttribute('inputmode');
+    }, { once: true });
+  }
+
+  return function focusTerminalKeyboard() {
+    // Only explicit gestures call this. Renew Android's native focus even
+    // when Back left the editor focused, without interrupting an active IME.
+    if (terminal.isComposing) return;
+    renewing = true;
+    try {
+      if (input && document.activeElement === input) terminal.blur();
+      if (mobile && input) {
+        closedHeight ??= height();
+        resetPending = false;
+        window.clearTimeout(resetTimer);
+        input.inputMode = 'text';
+      }
+      terminal.focus();
+    } finally { renewing = false; }
+  };
 }
 
 type Cursor = { x: number; y: number; visible: boolean };
