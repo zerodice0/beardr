@@ -4,7 +4,10 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::UnixListener,
@@ -158,39 +161,48 @@ async fn phone_confirms_starts_applies_then_verifies_before_issuing_and_revoking
 }
 
 #[tokio::test]
-async fn auto_open_requires_a_readable_snapshot_without_a_current_or_old_route() {
+async fn auto_open_explains_unconfigured_routes_but_skips_the_current_route() {
     let dir = tempfile::tempdir().unwrap();
     let backend = dir.path().join("http.sock");
     let serve = ServeAddressConfig {
         local: LocalApi(dir.path().join("local.sock")),
         port: None,
     };
-    assert!(!should_auto_open(&serve, &backend).await.unwrap());
+    assert!(should_auto_open(&serve, &backend).await.unwrap()); // Missing LocalAPI.
+    drop(UnixListener::bind(&serve.local.0).unwrap()); // Stopped daemon left its socket.
+    assert!(should_auto_open(&serve, &backend).await.unwrap());
+    fs::remove_file(&serve.local.0).unwrap();
     let old = configure_free_port(
         Value::Null,
         &format!("{HOST}:443"),
         443,
-        "unix:/old/http.sock",
+        "unix:/tmp/.beardr-123456789abc/http.sock",
     );
-    let current = configure_free_port(
-        Value::Null,
-        &format!("{HOST}:8443"),
-        8443,
-        &backend_target(&backend).unwrap(),
-    );
-    for (status, cfg, should_open) in [
-        (StatusCode::OK, Value::Null, true),
-        (StatusCode::OK, old, false),
-        (StatusCode::OK, current, false),
-        (StatusCode::OK, json!({"Web":52}), false),
-        (StatusCode::FORBIDDEN, Value::Null, false),
+    let target = backend_target(&backend).unwrap();
+    let current = configure_free_port(Value::Null, &format!("{HOST}:8443"), 8443, &target);
+    let non_default = configure_free_port(Value::Null, &format!("{HOST}:9443"), 9443, &target);
+    let logged_out = json!({"BackendState":"NeedsLogin"});
+    let no_https = json!({"BackendState":"Running", "Self":{"DNSName":HOST}});
+    let ready = json!({"BackendState":"Running", "Self":{"DNSName":HOST},"CertDomains":[HOST]});
+    for (node, status, cfg, should_open) in [
+        (logged_out.clone(), StatusCode::OK, Value::Null, true),
+        (no_https.clone(), StatusCode::OK, Value::Null, true),
+        (ready.clone(), StatusCode::OK, old, true),
+        (logged_out, StatusCode::OK, current, false),
+        (no_https, StatusCode::OK, non_default, false),
+        (ready.clone(), StatusCode::OK, json!({"Web":52}), true),
+        (ready, StatusCode::FORBIDDEN, Value::Null, true),
     ] {
         let listener = UnixListener::bind(&serve.local.0).unwrap();
-        // No status route: lack of login or certificates must not hide an existing route.
-        let routes = Router::new().route(
-            SERVE_CONFIG_PATH,
-            get(move || async move { (status, Json(cfg)) }),
-        );
+        let routes = Router::new()
+            .route(
+                "/localapi/v0/status",
+                get(move || async move { Json(node) }),
+            )
+            .route(
+                SERVE_CONFIG_PATH,
+                get(move || async move { (status, Json(cfg)) }),
+            );
         let task = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
         assert_eq!(
             should_auto_open(&serve, &backend).await.unwrap(),
@@ -315,4 +327,172 @@ async fn https_probe_connects_to_localapi_ip_with_sni_retries_and_rejects_a_refl
     assert!(error.to_string().contains("did not prove"));
     https.await.unwrap();
     ctl.await.unwrap();
+}
+
+#[tokio::test]
+async fn doctor_verifies_https_and_warns_about_write_permission_only_on_a_healthy_route() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let state = root.join("state");
+    private_directory(&state).unwrap();
+    fs::write(root.join("index.html"), "fixture").unwrap();
+    let herdr = root.join("herdr");
+    fs::write(&herdr, "#!/bin/sh\nprintf 'herdr 0.9.5\\n'\n").unwrap();
+    fs::set_permissions(&herdr, fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = state.join("ctl.sock");
+    let control = UnixListener::bind(&socket).unwrap();
+    let auth = Arc::new(Mutex::new(
+        crate::auth::Auth::load(state.join("devices.json")).unwrap(),
+    ));
+    let registered = auth.clone();
+    let fingerprint = fingerprint().await.unwrap();
+    let ctl = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = control.accept().await.unwrap();
+            let mut cmd = String::new();
+            BufReader::new(&mut stream)
+                .read_line(&mut cmd)
+                .await
+                .unwrap();
+            let response = match cmd.as_str() {
+                "status\n" => format!("running {fingerprint}"),
+                "probe\n" => registered
+                    .lock()
+                    .unwrap()
+                    .issue_probe(std::time::Instant::now())
+                    .unwrap(),
+                _ => panic!("unexpected doctor control command"),
+            };
+            stream
+                .write_all(format!("{response}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+
+    let (tls, cert) = tls_fixture();
+    let https = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = https.local_addr().unwrap();
+    let https_task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (tcp, _) = tokio::time::timeout(Duration::from_secs(15), https.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let tcp = tcp.into_std().unwrap();
+            tcp.set_nonblocking(false).unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            tcp.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+            let (auth, tls) = (auth.clone(), tls.clone());
+            tokio::task::spawn_blocking(move || {
+                let mut channel = tls.accept(tcp).unwrap();
+                let mut reader = std::io::BufReader::new(&mut channel);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let key = line
+                    .strip_prefix("GET /api/build?probe=")
+                    .unwrap()
+                    .strip_suffix(" HTTP/1.1\r\n")
+                    .unwrap();
+                let nonce = auth
+                    .lock()
+                    .unwrap()
+                    .take_probe(key, std::time::Instant::now())
+                    .unwrap();
+                while !line.is_empty() && line != "\r\n" {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                }
+                let body =
+                    json!({"id":hex::encode(Sha256::digest(b"fixture")),"nonce":nonce}).to_string();
+                write!(
+                    channel,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                channel.shutdown().ok();
+            })
+            .await
+            .unwrap();
+        }
+    });
+
+    let local_path = root.join("local.sock");
+    let listener = UnixListener::bind(&local_path).unwrap();
+    let deny = Arc::new(AtomicBool::new(false));
+    let absent = Arc::new(AtomicBool::new(false));
+    let deny_write = deny.clone();
+    let no_route = absent.clone();
+    let configured = configure_free_port(
+        Value::Null,
+        &format!("{HOST}:{}", addr.port()),
+        addr.port(),
+        &backend_target(&state.join("http.sock")).unwrap(),
+    );
+    let routes = Router::new()
+        .route("/localapi/v0/status", get(move || async move {
+            Json(json!({"BackendState":"Running","Self":{"DNSName":HOST,"TailscaleIPs":[addr.ip()]},"CertDomains":[HOST]}))
+        }))
+        .route("/localapi/v0/check-prefs", post(move || async move {
+            (if deny_write.load(Ordering::Relaxed) { StatusCode::FORBIDDEN } else { StatusCode::OK }, Json(json!({})))
+        }))
+        .route(SERVE_CONFIG_PATH, get(move || async move {
+            ([("etag", "snapshot")], Json(if no_route.load(Ordering::Relaxed) { Value::Null } else { configured }))
+        }));
+    let local = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let vars = HashMap::from([
+        ("HOME", root.as_os_str().to_owned()),
+        ("BEARDR_STATE_DIR", state.into_os_string()),
+        ("BEARDR_DIST_DIR", root.as_os_str().to_owned()),
+        ("BEARDR_TAILSCALED_SOCKET", local_path.into_os_string()),
+        ("BEARDR_HERDR_BIN", herdr.into_os_string()),
+        ("BEARDR_HTTPS_PORT", OsString::from(addr.port().to_string())),
+    ]);
+    let run = async || {
+        crate::diagnostic::doctor_with(
+            |key| vars.get(key).cloned(),
+            async |endpoint, dist, control| {
+                let builder = reqwest::Client::builder().add_root_certificate(cert.clone());
+                verify_phone_url_with_client(endpoint, dist, control, builder, 1).await
+            },
+        )
+        .await
+    };
+
+    let report = run().await;
+    assert_eq!(report.exit_code(), 0, "{}", report.output);
+    assert_eq!(report.output.lines().count(), 15, "{}", report.output);
+    assert!(
+        report.output.lines().all(|line| line.ends_with(": ok")),
+        "{}",
+        report.output
+    );
+    assert!(report.output.contains("tailscale_https_probe: ok"));
+
+    deny.store(true, Ordering::Relaxed);
+    let report = run().await;
+    assert_eq!(report.exit_code(), 0, "{}", report.output);
+    assert!(report.output.contains("tailscale_https_probe: ok"));
+    assert!(report
+        .output
+        .contains("tailscale_serve_permission: warning: tailscale_serve_permission:"));
+
+    absent.store(true, Ordering::Relaxed);
+    let report = run().await;
+    assert_eq!(report.exit_code(), 1, "{}", report.output);
+    assert!(report
+        .output
+        .contains("tailscale_serve: tailscale_serve_not_configured:"));
+    assert!(report
+        .output
+        .contains("tailscale_serve_permission: tailscale_serve_permission:"));
+    assert!(!report.output.contains("tailscale_https_probe:"));
+
+    https_task.await.unwrap();
+    local.abort();
+    ctl.abort();
 }

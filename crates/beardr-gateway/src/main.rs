@@ -622,9 +622,9 @@ async fn main() -> Result<()> {
         return plugin::auto_phone_setup().await;
     }
     if command == "doctor" {
-        let ok = diagnostic::doctor().await;
-        if !ok {
-            std::process::exit(1);
+        let exit_code = diagnostic::doctor().await;
+        if exit_code != 0 {
+            std::process::exit(exit_code);
         }
         return Ok(());
     }

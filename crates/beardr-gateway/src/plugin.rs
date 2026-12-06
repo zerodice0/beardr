@@ -526,11 +526,6 @@ fn has_serve_listener(
     let web = serve_map(cfg, "Web")?;
     let proxy = web.and_then(|map| map.get(host_port)).and_then(root_proxy);
     let exact = allow_exact && tcp == Some(&json!({"HTTPS":true})) && proxy == Some(target);
-    if let Some(previous) =
-        proxy.filter(|path| allow_exact && path.starts_with("unix:") && *path != target)
-    {
-        return Err(anyhow::anyhow!("Serve port {port} points to {previous:?}, not the current gateway socket {target:?}. No settings changed. If this is an older beardr setup, stop that gateway and review or remove its old Serve handler manually before rerunning Phone setup. To keep the existing handler, set BEARDR_HTTPS_PORT to an unused port instead").context(TS_PORT));
-    }
     ensure!(
         !serve_map(cfg, "AllowFunnel")?.is_some_and(|map| map
             .iter()
@@ -672,6 +667,24 @@ fn guard_funnel(cfg: &Value, port: Option<u16>, target: &str) -> Result<()> {
     Ok(())
 }
 
+// A different default state directory can be recognized even after the old
+// gateway has removed its socket. Arbitrary state overrides have no such marker.
+fn is_default_beardr_target(target: &str) -> bool {
+    let Some(path) = target.strip_prefix("unix:").map(Path::new) else {
+        return false;
+    };
+    path.is_absolute()
+        && path.file_name().is_some_and(|name| name == "http.sock")
+        && path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|dir| dir.to_str())
+            .and_then(|dir| dir.strip_prefix(".beardr-"))
+            .is_some_and(|hash| {
+                hash.len() == 12 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+}
+
 fn scan_ports(
     cfg: &Value,
     host: &str,
@@ -679,21 +692,33 @@ fn scan_ports(
     target: &str,
 ) -> Result<(Option<u16>, Option<u16>)> {
     guard_funnel(cfg, explicit, target)?;
-    let (mut existing, mut free) = (None, None);
+    let web = serve_map(cfg, "Web")?;
+    let (mut free, mut stale) = (None, None);
     for port in candidate_ports(explicit) {
-        match has_serve_listener(cfg, &format!("{host}:{port}"), port, target, true) {
-            Ok(true) => {
-                existing.get_or_insert(port);
-            }
+        let host_port = format!("{host}:{port}");
+        match has_serve_listener(cfg, &host_port, port, target, true) {
+            Ok(true) => return Ok((Some(port), None)),
             Ok(false) => {
                 free.get_or_insert(port);
             }
-            Err(err) if err.is::<PortOccupied>() && explicit.is_none() => (),
-            Err(err) if err.is::<PortOccupied>() => return Err(err.context(TS_PORT)),
+            Err(err) if err.is::<PortOccupied>() => {
+                if let Some(previous) = web
+                    .and_then(|web| web.get(&host_port))
+                    .and_then(root_proxy)
+                    .filter(|path| *path != target && is_default_beardr_target(path))
+                {
+                    stale.get_or_insert((port, previous));
+                } else if explicit.is_some() {
+                    return Err(err.context(TS_PORT));
+                }
+            }
             Err(err) => return Err(err),
         }
     }
-    Ok((existing, free))
+    if let Some((port, previous)) = stale {
+        return Err(anyhow::anyhow!("Serve port {port} points to {previous:?}, not the current gateway socket {target:?}. No settings changed. If this is an older beardr setup, stop that gateway and review or remove its old Serve handler manually before rerunning Phone setup. To keep the existing handler, set BEARDR_HTTPS_PORT to an unused port instead").context(TS_PORT));
+    }
+    Ok((None, free))
 }
 
 fn plan_serve(
@@ -711,24 +736,26 @@ fn plan_serve(
     Ok((port, Some(update)))
 }
 
-fn has_unix_route(cfg: &Value, ports: &[u16], target: &str) -> Result<bool> {
+fn has_current_https_route(cfg: &Value, target: &str) -> Result<bool> {
     ensure!(cfg.is_null() || cfg.is_object(), TS_CONFIG);
-    serve_map(cfg, "TCP")?;
-    serve_map(cfg, "AllowFunnel")?;
+    let tcp = serve_map(cfg, "TCP")?;
+    let funnels = serve_map(cfg, "AllowFunnel")?;
     if serve_map(cfg, "Web")?.is_some_and(|web| {
         web.iter().any(|(key, handler)| {
-            root_proxy(handler).is_some_and(|proxy| {
-                proxy == target
-                    || (proxy.starts_with("unix:")
-                        && listener_port(key).is_some_and(|port| ports.contains(&port)))
-            })
+            root_proxy(handler) == Some(target)
+                && listener_port(key).is_some_and(|port| {
+                    tcp.and_then(|tcp| tcp.get(&port.to_string())) == Some(&json!({"HTTPS":true}))
+                })
+                && !funnels
+                    .and_then(|map| map.get(key))
+                    .is_some_and(|enabled| enabled != &json!(false))
         })
     }) {
         return Ok(true);
     }
     if let Some(foreground) = serve_map(cfg, "Foreground")? {
         for config in foreground.values() {
-            if has_unix_route(config, ports, target)? {
+            if has_current_https_route(config, target)? {
                 return Ok(true);
             }
         }
@@ -738,14 +765,14 @@ fn has_unix_route(cfg: &Value, ports: &[u16], target: &str) -> Result<bool> {
 
 async fn should_auto_open(serve: &ServeAddressConfig, backend: &Path) -> Result<bool> {
     let target = backend_target(backend)?;
-    // Serve is the source of truth even without login or HTTPS certificates.
-    // If it cannot be read, we cannot infer that setup has not happened.
+    // A configured route can still be recognized without status or certificates.
+    // Otherwise open the wizard once so it can explain why setup is incomplete.
     let result =
         tokio::time::timeout(ADDRESS_LOOKUP_TIMEOUT, read_serve_config(&serve.local)).await;
     let Ok(Ok((_, cfg))) = result else {
-        return Ok(false);
+        return Ok(true);
     };
-    Ok(!has_unix_route(&cfg, &candidate_ports(serve.port), &target).unwrap_or(true))
+    Ok(!has_current_https_route(&cfg, &target).unwrap_or(false))
 }
 
 async fn read_serve_config(local: &LocalApi) -> Result<(HeaderMap, Value)> {
@@ -1428,10 +1455,51 @@ mod tests {
     }
 
     #[test]
+    fn candidate_scan_reuses_current_route_before_reporting_stale_beardr_target() {
+        let host = "host.tail.ts.net";
+        let target = "unix:/tmp/.beardr-0123456789ab/http.sock";
+        let stale = "unix:/tmp/.beardr-123456789abc/http.sock";
+        let old_config = configure_free_port(Value::Null, &format!("{host}:443"), 443, stale);
+        let current =
+            configure_free_port(old_config.clone(), &format!("{host}:10000"), 10000, target);
+        assert_eq!(
+            plan_serve(current, host, None, target).unwrap(),
+            (10000, None)
+        );
+        let err = plan_serve(old_config, host, None, target).unwrap_err();
+        let detail = format!("{err:#}");
+        assert!(
+            detail.contains(stale) && detail.contains(target),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn candidate_scan_skips_an_unrelated_unix_service() {
+        let host = "host.tail.ts.net";
+        let target = "unix:/tmp/.beardr-0123456789ab/http.sock";
+        // The generic socket name alone does not identify a beardr instance.
+        let original = configure_free_port(
+            Value::Null,
+            &format!("{host}:443"),
+            443,
+            "unix:/tmp/other-service/http.sock",
+        );
+        let (port, update) = plan_serve(original.clone(), host, None, target).unwrap();
+        assert_eq!(port, 8443);
+        assert_eq!(
+            update.unwrap()["Web"][format!("{host}:443")],
+            original["Web"][format!("{host}:443")]
+        );
+        let explicit = plan_serve(original, host, Some(443), target).unwrap_err();
+        assert!(format!("{explicit:#}").contains("a Serve web handler already uses this port"));
+    }
+
+    #[test]
     fn serve_preserves_other_routes_and_refuses_stale_routes_or_explicit_collisions() {
         let original = json!({"TCP":{"8443":{"HTTPS":true}},"Unknown":42});
         let host = "host.tail.ts.net";
-        let target = "unix:/tmp/example/http.sock";
+        let target = "unix:/tmp/.beardr-0123456789ab/http.sock";
         let next = plan_serve(original.clone(), host, Some(443), target)
             .unwrap()
             .1

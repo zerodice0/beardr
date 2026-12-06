@@ -1,5 +1,7 @@
 use std::{
-    env, fmt,
+    env,
+    ffi::OsString,
+    fmt::{self, Write},
     path::{Path, PathBuf},
 };
 
@@ -109,26 +111,41 @@ pub const MACHINES: Issue = Issue::new(
 );
 
 #[derive(Default)]
-struct Checks {
+pub(crate) struct Checks {
     failed: bool,
+    pub(crate) output: String,
 }
 
 impl Checks {
+    pub(crate) fn exit_code(&self) -> i32 {
+        i32::from(self.failed)
+    }
+
     fn report<T>(&mut self, item: &str, result: Result<T>, fallback: Issue) -> Option<T> {
         match result {
             Ok(value) => {
-                println!("{item}: ok");
+                writeln!(self.output, "{item}: ok").unwrap();
                 Some(value)
             }
             Err(err) => {
                 self.failed = true;
-                println!(
-                    "{item}: {}",
-                    err.downcast_ref::<Issue>().unwrap_or(&fallback)
-                );
+                let issue = err.downcast_ref::<Issue>().unwrap_or(&fallback);
+                writeln!(self.output, "{item}: {issue}").unwrap();
                 None
             }
         }
+    }
+
+    fn serve_permission(&mut self, result: Result<()>, https_verified: bool) {
+        const ITEM: &str = "tailscale_serve_permission";
+        if https_verified {
+            if let Err(error) = &result {
+                let issue = error.downcast_ref::<Issue>().unwrap_or(&TS_WRITE);
+                writeln!(self.output, "{ITEM}: warning: {issue}").unwrap();
+                return;
+            }
+        }
+        self.report(ITEM, result, TS_WRITE);
     }
 }
 
@@ -148,9 +165,18 @@ fn doctor_state(
     Ok(state)
 }
 
-pub async fn doctor() -> bool {
+pub async fn doctor() -> i32 {
+    let checks = doctor_with(|key| env::var_os(key), plugin::verify_phone_url).await;
+    print!("{}", checks.output);
+    checks.exit_code()
+}
+
+pub(crate) async fn doctor_with(
+    var: impl Fn(&str) -> Option<OsString>,
+    verify: impl AsyncFnOnce(&plugin::PhoneEndpoint, &Path, &Path) -> Result<()>,
+) -> Checks {
     let mut checks = Checks::default();
-    let home = env::var_os("HOME")
+    let home = var("HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute());
     let settings = home.as_deref().map(plugin::plugin_env_path);
@@ -164,9 +190,9 @@ pub async fn doctor() -> bool {
             CONFIG,
         )
         .unwrap_or_default();
-    let get = |key: &str| env::var_os(key).or_else(|| values.get(key).map(Into::into));
+    let get = |key: &str| var(key).or_else(|| values.get(key).map(Into::into));
     let binary = get("BEARDR_HERDR_BIN")
-        .or_else(|| env::var_os("HERDR_BIN_PATH"))
+        .or_else(|| var("HERDR_BIN_PATH"))
         .unwrap_or_else(|| "herdr".into());
     checks.report(
         "herdr_version",
@@ -178,12 +204,12 @@ pub async fn doctor() -> bool {
     let installed = env::current_exe()
         .ok()
         .and_then(|path| plugin::installed_root(&path));
-    let root = env::var_os("HERDR_PLUGIN_ROOT")
+    let root = var("HERDR_PLUGIN_ROOT")
         .map(PathBuf::from)
         .or_else(|| installed.clone())
         .or_else(|| env::current_dir().ok());
-    let plugin_dir = env::var_os("HERDR_PLUGIN_STATE_DIR")
-        .or_else(|| env::var_os("HERDR_PLUGIN_CONFIG_DIR"))
+    let plugin_dir = var("HERDR_PLUGIN_STATE_DIR")
+        .or_else(|| var("HERDR_PLUGIN_CONFIG_DIR"))
         .map(PathBuf::from)
         .or_else(|| {
             installed
@@ -194,7 +220,7 @@ pub async fn doctor() -> bool {
         .as_ref()
         .map(|dir| dir.as_os_str().to_owned())
         .or_else(|| get("BEARDR_HERDR_SOCKET"))
-        .or_else(|| env::var_os("HERDR_SOCKET_PATH"));
+        .or_else(|| var("HERDR_SOCKET_PATH"));
     if key.is_none() && get("BEARDR_STATE_DIR").is_none() {
         key = plugin::herdr_server_socket(&binary).await.ok();
     }
@@ -251,7 +277,7 @@ pub async fn doctor() -> bool {
     );
     let policy = machines::Policy {
         file: settings,
-        env_override: env::var_os(machines::ALLOW),
+        env_override: var(machines::ALLOW),
     };
     checks.report(
         "machine_policy",
@@ -300,11 +326,6 @@ pub async fn doctor() -> bool {
         })(),
         TS_HTTPS,
     );
-    checks.report(
-        "tailscale_serve_permission",
-        async { plugin::check_serve_write(&serve.as_ref().context(TS_LOCAL)?.local).await }.await,
-        TS_WRITE,
-    );
     let plan = checks.report(
         "tailscale_serve_port",
         async {
@@ -319,6 +340,7 @@ pub async fn doctor() -> bool {
         .await,
         TS_PORT,
     );
+    let mut https_verified = false;
     if let Some(plan) = plan {
         if checks
             .report(
@@ -332,21 +354,26 @@ pub async fn doctor() -> bool {
             )
             .is_some()
         {
-            checks.report(
-                "tailscale_https_probe",
-                async {
-                    ensure!(running.is_some(), GATEWAY);
-                    plugin::verify_phone_url(
-                        &plan.endpoint,
-                        dist.as_deref().context(FRONTEND)?,
-                        &state.as_ref().context(STATE)?.join("ctl.sock"),
-                    )
-                    .await
-                }
-                .await,
-                TS_VERIFY,
-            );
+            https_verified = checks
+                .report(
+                    "tailscale_https_probe",
+                    async {
+                        ensure!(running.is_some(), GATEWAY);
+                        verify(
+                            &plan.endpoint,
+                            dist.as_deref().context(FRONTEND)?,
+                            &state.as_ref().context(STATE)?.join("ctl.sock"),
+                        )
+                        .await
+                    }
+                    .await,
+                    TS_VERIFY,
+                )
+                .is_some();
         }
     }
-    !checks.failed
+    let permission =
+        async { plugin::check_serve_write(&serve.as_ref().context(TS_LOCAL)?.local).await }.await;
+    checks.serve_permission(permission, https_verified);
+    checks
 }

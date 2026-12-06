@@ -1,6 +1,6 @@
 # 연결 오류 코드
 
-`beardr-gateway doctor`는 항목마다 `항목: ok` 또는 `항목: 코드: 해결 방법`을 출력합니다. 연결 마법사에서도 같은 문제에 같은 코드를 씁니다. 코드 이름은 사용자에게 보여 주는 안내 문구와 별개로 유지합니다.
+`beardr-gateway doctor`는 항목마다 `항목: ok`, `항목: 코드: 해결 방법` 또는 `항목: warning: 코드: 해결 방법`을 출력합니다. 경고는 종료 코드에 영향을 주지 않습니다. 연결 마법사에서도 같은 문제에 같은 코드를 씁니다. 코드 이름은 사용자에게 보여 주는 안내 문구와 별개로 유지합니다.
 
 | 코드 | 뜻과 해결 방법 |
 | --- | --- |
@@ -16,7 +16,7 @@
 | `tailscale_logged_out` | Tailscale이 연결된 상태가 아닙니다. `tailscale up`을 실행하고 로그인을 마치세요. |
 | `tailscale_https_unavailable` | 이 노드에 쓸 수 있는 인증서 이름이 없습니다. Tailscale 관리 콘솔에서 MagicDNS와 HTTPS 인증서를 켜세요. |
 | `tailscale_serve_unreadable` | Serve 설정 또는 ETag를 읽을 수 없습니다. LocalAPI 접근 권한과 기존 Serve 설정을 확인하세요. |
-| `tailscale_serve_permission` | 현재 사용자로 Serve를 변경할 수 없습니다. 관리자에게 Unix 소켓을 대상으로 Serve를 설정할 수 있는 권한을 요청하세요. |
+| `tailscale_serve_permission` | 현재 사용자로 Serve를 변경할 수 없습니다. 기존 경로가 HTTPS 확인에 통과하면 경고만 표시합니다. 새 경로가 필요하면 관리자에게 Unix 소켓을 대상으로 Serve를 설정할 권한을 요청하세요. |
 | `tailscale_serve_port_unavailable` | 지정 포트나 기본 후보가 이미 사용 중입니다. 기존 Serve 설정을 확인하거나 `BEARDR_HTTPS_PORT`에 빈 포트를 지정하세요. |
 | `tailscale_funnel_enabled` | 이 게이트웨이를 Funnel로 공개하는 설정이 있습니다. Funnel을 끄고 Tailscale 네트워크 내부에서만 접근할 수 있는 Serve를 사용하세요. |
 | `tailscale_serve_not_configured` | 이 게이트웨이 소켓을 가리키는 Serve 경로가 없습니다. Phone setup에서 경로를 설정하세요. |
