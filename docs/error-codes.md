@@ -70,3 +70,10 @@ Android는 성공한 단계를 `dns_ok`, `tcp_ok`, `tls_ok`, `auth_ok`, `version
 | `native_link`, `native_init`, `native_render_error` | 터미널 렌더러를 불러오거나 실행할 수 없습니다. 지원 ABI인지 확인하고 진단을 공유하세요. |
 | `native_started` | 앱이 네이티브 터미널을 초기화했습니다. |
 | `crash_reporting_failed` | 앱이 크래시 보고 동의 변경을 적용하지 못했습니다. 앱을 다시 연 뒤 설정을 확인하세요. |
+| `attach_busy` | 다른 클라이언트가 이 pane을 사용 중입니다. 앱은 입력권을 가져오지 않습니다. |
+| `pane_not_found`, `unknown_host` | 게이트웨이에서 pane 또는 호스트를 찾지 못했습니다. 호스트에 다시 연결해 목록을 갱신하세요. |
+| `machine_unavailable`, `machine_auth_required`, `machine_host_key_error` | 저장 머신에 연결할 수 없거나 SSH 인증·호스트 키 확인에 실패했습니다. 게이트웨이 관리자에게 확인을 요청하세요. |
+| `machine_ssh_unsupported`, `machine_herdr_missing`, `machine_incompatible` | SSH 클라이언트 또는 저장 머신의 herdr 설치·버전·설정이 맞지 않습니다. |
+| `machine_target_changed`, `machine_session_refused` | 저장 머신의 SSH 대상이 바뀌었거나 새 세션이 거부되었습니다. 게이트웨이에서 설정과 세션 한도를 확인하세요. |
+
+터미널 연결이 `1008 unauthenticated`로 종료되면 해당 호스트에 다시 페어링하세요. 직접 입력 코드를 거부한 응답에 남은 시도 횟수가 포함되거나 시도 한도 응답에 `Retry-After` 초 값이 포함되면 앱에 함께 표시합니다.

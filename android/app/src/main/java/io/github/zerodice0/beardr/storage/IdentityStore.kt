@@ -20,6 +20,7 @@ interface CredentialStore {
 class IdentityStore(context: Context) : CredentialStore {
     private val noBackup = context.noBackupFilesDir
     private val directory = File(noBackup, "hosts")
+    private val lastPane = context.getSharedPreferences("last-pane", Context.MODE_PRIVATE)
     private val alias = "beardr-host-credentials-v2"
 
     private fun encryptionKey(create: Boolean): SecretKey {
@@ -71,6 +72,20 @@ class IdentityStore(context: Context) : CredentialStore {
         val file = file(host)
         file.delete()
         check(!file.baseFile.exists())
+        if (lastPane.getString("gateway", null) == CredentialCipher.id(host)) lastPane.edit().clear().apply()
+    }
+
+    @Synchronized internal fun remember(host: HostIdentity, hostId: String, paneId: String) {
+        if (!file(host).baseFile.exists()) return
+        lastPane.edit().putString("gateway", CredentialCipher.id(host)).putString("host", hostId)
+            .putString("pane", paneId).apply()
+    }
+
+    @Synchronized internal fun rememberedPane(): LastPane? {
+        val gateway = lastPane.getString("gateway", null) ?: return null
+        val host = lastPane.getString("host", null) ?: return null
+        val pane = lastPane.getString("pane", null) ?: return null
+        return LastPane(gateway, host, pane)
     }
 
     @Synchronized fun cleanSpikeCredentials() {

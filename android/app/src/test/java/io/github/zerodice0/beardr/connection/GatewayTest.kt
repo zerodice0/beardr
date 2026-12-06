@@ -49,10 +49,11 @@ class GatewayTest {
             server.enqueue(MockResponse().setHeader("Set-Cookie", "__Host-beardr_device=${"T".repeat(43)}; Secure"))
             next("""{"role":"device"}""")
             next("""{"id":"${"a".repeat(64)}"}""")
-            next("[]"); next("[]")
+            next("""[{"host":{"id":"local"},"paneId":"w1:p1","terminalId":"t1","label":"test"}]""")
+            next("[]")
             val input = if (field == "secret") Pairing.scan("${host.origin}/#pair=$value")!! else Pairing.manual(host.origin, value)!!
             val diagnostics = mutableListOf<Diagnostic>()
-            assertEquals(emptyList<Pane>(), gateway.list(input, diagnostics::add))
+            assertEquals(listOf(Pane("local", "t1", "test", "w1:p1")), gateway.list(input, diagnostics::add))
             assertEquals(Stage.entries, diagnostics.map { it.stage })
             val request = server.takeRequest(2, SECONDS)!!
             assertEquals("/api/devices/pair", request.path)
@@ -88,7 +89,7 @@ class GatewayTest {
         }))
         val statuses = LinkedBlockingQueue<String>()
         val consumers = LinkedBlockingQueue<() -> Unit>()
-        val session = gateway.attach(Pane("host", "pane", "test"), 80, 24, object : Gateway.Session.Callbacks {
+        val session = gateway.attach(Pane("host", "terminal", "test", "pane"), 80, 24, object : Gateway.Session.Callbacks {
             override fun output(bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) {
                 if (snapshot && bytes.decodeToString() == "a") consumers.add(consume)
             }
@@ -115,6 +116,41 @@ class GatewayTest {
             socket.send("""{"type":"pty-exit"}""")
             assertEquals("WS_ENDED", statuses.poll(2, SECONDS))
             assertTrue(session.isClosed())
+        }
+    }
+
+    @Test fun reportsSafeGatewayStreamErrorsAndRevokedSession() = Fixture.run {
+        for (code in listOf("attach_busy", "pane_not_found", "machine_auth_required", "unauthenticated", "unknown-secret")) {
+            server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    if (code == "unauthenticated") webSocket.close(1008, code)
+                    else webSocket.send("""{"type":"error","code":"$code"}""")
+                }
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
+            }))
+            val ended = LinkedBlockingQueue<Pair<String, String>>()
+            gateway.attach(Pane("local", "t1", "test", "w1:p1"), 80, 24, object : Gateway.Session.Callbacks {
+                override fun output(bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) = Unit
+                override fun status(code: String, guidance: String) = Unit
+                override fun ended(code: String, guidance: String) { ended.add(code to guidance) }
+            }).use { session ->
+                val (actual, guidance) = ended.poll(2, SECONDS) ?: error("No terminal status")
+                assertEquals(if (code == "unknown-secret") "WS_GATEWAY_ERROR" else code, actual)
+                assertFalse(guidance.contains("unknown-secret"))
+                if (code == "unauthenticated") assertTrue(guidance.contains("다시 페어링"))
+                assertTrue(session.isClosed())
+            }
+        }
+    }
+
+    @Test fun reportsRemainingAttemptsAndNumericRetryAfter() = Fixture.run {
+        next("""{"error":{"code":"invalid_code","attemptsRemaining":2}}""", 401)
+        server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "5")
+            .setBody("""{"error":{"code":"rate_limited"}}"""))
+        val input = Pairing.manual(host.origin, "012345")!!
+        for (expected in listOf("2회", "5초")) {
+            val failure = runCatching { gateway.list(input) {} }.exceptionOrNull() as GatewayFailure
+            assertTrue(failure.guidance.contains(expected))
         }
     }
 }

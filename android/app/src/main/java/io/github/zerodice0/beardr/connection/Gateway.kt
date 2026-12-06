@@ -34,7 +34,7 @@ private val HEX = Regex("[a-f0-9]{64}")
 private fun json(vararg values: Pair<String, Any>) = JSONObject(mapOf(*values))
 
 class GatewayFailure(val code: String, val guidance: String, val httpStatus: Int? = null) : IOException()
-data class Pane(val host: String, val terminal: String, val label: String)
+data class Pane(val host: String, val terminal: String, val label: String, val id: String)
 
 class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, transport: OkHttpClient = OkHttpClient()) : AutoCloseable {
     private val base = host.origin.toHttpUrl()
@@ -93,7 +93,8 @@ class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, tra
                 val entries = JSONArray(body(it, 2 * 1024 * 1024))
                 List(entries.length()) { i ->
                     val item = entries.getJSONObject(i)
-                    Pane(item.getJSONObject("host").getString("id"), item.getString("terminalId"), item.getString("label"))
+                    Pane(item.getJSONObject("host").getString("id"), item.getString("terminalId"), item.getString("label"),
+                        item.getString("paneId"))
                 }
             }
             request("/api/hosts").use {
@@ -150,6 +151,7 @@ class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, tra
         interface Callbacks {
             fun output(bytes: ByteArray, snapshot: Boolean, consume: () -> Unit)
             fun status(code: String, guidance: String)
+            fun ended(code: String, guidance: String) = status(code, guidance)
         }
         private var socket: WebSocket? = null
         private var stopped = false
@@ -184,7 +186,7 @@ class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, tra
                         require(offset == received + bytes.size)
                         snapshotSeen = true
                         received = offset
-                        if (snapshot && msg.optString("role") == "observer") callbacks.status("WS_OBSERVER", "다른 화면에서 입력 중입니다. 이 화면에서는 볼 수만 있습니다.")
+                        if (snapshot && msg.optString("role") == "observer") callbacks.status("WS_OBSERVER", "다른 곳에서 사용 중입니다. 이 화면에서는 볼 수만 있습니다.")
                         callbacks.output(bytes, snapshot) { ack(offset) }
                     }
                     "input-ready" -> {
@@ -195,12 +197,18 @@ class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, tra
                     }
                     "input-accepted", "error" -> {
                         if (type == "error" && !msg.has("id")) {
-                            finish("WS_GATEWAY_ERROR", "게이트웨이에서 터미널 연결을 끝냈습니다.")
+                            finishStreamError(msg.optString("code"))
                             return
                         }
                         require(msg.getLong("id") == pending)
                         pending = null
-                        if (type == "error") callbacks.status("WS_INPUT_REJECTED", "입력이 거부되었습니다. 다시 보내지 않았습니다.")
+                        if (type == "error") {
+                            if (msg.optString("code") == "pane_not_found") {
+                                finishStreamError("pane_not_found")
+                                return
+                            }
+                            callbacks.status("WS_INPUT_REJECTED", "입력이 거부되었습니다. 다시 보내지 않았습니다.")
+                        }
                         drain()
                     }
                     "pty-exit" -> finish("WS_ENDED", "터미널 연결이 끝났습니다.")
@@ -248,17 +256,32 @@ class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, tra
             if (!stopped && socket?.send(frame.toString()) != true) finish("WS_SEND", "웹소켓에 메시지를 보내지 못했습니다.")
         }
         @Synchronized override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-            finish("WS_CLOSED", "웹소켓 연결이 끝났습니다.")
+            when {
+                code == 1008 && reason == "unauthenticated" -> finishStreamError(reason)
+                code == 1011 && reason in streamErrorHelp -> finishStreamError(reason)
+                else -> finish("WS_CLOSED", "웹소켓 연결이 끝났습니다.")
+            }
         }
         @Synchronized override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
             if (t is SSLException) finish("TLS_WS", "웹소켓의 HTTPS 인증서를 확인하세요.")
-            else if (response?.code == 401 || response?.code == 403) finish("AUTH_WS", "터미널 접근이 거부되었습니다. 페어링을 확인하세요.")
+            else if (response?.code == 401 || response?.code == 403) finish("AUTH_WS", REPAIR_GUIDANCE)
             else finish("WS_CONNECT", "웹소켓에 연결하지 못했습니다.")
+        }
+        private fun finishStreamError(code: String) {
+            val guidance = streamErrorHelp[code]
+            if (guidance == null) finish("WS_GATEWAY_ERROR", "게이트웨이에서 터미널 연결을 끝냈습니다.")
+            else finish(code, guidance)
+        }
+        @Synchronized fun disconnect() {
+            stopped = true
+            queue.clear()
+            socket?.cancel()
+            socket = null
         }
         private fun finish(code: String, guidance: String) {
             if (stopped) return
             close()
-            callbacks.status(code, guidance)
+            callbacks.ended(code, guidance)
         }
         @Synchronized override fun close() {
             if (stopped) return
@@ -269,18 +292,42 @@ class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, tra
     }
 }
 
+private const val REPAIR_GUIDANCE = "터미널 접근이 거부되었습니다. 호스트 목록에서 이 호스트를 삭제하고 다시 페어링하세요."
+internal val streamErrorHelp = mapOf(
+    "unauthenticated" to REPAIR_GUIDANCE,
+    "attach_busy" to "다른 곳에서 사용 중입니다. 그 클라이언트의 연결을 끊은 뒤 다시 연결하세요.",
+    "pane_not_found" to "pane을 찾을 수 없습니다. 호스트에 다시 연결해 pane 목록을 갱신하세요.",
+    "unknown_host" to "게이트웨이에서 이 호스트를 찾을 수 없습니다. 호스트 목록을 확인하세요.",
+    "machine_unavailable" to "저장 머신에 연결할 수 없습니다.",
+    "machine_auth_required" to "게이트웨이에서 저장 머신의 SSH 인증을 확인하세요.",
+    "machine_host_key_error" to "게이트웨이 관리자에게 저장 머신의 SSH 호스트 키 확인을 요청하세요.",
+    "machine_ssh_unsupported" to "게이트웨이에 OpenSSH 8.7 이상이 필요합니다.",
+    "machine_herdr_missing" to "저장 머신에서 herdr 실행 파일을 찾을 수 없습니다.",
+    "machine_target_changed" to "저장 머신의 SSH 대상이 바뀌었습니다. 게이트웨이 관리자에게 확인하세요.",
+    "machine_session_refused" to "저장 머신이 새 SSH 세션을 거부했습니다. 세션 한도를 확인하세요.",
+    "machine_incompatible" to "저장 머신의 herdr 버전 또는 설정이 호환되지 않습니다.",
+)
+
 internal fun versionFailure() = GatewayFailure("gateway_version_unsupported", "지원하는 beardr 게이트웨이인지 확인하세요.")
 
 internal fun expectResponse(response: Response, stage: Stage) {
     if (response.isSuccessful) return
-    val code = runCatching { JSONObject(response.peekBody(4096).string()).getJSONObject("error").getString("code") }.getOrNull()
+    val error = runCatching { JSONObject(response.peekBody(4096).string()).getJSONObject("error") }.getOrNull()
+    val code = error?.optString("code")
     fun failure(code: String, help: String) = GatewayFailure(code, help, response.code)
     throw when (code) {
         "invalid_qr_secret" -> failure(code, "QR이 만료되었거나 이미 사용되었습니다. 호스트에서 새 QR을 발급하세요.")
-        "invalid_code" -> failure(code, "코드가 맞지 않거나 만료되었습니다. 호스트에서 직접 입력 코드를 다시 확인하세요.")
+        "invalid_code" -> {
+            val attempts = (error.opt("attemptsRemaining") as? Int)?.takeIf { it >= 0 }
+            val remaining = attempts?.let { " 남은 시도: ${it}회." }.orEmpty()
+            failure(code, "코드가 맞지 않거나 만료되었습니다. 호스트에서 직접 입력 코드를 다시 확인하세요.$remaining")
+        }
         "invalid_pairing_credential" -> failure(code, "호스트와 앱을 업데이트한 뒤 새 QR이나 코드를 발급하세요.")
         "unauthenticated", "invalid_origin" -> failure(code, "게이트웨이 주소와 페어링을 확인하세요.")
-        "rate_limited", "identity_rate_limited" -> failure(code, "요청이 너무 많습니다. 잠시 뒤 다시 시도하세요.")
+        "rate_limited", "identity_rate_limited" -> {
+            val seconds = response.header("Retry-After")?.toLongOrNull()?.takeIf { it > 0 }
+            failure(code, "요청이 너무 많습니다. ${seconds?.let { "${it}초" } ?: "잠시"} 뒤 다시 시도하세요.")
+        }
         "pairing_unavailable" -> failure(code, "호스트에서 게이트웨이의 상태 디렉터리와 권한을 확인하세요.")
         "herdr_unavailable" -> failure(code, "호스트에서 herdr 세션이 실행 중인지 확인하세요.")
         "build_unavailable" -> failure("frontend_build_missing", "호스트에서 게이트웨이 프런트엔드를 빌드하세요.")

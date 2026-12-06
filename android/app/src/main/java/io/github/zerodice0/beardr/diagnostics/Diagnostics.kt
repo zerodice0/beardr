@@ -6,6 +6,7 @@ import android.content.Context
 import android.os.Build
 import java.time.Instant
 import io.github.zerodice0.beardr.BuildConfig
+import io.github.zerodice0.beardr.connection.streamErrorHelp
 
 enum class Stage(val label: String) {
     DNS("주소 해석"), TCP("TCP"), TLS("TLS"), AUTH("인증"), VERSION("게이트웨이 버전"), HERDR("herdr 연결")
@@ -27,7 +28,7 @@ internal object DiagnosticReport {
         "ws_ready", "ws_observer", "ws_protocol", "ws_gateway_error", "ws_input_rejected", "ws_ended",
         "ws_input_timeout", "ws_input_limit", "ws_send", "ws_closed", "tls_ws", "auth_ws", "ws_connect",
         "native_render_error", "native_link", "native_init", "native_started"
-    )
+    ) + streamErrorHelp.keys
 
     fun format(events: List<DiagnosticEvent>, sdk: Int, abis: List<String>, version: String, exits: List<ExitRecord>?): String = buildString {
         appendLine("beardr ${version.takeIf { it.matches(Regex("[0-9.]+")) } ?: "?"}; Android API $sdk")

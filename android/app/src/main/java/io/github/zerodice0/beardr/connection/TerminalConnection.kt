@@ -1,0 +1,121 @@
+package io.github.zerodice0.beardr.connection
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+
+/** Connection state runs on Main. The renderer acknowledges output after consuming it. */
+internal class TerminalConnection(private val listener: Listener) {
+    interface Listener {
+        fun invalidated(generation: Int)
+        fun output(generation: Int, bytes: ByteArray, snapshot: Boolean, consume: () -> Unit)
+        fun status(code: String, guidance: String, retry: Boolean)
+    }
+
+    private data class Target(val gateway: Gateway, val pane: Pane, val viewed: () -> Unit,
+        val restoreFailed: ((String, String) -> Unit)?)
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var target: Target? = null
+    private var restorePending = false
+    private var attaching: Job? = null
+    private var session: Gateway.Session? = null
+    private var size: Pair<Int, Int>? = null
+    private var generation = 0
+    private var visible = false
+    private var rendererReady = false
+
+    fun select(gateway: Gateway, pane: Pane, viewed: () -> Unit, restoreFailed: ((String, String) -> Unit)?) {
+        if (target != null) detach()
+        target = Target(gateway, pane, viewed, restoreFailed)
+        restorePending = restoreFailed != null
+    }
+
+    fun setForeground(value: Boolean) {
+        if (value == visible) return
+        visible = value
+        if (value) start() else if (target != null) detach()
+    }
+
+    fun setRendererReady(value: Boolean) {
+        rendererReady = value
+        if (value) start()
+    }
+
+    fun resize(cols: Int, rows: Int) {
+        size = cols to rows
+        if (!start()) session?.resize(cols, rows)
+    }
+
+    fun text(text: String) { session?.text(text) }
+    fun keys(key: String) { session?.keys(key) }
+    fun scroll(steps: Int, col: Int, row: Int) {
+        val (cols, rows) = size ?: return
+        if (cols > 0 && rows > 0) session?.scroll(steps, col.coerceIn(0, cols - 1), row.coerceIn(0, rows - 1))
+    }
+
+    fun retry() { detach(); start() }
+
+    fun start(): Boolean {
+        if (!visible || !rendererReady || session != null || attaching?.isActive == true) return false
+        val (cols, rows) = size ?: return false
+        val selection = target ?: return false
+        val ticket = generation
+        listener.status("ws_connecting", "연결 중", false)
+        attaching = scope.launch {
+            try {
+                session = selection.gateway.attach(selection.pane, cols, rows, object : Gateway.Session.Callbacks {
+                    override fun output(bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) {
+                        listener.output(ticket, bytes, snapshot) {
+                            consume()
+                            if (snapshot) scope.launch {
+                                if (ticket == generation) {
+                                    restorePending = false
+                                    selection.viewed()
+                                }
+                            }
+                        }
+                    }
+                    override fun status(code: String, guidance: String) {
+                        scope.launch { if (ticket == generation) listener.status(code, guidance, false) }
+                    }
+                    override fun ended(code: String, guidance: String) {
+                        scope.launch { if (ticket == generation) failed(code, guidance) }
+                    }
+                })
+                size?.let { (w, h) -> session?.resize(w, h) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                failed("ws_connect", "웹소켓에 연결하지 못했습니다.")
+            }
+        }
+        return true
+    }
+
+    private fun failed(code: String, guidance: String) {
+        val fallback = target?.restoreFailed.takeIf { restorePending }
+        restorePending = false
+        if (fallback != null && code != "attach_busy") fallback(code, guidance)
+        else listener.status(code, guidance, true)
+    }
+
+    private fun detach() {
+        generation++
+        attaching?.cancel(); attaching = null
+        session?.disconnect(); session = null
+        listener.invalidated(generation)
+    }
+
+    fun clear() {
+        if (target != null) detach()
+        target = null
+        restorePending = false
+    }
+
+    fun destroy() { clear(); scope.cancel() }
+}

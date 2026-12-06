@@ -25,6 +25,8 @@ import io.github.zerodice0.beardr.diagnostics.Diagnostic
 import io.github.zerodice0.beardr.diagnostics.Diagnostics
 import io.github.zerodice0.beardr.diagnostics.Stage
 import io.github.zerodice0.beardr.storage.IdentityStore
+import io.github.zerodice0.beardr.storage.LastPane
+import io.github.zerodice0.beardr.storage.launchPaneTarget
 import io.github.zerodice0.beardr.ui.CrashReporting
 import io.github.zerodice0.beardr.ui.CrashConsent
 import io.github.zerodice0.beardr.ui.CrashChange
@@ -49,6 +51,7 @@ class MainActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var frame: FrameLayout
     private var gateway: Gateway? = null
+    private var currentHost: HostIdentity? = null
     private var panes = emptyList<Pane>()
     private var epoch = 0
     private var addAddress: HostIdentity? = null
@@ -79,7 +82,14 @@ class MainActivity : Activity() {
             addView(status)
         })
         if (!receiveLink(intent)) {
-            if (store.hosts().isEmpty()) showAdd() else showHosts()
+            val hosts = store.hosts()
+            val target = launchPaneTarget(notification = null, remembered = store.rememberedPane())
+            val host = target?.gateway(hosts)
+            when {
+                host != null -> connect(host, null, target)
+                hosts.isEmpty() -> showAdd()
+                else -> showHosts()
+            }
         }
     }
 
@@ -117,7 +127,7 @@ class MainActivity : Activity() {
 
     private fun clearConnection() {
         epoch++
-        gateway?.close(); gateway = null
+        gateway?.close(); gateway = null; currentHost = null
         panes = emptyList()
     }
 
@@ -195,12 +205,13 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun connect(host: HostIdentity, input: PairingInput?) {
+    private fun connect(host: HostIdentity, input: PairingInput?, restore: LastPane? = null) {
         clearConnection()
         val ticket = epoch
         steps.clear(); running = true; ready = false
         val client = Gateway(host, WebCookieAuth(host, store))
         gateway = client
+        currentHost = host
         showDiagnosis()
         work.launch {
             val result = runCatching {
@@ -219,8 +230,17 @@ class MainActivity : Activity() {
                 if (ticket != epoch || isDestroyed) return@runOnUiThread
                 running = false; ready = result.isSuccess
                 panes = result.getOrDefault(emptyList())
-                if (!ready) { client.close(); gateway = null }
-                showDiagnosis()
+                if (restore == null) {
+                    if (!ready) { client.close(); gateway = null; currentHost = null }
+                    showDiagnosis()
+                } else if (!ready) {
+                    val error = steps.values.lastOrNull { it.code != null }
+                    showHosts()
+                    if (error != null) setStatus(error.code!!, error.guidance.orEmpty())
+                } else {
+                    val pane = restore.select(panes)
+                    if (pane == null) showPanes() else showTerminal(pane, restoring = true)
+                }
             }
         }
     }
@@ -234,15 +254,22 @@ class MainActivity : Activity() {
         addView(screens.button("호스트 목록", ::showHosts))
     })
 
-    private fun showTerminal(pane: Pane) {
+    private fun showTerminal(pane: Pane, restoring: Boolean = false) {
         val client = gateway ?: return
+        val host = currentHost ?: return
+        fun failure(code: String, guidance: String) {
+            if (restoring) showHosts()
+            setStatus(code, guidance)
+        }
         try {
-            render(Page.TERMINAL, terminal.open(client, pane, ::showPanes))
+            render(Page.TERMINAL, terminal.open(client, pane, ::showPanes,
+                viewed = { store.remember(host, pane.host, pane.id) },
+                initialFailure = if (restoring) ::failure else null))
             terminal.start()
         } catch (_: LinkageError) {
-            setStatus("native_link", "네이티브 라이브러리를 불러오지 못했습니다.")
+            failure("native_link", "네이티브 라이브러리를 불러오지 못했습니다.")
         } catch (_: Exception) {
-            setStatus("native_init", "터미널을 열지 못했습니다.")
+            failure("native_init", "터미널을 열지 못했습니다.")
         }
     }
 
@@ -253,7 +280,7 @@ class MainActivity : Activity() {
             addView(screens.button(if (reporting.consent == CrashConsent.OFF) "동의하고 앱 크래시 보고 켜기" else "크래시 보고 모두 끄기") {
                 changeCrashConsent(if (reporting.consent == CrashConsent.OFF) CrashConsent.MANAGED else CrashConsent.OFF)
             })
-            addView(screens.text("네이티브 크래시 보고는 별도 동의가 필요합니다. 스레드의 스택 메모리를 담은 미니덤프에 터미널 내용, 주소 또는 토큰이 섞일 수 있습니다."))
+            addView(screens.text("네이티브 크래시 보고는 별도 동의가 필요합니다. 스택 등 프로세스 메모리 일부를 담은 미니덤프에 터미널 내용, 주소 또는 토큰이 섞일 수 있습니다."))
             if (reporting.consent != CrashConsent.OFF) addView(screens.button(
                 if (reporting.consent == CrashConsent.NATIVE) "네이티브 크래시 보고 끄기" else "동의하고 네이티브 크래시 보고 켜기"
             ) { changeCrashConsent(if (reporting.consent == CrashConsent.NATIVE) CrashConsent.MANAGED else CrashConsent.NATIVE) })
@@ -304,6 +331,8 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun onStart() { super.onStart(); terminal.foreground() }
+    override fun onStop() { terminal.background(); super.onStop() }
     override fun onPause() { terminal.pause(); super.onPause() }
     override fun onResume() { super.onResume(); terminal.resume() }
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -314,7 +343,7 @@ class MainActivity : Activity() {
         terminal.configurationChanged()
     }
 
-    override fun onDestroy() { terminal.close(); clearConnection(); work.cancel(); super.onDestroy() }
+    override fun onDestroy() { terminal.destroy(); clearConnection(); work.cancel(); super.onDestroy() }
 
     private companion object { const val CAMERA_REQUEST = 50 }
 }
