@@ -1,0 +1,297 @@
+use super::*;
+use crate::{
+    app_auth::{
+        self,
+        profile::{self, Key, Route, Signed},
+        Binding, Connection, Failure,
+    },
+    auth::{Credential, PairFailure},
+};
+use axum::{body::Bytes, extract::Request};
+use http_body_util::BodyExt;
+use serde::Deserializer;
+
+#[derive(Clone)]
+pub(super) struct GatewayAccess {
+    pub access: Access,
+    pub image: Option<(String, [u8; 32])>,
+}
+
+impl<S: Sync> FromRequestParts<S> for GatewayAccess {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Response> {
+        parts.extensions.get::<Self>().cloned().ok_or_else(unauth)
+    }
+}
+
+pub(super) fn marked(req: &Request) -> bool {
+    req.uri().path() == "/api/app/v1"
+        || req.uri().path().starts_with("/api/app/v1/")
+        || profile::marked(req.headers())
+}
+
+pub(super) async fn dispatch(State(app): State<Shared>, mut req: Request, next: Next) -> Response {
+    if marked(&req) {
+        return match signed(&app, req, next).await {
+            Ok(response) => app_auth::app_headers(response),
+            Err(failure) => failure.response(),
+        };
+    }
+    let (access_required, origin_required) = match req.uri().path() {
+        "/api/session" | "/api/panes" | "/api/hosts" | "/api/keybindings" => (true, false),
+        "/api/ws" | "/api/graphics" | "/api/pane/image" => (true, true),
+        _ => (false, false),
+    };
+    // Session also checks an explicitly marked web cookie when the owner
+    // policy takes precedence. Share that lookup instead of doing it twice.
+    if access_required {
+        let Ok(web) = TailscaleRequest::from_request_parts(&mut req_parts(&req), &()).await else {
+            return unauth();
+        };
+        if origin_required && !web.same_origin() {
+            return forbidden();
+        }
+        let (node, access) = match app.identify(&web).await {
+            Ok(result) => result,
+            Err(err) => return err.response(),
+        };
+        if req.uri().path() == "/api/session" {
+            req.extensions_mut().insert(node);
+        }
+        let image = (req.uri().path() == "/api/pane/image")
+            .then(|| {
+                one(&web.headers, profile::IMAGE_TOKEN)
+                    .filter(|value| value.len() == 32)
+                    .map(|value| (value.to_owned(), [0; 32]))
+            })
+            .flatten();
+        req.extensions_mut().insert(GatewayAccess { access, image });
+    }
+    next.run(req).await
+}
+
+fn req_parts(req: &Request) -> Parts {
+    let (mut parts, _) = Request::new(Body::empty()).into_parts();
+    parts.extensions = req.extensions().clone();
+    parts.headers = req.headers().clone();
+    parts
+}
+
+async fn read(mut body: Body, limit: usize, image: bool) -> Result<Bytes, Failure> {
+    let mut bytes = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let data = frame
+            .map_err(|_| Failure::Invalid)?
+            .into_data()
+            .map_err(|_| Failure::Invalid)?;
+        if data.len() > limit - bytes.len() {
+            return Err(Failure::TooLarge(image));
+        }
+        bytes.extend_from_slice(&data);
+    }
+    Ok(bytes.into())
+}
+
+pub(super) async fn read_image(body: Body, expected: &[u8; 32]) -> Result<Bytes, Failure> {
+    use sha2::{Digest, Sha256};
+    let bytes = read(body, image::MAX_BYTES, true).await?;
+    profile::digest_matches(expected, &Sha256::digest(&bytes).into())?;
+    Ok(bytes)
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Purpose {
+    Pair,
+    Request,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Challenge {
+    purpose: Purpose,
+    #[serde(default, deserialize_with = "present_string")]
+    public_key: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairInput {
+    #[serde(default, deserialize_with = "present_string")]
+    secret: Option<String>,
+    #[serde(default, deserialize_with = "present_string")]
+    code: Option<String>,
+    #[serde(default)]
+    label: String,
+    public_key: String,
+}
+
+fn present_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
+}
+
+async fn signed(app: &App, req: Request, next: Next) -> Result<Response, Failure> {
+    let (mut parts, body) = req.into_parts();
+    let signed = Signed::parse(&parts.method, &parts.uri, &parts.headers)?;
+    let ingress = parts
+        .extensions
+        .get::<TailscaleIngress>()
+        .ok_or(Failure::Unauthorized)?;
+    let origin = format!("https://{}", ingress.authority);
+    if signed.origin != origin {
+        return Err(Failure::Unauthorized);
+    }
+    let permit = app
+        .app_admission
+        .admit(ingress.address, Instant::now())
+        .ok_or(Failure::Limited(1))?;
+    // Only the UID-checked Serve Unix listener inserts TailscaleIngress. The
+    // actual Serve configuration must route this canonical public origin here.
+    let backend = app.state_dir.join("http.sock");
+    if !crate::plugin::app_origin(&app.local, &backend, &ingress.authority).await {
+        return Err(Failure::Unauthorized);
+    }
+    let (node, _) = app
+        .lookup_peer(ingress.address, None)
+        .await
+        .map_err(|err| match err {
+            IdentityError::Busy => Failure::Limited(1),
+            _ => Failure::Unauthorized,
+        })?;
+    let connection = Connection {
+        binding: Binding::Tailscale {
+            origin: origin.clone(),
+            node,
+        },
+        origin,
+        ip: ingress.address,
+    };
+    let (bytes, body) = if signed.route == Route::Image {
+        (Bytes::new(), body)
+    } else {
+        let limit = if matches!(signed.route, Route::Challenge | Route::Pair) {
+            profile::BODY_LIMIT
+        } else {
+            0
+        };
+        let bytes = timeout(Duration::from_secs(5), read(body, limit, false))
+            .await
+            .map_err(|_| Failure::Invalid)??;
+        (bytes, Body::empty())
+    };
+    let pair: Option<PairInput> = if signed.route == Route::Pair {
+        Some(serde_json::from_slice(&bytes).map_err(|_| Failure::Invalid)?)
+    } else {
+        None
+    };
+    let challenge: Option<Challenge> = if signed.route == Route::Challenge {
+        Some(serde_json::from_slice(&bytes).map_err(|_| Failure::Invalid)?)
+    } else {
+        None
+    };
+    let key = if let Some(pair) = &pair {
+        Some(Key::parse(&pair.public_key)?)
+    } else if let Some(challenge) = &challenge {
+        match (
+            &challenge.purpose,
+            &challenge.public_key,
+            &signed.token_hash,
+        ) {
+            (Purpose::Pair, Some(key), None) => Some(Key::parse(key)?),
+            (Purpose::Request, None, Some(_)) => None,
+            _ => return Err(Failure::Invalid),
+        }
+    } else {
+        None
+    };
+    let scope = app
+        .app_auth
+        .lock()
+        .unwrap()
+        .verify(&signed, connection, key.as_ref())?;
+    if signed.route != Route::Image {
+        signed.verify_digest(&bytes)?;
+    }
+    drop(permit);
+    match signed.route {
+        Route::Challenge => {
+            let auth = (scope.device.is_none()).then(|| app.auth.lock().unwrap());
+            if auth
+                .as_ref()
+                .is_some_and(|auth| !auth.pairing_open(&scope.connection.origin, Instant::now()))
+            {
+                return Err(Failure::Closed);
+            }
+            Ok(Json(
+                app.app_auth
+                    .lock()
+                    .unwrap()
+                    .challenge(scope, &signed.nonce)?,
+            )
+            .into_response())
+        }
+        Route::Pair => {
+            let pair = pair.unwrap();
+            let credential = match (&pair.secret, &pair.code) {
+                (Some(secret), None) => Credential::Qr(secret),
+                (None, Some(code)) => Credential::Code(scope.connection.ip, code),
+                _ => return Err(Failure::Invalid),
+            };
+            let result = app.auth.lock().unwrap().pair_with(
+                credential,
+                &scope.connection.origin,
+                true,
+                Instant::now(),
+                |_| {
+                    app.app_auth
+                        .lock()
+                        .unwrap()
+                        .register(&scope, key.unwrap(), &pair.label)
+                },
+            );
+            match result {
+                Ok(registration) => Ok((StatusCode::CREATED, Json(registration)).into_response()),
+                Err(PairFailure::Credential(err)) => Ok(super::pair_error(err)),
+                Err(PairFailure::Commit(err)) => Err(err),
+            }
+        }
+        Route::SelfRevoke => {
+            let id = scope.device.as_deref().ok_or(Failure::Unauthorized)?;
+            if !app.revoke_app(id).map_err(|_| Failure::Unavailable)? {
+                return Err(Failure::Unauthorized);
+            }
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
+        Route::Read | Route::Socket | Route::Image => {
+            let id = scope.device.as_deref().ok_or(Failure::Unauthorized)?;
+            let gateway = GatewayAccess {
+                access: Access::AppDevice(id.to_owned()),
+                image: signed.image_token.map(|token| (token, signed.digest)),
+            };
+            parts.extensions.insert(gateway);
+            // Preserve only the WebSocket handshake fields for socket
+            // extraction. The other handlers receive signed values, not headers.
+            parts.headers.retain(|name, _| {
+                signed.route == Route::Socket
+                    && matches!(
+                        name.as_str(),
+                        "connection" | "upgrade" | "sec-websocket-key" | "sec-websocket-version"
+                    )
+            });
+            let mut response = next.run(Request::from_parts(parts, body)).await;
+            if response.status().is_success() {
+                let mut apps = app.app_auth.lock().unwrap();
+                if signed.route == Route::Read {
+                    apps.use_device(id)?;
+                }
+                if let Some(nonce) = apps.next(scope) {
+                    response
+                        .headers_mut()
+                        .insert("beardr-next-nonce", HeaderValue::from_str(&nonce).unwrap());
+                }
+            }
+            Ok(response)
+        }
+    }
+}

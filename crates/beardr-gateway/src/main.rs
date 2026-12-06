@@ -1,3 +1,4 @@
+mod app_auth;
 mod auth;
 mod diagnostic;
 mod graphics;
@@ -451,8 +452,6 @@ async fn control(listener: UnixListener, app: Arc<App>, status: String) {
                             .to_owned()
                     }
                     "stop\n" => "stopping".into(),
-                    "code\n" => app.auth.lock().unwrap().issue(Instant::now()),
-                    "qr\n" => app.auth.lock().unwrap().issue_qr(Instant::now()),
                     "probe\n" => app
                         .auth
                         .lock()
@@ -467,7 +466,23 @@ async fn control(listener: UnixListener, app: Arc<App>, status: String) {
                             app.auth.lock().unwrap().revoke_qr(secret);
                             "ok".into()
                         }
-                        _ => "invalid".into(),
+                        _ => match command
+                            .strip_suffix('\n')
+                            .and_then(|line| line.split_once(' '))
+                        {
+                            Some((action @ ("code" | "qr"), origin))
+                                if web::valid_pair_origin(origin) =>
+                            {
+                                let mut auth = app.auth.lock().unwrap();
+                                let origin = Some(origin.to_owned());
+                                if action == "code" {
+                                    auth.issue_at(Instant::now(), origin)
+                                } else {
+                                    auth.issue_qr_at(Instant::now(), origin)
+                                }
+                            }
+                            _ => "invalid".into(),
+                        },
                     },
                 }
             };
@@ -531,6 +546,8 @@ async fn run(config: Config) -> Result<()> {
         tokio::spawn(async move { machines.run(sharing, stop).await })
     };
     let app = Arc::new(App {
+        app_auth: Mutex::new(app_auth::Apps::load(&config.state)),
+        app_admission: Default::default(),
         auth: Mutex::new(auth),
         owner_auth,
         local: config.serve.local,
@@ -708,8 +725,9 @@ async fn main() -> Result<()> {
         "machines" => machine_cli::machines(&config, env::args().skip(2)).await,
         "devices" => machine_cli::devices(&config, env::args().skip(2)).await,
         "owner-auth" => machine_cli::owner_auth(&config, env::args().skip(2)).await,
+        "app-clock" => machine_cli::app_clock(&config, env::args().skip(2)).await,
         _ => bail!(
-            "usage: beardr-gateway [run|start|stop|status|phone [--code]|doctor|machines|devices|owner-auth]"
+            "usage: beardr-gateway [run|start|stop|status|phone [--code]|doctor|machines|devices|owner-auth|app-clock]"
         ),
     }
 }

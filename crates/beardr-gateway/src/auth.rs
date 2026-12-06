@@ -83,11 +83,13 @@ struct Code {
     value: String,
     expires: Instant,
     failures: u8,
+    origin: Option<String>,
 }
 
 struct QrSecret {
     hash: [u8; 32],
     expires: Instant,
+    origin: Option<String>,
 }
 
 #[derive(Debug)]
@@ -98,10 +100,21 @@ pub enum PairError {
     Storage,
 }
 
+pub enum Credential<'a> {
+    Qr(&'a str),
+    Code(IpAddr, &'a str),
+}
+
+pub enum PairFailure<E> {
+    Credential(PairError),
+    Commit(E),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Access {
     Owner(u64),
     Device(String),
+    AppDevice(String),
 }
 
 pub struct Auth {
@@ -132,22 +145,34 @@ impl Auth {
         })
     }
 
+    #[cfg(test)]
     pub fn issue(&mut self, now: Instant) -> String {
+        self.issue_at(now, None)
+    }
+
+    pub fn issue_at(&mut self, now: Instant, origin: Option<String>) -> String {
         let value = format!("{:06}", OsRng.gen_range(0..1_000_000));
         self.pending = Some(Code {
             value: value.clone(),
             expires: now + TTL,
             failures: 0,
+            origin,
         });
         value
     }
 
+    #[cfg(test)]
     pub fn issue_qr(&mut self, now: Instant) -> String {
+        self.issue_qr_at(now, None)
+    }
+
+    pub fn issue_qr_at(&mut self, now: Instant, origin: Option<String>) -> String {
         let mut bytes = [0; 24];
         OsRng.fill_bytes(&mut bytes);
         let secret = URL_SAFE_NO_PAD.encode(bytes);
         self.qr = Some(QrSecret {
             hash: digest(&secret),
+            origin,
             expires: now + TTL,
         });
         secret
@@ -183,6 +208,17 @@ impl Auth {
         (now < expires).then_some(nonce)
     }
 
+    pub fn pairing_open(&self, origin: &str, now: Instant) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|row| row.origin.as_deref() == Some(origin) && now < row.expires)
+            || self
+                .qr
+                .as_ref()
+                .is_some_and(|row| row.origin.as_deref() == Some(origin) && now < row.expires)
+    }
+
+    #[cfg(test)]
     pub fn pair_qr(
         &mut self,
         node: NodeIdentity,
@@ -190,17 +226,59 @@ impl Auth {
         label: &str,
         now: Instant,
     ) -> Result<String, PairError> {
-        if !qr_secret_well_formed(secret)
-            || !self
-                .qr
-                .as_ref()
-                .is_some_and(|qr| now < qr.expires && bool::from(qr.hash.ct_eq(&digest(secret))))
-        {
-            return Err(PairError::InvalidQr);
+        self.pair_web(node, Credential::Qr(secret), label, "", now)
+    }
+
+    pub fn pair_web(
+        &mut self,
+        node: NodeIdentity,
+        credential: Credential<'_>,
+        label: &str,
+        origin: &str,
+        now: Instant,
+    ) -> Result<String, PairError> {
+        self.pair_with(credential, origin, false, now, |auth| {
+            auth.add_device(node, label)
+        })
+        .map_err(|failure| match failure {
+            PairFailure::Credential(err) | PairFailure::Commit(err) => err,
+        })
+    }
+
+    pub fn pair_with<T, E>(
+        &mut self,
+        credential: Credential<'_>,
+        origin: &str,
+        require_scope: bool,
+        now: Instant,
+        commit: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<T, PairFailure<E>> {
+        let scope =
+            |value: Option<&str>| value == Some(origin) || (!require_scope && value.is_none());
+        match credential {
+            Credential::Qr(secret) => {
+                if !qr_secret_well_formed(secret)
+                    || !self.qr.as_ref().is_some_and(|qr| {
+                        scope(qr.origin.as_deref())
+                            && now < qr.expires
+                            && bool::from(qr.hash.ct_eq(&digest(secret)))
+                    })
+                {
+                    return Err(PairFailure::Credential(PairError::InvalidQr));
+                }
+                let result = commit(self).map_err(PairFailure::Commit)?;
+                self.qr = None;
+                Ok(result)
+            }
+            Credential::Code(ip, code) => {
+                self.check_code(ip, code, scope, now)
+                    .map_err(PairFailure::Credential)?;
+                let result = commit(self).map_err(PairFailure::Commit)?;
+                self.pending = None;
+                self.rates.remove(&ip);
+                Ok(result)
+            }
         }
-        let token = self.add_device(node, label)?;
-        self.qr = None;
-        Ok(token)
     }
 
     fn save(&self, devices: &[Stored]) -> io::Result<()> {
@@ -216,6 +294,7 @@ impl Auth {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn pair(
         &mut self,
         ip: IpAddr,
@@ -224,6 +303,25 @@ impl Auth {
         label: &str,
         now: Instant,
     ) -> Result<String, PairError> {
+        self.pair_web(node, Credential::Code(ip, value), label, "", now)
+    }
+
+    fn check_code(
+        &mut self,
+        ip: IpAddr,
+        value: &str,
+        scope: impl Fn(Option<&str>) -> bool,
+        now: Instant,
+    ) -> Result<(), PairError> {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|row| !scope(row.origin.as_deref()))
+        {
+            return Err(PairError::Invalid {
+                attempts_remaining: 0,
+            });
+        }
         self.shared
             .retain(|&failure| now.duration_since(failure) < TTL);
         let wait = self
@@ -280,10 +378,7 @@ impl Auth {
             );
             return Err(PairError::Invalid { attempts_remaining });
         }
-        let token = self.add_device(node, label)?;
-        self.pending = None;
-        self.rates.remove(&ip);
-        Ok(token)
+        Ok(())
     }
 
     fn add_device(&mut self, node: NodeIdentity, label: &str) -> Result<String, PairError> {

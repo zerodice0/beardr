@@ -1,4 +1,4 @@
-use super::{Shared, TailscaleRequest};
+use super::{GatewayAccess, Shared};
 use crate::graphics::{self, Geometry};
 use anyhow::{bail, Context, Result};
 use axum::{
@@ -131,19 +131,15 @@ const REPLACED: u16 = 4001;
 
 pub(super) async fn upgrade(
     State(app): State<Shared>,
-    request: TailscaleRequest,
+    GatewayAccess { access, .. }: GatewayAccess,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if !request.same_origin() {
-        return super::forbidden();
-    }
-    let access = match app.access(&request).await {
-        Ok(access) => access,
-        Err(err) => return err.response(),
-    };
     let socket_lifetime = app.sockets.subscribe();
     if *app.stop.borrow() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    if let Err(err) = app.touch(&access) {
+        return err.response();
     }
     ws.max_message_size(512)
         .max_frame_size(512)
@@ -155,7 +151,7 @@ pub(super) async fn upgrade(
                 biased;
                 _ = stop.wait_for(|stopped| *stopped) => Err(super::End::GatewayStopping),
                 _ = app.unauthorized(&access) => Err(super::End::Unauthenticated),
-                result = run(&mut ws, &app) => Ok(result),
+                result = run(&mut ws, &app, &access) => Ok(result),
             };
             let ended = match ended {
                 Ok(result) => result,
@@ -202,7 +198,11 @@ enum Client {
     Ack,
 }
 
-async fn run(ws: &mut WebSocket, app: &super::App) -> Result<Option<u16>> {
+async fn run(
+    ws: &mut WebSocket,
+    app: &super::App,
+    access: &crate::auth::Access,
+) -> Result<Option<u16>> {
     let (host_id, terminal_id, viewer, browser) = match timeout(IO_LIMIT, ws.recv()).await? {
         Some(Ok(Message::Text(text))) => match serde_json::from_str::<Client>(&text)? {
             Client::Attach {
@@ -253,7 +253,9 @@ async fn run(ws: &mut WebSocket, app: &super::App) -> Result<Option<u16>> {
         _ = superseded => Ok(Some(REPLACED)),
         result = async {
             let mut slot = app.graphics.active.lock().await;
-            serve(ws, &herdr, socket, target, viewer, browser, &mut slot).await
+            serve(ws, &herdr, socket, target, (viewer, browser), &mut slot, || {
+                app.touch(access).map_err(|err| anyhow::anyhow!("app authorization: {err:?}"))
+            }).await
         } => result.map(|()| None),
     }
 }
@@ -263,9 +265,9 @@ async fn serve(
     herdr: &crate::host::Herdr,
     socket: PathBuf,
     target: SurfaceTarget,
-    viewer: Option<String>,
-    browser: Geometry,
+    (viewer, browser): (Option<String>, Geometry),
     previous: &mut Option<PreviousSurface>,
+    touch: impl Fn() -> Result<()>,
 ) -> Result<()> {
     let layout = timeout(IO_LIMIT, graphics::baseline(herdr, &target.pane, browser)).await??;
     let saved = previous
@@ -328,7 +330,9 @@ async fn serve(
                         match msg {
                             Message::Text(text) => match serde_json::from_str::<Client>(&text)? {
                                 Client::Resize { geometry } => {
-                                    viewport.request(geometry.validate()?);
+                                    let geometry = geometry.validate()?;
+                                    touch()?;
+                                    viewport.request(geometry);
                                     viewport.apply(&mut writer, previous).await?;
                                 }
                                 _ => bail!("unexpected graphics message"),
@@ -358,6 +362,7 @@ async fn serve(
             resize = next.or(resize);
         }
         if let Some(geometry) = resize {
+            touch()?;
             viewport.request(geometry);
         }
         viewport.apply(&mut writer, previous).await?;

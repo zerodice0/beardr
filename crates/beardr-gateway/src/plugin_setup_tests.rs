@@ -126,7 +126,7 @@ async fn phone_confirms_starts_applies_then_verifies_before_issuing_and_revoking
                 .unwrap();
             let response = match cmd.trim_end() {
                 "status" => "stopped",
-                "qr" => {
+                cmd if cmd == format!("qr https://{HOST}") => {
                     control_events.lock().unwrap().push("qr");
                     QR
                 }

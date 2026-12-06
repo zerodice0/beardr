@@ -17,6 +17,7 @@ pub fn is_management(command: &str) -> bool {
     command.starts_with("machines-")
         || command.starts_with("devices-")
         || command.starts_with("owner-auth-")
+        || command == "app-clock-confirm"
 }
 
 pub async fn control(app: &Arc<App>, command: &str) -> Option<String> {
@@ -64,10 +65,19 @@ pub async fn control(app: &Arc<App>, command: &str) -> Option<String> {
             .unshare(app.machines.clone(), id, |commit| commit())
             .await
             .map(|()| json!(true)),
-        "devices-list" if id.is_empty() => Ok(json!(app.auth.lock().unwrap().devices())),
+        "devices-list" if id.is_empty() => Ok(json!(app.devices(&app.auth.lock().unwrap()))),
         "devices-promote" | "devices-demote" | "devices-revoke" => {
             let mut auth = app.auth.lock().unwrap();
-            let result = if action == "devices-revoke" {
+            let result = if crate::app_auth::profile::hex_form(id, 32) {
+                if action == "devices-revoke" {
+                    app.revoke_app(id)
+                } else {
+                    app.app_auth
+                        .lock()
+                        .unwrap()
+                        .set_admin(id, action == "devices-promote")
+                }
+            } else if action == "devices-revoke" {
                 app.revoke_device(&mut auth, id)
             } else {
                 auth.set_admin(id, action == "devices-promote")
@@ -76,6 +86,13 @@ pub async fn control(app: &Arc<App>, command: &str) -> Option<String> {
                 Ok(true) => json!({"result": true}),
                 Ok(false) => json!({"error": {"code":"device_not_found", "help":"Use a paired device ID from beardr-gateway devices list."}}),
                 Err(_) => json!({"error": {"code":"pairing_unavailable", "help":"Check gateway device storage."}}),
+            }.to_string());
+        }
+        "app-clock-confirm" if id.is_empty() => {
+            return Some(if app.app_auth.lock().unwrap().confirm_clock() {
+                json!({"result":true})
+            } else {
+                json!({"error":{"code":"app_auth_unavailable","help":"Check server UTC against a trusted clock; it must not predate stored app device activity."}})
             }.to_string());
         }
         "owner-auth-status" if id.is_empty() => Ok(json!(app.owner_auth.enabled())),
@@ -241,7 +258,7 @@ pub async fn devices(config: &Config, mut args: impl Iterator<Item = String>) ->
         ),
         (Some(action @ ("promote" | "demote" | "revoke")), Some(id), None) => {
             ensure!(
-                id.len() == 16 && id.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                (id.len() == 16 && id.bytes().all(|byte| byte.is_ascii_hexdigit())) || crate::app_auth::profile::hex_form(&id, 32),
                 "Use a paired device ID from beardr-gateway devices list."
             );
             request(config, &format!("devices-{action} {id}")).await?;
@@ -252,6 +269,27 @@ pub async fn devices(config: &Config, mut args: impl Iterator<Item = String>) ->
             }
         }
         _ => bail!("usage: beardr-gateway devices [list|promote <device ID>|demote <device ID>|revoke <device ID>]"),
+    }
+    Ok(())
+}
+
+pub async fn app_clock(config: &Config, mut args: impl Iterator<Item = String>) -> Result<()> {
+    ensure!(
+        args.next().as_deref() == Some("confirm") && args.next().is_none(),
+        "usage: beardr-gateway app-clock confirm"
+    );
+    ensure!(
+        io::stdin().is_terminal(),
+        "Clock confirmation requires an interactive terminal."
+    );
+    println!("Confirm only after checking current server UTC against a trusted source. An incorrect time can permanently expire app devices.");
+    print!("Type yes to confirm: ");
+    io::stdout().flush()?;
+    let mut response = String::new();
+    io::stdin().read_line(&mut response)?;
+    if response.trim() == "yes" {
+        request(config, "app-clock-confirm").await?;
+        println!("Server clock confirmed.");
     }
     Ok(())
 }

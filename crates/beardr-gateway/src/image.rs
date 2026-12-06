@@ -72,6 +72,7 @@ pub enum ImageError {
     RemoteHelper,
     Machine(MachineError),
     Input,
+    AppAuth(crate::app_auth::Failure),
 }
 
 #[derive(Clone, Copy, Debug)]

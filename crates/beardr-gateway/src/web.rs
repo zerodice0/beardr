@@ -15,7 +15,8 @@ use axum::{
     body::{to_bytes, Body, Bytes},
     extract::{
         ws::{CloseFrame, Message, WebSocket},
-        ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, State, WebSocketUpgrade,
+        ConnectInfo, DefaultBodyLimit, Extension, FromRequestParts, Path, Query, State,
+        WebSocketUpgrade,
     },
     http::{header, request::Parts, HeaderMap, HeaderValue, StatusCode, Uri},
     middleware::{self, Next},
@@ -32,7 +33,8 @@ use tokio::{
 };
 
 use crate::{
-    auth::{Access, Auth, PairError, COOKIE_AGE, COOKIE_NAME},
+    app_auth::{Apps, Failure},
+    auth::{Access, Auth, Credential, PairError, COOKIE_AGE, COOKIE_NAME},
     host::{self, Herdr, LocalApi, NodeIdentity, SelfCache},
     image::{self, ImageError},
     machines::{MachineError, Machines, Sharing},
@@ -41,9 +43,13 @@ use crate::{
     terminal::{Chunk, End, ImageTarget, Input, PaneNotFound, Scroll, Subscription, Terminals},
 };
 
+mod app_dispatch;
 mod graphics_ws;
+use app_dispatch::GatewayAccess;
 
 pub struct App {
+    pub app_auth: Mutex<Apps>,
+    pub app_admission: IdentityLimit,
     pub auth: Mutex<Auth>,
     pub owner_auth: OwnerAuth,
     pub local: LocalApi,
@@ -300,6 +306,7 @@ impl App {
         match access {
             Access::Owner(generation) => self.owner_auth.generation() == Some(*generation),
             Access::Device(id) => self.auth.lock().unwrap().active(id),
+            Access::AppDevice(id) => self.app_auth.lock().unwrap().active(id),
         }
     }
 
@@ -309,7 +316,7 @@ impl App {
         while self.active(access) {
             tokio::select! {
                 _ = revocations.changed() => {},
-                _ = expiry.tick(), if matches!(access, Access::Device(_)) => {},
+                _ = expiry.tick(), if !matches!(access, Access::Owner(_)) => {},
             }
         }
     }
@@ -364,6 +371,37 @@ impl App {
         Ok(true)
     }
 
+    pub fn revoke_app(&self, id: &str) -> std::io::Result<bool> {
+        let removed = self.app_auth.lock().unwrap().revoke(id)?;
+        if removed {
+            self.notify_revocation();
+        }
+        Ok(removed)
+    }
+
+    pub fn devices(&self, auth: &Auth) -> Vec<Value> {
+        let mut rows: Vec<_> = auth
+            .devices()
+            .into_iter()
+            .map(|row| {
+                let mut value = serde_json::to_value(row).unwrap();
+                value["kind"] = "web".into();
+                value["path"] = "tailscale".into();
+                value
+            })
+            .collect();
+        rows.extend(self.app_auth.lock().unwrap().devices());
+        rows
+    }
+
+    fn touch(&self, access: &Access) -> Result<(), Failure> {
+        match access {
+            Access::AppDevice(id) => self.app_auth.lock().unwrap().use_device(id),
+            _ if self.active(access) => Ok(()),
+            _ => Err(Failure::Unauthorized),
+        }
+    }
+
     pub fn push_device_active(&self, device: &str) -> bool {
         if device.starts_with("owner:") {
             self.owner_auth.enabled()
@@ -399,6 +437,18 @@ fn authority(headers: &HeaderMap) -> Option<&str> {
         return None;
     }
     Some(value.strip_suffix(":443").unwrap_or(value))
+}
+
+pub fn valid_pair_origin(origin: &str) -> bool {
+    let Some(value) = origin.strip_prefix("https://") else {
+        return false;
+    };
+    let Ok(value) = HeaderValue::from_str(value) else {
+        return false;
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert("x-forwarded-host", value);
+    authority(&headers).is_some_and(|expected| origin.strip_prefix("https://") == Some(expected))
 }
 
 fn tailscale_ingress(headers: &HeaderMap) -> Option<TailscaleIngress> {
@@ -456,22 +506,33 @@ pub fn router(app: Shared) -> Router {
         .route("/api/graphics", get(graphics_ws::upgrade))
         .fallback(static_file)
         .layer(DefaultBodyLimit::max(4 * 1024))
+        .layer(middleware::from_fn_with_state(
+            app.clone(),
+            app_dispatch::dispatch,
+        ))
         .layer(middleware::from_fn(accept_ingress))
         .layer(middleware::from_fn(headers))
         .with_state(app)
 }
 
 async fn accept_ingress(mut req: axum::extract::Request, next: Next) -> Response {
+    let rejection = || {
+        if app_dispatch::marked(&req) {
+            Failure::Unauthorized.response()
+        } else {
+            unauth()
+        }
+    };
     match req.extensions().get::<ConnectInfo<Ingress>>() {
         Some(ConnectInfo(Ingress::Tailscale)) => {
             let Some(ingress) = tailscale_ingress(req.headers()) else {
-                return unauth();
+                return rejection();
             };
             req.extensions_mut().insert(ingress);
             next.run(req).await
         }
         // Never inspect Tailscale forwarding headers on a different listener.
-        Some(ConnectInfo(Ingress::Lan | Ingress::Proxy)) | None => unauth(),
+        Some(ConnectInfo(Ingress::Lan | Ingress::Proxy)) | None => rejection(),
     }
 }
 
@@ -494,26 +555,28 @@ async fn headers(req: axum::extract::Request, next: Next) -> Response {
     response
 }
 
-async fn session(State(app): State<Shared>, request: TailscaleRequest) -> Response {
-    let access = match browser_access(&app, &request).await {
-        Ok(access) => access,
-        Err(err) => return err.response(),
+async fn session(
+    State(app): State<Shared>,
+    GatewayAccess { access, .. }: GatewayAccess,
+    request: TailscaleRequest,
+    node: Option<Extension<NodeIdentity>>,
+) -> Response {
+    if let Access::AppDevice(id) = access {
+        return Json(json!({"role":"app_device","deviceId":id})).into_response();
+    }
+    let Some(Extension(node)) = node else {
+        return unauth();
     };
+    let access = browser_identity(&app, &request, &node, access);
     let can_manage_devices = access.admin(&app.auth.lock().unwrap());
-    let mut response = if access.owner(&app) {
+    if access.owner(&app) {
         Json(json!({"role":"owner", "ownerAutoAuth":true, "canManageDevices":can_manage_devices}))
             .into_response()
     } else if let Some(id) = access.device {
-        Json(json!({"role":"device", "deviceId":id,
-            "ownerAutoAuth":app.owner_auth.enabled(), "canManageDevices":can_manage_devices}))
-        .into_response()
+        Json(json!({"role":"device", "deviceId":id, "ownerAutoAuth":app.owner_auth.enabled(), "canManageDevices":can_manage_devices})).into_response()
     } else {
-        return unauth();
-    };
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
+        unauth()
+    }
 }
 
 #[derive(Deserialize)]
@@ -546,23 +609,42 @@ async fn pair(
     let result = {
         let mut auth = app.auth.lock().unwrap();
         let now = Instant::now();
-        match (code, secret) {
-            (Some(code), _) => auth.pair(ip, node, &code, &input.label, now),
-            (_, Some(secret)) => auth.pair_qr(node, &secret, &input.label, now),
+        let credential = match (&code, &secret) {
+            (Some(code), _) => Credential::Code(ip, code),
+            (_, Some(secret)) => Credential::Qr(secret),
             _ => unreachable!(),
-        }
+        };
+        auth.pair_web(
+            node,
+            credential,
+            &input.label,
+            &format!("https://{}", request.ingress.authority),
+            now,
+        )
     };
     match result {
         Ok(token) => (StatusCode::NO_CONTENT, [(header::SET_COOKIE, format!("{COOKIE_NAME}={token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age={COOKIE_AGE}"))]).into_response(),
-        Err(PairError::Invalid { attempts_remaining }) => (
+        Err(err) => pair_error(err),
+    }
+}
+
+fn pair_error(err: PairError) -> Response {
+    match err {
+        PairError::Invalid { attempts_remaining } => (
             StatusCode::UNAUTHORIZED,
-            Json(json!({"error": {"code": "invalid_code", "attemptsRemaining": attempts_remaining}})),
-        ).into_response(),
-        Err(PairError::InvalidQr) => error(StatusCode::UNAUTHORIZED, "invalid_qr_secret"),
-        Err(PairError::Storage) => error(StatusCode::SERVICE_UNAVAILABLE, "pairing_unavailable"),
-        Err(PairError::RateLimited(seconds)) => {
+            Json(
+                json!({"error": {"code": "invalid_code", "attemptsRemaining": attempts_remaining}}),
+            ),
+        )
+            .into_response(),
+        PairError::InvalidQr => error(StatusCode::UNAUTHORIZED, "invalid_qr_secret"),
+        PairError::Storage => error(StatusCode::SERVICE_UNAVAILABLE, "pairing_unavailable"),
+        PairError::RateLimited(seconds) => {
             let mut response = error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
-            response.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_str(&seconds.to_string()).unwrap());
+            response.headers_mut().insert(
+                header::RETRY_AFTER,
+                HeaderValue::from_str(&seconds.to_string()).unwrap(),
+            );
             response
         }
     }
@@ -577,7 +659,7 @@ async fn devices(State(app): State<Shared>, request: TailscaleRequest) -> Respon
     if !access.admin(&auth) {
         return error(StatusCode::FORBIDDEN, "owner_required");
     }
-    Json(json!({"devices": auth.devices()})).into_response()
+    Json(json!({"devices": app.devices(&auth)})).into_response()
 }
 
 async fn revoke(
@@ -596,7 +678,12 @@ async fn revoke(
     if !access.admin(&auth) {
         return error(StatusCode::FORBIDDEN, "owner_required");
     }
-    match app.revoke_device(&mut auth, &id) {
+    let result = if id.len() == 32 {
+        app.revoke_app(&id)
+    } else {
+        app.revoke_device(&mut auth, &id)
+    };
+    match result {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => error(StatusCode::NOT_FOUND, "device_not_found"),
         Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "pairing_unavailable"),
@@ -624,19 +711,32 @@ async fn browser_access(
     request: &TailscaleRequest,
 ) -> Result<BrowserAccess, IdentityError> {
     let (node, access) = app.identify(request).await?;
+    Ok(browser_identity(app, request, &node, access))
+}
+
+fn browser_identity(
+    app: &App,
+    request: &TailscaleRequest,
+    node: &NodeIdentity,
+    access: Access,
+) -> BrowserAccess {
     match access {
-        Access::Device(id) => Ok(BrowserAccess {
+        Access::Device(id) => BrowserAccess {
             owner: None,
             device: Some(id),
-        }),
+        },
         // Automatic owner authentication is not an administrator mark. The
         // same browser may also present a paired, explicitly promoted cookie.
-        Access::Owner(generation) => Ok(BrowserAccess {
+        Access::Owner(generation) => BrowserAccess {
             owner: Some(generation),
             device: request
                 .device_token()
-                .and_then(|token| app.auth.lock().unwrap().check(token, &node)),
-        }),
+                .and_then(|token| app.auth.lock().unwrap().check(token, node)),
+        },
+        Access::AppDevice(_) => BrowserAccess {
+            owner: None,
+            device: None,
+        },
     }
 }
 
@@ -809,6 +909,7 @@ async fn push_device(app: &App, request: &TailscaleRequest) -> Result<(String, A
     let device = match &access {
         Access::Owner(_) => format!("owner:{}:{}", node.user, node.stable_id),
         Access::Device(id) => id.clone(),
+        Access::AppDevice(_) => return Err(unauth()),
     };
     Ok((device, access))
 }
@@ -846,6 +947,7 @@ async fn push_subscribe(
             }
             app.push.register(&device, input.subscription, || true)
         }
+        Access::AppDevice(_) => return unauth(),
     };
     match registered {
         Ok(()) => {}
@@ -893,6 +995,7 @@ async fn push_unsubscribe(
     let active = match &access {
         Access::Owner(generation) => app.owner_auth.generation() == Some(*generation),
         Access::Device(id) => auth.active(id),
+        Access::AppDevice(_) => false,
     };
     if !active {
         return unauth();
@@ -903,10 +1006,7 @@ async fn push_unsubscribe(
     }
 }
 
-async fn panes(State(app): State<Shared>, request: TailscaleRequest) -> Response {
-    if let Err(err) = app.access(&request).await {
-        return err.response();
-    }
+async fn panes(State(app): State<Shared>, _: GatewayAccess) -> Response {
     let local = app.herdr.list().await;
     app.local_list_failed
         .store(!matches!(local, Ok(Value::Array(_))), Ordering::Relaxed);
@@ -921,10 +1021,7 @@ async fn panes(State(app): State<Shared>, request: TailscaleRequest) -> Response
     }
 }
 
-async fn hosts(State(app): State<Shared>, request: TailscaleRequest) -> Response {
-    if let Err(err) = app.access(&request).await {
-        return err.response();
-    }
+async fn hosts(State(app): State<Shared>, _: GatewayAccess) -> Response {
     let status =
         if app.local_list_failed.load(Ordering::Relaxed) || app.herdr.check_socket().is_err() {
             "local_unavailable"
@@ -948,12 +1045,9 @@ struct Bindings {
 
 async fn bindings(
     State(app): State<Shared>,
-    request: TailscaleRequest,
+    _: GatewayAccess,
     Query(query): Query<Bindings>,
 ) -> Response {
-    if let Err(err) = app.access(&request).await {
-        return err.response();
-    }
     if query.host_id != "local" {
         return match app.machines.route(&query.host_id) {
             Err(MachineError::Unknown) => error(StatusCode::NOT_FOUND, "unknown_host"),
@@ -986,16 +1080,11 @@ struct ImagePane {
 async fn pane_image(
     State(app): State<Shared>,
     request: TailscaleRequest,
+    GatewayAccess { access, image }: GatewayAccess,
     query: Result<Query<ImagePane>, axum::extract::rejection::QueryRejection>,
     body: Body,
 ) -> Response {
-    if !request.same_origin() {
-        return forbidden();
-    }
-    let access = match app.access(&request).await {
-        Ok(access) => access,
-        Err(err) => return err.response(),
-    };
+    let signed = matches!(access, Access::AppDevice(_));
     let Ok(Query(pane)) = query else {
         return error(StatusCode::BAD_REQUEST, "invalid_image_target");
     };
@@ -1010,19 +1099,17 @@ async fn pane_image(
             Err(err) => return image_error(ImageError::Machine(err)),
         }
     };
-    let Some(token) =
-        one(&request.headers, "x-beardr-image-token").filter(|token| token.len() == 32)
-    else {
+    let Some((token, digest)) = image else {
         return error(StatusCode::CONFLICT, "input_not_ready");
     };
     let Some(mut target) = app
         .terminals
-        .image_target((&pane.host_id, &herdr), &pane.terminal_id, token, &access)
+        .image_target((&pane.host_id, &herdr), &pane.terminal_id, &token, &access)
         .await
     else {
         return error(StatusCode::CONFLICT, "input_not_ready");
     };
-    if one(&request.headers, "content-type") != Some("application/octet-stream") {
+    if !signed && one(&request.headers, "content-type") != Some("application/octet-stream") {
         return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid_image_format");
     }
     if one(&request.headers, "content-length")
@@ -1041,23 +1128,33 @@ async fn pane_image(
         _ = app.unauthorized(&access) => return unauth(),
         _ = stop.wait_for(|stopped| *stopped) => return error(StatusCode::CONFLICT, "input_not_ready"),
         end = target.end.wait_for(Option::is_some) => return image_error(ImageTarget::ended(end.ok().as_deref().and_then(Option::as_ref))),
-        result = timeout(app.image_uploads.body_timeout, to_bytes(body, image::MAX_BYTES)) => result,
-    };
-    let bytes = match body {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(err))
+        result = timeout(app.image_uploads.body_timeout, async {
+            if signed { return app_dispatch::read_image(body, &digest).await.map_err(Failure::response); }
+            match to_bytes(body, image::MAX_BYTES).await {
+        Ok(bytes) => Ok(bytes),
+        Err(err)
             if std::error::Error::source(&err)
                 .is_some_and(|err| err.is::<http_body_util::LengthLimitError>()) =>
         {
-            return error(StatusCode::PAYLOAD_TOO_LARGE, "image_too_large");
+            Err(error(StatusCode::PAYLOAD_TOO_LARGE, "image_too_large"))
         }
-        Ok(Err(_)) => return error(StatusCode::BAD_REQUEST, "image_upload_failed"),
+        Err(_) => Err(error(StatusCode::BAD_REQUEST, "image_upload_failed")),
+        }
+        }) => result,
+    };
+    let bytes = match body {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(response)) => return response,
         Err(_) => return error(StatusCode::REQUEST_TIMEOUT, "image_upload_timeout"),
     };
     let result = target
-        .paste(&app.state_dir, bytes, permit, || {
-            app.active(&access) && !*app.stop.borrow()
-        })
+        .paste(
+            &app.state_dir,
+            bytes,
+            permit,
+            || app.active(&access) && !*app.stop.borrow(),
+            || app.touch(&access),
+        )
         .await;
     match result {
         Ok(stored) => {
@@ -1082,6 +1179,7 @@ fn image_error(err: ImageError) -> Response {
         }
         ImageError::Machine(err) => (StatusCode::BAD_GATEWAY, err.code()),
         ImageError::Input => (StatusCode::BAD_GATEWAY, "image_input_failed"),
+        ImageError::AppAuth(err) => return err.response(),
     };
     error(status, code)
 }
@@ -1192,20 +1290,16 @@ async fn static_file(State(app): State<Shared>, method: axum::http::Method, uri:
 
 async fn upgrade(
     State(app): State<Shared>,
-    request: TailscaleRequest,
+    GatewayAccess { access, .. }: GatewayAccess,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if !request.same_origin() {
-        return forbidden();
-    }
-    let access = match app.access(&request).await {
-        Ok(access) => access,
-        Err(err) => return err.response(),
-    };
     // Hold a receiver until the upgraded socket has sent its shutdown frame.
     let socket_lifetime = app.sockets.subscribe();
     if *app.stop.borrow() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    if let Err(err) = app.touch(&access) {
+        return err.response();
     }
     ws.max_message_size(256 * 1024)
         .max_frame_size(256 * 1024)
@@ -1540,14 +1634,19 @@ async fn attached_socket(
                     },
                     C::Resize { cols, rows } => {
                         // Do not displace an in-flight write; apply resize independently.
-                        if ready && dimensions(cols, rows) { sub.resize(cols, rows); }
+                        if ready && sub.ready() && dimensions(cols, rows) {
+                            app.touch(access).map_err(|_| End::Unauthenticated)?;
+                            sub.resize(cols, rows);
+                        }
                         None
                     },
                     _ => return Err(End::Error),
                 };
                 if let Some((id, command, valid)) = request {
                     if valid && input.is_none() && app.active(access) {
-                        input = Some((id, Box::pin(sub.input(command))));
+                        input = Some((id, Box::pin(sub.input(command, || {
+                            app.touch(access).map_err(|err| anyhow::anyhow!("app authorization: {err:?}"))
+                        }))));
                     } else {
                         send(ws, json!({"type":"error", "id":id, "code":"input_not_ready"})).await?;
                     }

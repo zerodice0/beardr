@@ -814,6 +814,7 @@ impl ImageTarget {
         bytes: Bytes,
         permit: UploadPermit,
         authorized: impl Fn() -> bool,
+        use_device: impl FnOnce() -> Result<(), crate::app_auth::Failure>,
     ) -> Result<StoredImage, ImageError> {
         let format = image::Format::detect(&bytes)?;
         // Use the same serial lock as WebSocket text and key input, including
@@ -855,6 +856,7 @@ impl ImageTarget {
         // `foreground_cwd` is taken from the actual PTY process group.
         let cwd = info["foreground_cwd"].as_str().map(Path::new);
         self.check_ready(&authorized)?;
+        use_device().map_err(ImageError::AppAuth)?;
         let (stored, _permit) = if let Some(remote) = &herdr.remote {
             let stored = tokio::select! {
                 biased;
@@ -1290,11 +1292,23 @@ impl Subscription {
         Err(PaneNotFound.into())
     }
 
-    pub async fn input(&self, input: Input) -> Result<Option<u64>> {
+    pub async fn input(
+        &self,
+        input: Input,
+        admit: impl FnOnce() -> Result<()>,
+    ) -> Result<Option<u64>> {
         let mut state = self.session.serial_input.lock().await;
         if !self.ready() {
             bail!("not the ready input owner");
         }
+        match &input {
+            Input::Raw(raw) if raw.is_empty() => return Ok(None),
+            Input::Raw(raw) => {
+                paste_body(raw)?;
+            }
+            _ => {}
+        }
+        admit()?;
         if state.last_writer != Some(self.id) {
             state.last_writer = Some(self.id);
             state.bottom_checked = None;
@@ -1305,7 +1319,6 @@ impl Subscription {
         };
         let send = timeout(Duration::from_secs(3), async {
             match input {
-                Input::Raw(raw) if raw.is_empty() => Ok(None),
                 Input::Raw(raw) => {
                     if let Some(body) = paste_body(&raw)? {
                         if state.prefix {

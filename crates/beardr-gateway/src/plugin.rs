@@ -789,6 +789,21 @@ async fn read_serve_config(local: &LocalApi) -> Result<(HeaderMap, Value)> {
     Ok((headers, previous))
 }
 
+pub async fn app_origin(local: &LocalApi, backend: &Path, authority: &str) -> bool {
+    let Ok(parsed) = authority.parse::<axum::http::uri::Authority>() else {
+        return false;
+    };
+    let port = parsed.port_u16().unwrap_or(443);
+    let host_port = format!("{}:{port}", parsed.host());
+    let Ok(target) = backend_target(backend) else {
+        return false;
+    };
+    let Ok((_, config)) = read_serve_config(local).await else {
+        return false;
+    };
+    has_serve_listener(&config, &host_port, port, &target, true).unwrap_or(false)
+}
+
 pub async fn configured_url(
     serve: &ServeAddressConfig,
     backend: &Path,
@@ -1131,9 +1146,9 @@ async fn phone_with_io(
     }
     writeln!(output, "\nOpen {url} on a device connected to Tailscale. New devices need to pair unless you explicitly enabled Tailscale owner auto-auth.")?;
     if manual_code {
-        return print_manual_code(config, output).await;
+        return print_manual_code(config, output, &url).await;
     }
-    let secret = ask(config, "qr").await?;
+    let secret = ask(config, &format!("qr {url}")).await?;
     ensure!(
         crate::auth::qr_secret_well_formed(&secret),
         "gateway did not provide a QR secret"
@@ -1152,7 +1167,7 @@ async fn phone_with_io(
                 "Type code for manual entry, or press Enter to close and revoke this QR: ",
             )?;
             if answer.trim() == "code" {
-                print_manual_code(config, output).await?;
+                print_manual_code(config, output, &url).await?;
                 prompt(input, output, "Press Enter to close. ")?;
             }
         } else {
@@ -1177,8 +1192,8 @@ async fn phone_with_io(
     Ok(())
 }
 
-async fn print_manual_code(config: &Config, output: &mut impl Write) -> Result<()> {
-    let code = ask(config, "code").await?;
+async fn print_manual_code(config: &Config, output: &mut impl Write, origin: &str) -> Result<()> {
+    let code = ask(config, &format!("code {origin}")).await?;
     ensure!(
         code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()),
         "gateway did not provide a manual entry code"

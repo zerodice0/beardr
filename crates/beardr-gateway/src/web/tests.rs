@@ -32,7 +32,9 @@ fn fake_local_with_status(
     status: impl Fn() -> Json<Value> + Clone + Send + Sync + 'static,
 ) -> JoinHandle<()> {
     let listener = UnixListener::bind(path).unwrap();
+    let serve = json!({"TCP":{"443":{"HTTPS":true}},"Web":{"pc.tail.ts.net:443":{"Handlers":{"/":{"Proxy":format!("unix:{}", path.with_file_name("http.sock").display())}}}}});
     let routes = Router::new()
+        .route("/localapi/v0/serve-config", get(move || async { Json(serve) }))
         .route("/localapi/v0/status", get(move || { let status = status.clone(); async move { status() } }))
         .route("/localapi/v0/whois", get(|Query(query): Query<std::collections::HashMap<String, String>>| async move {
             let response = match query.get("addr").map(String::as_str) {
@@ -62,6 +64,8 @@ fn app(dir: &Path, socket: PathBuf) -> Arc<App> {
 fn default_app(dir: &Path, socket: PathBuf) -> Arc<App> {
     let (stop, rx) = watch::channel(false);
     Arc::new(App {
+        app_auth: Mutex::new(crate::app_auth::Apps::load(dir)),
+        app_admission: Default::default(),
         auth: Mutex::new(Auth::load(dir.join("devices.json")).unwrap()),
         owner_auth: OwnerAuth::load(dir),
         local: LocalApi(dir.join("local.sock")),
@@ -2819,4 +2823,285 @@ async fn owner_push_subscriptions_are_discarded_without_affecting_paired_devices
     register();
     Push::load_for_gateway(dir.path(), false).unwrap();
     assert_eq!(stored(), [paired]);
+}
+
+mod signed_app {
+    use super::*;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use p256::{
+        ecdsa::{signature::Signer, Signature, SigningKey},
+        pkcs8::DecodePrivateKey,
+    };
+    use sha2::{Digest, Sha256};
+
+    struct Client {
+        key: SigningKey,
+        spki: String,
+        keyid: String,
+        token: Option<String>,
+    }
+
+    impl Client {
+        fn new() -> Self {
+            let fixture: Value =
+                serde_json::from_str(include_str!("../../tests/fixtures/app-auth-vectors.json"))
+                    .unwrap();
+            let der = STANDARD
+                .decode(fixture["private_key_pkcs8_base64"].as_str().unwrap())
+                .unwrap();
+            Self {
+                key: SigningKey::from_pkcs8_der(&der).unwrap(),
+                spki: fixture["public_key_spki_base64url"]
+                    .as_str()
+                    .unwrap()
+                    .into(),
+                keyid: fixture["keyid"].as_str().unwrap().into(),
+                token: None,
+            }
+        }
+        fn headers(
+            &self,
+            method: &str,
+            target: &str,
+            payload: &[u8],
+            nonce: &str,
+            tag: &str,
+            created_delta: i64,
+        ) -> HeaderMap {
+            let (path, query) = target.split_once('?').unwrap_or((target, ""));
+            let query = format!("?{query}");
+            let host = "a".repeat(32);
+            let digest = format!("sha-256=:{}:", STANDARD.encode(Sha256::digest(payload)));
+            let authorization = self.token.as_ref().map(|t| format!("Beardr {t}"));
+            let mut headers = HeaderMap::new();
+            let mut base = String::new();
+            let mut components = Vec::new();
+            for (name, value) in [
+                ("@method", Some(method)),
+                ("@path", Some(path)),
+                ("@query", Some(query.as_str())),
+                ("beardr-origin", Some(ORIGIN)),
+                ("beardr-host-id", Some(&host)),
+                ("content-digest", Some(&digest)),
+                ("authorization", authorization.as_deref()),
+                (
+                    "content-type",
+                    (!payload.is_empty()).then_some("application/json"),
+                ),
+            ] {
+                if let Some(value) = value {
+                    components.push(format!("\"{name}\""));
+                    base.push_str(&format!("\"{name}\": {value}\n"));
+                    if !name.starts_with('@') {
+                        headers.insert(name, value.parse().unwrap());
+                    }
+                }
+            }
+            let created = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                .checked_add_signed(created_delta)
+                .unwrap();
+            let params = format!("({});created={created};nonce=\"{nonce}\";keyid=\"{}\";alg=\"ecdsa-p256-sha256\";tag=\"beardr-app-{tag}-v1\"", components.join(" "), self.keyid);
+            base.push_str(&format!("\"@signature-params\": {params}"));
+            let signature: Signature = self.key.sign(base.as_bytes());
+            headers.insert(
+                "signature-input",
+                format!("beardr={params}").parse().unwrap(),
+            );
+            headers.insert(
+                "signature",
+                format!("beardr=:{}:", STANDARD.encode(signature.to_bytes()))
+                    .parse()
+                    .unwrap(),
+            );
+            headers
+        }
+        fn request(
+            &self,
+            method: &str,
+            path: &str,
+            payload: &[u8],
+            nonce: &str,
+            tag: &str,
+        ) -> Request<Body> {
+            let mut request = req(method, path, OWNER)
+                .body(Body::from(payload.to_vec()))
+                .unwrap();
+            request
+                .headers_mut()
+                .extend(self.headers(method, path, payload, nonce, tag, 0));
+            request
+        }
+        fn challenge(&self, index: u8) -> Request<Body> {
+            let payload = if self.token.is_some() {
+                json!({"purpose":"request"})
+            } else {
+                json!({"purpose":"pair","public_key":self.spki})
+            };
+            self.request(
+                "POST",
+                "/api/app/v1/challenge",
+                &serde_json::to_vec(&payload).unwrap(),
+                &URL_SAFE_NO_PAD.encode([index; 16]),
+                "challenge",
+            )
+        }
+    }
+
+    async fn json(response: Response, status: StatusCode) -> Value {
+        let actual = response.status();
+        let body = to_bytes(response.into_body(), 8192).await.unwrap();
+        assert_eq!(actual, status, "{}", String::from_utf8_lossy(&body));
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    async fn nonce(router: &Router, client: &Client, index: u8) -> String {
+        json(
+            router
+                .clone()
+                .oneshot(client.challenge(index))
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await["nonce"]
+            .as_str()
+            .unwrap()
+            .into()
+    }
+
+    #[tokio::test]
+    async fn signed_pair_request_nonce_use_and_socket_revocation() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let local = fake_local(&dir.join("local.sock")).await;
+        let app = app(dir, dir.join("herdr.sock"));
+        let router = tailscale_test_router(app.clone());
+        let mut client = Client::new();
+        let call = |request| router.clone().oneshot(request);
+        let closed = json(
+            call(client.challenge(0)).await.unwrap(),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        assert_eq!(closed["error"]["code"], "pairing_not_open");
+        let secret = app
+            .auth
+            .lock()
+            .unwrap()
+            .issue_qr_at(Instant::now(), Some(ORIGIN.into()));
+        let pair_nonce = nonce(&router, &client, 1).await;
+        let payload = serde_json::to_vec(
+            &json!({"secret":secret,"public_key":client.spki,"label":"Test app"}),
+        )
+        .unwrap();
+        let response =
+            call(client.request("POST", "/api/app/v1/pair", &payload, &pair_nonce, "pair"))
+                .await
+                .unwrap();
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+        let paired = json(response, StatusCode::CREATED).await;
+        assert_eq!(paired["idle_timeout_seconds"], 7_776_000);
+        let id = paired["device_id"].as_str().unwrap();
+        client.token = Some(paired["token"].as_str().unwrap().to_owned());
+        let web_pair = call(
+            req("POST", "/api/devices/pair", OWNER)
+                .header("origin", ORIGIN)
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"secret":secret}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(web_pair.status(), StatusCode::UNAUTHORIZED);
+        let stored = std::fs::read_to_string(dir.join("app-devices.json")).unwrap();
+        assert!(!stored.contains(client.token.as_deref().unwrap()));
+        assert!(stored.contains(id));
+        let first = nonce(&router, &client, 3).await;
+        let request = || client.request("GET", "/api/session", b"", &first, "http");
+        let mut wrong_node = request();
+        wrong_node
+            .headers_mut()
+            .insert("x-forwarded-for", GUEST.parse().unwrap());
+        assert_eq!(
+            call(wrong_node).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let mut wrong_header = request();
+        wrong_header
+            .headers_mut()
+            .insert("cookie", "test=synthetic".parse().unwrap());
+        assert_eq!(
+            call(wrong_header).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        let (a, b) = tokio::join!(call(request()), call(request()));
+        let (a, b) = (a.unwrap(), b.unwrap());
+        let (ok, replay) = if a.status().is_success() {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let spare = ok.headers()["beardr-next-nonce"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            json(ok, StatusCode::OK).await,
+            json!({"role":"app_device","deviceId":id})
+        );
+        assert_eq!(replay.headers()[header::WWW_AUTHENTICATE], "Beardr");
+        assert_eq!(
+            json(replay, StatusCode::UNAUTHORIZED).await["error"]["code"],
+            "app_nonce_invalid"
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = router.clone();
+        let serve = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+        let graphics_nonce = nonce(&router, &client, 5).await;
+        let mut sockets = Vec::new();
+        for (path, nonce) in [("/api/ws", spare), ("/api/graphics", graphics_nonce)] {
+            let mut ws = ws_request_path(addr, ORIGIN, path);
+            ws.headers_mut().remove("origin");
+            ws.headers_mut()
+                .extend(client.headers("GET", path, b"", &nonce, "ws", 0));
+            let (socket, response) = tokio_tungstenite::connect_async(ws).await.unwrap();
+            assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+            assert!(!response.headers().contains_key("beardr-next-nonce"));
+            sockets.push(socket);
+        }
+        let revoke = nonce(&router, &client, 6).await;
+        assert_eq!(
+            call(client.request("DELETE", "/api/app/v1/device", b"", &revoke, "http"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        for mut ws in sockets {
+            let frame = timeout(Duration::from_secs(2), async {
+                loop {
+                    let frame = ws.next().await.unwrap().unwrap();
+                    if matches!(frame, WsMessage::Close(_)) {
+                        break frame;
+                    }
+                    assert_eq!(
+                        frame.into_text().unwrap(),
+                        r#"{"code":"unauthenticated","type":"error"}"#
+                    );
+                }
+            })
+            .await
+            .unwrap();
+            assert!(
+                matches!(frame, WsMessage::Close(Some(frame)) if u16::from(frame.code) == 1008 && frame.reason == "unauthenticated")
+            );
+        }
+        assert!(!crate::app_auth::Apps::load(dir).active(id));
+        serve.abort();
+        local.abort();
+    }
 }
