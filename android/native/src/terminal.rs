@@ -72,6 +72,115 @@ impl Terminal {
             value: GhosttyTerminalScrollViewportValue { _padding: [delta as i64 as u64, 0] },
         }); }
     }
+    fn grid_ref(&self, tag: GhosttyPointTag, x: u16, y: u32) -> Result<GhosttyGridRef, String> {
+        let mut grid = GhosttyGridRef { size: size_of::<GhosttyGridRef>(), ..Default::default() };
+        let point = GhosttyPoint { tag, value: GhosttyPointValue { coordinate: GhosttyPointCoordinate { x, y } } };
+        unsafe { check(ghostty_terminal_grid_ref(self.vt, point, &mut grid))?; }
+        Ok(grid)
+    }
+    fn wrapped(&self, grid: &GhosttyGridRef) -> Result<bool, String> {
+        let mut row = 0;
+        let mut wrapped = false;
+        unsafe {
+            check(ghostty_grid_ref_row(grid, &mut row))?;
+            check(ghostty_row_get(row, GHOSTTY_ROW_DATA_WRAP_CONTINUATION, val(&mut wrapped)))?;
+        }
+        Ok(wrapped)
+    }
+    pub fn link_grid(&self, x: u16, y: u32) -> Result<Vec<u8>, String> {
+        if x >= self.frame.width || y >= u32::from(self.frame.height) { return Err("link hit outside viewport".into()); }
+        let hit = self.grid_ref(GHOSTTY_POINT_TAG_VIEWPORT, x, y)?;
+        let mut at = GhosttyPointCoordinate::default();
+        let mut total = 0usize;
+        let mut cols = 0u16;
+        unsafe {
+            check(ghostty_terminal_point_from_grid_ref(self.vt, &hit, GHOSTTY_POINT_TAG_SCREEN, &mut at))?;
+            check(ghostty_terminal_get(self.vt, GHOSTTY_TERMINAL_DATA_TOTAL_ROWS, val(&mut total)))?;
+            check(ghostty_terminal_get(self.vt, GHOSTTY_TERMINAL_DATA_COLS, val(&mut cols)))?;
+        }
+        let mut has_link = false;
+        let mut cell = 0;
+        unsafe {
+            check(ghostty_grid_ref_cell(&hit, &mut cell))?;
+            check(ghostty_cell_get(cell, GHOSTTY_CELL_DATA_HAS_HYPERLINK, val(&mut has_link)))?;
+        }
+        if has_link {
+            let mut len = 0usize;
+            let mut data = vec![1];
+            let result = unsafe { ghostty_grid_ref_hyperlink_uri(&hit, null_mut(), 0, &mut len) };
+            if result != GHOSTTY_OUT_OF_SPACE || len > 64 * 1024 { return Ok(data); }
+            data.resize(1 + len, 0);
+            unsafe { check(ghostty_grid_ref_hyperlink_uri(&hit, data[1..].as_mut_ptr(), len, &mut len))?; }
+            return Ok(data);
+        }
+        const JOIN_CONTEXT: u32 = 23;
+        const MAX_WRAPPED_ROWS: u32 = 512;
+        let screen_end = (total as u32).saturating_sub(1);
+        let row_ref = |row| self.grid_ref(GHOSTTY_POINT_TAG_SCREEN, 0, row);
+        let mut first = at.y;
+        let mut last = at.y;
+        while first > 0 && self.wrapped(&row_ref(first)?)? {
+            if at.y - first >= MAX_WRAPPED_ROWS { return Err("wrapped link exceeds row limit".into()); }
+            first -= 1;
+        }
+        while last < screen_end && self.wrapped(&row_ref(last + 1)?)? {
+            if last - first >= MAX_WRAPPED_ROWS - 1 { return Err("wrapped link exceeds row limit".into()); }
+            last += 1;
+        }
+        if first == last {
+            first = first.saturating_sub(JOIN_CONTEXT);
+            last = (last + JOIN_CONTEXT).min(screen_end);
+        }
+        let rows = (last - first + 1) as u16;
+        // Little-endian: row window and hit row, then per-row wrap flags and cells.
+        // Each cell carries two colors, flags and a length-prefixed UTF-8 grapheme.
+        let mut data = Vec::with_capacity(11 + usize::from(rows) * (1 + usize::from(cols) * 12));
+        data.push(0);
+        data.extend(first.to_le_bytes());
+        data.extend(cols.to_le_bytes());
+        data.extend(rows.to_le_bytes());
+        data.extend(((at.y - first) as u16).to_le_bytes());
+        let mut scratch = vec![0u32; 8];
+        let mut text = String::new();
+        for y in first..=last {
+            let mut grid = row_ref(y)?;
+            data.push(u8::from(self.wrapped(&grid)?));
+            for x in 0..cols {
+                grid.x = x;
+                let mut raw = 0;
+                let mut wide = GHOSTTY_CELL_WIDE_NARROW;
+                let mut explicit = false;
+                let mut len = 0;
+                let mut style = GhosttyStyle { size: size_of::<GhosttyStyle>(), ..Default::default() };
+                unsafe {
+                    check(ghostty_grid_ref_cell(&grid, &mut raw))?;
+                    check(ghostty_cell_get(raw, GHOSTTY_CELL_DATA_WIDE, val(&mut wide)))?;
+                    check(ghostty_cell_get(raw, GHOSTTY_CELL_DATA_HAS_HYPERLINK, val(&mut explicit)))?;
+                    check(ghostty_grid_ref_style(&grid, &mut style))?;
+                    let res = ghostty_grid_ref_graphemes(&grid, scratch.as_mut_ptr(), scratch.len(), &mut len);
+                    if res == GHOSTTY_OUT_OF_SPACE && len <= 4096 {
+                        scratch.resize(len, 0);
+                        check(ghostty_grid_ref_graphemes(&grid, scratch.as_mut_ptr(), scratch.len(), &mut len))?;
+                    } else { check(res)?; }
+                }
+                let color = |c: GhosttyStyleColor| unsafe { match c.tag {
+                    GHOSTTY_STYLE_COLOR_PALETTE => 0x01000000 | u32::from(c.value.palette),
+                    GHOSTTY_STYLE_COLOR_RGB => pack(c.value.rgb),
+                    _ => 0,
+                } };
+                data.extend(color(style.fg_color).to_le_bytes());
+                data.extend(color(style.bg_color).to_le_bytes());
+                data.push(u8::from(wide == GHOSTTY_CELL_WIDE_WIDE) | u8::from(explicit) << 1 |
+                    u8::from(style.bold) << 2 | u8::from(style.italic) << 3 | u8::from(style.underline != 0) << 4);
+                text.clear();
+                text.extend(scratch[..len].iter().copied().filter_map(char::from_u32));
+                if data.len() + text.len() > 4 * 1024 * 1024 { return Err("link grid too large".into()); }
+                data.extend((text.len() as u16).to_le_bytes());
+                data.extend(text.as_bytes());
+            }
+        }
+        Ok(data)
+    }
     pub fn text_grid(&mut self) -> Result<Vec<u8>, String> {
         self.snapshot()?;
         let Frame { width, height, cells, .. } = &self.frame;
@@ -79,17 +188,8 @@ impl Terminal {
         data.extend(width.to_le_bytes());
         data.extend(height.to_le_bytes());
         for y in 0..usize::from(*height) {
-            let mut grid = GhosttyGridRef { size: size_of::<GhosttyGridRef>(), ..Default::default() };
-            let mut row = 0;
-            let mut wrapped = false;
-            let point = GhosttyPoint { tag: GHOSTTY_POINT_TAG_VIEWPORT,
-                value: GhosttyPointValue { coordinate: GhosttyPointCoordinate { x: 0, y: y as u32 } } };
-            unsafe {
-                check(ghostty_terminal_grid_ref(self.vt, point, &mut grid))?;
-                check(ghostty_grid_ref_row(&grid, &mut row))?;
-                check(ghostty_row_get(row, GHOSTTY_ROW_DATA_WRAP_CONTINUATION, val(&mut wrapped)))?;
-            }
-            data.push(u8::from(wrapped));
+            let grid = self.grid_ref(GHOSTTY_POINT_TAG_VIEWPORT, 0, y as u32)?;
+            data.push(u8::from(self.wrapped(&grid)?));
             for cell in &cells[y * usize::from(*width)..][..usize::from(*width)] {
                 let text = cell.symbol.as_bytes();
                 let len = u16::try_from(text.len()).map_err(|_| "text grid cell too large")?;

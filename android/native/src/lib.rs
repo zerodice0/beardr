@@ -98,6 +98,14 @@ extern "system" fn Java_io_github_zerodice0_beardr_NativeBridge_graphics(mut env
     report(&mut env, result);
 }
 #[no_mangle]
+extern "system" fn Java_io_github_zerodice0_beardr_NativeBridge_linkGrid(env: JNIEnv, _: JClass, x: jint, y: jint) -> jbyteArray {
+    let Ok(x) = u16::try_from(x) else { return null_mut(); };
+    let Ok(y) = u32::try_from(y) else { return null_mut(); };
+    let mut bytes = Vec::new();
+    if surface(|s| { bytes = s.terminal.link_grid(x, y)?; Ok(()) }).is_err() { return null_mut(); }
+    env.byte_array_from_slice(&bytes).map_or(null_mut(), |array| array.into_raw())
+}
+#[no_mangle]
 extern "system" fn Java_io_github_zerodice0_beardr_NativeBridge_textGrid(env: JNIEnv, _: JClass) -> jbyteArray {
     let mut bytes = Vec::new();
     if surface(|s| { bytes = s.terminal.text_grid()?; Ok(()) }).is_err() { return null_mut(); }

@@ -1,7 +1,10 @@
 package io.github.zerodice0.beardr
 
+import android.content.ActivityNotFoundException
 import android.content.Context
+import android.content.Intent
 import android.graphics.Color
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.text.Editable
@@ -24,6 +27,7 @@ import android.view.inputmethod.TextAttribute
 import android.widget.FrameLayout
 import android.widget.TextView
 import kotlin.math.abs
+import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
@@ -57,19 +61,22 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
     private var dragging = false
     private var dismissSelection = false
     private var downTime = 0L
-    private val hold = Runnable { if (!dragging && pinch == null) selection.start(lastX, lastY) }
+    private data class Tap(val nearCursor: Boolean, var firstLink: TerminalLink? = null)
+    private var tap: Tap? = null
+    private val hold = Runnable { if (!dragging && pinch == null) { tap = null; selection.start(lastX, lastY) } }
     private data class Pinch(val first: Int, val second: Int, val span: Float, val base: Int,
         val x: Float, val y: Float, var preview: Float = base.toFloat(), var lifted: Boolean = false,
         var cancelled: Boolean = false)
     private var pinch: Pinch? = null
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
+    private val tapSlop = 8f * resources.displayMetrics.density
     init {
         addView(surface, LayoutParams(-1, -1))
         addView(selection.highlight, LayoutParams(-1, -1))
         addView(preedit, LayoutParams(-2, -2))
         addView(selection.button, LayoutParams(-2, -2))
     }
-    fun clearSelection() { removeCallbacks(hold); selection.clear() }
+    fun clearSelection() { removeCallbacks(hold); selection.clear(); tap = null }
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         clearSelection()
@@ -107,6 +114,16 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
     private fun insideCursor(x: Float, y: Float) = cursor[0] >= 0 && x >= cursor[0] && x <= cursor[0] + cursor[2] &&
         y >= cursor[1] && y <= cursor[1] + cursor[3]
 
+    private fun readLink(x: Float, y: Float, onLink: (TerminalLink?) -> Unit) =
+        surface.readLink(floor(x / cellSize[0]).toInt(), floor(y / cellSize[1]).toInt(), onLink)
+
+    private fun openLink(link: TerminalLink) {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(link.url)).addCategory(Intent.CATEGORY_BROWSABLE)
+        try { context.startActivity(intent) }
+        catch (_: ActivityNotFoundException) { /* No installed app handles web URLs. */ }
+        catch (_: SecurityException) { /* The system blocked this handler. */ }
+    }
+
     override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
         if (ev.actionMasked != MotionEvent.ACTION_DOWN) return false
         val button = selection.button
@@ -119,6 +136,7 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
         if (action == MotionEvent.ACTION_DOWN) { cancelPinch(); onInteract() }
         if (handlePinch(event)) return true
         val moved = abs(event.y - startY) > slop || abs(event.x - startX) > slop
+        val movedForTap = hypot(event.x - startX, event.y - startY) >= tapSlop
         when (action) {
             MotionEvent.ACTION_DOWN -> {
                 dismissSelection = selection.visible
@@ -126,11 +144,17 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
                 startX = event.x; startY = event.y; lastX = event.x; lastY = event.y; scrollY = event.y
                 downTime = event.eventTime
                 dragging = false
+                if (!dismissSelection) {
+                    val next = Tap(insideCursor(startX, startY))
+                    tap = next
+                    readLink(startX, startY) { next.firstLink = it }
+                }
                 postDelayed(hold, 500)
             }
             MotionEvent.ACTION_MOVE -> {
                 lastX = event.x; lastY = event.y
                 if (moved) { dragging = true; removeCallbacks(hold) }
+                if (moved || movedForTap) tap = null
                 if (selection.active) {
                     if (dragging) selection.extend(event.x, event.y)
                 } else if (dragging) {
@@ -147,8 +171,18 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
                 if (selection.active) {
                     if (dragging || moved) selection.extend(event.x, event.y)
                     selection.finish()
-                } else if (!dismissSelection && !dragging && !moved && event.eventTime - downTime <= 300 &&
-                    insideCursor(startX, startY) && insideCursor(event.x, event.y)) performClick()
+                } else if (!dragging && !moved && !movedForTap && event.eventTime - downTime <= 300) {
+                    val candidate = tap
+                    if (candidate != null) {
+                        val endCursor = insideCursor(event.x, event.y)
+                        readLink(event.x, event.y) { last ->
+                            if (tap !== candidate) return@readLink
+                            tap = null
+                            if (last != null && last == candidate.firstLink) openLink(last)
+                            else if (last == null && candidate.firstLink == null && candidate.nearCursor && endCursor) performClick()
+                        }
+                    }
+                } else tap = null
             }
         }
         return true

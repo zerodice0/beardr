@@ -16,6 +16,7 @@ internal object NativeBridge {
     external fun feed(bytes: ByteArray)
     external fun graphics(values: IntArray)
     external fun textGrid(): ByteArray?
+    external fun linkGrid(x: Int, y: Int): ByteArray?
     external fun draw(scale: Float, pivotX: Float, pivotY: Float, scroll: Int): IntArray
 }
 
@@ -80,6 +81,14 @@ internal class TerminalSurface(context: Context, private val onSize: (IntArray, 
     }
 
     private fun snapshotText() = runCatching { TerminalTextGrid.parse(NativeBridge.textGrid()) }.getOrNull()
+
+    fun readLink(col: Int, row: Int, result: (TerminalLink?) -> Unit) {
+        val epoch = generation
+        queueEvent {
+            val link = if (epoch != generation || failed) null else TerminalLinks.decode(NativeBridge.linkGrid(col, row), col)
+            post { if (epoch == generation) result(link) }
+        }
+    }
 
     init {
         fun font(id: Int) = resources.openRawResource(id).use { it.readBytes() }
