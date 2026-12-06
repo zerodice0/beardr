@@ -23,6 +23,7 @@ use crate::{
 };
 
 const SERVE_CONFIG_PATH: &str = "/localapi/v0/serve-config";
+const ADDRESS_LOOKUP_TIMEOUT: Duration = Duration::from_millis(1250);
 const STATUS_SETUP_HINT: &str = "Open Phone setup in herdr to see the address and QR code.";
 const BUILD_SETUP_HINT: &str = "On this PC, open the Phone setup plugin action in herdr to see the address, QR code, and pairing code.";
 
@@ -474,16 +475,25 @@ async fn read_serve_config(local: &LocalApi) -> Result<(HeaderMap, Value)> {
     Ok((headers, previous))
 }
 
+async fn lookup_listener(serve: &ServeAddressConfig, backend: &Path) -> Result<Option<String>> {
+    tokio::time::timeout(ADDRESS_LOOKUP_TIMEOUT, async {
+        let PhoneEndpoint {
+            host_port,
+            url,
+            target,
+        } = phone_endpoint(serve, backend).await?;
+        let (_, previous) = read_serve_config(&serve.local).await?;
+        Ok(has_serve_listener(&previous, &host_port, serve.port, &target)?.then_some(url))
+    })
+    .await
+    .context("timed out looking up Tailscale Serve")?
+}
+
 async fn configured_address_line(serve: &ServeAddressConfig, backend: &Path) -> Option<String> {
-    let PhoneEndpoint {
-        host_port,
-        url,
-        target,
-    } = phone_endpoint(serve, backend).await.ok()?;
-    let (_, previous) = read_serve_config(&serve.local).await.ok()?;
-    has_serve_listener(&previous, &host_port, serve.port, &target)
-        .ok()?
-        .then(|| format!("Phone address: {url}"))
+    Some(format!(
+        "Phone address: {}",
+        lookup_listener(serve, backend).await.ok()??
+    ))
 }
 
 async fn setup(config: &Config) -> Result<()> {
@@ -627,6 +637,57 @@ mod tests {
             port: 443,
         };
         assert_eq!(configured_address_line(&missing, &backend).await, None);
+    }
+
+    #[tokio::test]
+    async fn address_requests_share_one_deadline() {
+        use axum::{routing::get, Json, Router};
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("local.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let backend = dir.path().join("http.sock");
+        let target = format!("unix:{}", backend.display());
+        let config = configure(Value::Null, "pc.example.ts.net:443", 443, &target)
+            .unwrap()
+            .unwrap();
+        let second_requested = Arc::new(AtomicBool::new(false));
+        let second = second_requested.clone();
+        let delay = ADDRESS_LOOKUP_TIMEOUT * 2 / 3;
+        let routes = Router::new()
+            .route(
+                "/localapi/v0/status",
+                get(move || async move {
+                    tokio::time::sleep(delay).await;
+                    Json(json!({"BackendState":"Running", "Self":{"DNSName":"pc.example.ts.net"}}))
+                }),
+            )
+            .route(
+                SERVE_CONFIG_PATH,
+                get(move || async move {
+                    second.store(true, Ordering::Relaxed);
+                    tokio::time::sleep(delay).await;
+                    Json(config)
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let serve = ServeAddressConfig {
+            local: LocalApi(socket),
+            port: 443,
+        };
+        assert!(lookup_listener(&serve, &backend)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("timed out"));
+        assert!(second_requested.load(Ordering::Relaxed));
+        server.abort();
+        let _ = server.await;
     }
 
     #[test]
