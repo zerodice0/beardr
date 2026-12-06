@@ -1,4 +1,7 @@
-use std::io::{self, IsTerminal, Write};
+use std::{
+    io::{self, BufRead, IsTerminal, Write},
+    sync::Arc,
+};
 
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
@@ -16,7 +19,7 @@ pub fn is_management(command: &str) -> bool {
         || command.starts_with("owner-auth-")
 }
 
-pub async fn control(app: &App, command: &str) -> Option<String> {
+pub async fn control(app: &Arc<App>, command: &str) -> Option<String> {
     let command = command.strip_suffix('\n')?;
     if !is_management(command) {
         return None;
@@ -78,11 +81,16 @@ pub async fn control(app: &App, command: &str) -> Option<String> {
         "owner-auth-status" if id.is_empty() => Ok(json!(app.owner_auth.enabled())),
         "owner-auth-enable" | "owner-auth-disable" if id.is_empty() => {
             let enabled = action == "owner-auth-enable";
-            return Some(match app.set_owner_auth(enabled) {
+            return Some(match app.set_owner_auth(enabled).await {
                 Ok(()) => json!({"result":enabled}),
                 Err(err) => {
-                    eprintln!("Could not save owner-auth.json: {err:#}");
-                    json!({"error":{"code":"owner_auth_storage_unavailable", "help":"Check gateway state storage; owner auto-auth was not changed."}})
+                    let help = if enabled {
+                        "Owner auto-auth was not enabled. Check gateway state storage before restarting."
+                    } else {
+                        "Owner auto-auth is disabled in the running gateway, but could turn back on after a restart. Fix gateway state storage and run owner-auth disable again before restarting."
+                    };
+                    eprintln!("Warning: could not save the owner auto-auth change: {err:#}. {help}");
+                    json!({"error":{"code":"owner_auth_storage_unavailable", "help":help}})
                 }
             }.to_string());
         }
@@ -253,16 +261,11 @@ pub async fn owner_auth(config: &Config, mut args: impl Iterator<Item = String>)
         (Some("status"), None) => "status",
         (Some("disable"), None) => "disable",
         (Some("enable"), None) => {
-            ensure!(
+            if !confirm_owner_auth(
                 io::stdin().is_terminal(),
-                "Enabling owner auto-auth requires an interactive terminal."
-            );
-            println!("Warning: any app on a same-account Tailscale device eligible for owner auto-auth may gain shell access without pairing. Only enable this if you trust those devices and their apps.");
-            print!("Enable Tailscale owner auto-auth? Type yes to confirm: ");
-            io::stdout().flush()?;
-            let mut answer = String::new();
-            io::stdin().read_line(&mut answer)?;
-            if answer.trim() != "yes" {
+                io::stdin().lock(),
+                io::stdout().lock(),
+            )? {
                 println!("Owner auto-auth was not changed.");
                 return Ok(());
             }
@@ -274,6 +277,9 @@ pub async fn owner_auth(config: &Config, mut args: impl Iterator<Item = String>)
         serde_json::from_value(request(config, &format!("owner-auth-{action}")).await?)?;
     let state = if enabled { "enabled" } else { "disabled" };
     println!("{}{state}.", crate::owner_auth::STATUS_PREFIX);
+    if enabled && action == "status" {
+        println!("Warning: {}", crate::owner_auth::RISK);
+    }
     if action != "status" {
         println!("Applied to the running gateway; no restart needed.");
         if action == "disable" {
@@ -283,6 +289,40 @@ pub async fn owner_auth(config: &Config, mut args: impl Iterator<Item = String>)
         }
     }
     Ok(())
+}
+
+fn confirm_owner_auth(
+    terminal: bool,
+    mut input: impl BufRead,
+    mut output: impl Write,
+) -> Result<bool> {
+    ensure!(
+        terminal,
+        "Enabling owner auto-auth requires an interactive terminal."
+    );
+    writeln!(output, "Warning: {} Only enable this if you trust those devices and their apps. This setting persists across restarts.", crate::owner_auth::RISK)?;
+    write!(
+        output,
+        "Enable Tailscale owner auto-auth? Type yes to confirm: "
+    )?;
+    output.flush()?;
+    let mut answer = String::new();
+    input.read_line(&mut answer)?;
+    Ok(answer.trim() == "yes")
+}
+
+#[test]
+fn enable_requires_a_tty_and_explicit_yes() {
+    let mut output = Vec::new();
+    assert!(confirm_owner_auth(false, &b"yes\n"[..], &mut output).is_err());
+    assert!(output.is_empty());
+    for answer in ["no\n", "YES\n", "\n", ""] {
+        assert!(!confirm_owner_auth(true, answer.as_bytes(), &mut output).unwrap());
+    }
+    assert!(confirm_owner_auth(true, &b"yes\n"[..], &mut output).unwrap());
+    let output = String::from_utf8(output).unwrap();
+    assert!(output.contains("phones and other computers"));
+    assert!(output.contains("persists across restarts"));
 }
 
 fn terminal_json(value: &Value) -> Result<String> {

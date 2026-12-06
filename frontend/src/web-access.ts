@@ -154,8 +154,11 @@ export function showDeviceAccess(access: Access | null) {
   status.hidden = false;
   const enabled = access?.ownerAutoAuth;
   const state = enabled === true ? '켜짐' : enabled === false ? '꺼짐' : '확인할 수 없음';
-  status.textContent = `Tailscale 소유자 자동 인증: ${state}. 호스트에서만 바꿀 수 있습니다.`;
-  byId('manage-devices').hidden = !(access?.canManageDevices ?? access?.role === 'owner');
+  const warning = enabled === true
+    ? ' 주의: 같은 Tailscale 계정에서 자동 인증 대상인 휴대전화나 컴퓨터의 앱은 브라우저가 아니어도 페어링 없이 셸에 접근할 수 있습니다.'
+    : '';
+  status.textContent = `Tailscale 소유자 자동 인증: ${state}. 호스트에서만 바꿀 수 있습니다.${warning}`;
+  byId('manage-devices').hidden = access?.canManageDevices !== true;
 }
 
 export function manageDevices() {

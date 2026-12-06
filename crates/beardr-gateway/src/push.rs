@@ -121,6 +121,7 @@ struct Store {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RegisterError {
+    Inactive,
     Conflict,
     Unavailable,
 }
@@ -174,6 +175,14 @@ impl Push {
         })
     }
 
+    pub fn load_for_gateway(directory: &Path, owner_auto_auth: bool) -> Result<Self> {
+        let push = Self::load(directory)?;
+        if !owner_auto_auth && push.discard_owner_subscriptions().is_err() {
+            eprintln!("Could not persist removal of automatic owner push subscriptions");
+        }
+        Ok(push)
+    }
+
     pub fn public_key(&self) -> Result<String> {
         let mut store = self.store.lock().unwrap();
         if store.vapid.is_none() {
@@ -207,9 +216,13 @@ impl Push {
         &self,
         device_id: &str,
         subscription: Subscription,
+        active: impl FnOnce() -> bool,
     ) -> Result<(), RegisterError> {
         self.public_key().map_err(|_| RegisterError::Unavailable)?;
         self.update(|rows| {
+            if !active() {
+                return Err(RegisterError::Inactive);
+            }
             let endpoint = &subscription.endpoint;
             if let Some(index) = rows
                 .iter()

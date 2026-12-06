@@ -9,6 +9,15 @@ function showWorkbench() {
   byId('pane-toggle').hidden = false;
 }
 
+async function timedAccess(controller = new AbortController()) {
+  const timer = setTimeout(() => controller.abort(), 3000);
+  try {
+    return await currentAccess(controller.signal);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function boot() {
   const qrSecret = takePairSecret();
   const mode = new URLSearchParams(location.search).get('transport');
@@ -31,11 +40,11 @@ async function boot() {
       settingsRefresh?.abort();
       const refresh = new AbortController();
       settingsRefresh = refresh;
-      void currentAccess(AbortSignal.any([refresh.signal, AbortSignal.timeout(3000)])).catch(() => null)
-        .then(next => { if (!refresh.signal.aborted) showDeviceAccess(next); });
+      void timedAccess(refresh).catch(() => null)
+        .then(next => { if (settingsRefresh === refresh) showDeviceAccess(next); });
     },
     async checkAccess() {
-      if (await currentAccess(AbortSignal.timeout(3000))) return true;
+      if (await timedAccess()) return true;
       location.reload();
       return false;
     },

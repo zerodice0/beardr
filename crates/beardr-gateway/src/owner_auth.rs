@@ -1,5 +1,5 @@
 use std::{
-    fs::OpenOptions,
+    fs::{File, OpenOptions},
     io::{Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
@@ -10,6 +10,7 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
 pub const STATUS_PREFIX: &str = "Tailscale owner auto-auth: ";
+pub const RISK: &str = "Apps on eligible devices on the same Tailscale account, including phones and other computers, may gain shell access without pairing.";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -25,6 +26,7 @@ struct Policy {
 pub struct OwnerAuth {
     path: PathBuf,
     policy: Mutex<Policy>,
+    pub changes: tokio::sync::Mutex<()>,
 }
 
 impl OwnerAuth {
@@ -39,6 +41,7 @@ impl OwnerAuth {
         };
         Self {
             path,
+            changes: tokio::sync::Mutex::new(()),
             policy: Mutex::new(Policy {
                 enabled,
                 generation: 0,
@@ -63,23 +66,45 @@ impl OwnerAuth {
         }
     }
 
-    // Publish only after a successful save. Bump the generation on every
-    // transition so that disabling and immediately re-enabling revokes old grants.
-    pub fn set(&self, enabled: bool) -> Result<()> {
+    // Bump the generation on every transition so that disabling and
+    // immediately re-enabling never restores old grants.
+    pub fn publish(&self, enabled: bool) {
         let mut policy = self.policy.lock().unwrap();
+        if policy.enabled != enabled {
+            policy.generation = policy.generation.wrapping_add(1);
+            policy.enabled = enabled;
+        }
+    }
+
+    pub fn persist(&self, enabled: bool) -> Result<()> {
         let parent = self
             .path
             .parent()
             .context("missing gateway state directory")?;
+        let directory = File::open(parent)?;
+        self.replace(parent, enabled)?;
+        if let Err(err) = directory.sync_all() {
+            // The rename already happened. Try to undo a failed enable so it
+            // cannot become active on restart despite failing at runtime.
+            if enabled
+                && self
+                    .replace(parent, false)
+                    .and_then(|()| Ok(directory.sync_all()?))
+                    .is_err()
+            {
+                eprintln!("Warning: could not confirm automatic owner authentication is disabled on disk; fix gateway state before restarting.");
+            }
+            return Err(err).context("sync gateway state directory");
+        }
+        Ok(())
+    }
+
+    fn replace(&self, parent: &Path, enabled: bool) -> Result<()> {
         let mut temp = tempfile::NamedTempFile::new_in(parent)?;
         serde_json::to_writer(&mut temp, &Saved { enabled })?;
         temp.flush()?;
         temp.as_file().sync_all()?;
         temp.persist(&self.path)?;
-        if policy.enabled != enabled {
-            policy.generation = policy.generation.wrapping_add(1);
-            policy.enabled = enabled;
-        }
         Ok(())
     }
 }
@@ -113,16 +138,20 @@ fn explicit_policy_persists_and_invalid_file_fails_closed() {
     let dir = tempfile::tempdir().unwrap();
     let policy = OwnerAuth::load(dir.path());
     assert!(!policy.enabled());
-    policy.set(true).unwrap();
+    policy.persist(true).unwrap();
+    policy.publish(true);
     let generation = policy.generation().unwrap();
-    policy.set(true).unwrap();
+    policy.persist(true).unwrap();
+    policy.publish(true);
     assert_eq!(policy.generation(), Some(generation));
     assert!(OwnerAuth::load(dir.path()).enabled());
     std::fs::set_permissions(&policy.path, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(!OwnerAuth::load(dir.path()).enabled());
-    policy.set(false).unwrap();
+    policy.publish(false);
+    policy.persist(false).unwrap();
     assert!(!OwnerAuth::load(dir.path()).enabled());
-    policy.set(true).unwrap();
+    policy.persist(true).unwrap();
+    policy.publish(true);
     assert_ne!(policy.generation(), Some(generation));
     std::fs::write(&policy.path, b"{broken").unwrap();
     assert!(!OwnerAuth::load(dir.path()).enabled());

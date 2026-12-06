@@ -417,6 +417,8 @@ async fn doctor_verifies_https_and_warns_about_write_permission_only_on_a_health
     let fingerprint = fingerprint().await.unwrap();
     let unknown_build = Arc::new(AtomicBool::new(false));
     let report_unknown_build = unknown_build.clone();
+    let owner_enabled = Arc::new(AtomicBool::new(false));
+    let report_owner_enabled = owner_enabled.clone();
     let ctl = tokio::spawn(async move {
         loop {
             let (mut stream, _) = control.accept().await.unwrap();
@@ -427,6 +429,9 @@ async fn doctor_verifies_https_and_warns_about_write_permission_only_on_a_health
                 .unwrap();
             let response = match cmd.as_str() {
                 "status\n" if report_unknown_build.load(Ordering::Relaxed) => "running -".into(),
+                "status\n" if report_owner_enabled.load(Ordering::Relaxed) => {
+                    format!("running {fingerprint}\nTailscale owner auto-auth: enabled")
+                }
                 "status\n" => format!("running {fingerprint}\nTailscale owner auto-auth: disabled"),
                 "probe\n" => registered
                     .lock()
@@ -547,7 +552,9 @@ async fn doctor_verifies_https_and_warns_about_write_permission_only_on_a_health
     assert!(report.output.contains("tailscale_https_probe: ok"));
 
     deny.store(true, Ordering::Relaxed);
+    owner_enabled.store(true, Ordering::Relaxed);
     let report = run().await;
+    assert!(report.output.contains("owner_auto_auth: enabled; warning:"));
     assert_eq!(report.exit_code(), 0, "{}", report.output);
     assert!(report.output.contains("tailscale_https_probe: ok"));
     assert!(report
@@ -580,6 +587,11 @@ async fn doctor_verifies_https_and_warns_about_write_permission_only_on_a_health
     assert!(!report.output.contains("tailscale_https_probe:"));
 
     https_task.await.unwrap();
-    local.abort();
     ctl.abort();
+    let _ = ctl.await;
+    let report = run().await;
+    assert!(report
+        .output
+        .contains("owner_auto_auth: unknown (gateway is not running or not reachable)"));
+    local.abort();
 }

@@ -438,13 +438,15 @@ async fn control(listener: UnixListener, app: Arc<App>, status: String) {
             } else {
                 match command.as_str() {
                     "status\n" => {
-                        let owner = format!(
-                            "{}{state}",
-                            owner_auth::STATUS_PREFIX,
-                            state = app.owner_auth.status()
-                        );
+                        let state = app.owner_auth.status();
+                        let owner = format!("{}{state}", owner_auth::STATUS_PREFIX);
+                        let warning = if state == "enabled" {
+                            format!("\nWarning: {}", owner_auth::RISK)
+                        } else {
+                            String::new()
+                        };
                         let machines = app.machines.status();
-                        format!("{status}\n{owner}\n{}", machines.trim_end())
+                        format!("{status}\n{owner}{warning}\n{}", machines.trim_end())
                             .trim_end()
                             .to_owned()
                     }
@@ -513,10 +515,8 @@ async fn run(config: Config) -> Result<()> {
     let (stop, mut shutdown) = watch::channel(false);
     let (revocations, _) = watch::channel(0);
     let owner_auth = owner_auth::OwnerAuth::load(&config.state);
-    let push = push::Push::load(&config.state).context("load Web Push state")?;
-    if !owner_auth.enabled() && push.discard_owner_subscriptions().is_err() {
-        eprintln!("Could not persist removal of automatic owner push subscriptions");
-    }
+    let push = push::Push::load_for_gateway(&config.state, owner_auth.enabled())
+        .context("load Web Push state")?;
     let machines = Arc::new(machines::Machines::new(push.notifications.clone()));
     let sharing = Arc::new(machines::Sharing::new(
         config.machines,

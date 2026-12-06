@@ -161,9 +161,9 @@ async fn sends_encrypted_transition_and_test_then_removes_404_and_410() {
     );
     let (sub, keys, auth) = browser_subscription(format!("{origin}/201"));
     assert!(!sub.valid()); // Only this isolated transport fixture uses HTTP.
-    push.register("phone", sub.clone()).unwrap();
+    push.register("phone", sub.clone(), || true).unwrap();
     assert_eq!(
-        push.register("other", sub.clone()),
+        push.register("other", sub.clone(), || true),
         Err(RegisterError::Conflict)
     );
     push.remove("other", &sub.endpoint).unwrap();
@@ -208,7 +208,7 @@ async fn sends_encrypted_transition_and_test_then_removes_404_and_410() {
             endpoint: format!("{origin}/{status}"),
             ..sub.clone()
         };
-        push.register("phone", expired.clone()).unwrap();
+        push.register("phone", expired.clone(), || true).unwrap();
         assert_eq!(
             push.test("phone", &expired.endpoint, |_| true).await,
             Delivery::Gone

@@ -136,7 +136,7 @@ Ovis 설계에서 터미널에 필요한 부분만 가져온다.
 
 - 기본은 `127.0.0.1` 바인드. 밖에서는 `tailscale serve`를 거쳐 들어온다.
 - 인증
-  - PC 주인의 기기면 코드 없이 통과한다. 신원은 `Tailscale-User-Login` 헤더만 믿지 않고 tailscaled LocalAPI `whois`로 확인하며, 요청은 tailscale serve만 보낼 수 있는 경로로 받는다(2026-12-05 보안 검토)
+  - 신규 설치와 기존 설치의 업데이트에서는 소유자 기기도 기본으로 QR 또는 코드로 페어링한다. 호스트 CLI로 Tailscale 소유자 자동 인증을 켜야 조건을 충족하는 소유자 기기가 페어링 없이 접근할 수 있다. 신원은 `Tailscale-User-Login` 헤더만 믿지 않고 tailscaled LocalAPI `whois`로 확인하며, 요청은 tailscale serve만 보낼 수 있는 경로로 받는다(2026-12-05 보안 검토)
   - 그 밖의 기기는 10분 유효 6자리 코드(5회 틀리면 폐기)로 페어링, HttpOnly 쿠키 유지, 해지 가능
   - QR에는 serve HTTPS 주소와 페어링 코드를 담는다
 - 터미널
@@ -254,7 +254,7 @@ pi의 주요 단축키는 수식키가 붙은 Enter·Tab·화살표다(Shift+Ent
 
 - herdr 플러그인으로 설치하면 herdr와 함께 게이트웨이가 뜨고, "beardr: Phone setup" pane에 페어링 코드와 QR이 보인다.
 - 프런트엔드에 WebSocket Transport를 넣고, '보안 후속 과제'의 붙여넣기 제어 문자 처리와 4단계 항목, 백그라운드 ACK 문제를 해결한다.
-- `tailscale serve` 뒤에서 본인 기기는 코드 없이, 다른 기기는 코드·QR 페어링으로 들어온다. 직접 `/api/session`을 열면 401이다.
+- `tailscale serve` 뒤에서는 본인 기기도 기본으로 QR 또는 코드로 페어링한다. 호스트 CLI에서 소유자 자동 인증을 켠 경우에만 조건을 충족하는 소유자 기기가 페어링 없이 들어온다. 직접 `/api/session`을 열면 401이다.
 - 흐름 제어 기준(256/64 KiB, 4008, 128 KiB 재전송)을 시험으로 확인한다.
 
 ### 5. iOS 앱 (2026-12-06: 방식은 Android 네이티브 앱 이후에 정한다)

@@ -187,7 +187,7 @@ finally:
   } finally { await browser.close(); }
 }, async fixture => { lastPaneFixture = fixture; });
 
-await withGateway(evidence, async ({ origin, issueCode, issueQr, revokeQr, issueProbe, paneCwd, root, herdr, killGateway, stopGateway, startGateway }) => {
+await withGateway(evidence, async ({ origin, issueCode, issueQr, revokeQr, issueProbe, paneCwd, root, herdr, gatewayCli, killGateway, stopGateway, startGateway }) => {
   async function uploaded(page: Page, select: () => Promise<void>) {
     const response = page.waitForResponse(response => response.request().method() === 'POST' &&
       isImageUpload(new URL(response.url())));
@@ -957,16 +957,32 @@ await withGateway(evidence, async ({ origin, issueCode, issueQr, revokeQr, issue
     await owner.unroute('**/api/machines**');
     await closeSettings(owner);
     await openSettings(owner);
+    await owner.getByText(/페어링 없이 셸에 접근/).waitFor();
+    assert.ok(await owner.locator('#manage-devices').isHidden());
+    const adminLabel = 'Test administrator';
+    const pairStatus = await owner.evaluate(async ({ code, label }) => (await fetch('/api/devices/pair', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code, label }),
+    })).status, { code: await issueCode(), label: adminLabel });
+    assert.equal(pairStatus, 204);
+    const pairedDevices = JSON.parse(gatewayCli('devices', 'list')) as { id: string; label: string }[];
+    const administrator = pairedDevices.find(device => device.label === adminLabel);
+    assert.ok(administrator);
+    gatewayCli('devices', 'promote', administrator.id);
+    await closeSettings(owner);
+    await openSettings(owner);
     await owner.getByRole('button', { name: '페어링된 기기' }).click();
     const devices = owner.getByRole('dialog', { name: '페어링된 기기' });
-    await devices.getByRole('button', { name: /기기 해지/ }).waitFor();
+    const mobileDevice = pairedDevices.find(device => device.id !== administrator.id);
+    assert.ok(mobileDevice);
+    const revokeMobile = devices.getByRole('button', { name: `${mobileDevice.label} 기기 해지`, exact: true });
+    await revokeMobile.waitFor();
     await owner.screenshot({ path: `${evidence}devices-1060x720.png` });
-    await devices.getByRole('button', { name: /기기 해지/ }).click();
+    await revokeMobile.click();
     await owner.getByRole('alertdialog').getByRole('button', { name: '기기 해지', exact: true }).click();
-    await devices.getByText('기기를 해지했습니다. 페어링된 기기가 없습니다.').waitFor();
+    await devices.getByText('기기를 해지했습니다.', { exact: true }).waitFor();
     await mobile.getByRole('heading', { name: '기기 페어링' }).waitFor();
     assert.deepEqual(errors, []);
-    console.log('revocation: owner dialog revokes the live mobile client and returns it to pairing');
+    console.log('revocation: paired administrator dialog revokes the live mobile client and returns it to pairing');
   } finally { await browser.close(); }
 });
 await withGateway(join(evidence, 'owner-auth-off'), async ({ origin, issueCode, gatewayCli }) => {
@@ -976,6 +992,7 @@ await withGateway(join(evidence, 'owner-auth-off'), async ({ origin, issueCode, 
       ? ['--use-gl=angle', '--use-angle=gl-egl', '--ignore-gpu-blocklist', '--enable-gpu-rasterization'] : [])] });
   try {
     const page = await browser.newPage({ ignoreHTTPSErrors: true, viewport: { width: 1060, height: 720 } });
+    await page.addInitScript(() => { Reflect.deleteProperty(AbortSignal, 'any'); });
     await page.goto(`https://owner.${origin}/`);
     await page.getByRole('heading', { name: '기기 페어링' }).waitFor();
     await page.locator('#pair-code').fill(await issueCode());

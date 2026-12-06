@@ -318,6 +318,43 @@ async fn phone_noninteractive_shows_guidance_without_loading_config() {
 }
 
 #[tokio::test]
+async fn owner_auth_cli_rejects_piped_confirmation_and_non_yes_on_a_tty() {
+    use std::io::Write;
+
+    let fixture = Fixture::new("0.9.5");
+    let (reader, writer) = nix::unistd::pipe().unwrap();
+    fs::File::from(writer).write_all(b"yes\n").unwrap();
+    let rejected = finish(
+        fixture
+            .command("owner-auth")
+            .arg("enable")
+            .stdin(Stdio::from(reader))
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    )
+    .await;
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("requires an interactive terminal"));
+
+    let pair = nix::pty::openpty(None, None).unwrap();
+    let mut master = fs::File::from(pair.master);
+    master.write_all(b"no\n").unwrap();
+    let cancelled = finish(
+        fixture
+            .command("owner-auth")
+            .arg("enable")
+            .stdin(Stdio::from(pair.slave))
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    )
+    .await;
+    assert!(cancelled.status.success());
+    assert!(String::from_utf8_lossy(&cancelled.stdout).contains("Owner auto-auth was not changed."));
+}
+
+#[tokio::test]
 async fn gateway_exits_if_socket_names_are_removed_or_replaced() {
     let fixture = Fixture::new("0.9.5");
     let state = fixture.path("sockets");

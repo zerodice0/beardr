@@ -37,7 +37,7 @@ npm run dev
 2. PC의 herdr에서 **beardr: Phone setup**을 열거나 PC 터미널에서 `beardr-gateway phone`을 실행하세요. herdr 시작 시 활성 pane이 있고 현재 게이트웨이의 연결 경로가 확인되지 않으면 **beardr: Phone setup**이 한 번 자동으로 열립니다. Tailscale에 연결되지 않았거나 Serve 설정을 읽을 수 없으면 마법사가 원인과 해결 방법을 안내합니다. 새 Serve 경로가 필요하면 마법사가 주소와 대상을 먼저 보여 줍니다. `yes`로 확인하기 전에는 설정을 바꾸지 않습니다.
 3. 휴대전화도 Tailscale에 연결한 뒤 QR을 스캔하세요. PC와 같은 Tailscale 계정의 기기도 기본적으로 페어링해야 합니다. QR을 스캔할 수 없다면 **beardr: Phone setup**에서 `code`를 입력하거나 `beardr-gateway phone --code`를 실행해 직접 입력 코드를 발급하세요.
 
-**기기 관리:** 호스트에서 `beardr-gateway devices list`로 기기를 확인하고 `beardr-gateway devices revoke <기기 ID>`로 해지할 수 있습니다. 페어링된 기기에 `beardr-gateway devices promote <기기 ID>`로 관리자 표시를 붙이면 그 기기의 웹 **설정 → 페어링된 기기**에서도 목록을 보고 해지할 수 있습니다.
+**기기 관리:** 호스트에서 `beardr-gateway devices list`로 기기를 확인하고 `beardr-gateway devices revoke <기기 ID>`로 해지할 수 있습니다. 페어링된 기기에 `beardr-gateway devices promote <기기 ID>`로 관리자 표시를 붙이면 그 기기의 웹 **설정 → 페어링된 기기**에서도 목록을 보고 해지할 수 있습니다. Tailscale 소유자 자동 인증만으로는 이 메뉴를 쓸 수 없습니다.
 
 **업데이트 안내:** 기존 설치에서도 Tailscale 소유자 자동 인증을 자동으로 유지하지 않습니다. 새 버전으로 게이트웨이를 시작하면 이전에 자동 인증만 사용하던 기기는 QR 또는 코드로 페어링해야 합니다. 기존 페어링은 유지됩니다. 예전 동작이 꼭 필요하다면 호스트 터미널에서 `beardr-gateway owner-auth enable`을 실행하고 위험을 읽은 뒤 `yes`를 입력하세요. 자동 인증이 허용되는 기기에서는 브라우저 외의 앱도 페어링 없이 셸에 접근할 수 있습니다. `beardr-gateway owner-auth status`로 확인하고 `beardr-gateway owner-auth disable`로 끌 수 있습니다. 변경은 재시작 없이 반영되며, 끄면 자동 인증으로 열린 연결만 끊습니다.
 

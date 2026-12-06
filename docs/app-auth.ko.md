@@ -8,7 +8,7 @@
 - 현재 게이트웨이는 Tailscale 리스너만 받아들인다. 노드 StableID와 사용자 ID를 확인하고, 자동 인증 조건을 만족한 소유자를 쿠키보다 먼저 판정한다. QR과 코드는 성공 뒤 소비되며, 그 결과로 노드에 묶인 `__Host-beardr_device` 쿠키를 발급한다. 변경 요청과 WebSocket은 `Origin`을 확인한다. ([`web.rs:236–269`](../crates/beardr-gateway/src/web.rs#L236-L269), [`web.rs:344–379`](../crates/beardr-gateway/src/web.rs#L344-L379), [`web.rs:419–457`](../crates/beardr-gateway/src/web.rs#L419-L457), [`web.rs:886–909`](../crates/beardr-gateway/src/web.rs#L886-L909), [`auth.rs:182–200`](../crates/beardr-gateway/src/auth.rs#L182-L200), [`auth.rs:279–282`](../crates/beardr-gateway/src/auth.rs#L279-L282), [현재 웹 계약](gateway-protocol.md#시작과-인증))
 - Android `android-app` 브랜치의 `connection/GatewayAuth.kt:13–39`는 인증 어댑터를 분리하지만 현재 구현은 쿠키와 `Origin`을 보낸다. `connection/Pairing.kt:35–68`은 웹 QR과 전용 LAN QR을 구별하고, 외부 링크에서는 주소만 받는다. `storage/DeviceSigningKey.kt:13–56`은 현재 설치당 한 Keystore 별칭으로 P-256 SPKI와 Java ECDSA DER 서명을 내놓는다. 서버 검증이나 증명서 발급은 아직 없다. `storage/IdentityStore.kt:20–68`과 `storage/CredentialCipher.kt:9–23`은 주소·지문에 바인딩한 AES-GCM과 백업 제외 저장소를 쓴다. (Android `android-app`의 `eb0f820` 기준, 경로는 `android/app/src/main/java/io/github/zerodice0/beardr/` 아래)
 
-**위협 모델:** 신규 설치에서는 Tailscale 소유자 자동 인증을 기본으로 끄며, 호스트 CLI에서 켜거나 끌 수 있다(2026-12-07 사용자 결정, §9-3). 꺼져 있으면 모든 접속 경로의 보호된 HTTP API와 WebSocket은 기기 인증을 거친다. 웹은 페어링 쿠키를, 앱은 키에 묶인 토큰과 서명을 쓴다. 켜져 있는 Tailscale 소유자 노드에서는 앱 서명이 보안 경계가 되지 못한다. 같은 폰의 다른 앱이 노드의 Tailscale 경로를 쓸 수 있으면 앱 인증과 별개인 웹 소유자 경로로 셸에 접근할 수 있다. 브라우저 `Origin` 검사는 일반 HTTP 클라이언트의 앱 신원을 증명하지 않는다.
+**위협 모델:** 신규 설치와 기존 설치의 업데이트에서는 Tailscale 소유자 자동 인증을 기본으로 끄며, 호스트 CLI에서 켜거나 끌 수 있다(2026-12-07 사용자 결정, §9-3). 꺼져 있으면 모든 접속 경로의 보호된 HTTP API와 WebSocket은 기기 인증을 거친다. 웹은 페어링 쿠키를, 앱은 키에 묶인 토큰과 서명을 쓴다. 켜져 있는 Tailscale 소유자 노드에서는 앱 서명이 보안 경계가 되지 못한다. 같은 폰의 다른 앱이 노드의 Tailscale 경로를 쓸 수 있으면 앱 인증과 별개인 웹 소유자 경로로 셸에 접근할 수 있다. 브라우저 `Origin` 검사는 일반 HTTP 클라이언트의 앱 신원을 증명하지 않는다.
 
 **선택:** RFC 9421 HTTP Message Signatures에 RFC 9530 `Content-Digest`를 결합하고, 게이트웨이가 발급한 불투명 토큰을 등록한 공개키에 묶는다. WebSocket은 업그레이드 전에 한 번 검증한다. 게이트웨이 인증에 OAuth 서버나 외부 조회 서비스는 필요하지 않다.
 
@@ -144,6 +144,6 @@ QR 전체는 `BEARDR-LAN1 <payload>`라는 ASCII 한 줄이다. 접두어와 페
 
 1. **구형 앱 쿠키 전환(A):** 기존 웹 쿠키는 유지한다. 기존 앱은 새 방식으로 한 번 다시 페어링한다. 기존 쿠키를 새 앱 토큰으로 교환하지 않는다.
 2. **하드웨어 키 증명(A):** 첫 버전에서는 사용하지 않는다. 서버는 등록한 Keystore 키로 요청에 서명했는지 확인하되 키의 하드웨어 보관 여부를 증명한다고 보지 않는다.
-3. **Tailscale 소유자 자동 인증(A):** 신규 설치에서는 기본으로 끄고 호스트 CLI에서 켜거나 끌 수 있게 한다. 꺼져 있으면 모든 접속 경로의 보호된 API와 WebSocket에 기기 인증이 필요하다. 켜져 있는 소유자 노드에서는 별도의 웹 소유자 경로가 있으므로 앱 서명이 보안 경계가 되지 못한다(§1). CLI와 설정 구현은 별도 `owner-auth` 작업에서 맡는다.
+3. **Tailscale 소유자 자동 인증(A):** 신규 설치와 기존 설치의 업데이트에서는 기본으로 끄고 호스트 CLI에서 켜거나 끌 수 있게 한다. 꺼져 있으면 모든 접속 경로의 보호된 API와 WebSocket에 기기 인증이 필요하다. 켜져 있는 소유자 노드에서는 별도의 웹 소유자 경로가 있으므로 앱 서명이 보안 경계가 되지 못한다(§1). CLI와 설정 구현은 별도 `owner-auth` 작업에서 맡는다.
 
 **보안 검토에서 먼저 볼 곳:** 신뢰된 리스너와 서명 원본 URI의 일치, 앱 서명 실패가 웹 소유자 인증으로 바뀌지 않는지, nonce 소비·기기 저장·해지·열린 소켓의 경쟁, LAN 주소 변경 시 SPKI 교차 확인, 프록시가 볼 수 있는 세션 데이터, 중계 삭제 전에 이미 수락된 발신과 푸시 비밀의 보관 경계다.

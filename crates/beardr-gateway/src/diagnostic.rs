@@ -251,13 +251,21 @@ pub(crate) async fn doctor_with(
     let owner_auth = running
         .as_deref()
         .and_then(|status| {
-            status
-                .lines()
-                .find_map(|line| line.strip_prefix(crate::owner_auth::STATUS_PREFIX))
+            status.lines().find_map(|line| {
+                line.strip_prefix(crate::owner_auth::STATUS_PREFIX)
+                    .filter(|state| matches!(*state, "enabled" | "disabled"))
+            })
         })
-        .filter(|state| matches!(*state, "enabled" | "disabled"))
-        .unwrap_or("unknown (check the running gateway version)");
-    writeln!(checks.output, "owner_auto_auth: {owner_auth}").unwrap();
+        .unwrap_or(if running.is_some() {
+            "unknown (check the running gateway version)"
+        } else {
+            "unknown (gateway is not running or not reachable)"
+        });
+    write!(checks.output, "owner_auto_auth: {owner_auth}").unwrap();
+    if owner_auth == "enabled" {
+        write!(checks.output, "; warning: {}", crate::owner_auth::RISK).unwrap();
+    }
+    writeln!(checks.output).unwrap();
     checks.report(
         "gateway_fingerprint",
         async {

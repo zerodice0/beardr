@@ -314,22 +314,38 @@ impl App {
         }
     }
 
-    pub fn set_owner_auth(&self, enabled: bool) -> anyhow::Result<()> {
-        // Serialize the policy change and legacy push cleanup with registration.
-        let _auth = self.auth.lock().unwrap();
-        if enabled && !self.owner_auth.enabled() {
-            self.push.discard_owner_subscriptions().map_err(|_| {
-                anyhow::anyhow!("could not persist removal of automatic owner push subscriptions")
-            })?;
-        }
-        self.owner_auth.set(enabled)?;
-        if !enabled {
-            self.notify_revocation();
-            if self.push.discard_owner_subscriptions().is_err() {
+    pub async fn set_owner_auth(self: &Arc<Self>, enabled: bool) -> anyhow::Result<()> {
+        let app = self.clone();
+        tokio::task::spawn_blocking(move || {
+            // Serialize control commands without holding a synchronous policy
+            // or device lock across filesystem operations.
+            let _change = app.owner_auth.changes.blocking_lock();
+            if enabled {
+                if app.owner_auth.enabled() {
+                    return Ok(());
+                }
+                app.push.discard_owner_subscriptions().map_err(|_| {
+                    anyhow::anyhow!(
+                        "could not persist removal of automatic owner push subscriptions"
+                    )
+                })?;
+                app.owner_auth.persist(true)?;
+                app.owner_auth.publish(true);
+                eprintln!(
+                    "Warning: Tailscale owner auto-auth was enabled. {}",
+                    crate::owner_auth::RISK
+                );
+                return Ok(());
+            }
+            app.owner_auth.publish(false);
+            app.notify_revocation();
+            let saved = app.owner_auth.persist(false);
+            if app.push.discard_owner_subscriptions().is_err() {
                 eprintln!("Could not persist removal of automatic owner push subscriptions");
             }
-        }
-        Ok(())
+            saved
+        })
+        .await?
     }
 
     fn notify_revocation(&self) {
@@ -479,20 +495,20 @@ async fn headers(req: axum::extract::Request, next: Next) -> Response {
 }
 
 async fn session(State(app): State<Shared>, request: TailscaleRequest) -> Response {
-    let access = match app.access(&request).await {
+    let access = match browser_access(&app, &request).await {
         Ok(access) => access,
         Err(err) => return err.response(),
     };
-    let mut response = match access {
-        Access::Owner(generation) if app.owner_auth.generation() == Some(generation) => {
-            Json(json!({"role":"owner", "ownerAutoAuth":true, "canManageDevices":true}))
-                .into_response()
-        }
-        Access::Owner(_) => return unauth(),
-        Access::Device(id) => Json(json!({"role":"device", "deviceId":id,
-            "ownerAutoAuth":app.owner_auth.enabled(),
-            "canManageDevices":app.auth.lock().unwrap().is_admin(&id)}))
-        .into_response(),
+    let can_manage_devices = access.admin(&app.auth.lock().unwrap());
+    let mut response = if access.owner(&app) {
+        Json(json!({"role":"owner", "ownerAutoAuth":true, "canManageDevices":can_manage_devices}))
+            .into_response()
+    } else if let Some(id) = access.device {
+        Json(json!({"role":"device", "deviceId":id,
+            "ownerAutoAuth":app.owner_auth.enabled(), "canManageDevices":can_manage_devices}))
+        .into_response()
+    } else {
+        return unauth();
     };
     response
         .headers_mut()
@@ -552,20 +568,13 @@ async fn pair(
     }
 }
 
-fn can_manage_devices(app: &App, auth: &Auth, access: &Access) -> bool {
-    match access {
-        Access::Owner(generation) => app.owner_auth.generation() == Some(*generation),
-        Access::Device(id) => auth.is_admin(id),
-    }
-}
-
 async fn devices(State(app): State<Shared>, request: TailscaleRequest) -> Response {
-    let access = match app.access(&request).await {
+    let access = match browser_access(&app, &request).await {
         Ok(access) => access,
         Err(err) => return err.response(),
     };
     let auth = app.auth.lock().unwrap();
-    if !can_manage_devices(&app, &auth, &access) {
+    if !access.admin(&auth) {
         return error(StatusCode::FORBIDDEN, "owner_required");
     }
     Json(json!({"devices": auth.devices()})).into_response()
@@ -579,12 +588,12 @@ async fn revoke(
     if !request.same_origin() {
         return forbidden();
     }
-    let access = match app.access(&request).await {
+    let access = match browser_access(&app, &request).await {
         Ok(access) => access,
         Err(err) => return err.response(),
     };
     let mut auth = app.auth.lock().unwrap();
-    if !can_manage_devices(&app, &auth, &access) {
+    if !access.admin(&auth) {
         return error(StatusCode::FORBIDDEN, "owner_required");
     }
     match app.revoke_device(&mut auth, &id) {
@@ -594,12 +603,12 @@ async fn revoke(
     }
 }
 
-struct MachineAccess {
+struct BrowserAccess {
     owner: Option<u64>,
     device: Option<String>,
 }
 
-impl MachineAccess {
+impl BrowserAccess {
     fn owner(&self, app: &App) -> bool {
         self.owner
             .is_some_and(|generation| app.owner_auth.generation() == Some(generation))
@@ -610,19 +619,19 @@ impl MachineAccess {
     }
 }
 
-async fn machine_access(
+async fn browser_access(
     app: &App,
     request: &TailscaleRequest,
-) -> Result<MachineAccess, IdentityError> {
+) -> Result<BrowserAccess, IdentityError> {
     let (node, access) = app.identify(request).await?;
     match access {
-        Access::Device(id) => Ok(MachineAccess {
+        Access::Device(id) => Ok(BrowserAccess {
             owner: None,
             device: Some(id),
         }),
         // Automatic owner authentication is not an administrator mark. The
         // same browser may also present a paired, explicitly promoted cookie.
-        Access::Owner(generation) => Ok(MachineAccess {
+        Access::Owner(generation) => Ok(BrowserAccess {
             owner: Some(generation),
             device: request
                 .device_token()
@@ -654,7 +663,7 @@ async fn machine_refresh(State(app): State<Shared>, request: TailscaleRequest) -
 }
 
 async fn machine_rows(app: Shared, request: TailscaleRequest, schedule: bool) -> Response {
-    let access = match machine_access(&app, &request).await {
+    let access = match browser_access(&app, &request).await {
         Ok(access) => access,
         Err(err) => return err.response(),
     };
@@ -676,7 +685,7 @@ async fn machine_check(
     if !request.same_origin() {
         return forbidden();
     }
-    let access = match machine_access(&app, &request).await {
+    let access = match browser_access(&app, &request).await {
         Ok(access) => access,
         Err(err) => return err.response(),
     };
@@ -709,7 +718,7 @@ async fn machine_share(
     if !request.same_origin() {
         return forbidden();
     }
-    let access = match machine_access(&app, &request).await {
+    let access = match browser_access(&app, &request).await {
         Ok(access) => access,
         Err(err) => return err.response(),
     };
@@ -755,7 +764,7 @@ async fn machine_unshare(
     if !request.same_origin() {
         return forbidden();
     }
-    let access = match machine_access(&app, &request).await {
+    let access = match browser_access(&app, &request).await {
         Ok(access) => access,
         Err(err) => return err.response(),
     };
@@ -824,25 +833,31 @@ async fn push_subscribe(
         return error(StatusCode::BAD_REQUEST, "invalid_push_subscription");
     }
     let endpoint = input.subscription.endpoint.clone();
-    {
-        let auth = app.auth.lock().unwrap();
-        let active = match &access {
-            Access::Owner(generation) => app.owner_auth.generation() == Some(*generation),
-            Access::Device(id) => auth.active(id),
-        };
-        if !active {
-            return unauth();
+    let registered = match &access {
+        // Check within the push store transaction: otherwise an old request
+        // could register after a disable and its subscription cleanup.
+        Access::Owner(generation) => app.push.register(&device, input.subscription, || {
+            app.owner_auth.generation() == Some(*generation)
+        }),
+        Access::Device(id) => {
+            let auth = app.auth.lock().unwrap();
+            if !auth.active(id) {
+                return unauth();
+            }
+            app.push.register(&device, input.subscription, || true)
         }
-        match app.push.register(&device, input.subscription) {
-            Ok(()) => {}
-            Err(push::RegisterError::Conflict) => {
-                return error(StatusCode::CONFLICT, "push_subscription_conflict")
-            }
-            Err(push::RegisterError::Unavailable) => {
-                return error(StatusCode::SERVICE_UNAVAILABLE, "push_unavailable")
-            }
+    };
+    match registered {
+        Ok(()) => {}
+        Err(push::RegisterError::Inactive) => return unauth(),
+        Err(push::RegisterError::Conflict) => {
+            return error(StatusCode::CONFLICT, "push_subscription_conflict")
+        }
+        Err(push::RegisterError::Unavailable) => {
+            return error(StatusCode::SERVICE_UNAVAILABLE, "push_unavailable")
         }
     }
+
     if input.test {
         match app
             .push
@@ -1023,9 +1038,9 @@ async fn pane_image(
     let mut stop = app.stop.subscribe();
     let body = tokio::select! {
         biased;
+        _ = app.unauthorized(&access) => return unauth(),
         _ = stop.wait_for(|stopped| *stopped) => return error(StatusCode::CONFLICT, "input_not_ready"),
         end = target.end.wait_for(Option::is_some) => return image_error(ImageTarget::ended(end.ok().as_deref().and_then(Option::as_ref))),
-        _ = app.unauthorized(&access) => return unauth(),
         result = timeout(app.image_uploads.body_timeout, to_bytes(body, image::MAX_BYTES)) => result,
     };
     let bytes = match body {

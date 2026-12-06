@@ -54,7 +54,8 @@ fn fake_local_with_status(
 
 fn app(dir: &Path, socket: PathBuf) -> Arc<App> {
     let app = default_app(dir, socket);
-    app.set_owner_auth(true).unwrap();
+    app.owner_auth.persist(true).unwrap();
+    app.owner_auth.publish(true);
     app
 }
 
@@ -506,7 +507,7 @@ async fn owner_whois_pair_cookie_revoke_and_origin() {
     for (ip, origin, expected) in [
         (OWNER, "https://untrusted.ts.net", StatusCode::FORBIDDEN),
         (GUEST, ORIGIN, StatusCode::FORBIDDEN),
-        (OWNER, ORIGIN, StatusCode::NO_CONTENT),
+        (OWNER, ORIGIN, StatusCode::FORBIDDEN),
     ] {
         let response = router
             .clone()
@@ -521,6 +522,22 @@ async fn owner_whois_pair_cookie_revoke_and_origin() {
             .unwrap();
         assert_eq!(response.status(), expected);
     }
+    app.auth.lock().unwrap().set_admin(&id, true).unwrap();
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(
+                req("DELETE", &path, GUEST)
+                    .header("origin", ORIGIN)
+                    .header("cookie", cookie)
+                    .body(body())
+                    .unwrap()
+            )
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
     assert_eq!(std::fs::read_to_string(stored).unwrap(), "[]\n");
     let response = router
         .clone()
@@ -1324,10 +1341,12 @@ async fn uploads_time_out_and_lose_their_token_on_takeover() {
     }
     async fn begin_stalled_upload(app: Arc<App>, token: &str) -> JoinHandle<StatusCode> {
         let (started, wait) = tokio::sync::oneshot::channel();
-        let stream = futures_util::stream::once(async move {
-            started.send(()).unwrap();
-            pending::<Result<axum::body::Bytes, std::io::Error>>().await
-        });
+        let stream = futures_util::stream::once(async { Ok(Bytes::from_static(b"GIF")) }).chain(
+            futures_util::stream::once(async move {
+                started.send(()).unwrap();
+                pending::<Result<Bytes, std::io::Error>>().await
+            }),
+        );
         let req = image_request(OWNER, token, Body::from_stream(stream));
         let upload = tokio::spawn(async move {
             tailscale_test_router(app)
@@ -1390,6 +1409,9 @@ async fn uploads_time_out_and_lose_their_token_on_takeover() {
             expected
         );
     }
+    let interrupted = begin_stalled_upload(app.clone(), &new).await;
+    app.set_owner_auth(false).await.unwrap();
+    assert_eq!(interrupted.await.unwrap(), StatusCode::UNAUTHORIZED);
     app.stop.send_replace(true);
     app.terminals.wait_for_exit().await;
     web.abort();
@@ -2221,12 +2243,14 @@ esac
     );
     ready(&mut guest).await;
     let id = app.auth.lock().unwrap().devices()[0].id.clone();
+    app.auth.lock().unwrap().set_admin(&id, true).unwrap();
     assert_eq!(
         router
             .clone()
             .oneshot(
-                req("DELETE", &format!("/api/devices/{id}"), OWNER)
+                req("DELETE", &format!("/api/devices/{id}"), GUEST)
                     .header("origin", ORIGIN)
+                    .header("cookie", cookie)
                     .body(body())
                     .unwrap()
             )
@@ -2601,4 +2625,198 @@ async fn owner_policy_gates_http_and_closes_only_automatic_upgrades() {
     );
     web.abort();
     local.abort();
+}
+
+#[tokio::test]
+async fn device_management_requires_a_paired_admin_with_either_owner_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = default_app(dir.path(), dir.path().join("no-herdr.sock"));
+    let router = tailscale_test_router(app.clone());
+    let local = fake_local(&app.local.0).await;
+    let http = |method, endpoint, cookie| {
+        router.clone().oneshot(
+            req(method, endpoint, OWNER)
+                .header("origin", ORIGIN)
+                .header("cookie", cookie)
+                .body(body())
+                .unwrap(),
+        )
+    };
+    let code = app.auth.lock().unwrap().issue(Instant::now());
+    let pair = router
+        .clone()
+        .oneshot(
+            req("POST", "/api/devices/pair", OWNER)
+                .header("origin", ORIGIN)
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"code":code}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pair.status(), StatusCode::NO_CONTENT);
+    let cookie = pair.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let id = app.auth.lock().unwrap().devices()[0].id.clone();
+    let control = async |action: &str| {
+        let response = crate::machine_cli::control(&app, &format!("{action}\n"))
+            .await
+            .unwrap();
+        serde_json::from_str::<Value>(&response).unwrap()
+    };
+    let check_management = async |enabled, token, role: Option<&str>, admin, status| {
+        let response = http("GET", "/api/session", token).await.unwrap();
+        if let Some(role) = role {
+            assert_eq!(response.status(), StatusCode::OK);
+            let session = serde_json::from_slice::<Value>(
+                &to_bytes(response.into_body(), 4096).await.unwrap(),
+            )
+            .unwrap();
+            assert_eq!(session["role"], role);
+            assert_eq!(session["ownerAutoAuth"], enabled);
+            assert_eq!(session["canManageDevices"], admin);
+        } else {
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        assert_eq!(
+            http("GET", "/api/devices", token).await.unwrap().status(),
+            status
+        );
+        // A missing target distinguishes access denial from authorized lookup.
+        let expected = if admin { StatusCode::NOT_FOUND } else { status };
+        assert_eq!(
+            http("DELETE", "/api/devices/anything", token)
+                .await
+                .unwrap()
+                .status(),
+            expected
+        );
+    };
+    for enabled in [false, true] {
+        assert_eq!(
+            control(if enabled {
+                "owner-auth-enable"
+            } else {
+                "owner-auth-disable"
+            })
+            .await["result"],
+            enabled
+        );
+        let role = Some(if enabled { "owner" } else { "device" });
+        check_management(
+            enabled,
+            "",
+            enabled.then_some("owner"),
+            false,
+            if enabled {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::UNAUTHORIZED
+            },
+        )
+        .await;
+        check_management(enabled, cookie, role, false, StatusCode::FORBIDDEN).await;
+        assert_eq!(
+            control(&format!("devices-promote {id}")).await["result"],
+            true
+        );
+        check_management(enabled, cookie, role, true, StatusCode::OK).await;
+        assert_eq!(
+            control(&format!("devices-demote {id}")).await["result"],
+            true
+        );
+    }
+    local.abort();
+}
+
+#[tokio::test]
+async fn owner_policy_storage_failure_still_revokes_active_grants() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(dir.path(), dir.path().join("herdr.sock"));
+    let grant = Access::Owner(app.owner_auth.generation().unwrap());
+    let original = dir.path().join("owner-auth.json");
+    let prior = dir.path().join("prior.json");
+    std::fs::rename(&original, &prior).unwrap();
+    std::fs::create_dir(&original).unwrap();
+    let waiter = tokio::spawn({
+        let app = app.clone();
+        let grant = grant.clone();
+        async move { app.unauthorized(&grant).await }
+    });
+    let control = async |action| {
+        let reply = crate::machine_cli::control(&app, action).await.unwrap();
+        serde_json::from_str::<Value>(&reply).unwrap()
+    };
+    let error = control("owner-auth-disable\n").await;
+    assert_eq!(error["error"]["code"], "owner_auth_storage_unavailable");
+    assert!(error["error"]["help"]
+        .as_str()
+        .unwrap()
+        .contains("disabled in the running gateway"));
+    timeout(Duration::from_secs(1), waiter)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!app.active(&grant));
+    assert_eq!(control("owner-auth-status\n").await["result"], false);
+    assert_eq!(
+        control("owner-auth-enable\n").await["error"]["code"],
+        "owner_auth_storage_unavailable"
+    );
+    assert_eq!(control("owner-auth-status\n").await["result"], false);
+    std::fs::remove_dir(&original).unwrap();
+    std::fs::rename(prior, original).unwrap();
+    assert!(OwnerAuth::load(dir.path()).enabled());
+    assert_eq!(control("owner-auth-disable\n").await["result"], false);
+    assert!(!OwnerAuth::load(dir.path()).enabled());
+}
+
+#[tokio::test]
+async fn owner_push_subscriptions_are_discarded_without_affecting_paired_devices() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    use p256::elliptic_curve::sec1::ToEncodedPoint;
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(dir.path(), dir.path().join("herdr.sock"));
+    let subscription = |name: &str| -> crate::push::Subscription {
+        let key = p256::SecretKey::random(&mut rand::rngs::OsRng).public_key();
+        serde_json::from_value(json!({
+            "endpoint": format!("https://fcm.googleapis.com/fcm/send/{name}"),
+            "keys": {"p256dh": URL_SAFE_NO_PAD.encode(key.to_encoded_point(false).as_bytes()), "auth": URL_SAFE_NO_PAD.encode([0; 16])}
+        })).unwrap()
+    };
+    let owner = "owner:1:test";
+    let paired = "paired-test-id";
+    let register = || {
+        app.push
+            .register(owner, subscription("owner"), || true)
+            .unwrap()
+    };
+    let stored = || -> Vec<String> {
+        let bytes = std::fs::read(dir.path().join("push-subscriptions.json")).unwrap();
+        serde_json::from_slice::<Vec<Value>>(&bytes)
+            .unwrap()
+            .into_iter()
+            .map(|row| row["device_id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    app.push
+        .register(paired, subscription("paired"), || true)
+        .unwrap();
+    register();
+    assert!(app.push_device_active(owner));
+    assert_eq!(stored(), [paired, owner]);
+    app.set_owner_auth(false).await.unwrap();
+    assert!(!app.push_device_active(owner));
+    assert_eq!(stored(), [paired]);
+    // A legacy entry left on disk while disabled must be removed before re-enabling.
+    register();
+    app.set_owner_auth(true).await.unwrap();
+    assert_eq!(stored(), [paired]);
+    register();
+    Push::load_for_gateway(dir.path(), false).unwrap();
+    assert_eq!(stored(), [paired]);
 }
