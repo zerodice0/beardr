@@ -606,6 +606,100 @@ async fn gateway_shutdown_closes_a_socket_waiting_for_attach() {
     local.abort();
 }
 
+#[tokio::test]
+async fn heartbeat_requires_matching_pong_and_releases_viewer_on_timeout() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("herdr.sock");
+    let mut app = app(dir.path(), socket.clone());
+    let script = dir.path().join("attach");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nstty raw -echo\nprintf '\\033[?2026h'\nexec cat\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    Arc::get_mut(&mut app).unwrap().herdr.binary = script.into();
+    let local = fake_local(&app.local.0).await;
+    let fake = UnixListener::bind(socket).unwrap();
+    let api = tokio::spawn(async move {
+        rpc_reply(
+            rpc_expect(&fake, "pane.list", json!({})).await,
+            pane_list("p1", "w1"),
+        )
+        .await;
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let web = tokio::spawn(axum::serve(listener, router(app.clone())).into_future());
+    let (mut browser, _) = tokio_tungstenite::connect_async(ws_request(addr, ORIGIN))
+        .await
+        .unwrap();
+    write(
+        &mut browser,
+        json!({"type":"attach","hostId":"local","terminalId":"t1","cols":80,"rows":24}),
+    )
+    .await;
+    ready(&mut browser).await;
+    assert!(app.push.notifications.is_viewing("local", "t1"));
+
+    async fn advance_clock(duration: Duration) {
+        // Use real time again before waiting for a frame on the TCP socket.
+        time::pause();
+        time::advance(duration).await;
+        time::resume();
+    }
+    async fn read_ping(browser: &mut Browser) -> Bytes {
+        timeout(Duration::from_secs(2), async {
+            loop {
+                match browser.next().await.unwrap().unwrap() {
+                    WsMessage::Text(_) => continue,
+                    WsMessage::Ping(nonce) => break nonce,
+                    frame => panic!("expected ping, received {frame:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+    async fn send_pong(browser: &mut Browser, nonce: Bytes) {
+        browser.send(WsMessage::Pong(nonce)).await.unwrap();
+        // Wait for a reply to the next frame so the server has read the pong.
+        write(browser, json!({"type":"send-keys","id":1,"keys":[]})).await;
+        assert_eq!(read(browser).await["code"], "input_not_ready");
+    }
+
+    advance_clock(PING_INTERVAL).await;
+    let first = read_ping(&mut browser).await;
+    send_pong(&mut browser, first.clone()).await;
+    advance_clock(PING_INTERVAL).await;
+    let second = read_ping(&mut browser).await;
+    assert_ne!(first, second);
+    assert!(app.push.notifications.is_viewing("local", "t1"));
+    // A delayed response to the previous ping cannot renew this connection.
+    send_pong(&mut browser, first).await;
+    advance_clock(PONG_TIMEOUT - Duration::from_secs(1)).await;
+    assert!(app.push.notifications.is_viewing("local", "t1"));
+    advance_clock(Duration::from_secs(1)).await;
+    let close = timeout(Duration::from_secs(2), browser.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(close, WsMessage::Close(Some(frame))
+        if u16::from(frame.code) == 1011 && frame.reason == "ping-timeout"));
+    assert!(!app.push.notifications.is_viewing("local", "t1"));
+
+    app.stop.send_replace(true);
+    app.terminals.wait_for_exit().await;
+    api.await.unwrap();
+    web.abort();
+    local.abort();
+    assert!(web.await.unwrap_err().is_cancelled());
+    assert!(local.await.unwrap_err().is_cancelled());
+}
+
 async fn rpc_expect(
     listener: &UnixListener,
     method: &str,

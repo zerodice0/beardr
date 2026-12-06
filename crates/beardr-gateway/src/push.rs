@@ -474,6 +474,14 @@ impl Drop for Viewing<'_> {
 }
 
 impl Notifications {
+    #[cfg(test)]
+    pub(crate) fn is_viewing(&self, machine: &str, terminal: &str) -> bool {
+        self.0.lock().unwrap().viewers.contains_key(&TerminalKey {
+            machine: machine.into(),
+            terminal: terminal.into(),
+        })
+    }
+
     pub fn viewing(&self, machine: &str, terminal: &str) -> Viewing<'_> {
         let key = TerminalKey {
             machine: machine.into(),

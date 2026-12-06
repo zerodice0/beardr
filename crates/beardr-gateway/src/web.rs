@@ -12,7 +12,7 @@ use std::{
 };
 
 use axum::{
-    body::{to_bytes, Body},
+    body::{to_bytes, Body, Bytes},
     extract::{
         ws::{CloseFrame, Message, WebSocket},
         DefaultBodyLimit, Path, Query, State, WebSocketUpgrade,
@@ -26,7 +26,10 @@ use axum::{
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::{sync::watch, time::timeout};
+use tokio::{
+    sync::watch,
+    time::{self, timeout},
+};
 
 use crate::{
     auth::{Access, Auth, PairError, COOKIE_AGE, COOKIE_NAME},
@@ -70,6 +73,8 @@ const IDENTITY_PER_SECOND: f64 = 128.0;
 const IDENTITY_CONCURRENT: usize = 64;
 const IP_BUCKETS: usize = 4096;
 const IP_IDLE: Duration = Duration::from_secs(10);
+const PING_INTERVAL: Duration = Duration::from_secs(30);
+const PONG_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct Bucket {
     last: Instant,
@@ -876,14 +881,15 @@ fn dimensions(cols: u16, rows: u16) -> bool {
     (1..=500).contains(&cols) && (1..=300).contains(&rows)
 }
 
+async fn send_frame(ws: &mut WebSocket, message: Message) -> Result<(), End> {
+    timeout(Duration::from_secs(2), ws.send(message))
+        .await
+        .map_err(|_| End::Flow)?
+        .map_err(|_| End::Normal)
+}
+
 async fn send(ws: &mut WebSocket, value: Value) -> Result<(), End> {
-    timeout(
-        Duration::from_secs(2),
-        ws.send(Message::Text(value.to_string().into())),
-    )
-    .await
-    .map_err(|_| End::Flow)?
-    .map_err(|_| End::Normal)
+    send_frame(ws, Message::Text(value.to_string().into())).await
 }
 
 async fn output(ws: &mut WebSocket, name: &str, chunk: &Chunk) -> Result<(), End> {
@@ -898,6 +904,7 @@ async fn close(ws: &mut WebSocket, end: End) {
     let (code, reason) = match &end {
         End::Normal => (1000, "normal"),
         End::GatewayStopping => (1001, "gateway-stopping"),
+        End::HeartbeatTimeout => (1011, "ping-timeout"),
         End::Unauthenticated => (1008, "unauthenticated"),
         End::Takeover => (4009, "takeover"),
         End::Flow => (4008, "flow-control"),
@@ -911,7 +918,7 @@ async fn close(ws: &mut WebSocket, end: End) {
         End::Exited(Some(exit_code)) => {
             Some(json!({"type":"pty-exit", "reason":reason, "exitCode":exit_code}))
         }
-        End::GatewayStopping => None,
+        End::GatewayStopping | End::HeartbeatTimeout => None,
         End::Unauthenticated | End::Busy | End::PaneNotFound | End::Machine(_) | End::Error => {
             Some(json!({"type":"error", "code":reason}))
         }
@@ -1049,7 +1056,10 @@ async fn socket(ws: &mut WebSocket, app: &App, access: &Access) -> Result<End, E
         "role":if sub.writer_on_join { "writer" } else { "observer" }})).await?;
     let mut updates = sub.updates.clone();
     let mut ready = false;
-    let mut expiry = tokio::time::interval(Duration::from_secs(1));
+    let mut expiry = time::interval(Duration::from_secs(1));
+    let mut heartbeat = time::interval_at(time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
+    heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+    let mut ping: Option<(Bytes, time::Instant)> = None;
     type Pending<'a> = (
         u32,
         Pin<Box<dyn Future<Output = anyhow::Result<Option<u64>>> + Send + 'a>>,
@@ -1063,9 +1073,21 @@ async fn socket(ws: &mut WebSocket, app: &App, access: &Access) -> Result<End, E
             sub.detach();
             return Err(End::Unauthenticated);
         }
+        let deadline = ping.as_ref().map(|(_, deadline)| *deadline);
+        if deadline.is_some_and(|deadline| time::Instant::now() >= deadline) {
+            return Err(End::HeartbeatTimeout);
+        }
         tokio::select! {
             _ = revoke.changed() => continue,
             _ = expiry.tick() => continue,
+            _ = heartbeat.tick(), if deadline.is_none() => {
+                let nonce = Bytes::copy_from_slice(&rand::random::<[u8; 8]>());
+                send_frame(ws, Message::Ping(nonce.clone())).await?;
+                ping = Some((nonce, time::Instant::now() + PONG_TIMEOUT));
+            },
+            _ = async { match deadline { Some(deadline) => time::sleep_until(deadline).await, None => pending().await } } => {
+                return Err(End::HeartbeatTimeout);
+            },
             completed = async { match &mut input { Some((id, future)) => (*id, future.await), None => pending().await } } => {
                 input = None;
                 match completed {
@@ -1082,7 +1104,13 @@ async fn socket(ws: &mut WebSocket, app: &App, access: &Access) -> Result<End, E
                     (id, Err(error)) => send(ws, json!({"type":"error", "code":input_error_code(&error), "id":id})).await?,
                 }
             },
-            message = ws.recv() => if let Some(message) = decode(message)? {
+            message = ws.recv() => {
+                if let Some(Ok(Message::Pong(reply))) = &message {
+                    if ping.as_ref().is_some_and(|(nonce, deadline)| nonce == reply && time::Instant::now() < *deadline) {
+                        ping = None;
+                    }
+                }
+                let Some(message) = decode(message)? else { continue; };
                 if !app.active(access) {
                     sub.detach();
                     return Err(End::Unauthenticated);
