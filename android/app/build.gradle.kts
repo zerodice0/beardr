@@ -62,8 +62,7 @@ val buildNative by tasks.registering(Exec::class) {
     environment("ANDROID_NDK_HOME", "${android.sdkDirectory}/ndk/${android.ndkVersion}")
     commandLine("bash", "build-native.sh")
 }
-val copyNotices by tasks.registering(Copy::class) {
-    from(rootProject.file("../docs/onboarding.ko.md"))
+val copyNotices by tasks.registering(Sync::class) {
     from(rootProject.file("../THIRD_PARTY_NOTICES.md"), rootProject.file("../LICENSE"), rootProject.file("licenses"))
     from(rootProject.layout.buildDirectory.file("native/ghostty/LICENSE")) { rename { "Ghostty-LICENSE.txt" } }
     into(layout.buildDirectory.dir("generated/notices"))

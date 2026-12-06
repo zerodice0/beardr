@@ -1,6 +1,11 @@
 package io.github.zerodice0.beardr.ui
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
+import io.github.zerodice0.beardr.R
 import android.text.InputType
 import android.view.View
 import android.view.inputmethod.InputMethodManager
@@ -86,13 +91,15 @@ internal class Screens(private val activity: Activity) {
     }
 
     fun help(back: () -> Unit) = screen("설치 안내") {
-        addView(text("1. 호스트에서 herdr를 설치하고 beardr 플러그인을 설치하세요.\n" +
-            "2. herdr의 Phone setup에서 접속 경로를 고르고 화면의 안내에 따라 설정하세요.\n" +
-            "3. Phone setup의 QR을 앱에서 스캔하세요. 스캔할 수 없으면 호스트에서 직접 입력 코드를 발급하세요."))
-        addView(button("저장소 설치 문서 보기") {
-            val instructions = activity.assets.open("onboarding.ko.md").bufferedReader().use { it.readText() }
-            android.app.AlertDialog.Builder(activity).setTitle("beardr 설치 문서")
-                .setMessage(instructions).setPositiveButton("닫기", null).show()
+        addView(text(activity.getString(R.string.host_install_steps)))
+        addView(text(activity.getString(R.string.host_install_readme_note)))
+        addView(button(activity.getString(R.string.host_install_readme_button)) {
+            val link = Intent(Intent.ACTION_VIEW, Uri.parse(activity.getString(R.string.host_install_readme_url)))
+            try {
+                activity.startActivity(link)
+            } catch (_: ActivityNotFoundException) {
+                Toast.makeText(activity, R.string.host_install_no_browser, Toast.LENGTH_LONG).show()
+            }
         })
         addView(button("뒤로", back))
     }
