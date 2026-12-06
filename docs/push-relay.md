@@ -1,65 +1,82 @@
 # Android 푸시 중계 프로토콜 (v1)
 
-앱은 FCM 등록 토큰을 Cloudflare Worker에 보낸다. Worker는 앱에 발신 권한 토큰과 관리 토큰을 발급한다. 앱은 인증된 페어링 경로로 발신 권한 토큰만 게이트웨이에 넘긴다. 게이트웨이는 앱이 별도로 제공한 `p256dh`·`auth`로 메시지를 암호화한 뒤 Worker에 보낸다. Worker는 암호문을 FCM 데이터 메시지로 전달한다. 이 변경에는 Android 앱과 Rust 게이트웨이 연동이 포함되지 않는다.
+앱은 FCM 등록 토큰을 Cloudflare Worker에 보낸다. Worker는 앱에 발신 토큰, 관리 토큰, 공개 등록 식별자를 발급한다. 앱은 인증된 페어링 경로로 발신 토큰을 게이트웨이에 넘긴다. 게이트웨이는 앱이 같은 경로에서 제공한 `p256dh`·`auth`로 메시지를 암호화한다. Worker는 암호문을 FCM 데이터 메시지로 전달한다. 이 변경에는 Android 앱과 Rust 게이트웨이 연동이 포함되지 않는다.
 
 ## HTTP API
 
-중계 주소는 HTTPS로 고정한다. 게이트웨이는 빌드에 고정한 주소만 사용하고 기기가 보낸 주소나 리디렉션을 따르지 않는다. 아래 토큰은 각각 독립적으로 생성한 256비트 난수를 소문자 16진수 64자로 인코딩한 것이다. 보호된 요청에는 `Authorization: Bearer <token>`을 보낸다. 토큰을 URL, 로그, 오류 보고에 넣지 않는다. 본문이 필요한 요청은 `Content-Type: application/json`을 쓰며, UTF-8 JSON 객체에 명시된 필드만 넣는다. Worker는 본문을 8,192바이트로 제한하고 응답에 `Cache-Control: no-store`를 보낸다.
+앱과 게이트웨이는 빌드에 고정한 HTTPS 주소만 사용한다. 기기가 보낸 주소나 리디렉션을 따르지 않는다. 권한 토큰은 각각 독립적으로 생성한 256비트 난수를 소문자 16진수 64자로 인코딩한 것이다. 인증에는 `Authorization: Bearer <token>`을 사용한다. 토큰을 URL, 로그, 오류 보고에 넣지 않는다. 본문이 필요한 요청에는 `Content-Type: application/json`과 표에 적힌 필드만 담은 UTF-8 JSON 객체를 보낸다. Worker는 본문을 8,192바이트로 제한하고 응답에 `Cache-Control: no-store`를 보낸다.
 
 | 요청 | 인증 | JSON 본문 | 성공 응답 |
 |---|---|---|---|
-| `POST /v1/registrations` | 없음 | `{"fcm_token":"<FCM 등록 토큰>"}` | `201` `{"send_token":"…","manage_token":"…"}` |
-| `PATCH /v1/registrations` | `manage_token` | `{"fcm_token":"<새 FCM 등록 토큰>"}` | `204`, 본문 없음. 두 권한 토큰과 발신 횟수는 유지한다. |
-| `DELETE /v1/registrations` | `manage_token` 또는 `send_token` | 없음 | `204`, 본문 없음. 등록을 지우고 두 권한을 해지한다. 형식이 맞는 토큰에 대해서는 이미 없더라도 같은 응답을 반환한다. |
-| `POST /v1/send` | `send_token` | `{"ciphertext":"<base64url로 인코딩한 암호문>"}` | `202` `{"status":"accepted"}`. FCM이 요청을 수락했으며, 기기가 수신했음을 뜻하지는 않는다. |
+| `POST /v1/registrations` | 없음 | `{"fcm_token":"<FCM 등록 토큰>"}` | `201` `{"send_token":"…","manage_token":"…","registration_id":"…"}` |
+| `PATCH /v1/registrations` | `manage_token` | `{"fcm_token":"<새 FCM 등록 토큰>"}` | `204`. 권한 토큰 두 개, 등록 식별자와 분당 발신 횟수를 유지한다. |
+| `DELETE /v1/registrations` | `manage_token` 또는 `send_token` | 없음 | `204`. 등록을 지우고 두 권한을 해지한다. 형식이 맞는 토큰이면 이미 없더라도 같은 응답을 반환한다. |
+| `POST /v1/send` | `send_token` | `{"ciphertext":"<base64url 암호문>"}` | `202` `{"status":"accepted"}`. FCM이 수락했으며, 기기가 수신했음을 뜻하지는 않는다. |
 
-- `fcm_token`은 공백 없는 출력 가능 ASCII 1~2,048자로 받는다. Worker는 등록 시점에 FCM으로 검증 요청을 보내지 않는다. 등록을 다시 요청하면 새 권한을 발급하므로 이전 권한은 별도로 해지해야 한다. 앱은 관리 토큰을 안전하게 보관하고, FCM 토큰이 바뀌면 `PATCH`를 사용한다.
-- `ciphertext`는 기존 게이트웨이의 `encrypted_message`가 만드는 [RFC 8291](https://www.rfc-editor.org/rfc/rfc8291.html) `aes128gcm` 바이트열(헤더와 암호문 포함)을 패딩 없는 표준 base64url로 인코딩한 값이다. 최대 4,000자(디코딩하면 최대 3,000바이트)를 받는다. 앱은 복호화·인증에 성공한 뒤에만 암호화된 본문에 들어 있는 발신 시각과 nonce를 검증해 오래된 메시지와 재전송을 거부해야 한다. 시각 허용 폭과 nonce 보유 기간은 앱·게이트웨이 연동에서 함께 정한다.
-- Worker는 FCM HTTP v1에 `message.data.ciphertext`만 보내고 `notification`을 설정하지 않는다. Android TTL은 300초다. 데이터 키(10바이트)와 값(최대 4,000바이트)의 합은 FCM의 기기 대상 4,096바이트 한도 이하다. Worker는 앱의 복호화 키를 받거나 암호문의 유효성을 검사하지 않는다.
-- 발신 토큰 하나당 UTC 분 경계를 기준으로 10번까지 발신을 시도할 수 있다. FCM에 실패한 시도도 포함한다. D1에서 한 문장으로 횟수를 갱신하므로 동시에 요청해도 같은 분의 제한을 넘지 않는다. 분 경계 전후에는 짧은 시간에 두 분의 허용량을 쓸 수 있다.
+- `fcm_token`은 공백 없는 출력 가능 ASCII 1~512자로 받는다. FCM은 [Android `getToken()`](https://firebase.google.com/docs/cloud-messaging/android/first-message)의 길이 상한을 보장하지 않는다. [공개 사용 사례](https://stackoverflow.com/questions/39959417/what-is-the-maximum-length-of-an-fcm-registration-id-token)에는 152자와 163자가 보고되었다. 512자는 이보다 세 배 이상 여유를 둔 중계 자체 한도다. 앱을 연동할 때 실제 기기의 토큰 **길이만** 확인한다. Worker는 등록 시 FCM에 검증 요청을 보내지 않는다.
+- `registration_id`는 Worker가 무작위로 생성한 128비트 값(소문자 16진수 32자)이다. 비밀이나 권한 토큰이 아니다. Worker는 권한 토큰으로 행을 고르고, 그 행의 `registration_id`를 FCM의 `message.data`에 넣는다. 게이트웨이가 이 값을 지정할 수 없다.
+- `ciphertext`는 [RFC 8291](https://www.rfc-editor.org/rfc/rfc8291.html) `aes128gcm` 헤더와 암호문 전체를 패딩 없는 base64url로 인코딩한 값이다. 최대 4,000자(원본 최대 3,000바이트)를 받는다. FCM에는 `notification` 없이 `message.data.ciphertext`와 `message.data.registration_id`만 보내고 Android TTL을 `300s`로 지정한다. 두 데이터 항목의 키와 값은 최대 `10 + 4000 + 15 + 32 = 4057`바이트로 [4,096바이트 한도](https://firebase.google.com/docs/cloud-messaging/error-codes) 이하다.
+- 발신 토큰 하나당 UTC 분마다 10회까지 시도한다. D1에서 원자적으로 횟수를 늘린 뒤 FCM 토큰을 복호화하므로, 그 이후의 복호화·OAuth·FCM 실패도 슬롯을 사용한다. 형식 오류와 기본 FCM 설정 누락은 슬롯을 사용하지 않는다. 분 경계 직전과 직후에는 두 분의 허용량을 연달아 쓸 수 있다.
+
+### 등록 제한과 만료
+
+- UTC 날짜마다 접속 IP 1개당 10건, 중계 전체 1,000건까지 새 등록을 수락한다. `CF-Connecting-IP`만 사용하고, 이 헤더가 없으면 공통 버킷을 쓴다. IP는 UTC 날짜별 HMAC으로 바꿔 D1에 저장한다. IP를 공유하는 사용자는 한도를 공유한다. IP가 바뀌어도 전체 한도는 유지된다.
+- 허용 여부, 등록 행, IP·전역 카운터를 D1 트랜잭션 하나로 처리한다. 제한에 걸린 요청은 D1에 쓰지 않는다. [Workers Rate Limiting 바인딩](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/) 문서에서 Free 플랜 지원을 확인하지 못했고, 바인딩 자체도 위치별 근사 제한이므로 D1을 사용한다. 등록 제한은 기존 발신과 `PATCH`에는 적용하지 않는다.
+- UTC 날짜 단위(`created_day`, `last_used_day`)로 기록한다. 제한 내 발신 시도와 `PATCH`는 `last_used_day`를 갱신한다. FCM이 한 번도 수락하지 않은 등록은 생성일에 3을 더한 UTC 날짜부터 만료된다(생성 시각에 따라 48~72시간). 페어링 직후 시험 푸시를 보낼 시간은 주면서, 시험하지 않은 등록을 오래 보관하지 않기 위한 기간이다. 해당 기간은 `PATCH`만으로 연장되지 않는다. 한 번이라도 FCM이 수락한 등록은 마지막 사용일부터 90일이 지나면 만료된다.
+- 발신과 `PATCH`는 삭제 작업을 기다리지 않고 만료된 등록을 거부한다. 무료 Cron Trigger가 매시간 7분에 만료 등록과 전날까지의 카운터를 각 250개까지 삭제한다. 순서대로 처리하므로 한꺼번에 많은 등록이 만료되면 물리 삭제가 늦어질 수 있다. FCM이 수락한 뒤 최초 발신 기록에 실패하면 이미 수락한 메시지에 `202`를 반환하고 본문 없는 오류 로그만 남긴다. 그 등록은 최초 발신 날짜 판정이 갱신되지 않았을 수 있다.
+- 등록마다 `validate_only`를 호출하지 않는다. 새 등록 1건마다 FCM 호출 1건, 차가운 isolate에서는 OAuth 호출과 RSA 서명이 추가될 수 있다. 일일 상한까지라면 최소 FCM 호출 1,000건이 추가되고, 등록 경로에도 10ms 위험이 생긴다. 또한 검증 성공은 토큰 소유를 증명하지 못한다. 현재는 첫 발신의 명시적인 무효 응답에서 등록을 지운다.
 
 ### 오류
 
-아래 응답 본문은 `{"error":"<코드>"}`다. Worker에 도달하기 전에 Cloudflare가 거부한 응답은 이 형식을 따르지 않을 수 있다.
+응답 본문은 `{"error":"<코드>"}`이고, D1 오류에만 `detail`이 추가된다.
 
 | 상태 | 코드 | 처리 |
 |---|---|---|
 | `400` | `invalid_json`, `invalid_fcm_token`, `invalid_ciphertext` | 본문이나 인코딩을 고친다. |
-| `401` | `invalid_token` | `WWW-Authenticate: Bearer`를 반환한다. 사용한 토큰의 종류와 등록 상태를 확인한다. |
+| `401` | `invalid_token` | `WWW-Authenticate: Bearer`를 반환한다. 알려진 유효한 형식의 발신 토큰으로 요청했는데 이 JSON 응답이 오면, 해당 토큰으로 발신을 중단하고 앱 재등록을 기다린다. |
 | `404` / `405` | `not_found` / `method_not_allowed` | 경로 또는 메서드를 고친다(`405`는 `Allow` 포함). |
-| `409` | `registration_changed` | FCM 응답을 기다리는 동안 갱신·해지되어 이전 대상으로부터 받은 오류가 현재 등록에는 적용되지 않았다. 발신이 여전히 필요하면 상태를 확인한 뒤 다시 시도한다. |
-| `410` | `unregistered` | FCM HTTP `404`에 형식이 맞는 `FcmError.UNREGISTERED`가 들어 있으면 해당 등록을 삭제한다. 앱이 새로 등록하고 새 발신 토큰을 공유해야 한다. 일반 `404`나 `INVALID_ARGUMENT`은 등록을 지우지 않는다. |
-| `413` / `415` | `too_large`, `ciphertext_too_large` / `unsupported_media_type` | 본문·암호문 크기나 `Content-Type`을 고친다. |
-| `429` | `rate_limited` | 다음 UTC 분 경계까지 `Retry-After`(초)만큼 기다린다. |
-| `500` | `internal_error` | 중계 설정 또는 내부 오류를 확인한다. |
-| `502` | `fcm_rejected` | FCM이 요청을 거부했다. 배포 설정과 메시지를 확인하고 무조건 재시도하지 않는다. |
-| `503` | `storage_unavailable`, `fcm_unavailable` | D1 오류, OAuth 실패, FCM `401`·`429`·`5xx` 또는 네트워크 오류다. 제한된 횟수만 지수적으로 간격을 늘리고, D1 일일 한도에 걸렸다면 UTC 자정까지 기다린다. |
+| `409` | `registration_changed` | FCM 응답을 기다리는 동안 등록이 바뀌었다. 기존 토큰을 버리지 말고 상태를 확인한 뒤 필요한 경우 다시 시도한다. |
+| `410` | `unregistered`, `invalid_registration` | FCM의 구조화된 `404 UNREGISTERED` 또는 토큰이 유효하지 않다고 **명시**한 구조화된 `400 INVALID_ARGUMENT`에 대해서만 등록을 지운다. 이 응답이면 게이트웨이는 발신 토큰을 버리고 앱은 새로 등록한다. |
+| `413` / `415` | `too_large`, `ciphertext_too_large` / `unsupported_media_type` | 본문·암호문 크기 또는 `Content-Type`을 고친다. |
+| `429` | `rate_limited`, `registration_limited` | `Retry-After`(초)까지 기다린다. 발신 제한은 다음 UTC 분, 등록 제한은 다음 UTC 날짜에 풀린다. |
+| `500` | `fcm_configuration_error`, `internal_error` | FCM 설정 누락·자리표시, PKCS#8 오류, OAuth 영구 오류(예: `invalid_grant`), 저장 토큰 복호화 실패 등을 운영자가 확인한다. 자동으로 반복 재시도하거나 발신 토큰을 버리지 않는다. |
+| `502` | `fcm_rejected` | FCM이 거부했다. 일반 `404`(HTML 포함), 토큰 오류로 판별할 수 없는 `INVALID_ARGUMENT` 등이 해당한다. 등록을 버리지 않고 먼저 설정과 메시지를 확인한다. |
+| `503` | `storage_unavailable` | 공식 오류 문구가 일치하면 `detail: daily_quota` 또는 `storage_full`, 그 외에는 `other`다. `daily_quota`는 `Retry-After`만큼 기다리고, `storage_full`은 운영자가 정리한다. `other`는 잠재적인 일시 오류로 간주해 제한적으로 재시도한다. |
+| `503` | `fcm_unavailable` | OAuth 일시 오류, FCM `401`·`429`·`5xx`, 타임아웃이나 네트워크 장애다. FCM `429`에는 올바른 `Retry-After`(초 또는 HTTP 날짜)를 전달한다. 이 헤더가 없으면 지수 백오프와 지터를 적용해 제한적으로 재시도한다. |
 
-Worker가 푸시를 큐에 보관하거나 자동 재시도하지는 않는다. 타임아웃 뒤에도 FCM이 받은 메시지가 도착할 수 있다. 같은 이벤트를 재시도할 때는 같은 nonce가 들어 있는 암호문을 사용한다. 갱신·해지 전에 이미 대상을 조회한 발신과 FCM에 접수된 메시지는 취소할 수 없다.
+Cloudflare는 Worker가 실행되기 전에 오류를 내거나 CPU 초과로 실행을 끊을 수 있다. 게이트웨이는 `.error` 값이 있는 정해진 JSON 응답과 플랫폼의 HTML·비JSON 응답을 구분한다. 플랫폼 `1027`을 식별할 수 있으면 UTC 자정까지 발신을 중단한다. `1102` 또는 원인 불명의 비JSON 응답은 전달 여부를 알 수 없는 장애로 기록한다. `Retry-After`가 있으면 따르고, 없으면 제한적인 백오프를 적용한다. 플랫폼 오류만으로 권한을 삭제하지 않고 응답 원문도 로그에 넣지 않는다.
+
+Worker는 푸시를 보관하거나 자동 재시도하지 않는다. 타임아웃 뒤에도 FCM이 받은 메시지가 도착할 수 있다. 같은 이벤트만 재시도할 때는 새 발신 시각과 nonce를 만들지 않고 같은 암호문을 보낸다. 유효 시간 내에 재시도할 수 없으면 해당 메시지는 버린다. 갱신·해지 전 이미 FCM 토큰을 조회한 발신과 FCM이 수락한 메시지는 취소할 수 없다.
+
+## 앱·게이트웨이 연동 완료 조건
+
+1. 앱 설치 하나에서 **호스트마다 등록 하나**를 유지한다. FCM 토큰은 호스트 간에 같을 수 있지만, 중계 발신·관리 권한 및 Web Push 수신 키 쌍과 `auth` 비밀은 호스트마다 독립적으로 만든다. 앱은 `registration_id`를 로컬 호스트, 예상 `host_id`, 키 쌍 및 `auth`에 연결한다. `host_id`는 앱이 페어링 때 부여한 무작위 128비트 값(소문자 16진수 32자)이다. 같은 `host_id`를 페어링한 게이트웨이에 전달한다. FCM 토큰이 바뀌면 앱은 모든 활성 호스트를 `PATCH`로 갱신한다. 호스트 제거 시 해당 등록만 해지한다.
+2. 현재 `crates/beardr-gateway/src/push.rs`의 `encrypted_message`는 구독 URL과 VAPID 서명을 사용하는 **완성된 Web Push HTTP 요청**을 반환한다. 그 `Payload`에는 `machine_id`가 있을 수 있지만 발신 시각이나 nonce는 없다. 연동 작업에서 RFC 8291 바이트열만 반환하는 Android 중계용 새 함수를 추가하고, 별도 평문 스키마에 기존 알림 필드와 `host_id`, `sent_at`(UTC Unix 초, 정수), `nonce`(메시지별 무작위 128비트, 소문자 16진수 32자)를 넣는다. 이 필드 역시 암호화와 인증의 대상이다. Web Push 동작은 그대로 둔다.
+3. 앱은 FCM 데이터의 `registration_id`를 키 선택에만 쓰고, 모르는 식별자는 버린다. 고른 키로 복호화와 인증에 성공한 뒤에만 평문의 `host_id`가 예상값인지 확인한다. 실패하면 다른 키를 차례로 시도하거나 알림을 띄우지 않는다. 호스트마다 키와 `auth`를 다르게 쓰므로 한 게이트웨이가 다른 호스트 이름을 넣어도 그 호스트로 가장할 수 없다.
+4. 앱은 인증된 `sent_at`이 수신 검사 시각 기준 `now − 330초`부터 `now + 30초`까지인 경우에만 받는다. TTL 300초에 시계 오차 30초를 허용한 범위다. 앱은 표시하기 전에 `(registration_id, nonce)`를 중복 검사와 함께 원자적으로 영속 저장하고, 최초 수락 뒤 10분 동안 보관한다. 따라서 재시작이나 동시 수신에도 중복 알림을 표시하지 않는다. 오래되거나 미래인 메시지·호스트 불일치·변조·재전송을 실제 앱에서 시험해야 연동이 완료된다.
 
 ## 보안과 개인정보
 
-- D1에는 발신·관리 토큰의 용도를 구분한 SHA-256 해시만 저장한다. 원문은 등록 응답에만 나간다. FCM 등록 토큰은 HTTP v1에 원문을 보내야 하므로 해시 대신 Worker 비밀 키로 AES-256-GCM 암호화해 저장한다. 권한 해지는 현재 등록에서 행을 삭제한다. D1 무료 플랜의 [Time Travel](https://developers.cloudflare.com/d1/reference/time-travel/)에는 이전 데이터가 최대 7일 남을 수 있다. 현재 구현은 등록의 자동 만료 정책이 없으므로 명시적으로 해지하거나 FCM 무효 응답을 받아야 삭제한다. 페어링·기기 인증 토큰은 이 중계 권한과 별개다.
-- Worker는 요청을 처리할 때 FCM 등록 토큰, 게이트웨이·앱의 접속 IP, 암호문 크기, 요청 시각을 알 수 있다. D1은 권한 해시, 암호화한 FCM 토큰, 등록 판별 값과 발신 횟수·최근 발신 분만 보관한다. 암호문이나 IP는 D1에 저장하지 않는다. Worker는 토큰·본문을 로그에 남기지 않는다. 호출 로그는 끄고 CPU 점검을 위해 트레이스를 1% 표본으로 수집한다. Cloudflare와 Google은 각각 처리하는 요청의 연결 정보와 메타데이터를 볼 수 있다.
-- Worker와 FCM은 `p256dh`·`auth`를 받지 않는다. 해당 키와 `auth` 비밀이 유출되지 않았다면 메시지 내용을 읽거나 앱의 인증을 통과할 새 암호문을 만들 수 없다. 다만 전달을 지연·누락하거나 이미 받은 암호문을 재전송할 수 있다. 발신 권한이 유출되면 공격자가 해당 등록의 발신 할당량을 소진하거나 해지할 수 있고, 관리 권한이 유출되면 전달 대상도 바꿀 수 있다. 앱은 알 수 없는 발신자의 임의 데이터 메시지를 표시하지 않는다.
-- Worker가 외부로 요청하는 곳은 Google OAuth 및 FCM HTTPS 엔드포인트로 고정한다. 요청의 필드로 대상 주소나 프로젝트를 바꾸지 못하며 리디렉션도 따르지 않는다.
-
-### 앱 정합성 확인 제안 (구현하지 않음)
-
-현재 공개 등록은 앱 정합성을 확인하지 않는다. IP를 바꾸거나 등록을 반복하는 클라이언트는 토큰별 제한과 별개로 Worker·D1 무료 할당량을 소진시킬 수 있다. 공개 운영 전에 Google Play 배포 앱에 [Firebase App Check의 Play Integrity 제공자](https://firebase.google.com/docs/app-check/android/play-integrity-provider)를 적용하는 것을 권한다. [표준 Play Integrity API의 기본 할당량](https://firebase.google.com/docs/app-check)은 하루 10,000회다. 앱은 등록 시 App Check 토큰을 보내고, Worker는 고정 JWKS의 공개키를 캐시해 서명·만료·발급자·대상 프로젝트·앱 ID를 검증하는 방식으로 운영할 수 있다([커스텀 백엔드 검증](https://firebase.google.com/docs/app-check/custom-resource-backend)). 정책을 엄격히 하면 Play 밖에서 설치한 앱은 등록하지 못할 수 있다. App Check만으로 FCM 토큰 소유를 증명하거나 재사용과 할당량 고갈을 막지는 못하므로, 공개 전 등록 남용 제한도 따로 검토한다.
+- D1에는 용도를 분리한 발신·관리 토큰의 SHA-256 해시를 저장한다. FCM 등록 토큰은 AES-256-GCM으로 암호화해 `버전.IV.암호문`으로 보관한다. `beardr/fcm-token/v1:<키 버전>:<send_hash>`를 추가 인증 데이터(AAD)로 묶어 다른 등록 행의 암호문으로 바꾸면 복호화가 실패한다. 해지 또는 만료로 행을 지워도 D1 무료 플랜의 [Time Travel](https://developers.cloudflare.com/d1/reference/time-travel/)에는 이전 데이터가 최대 7일 남을 수 있다.
+- Worker는 접속 IP, User-Agent, 시간과 크기를 볼 수 있다. D1에는 푸시 암호문, 원본 IP, User-Agent를 저장하지 않는다. IP 제한에는 UTC 날짜마다 달라지는 키 기반 가명 값만 쓴다. 구조화된 애플리케이션 오류 로그에는 토큰, 요청 헤더·본문, 원본 오류 메시지를 넣지 않는다. 호출 로그와 추적은 기본값에서 끈다. Cloudflare는 접속 IP를 처리하며, 추적을 켜면 [문서에 명시된](https://developers.cloudflare.com/workers/observability/traces/spans-and-attributes/) User-Agent, ASN·지역, URL, 요청/응답 크기·시간 등의 메타데이터가 남을 수 있다. 별도 계정 로그·보안 제품의 설정에 따라 IP 등이 보관될 수 있다. FCM은 기기 토큰과 암호문, 라우팅 식별자와 전송 메타데이터를 처리한다.
+- Worker와 FCM은 앱의 `p256dh`·`auth`를 받지 않는다. 메시지를 읽거나 인증된 암호문을 새로 만들 수 없지만 전달을 지연·누락하거나 재전송할 수는 있다. 발신 토큰이 유출되면 해당 등록의 발신 한도를 소진하거나 등록을 해지할 수 있고, 관리 토큰이 유출되면 대상을 바꿀 수도 있다. OAuth·FCM 요청의 HTTPS 대상은 코드에 고정하며 리디렉션을 따르지 않는다.
+- 앱 정합성을 검증하는 App Check는 넣지 않는다. IP 제한은 정품 앱이나 FCM 토큰 소유를 보장하지 않는다. 분산 공격은 새 등록 슬롯을 먼저 소진하거나 Workers 요청 할당량 및 D1 처리 용량을 고갈시킬 수 있다. 공격자가 실제 자기 기기를 등록하고 발신 권한을 쓰는 경우도 계정의 공용 발신 예산을 쓸 수 있다. 이 제한은 **새 등록 쓰기**를 제한하는 것이지, 기존 발신 가용성을 모든 공격에서 보장하는 것은 아니다.
 
 ## 무료 할당량과 CPU
 
-- [Workers Free](https://developers.cloudflare.com/workers/platform/limits/)는 하루 요청 100,000건(UTC 자정 초기화), 요청당 CPU 10ms다. 상태 오류를 돌려준 요청도 할당량을 사용한다. 요청 한도를 넘으면 Cloudflare 오류 `1027`, CPU를 초과하면 `1102`가 발생할 수 있다. 대기 시간은 CPU 시간과 다르다.
-- [D1 Free 요금](https://developers.cloudflare.com/d1/platform/pricing/)은 하루 읽기 500만 행·쓰기 10만 행(UTC 자정 초기화)이고, 저장은 [계정 합계 5GB, DB당 500MB](https://developers.cloudflare.com/d1/platform/limits/)까지다. 쓰기 예산은 등록 2행, 갱신 또는 제한 내 발신 1행, 삭제 최대 2행(인덱스 포함)으로 잡는다. `UNREGISTERED`인 발신은 삭제까지 최대 3행이다. 한도를 이유로 D1이 쿼리를 거부하면 Worker는 `503 storage_unavailable`을 반환한다. 저장 공간이 부족하면 정리하기 전까지 새 등록 등이 실패한다. KV와 유료 서비스는 추가하지 않는다.
-- 예를 들어 하루에 등록 100건, 갱신 20건, 발신 10,000건, 수동 해지 10건이 있고 발신 중 10건이 무효 토큰으로 삭제된다면 Worker 요청은 10,130건, D1 쓰기는 최대 약 10,260행이다. 계정의 다른 사용량이 없고 무료 한도 안이라면 비용은 0이다. 발신 약 1건당 D1 1행을 쓰므로 등록·삭제가 많으면 Worker 요청보다 D1 쓰기 한도에 먼저 닿을 수 있다. [Firebase Cloud Messaging](https://firebase.google.com/docs/projects/billing/firebase-pricing-plans)은 Spark에서도 무료이고, [FCM 전송 한도](https://firebase.google.com/docs/cloud-messaging/throttling-and-quotas)는 따로 적용된다.
-- Worker는 WebCrypto로 서비스 계정 JWT를 RS256 서명해 OAuth 액세스 토큰을 받고, 만료 1분 전까지 같은 isolate에서 재사용한다. 동시 첫 요청이나 다른 isolate는 별도로 발급할 수 있다. 로컬 `cd relay && npm run bench:crypto`(Node 26, RSA 2,048비트, 각 100회)에서 키 읽기·서명의 최초 프로세스 CPU는 **7.413ms**(p95 1.593ms), 캐시가 비어 있는 FCM 전달 경로는 **최초 30.115ms**(p95 2.713ms), 캐시 경로는 **p95 0.143ms**였다. 최초 전달 경로는 Node의 초기 Fetch 준비 비용을 포함한다. Google은 가짜 응답으로 대체했고 D1은 이 측정에서 제외했다. Node 프로세스 전체 CPU를 잰 값이라 운영 Worker가 10ms를 지킨다는 근거는 아니다. 로컬 workerd의 Tail 이벤트는 이 환경에서 CPU·경과 시간을 0으로 반환했다.
-- 승인된 시험 배포에서 캐시가 없는 요청과 재사용 요청을 구분해 [트레이스의 `cloudflare.cpu_time_ms`](https://developers.cloudflare.com/workers/observability/traces/spans-and-attributes/)로 확인한다. 최초 발급 경로가 10ms를 넘으면, 기존 상시 운영 호스트가 있는 경우 그 호스트에 서비스 계정 키를 두고 만료 직전의 단기 OAuth 토큰만 인증된 HTTPS로 Worker에 제공하는 방식을 우선 검토한다. 이 경우 게이트웨이에 FCM 등록 토큰을 공개하지 않으며 Worker 요청에서 RSA 서명을 뺄 수 있다. 운영 호스트가 없으면 무과금 조건을 유지하면서 해당 구성을 보장할 수 없으므로 실제 CPU 검증 전에는 공개하지 않는다.
+- [Workers Free](https://developers.cloudflare.com/workers/platform/limits/)는 계정당 하루 100,000건(UTC 자정 초기화), HTTP 요청과 Cron의 CPU는 각각 10ms/회, Cron은 계정당 5개까지다. 이 구현은 Cron 1개를 사용한다. 에러 응답도 요청 할당량에 포함되며 계정의 다른 Worker와 제한을 공유한다.
+- [D1 Free](https://developers.cloudflare.com/d1/platform/pricing/)는 계정당 하루 읽기 500만 행, 쓰기 10만 행, [계정 저장 5GB·DB당 500MB](https://developers.cloudflare.com/d1/platform/limits/)까지다. 인덱스까지 포함한 쓰기 예산은 등록 5행(등록·인덱스 3, 카운터 2), 일반 발신·`PATCH` 각 최대 2행(만료 인덱스 포함), 최초 수락 처리 최대 2행 추가, 해지 최대 3행, 만료 카운터 삭제 1행이다. 무효 FCM 등록에 보낸 경우 삭제까지 최대 5행이다. 읽기는 등록 상한 검사, 해시 조회, 만료·카운터 인덱스를 사용한다. 제한에 걸린 등록은 조회만 하고 쓰지 않는다.
+- 새 등록 쓰기는 최대 5,000행/일이다. Cron이 시간당 250개씩, 하루 24회 등록과 카운터를 모두 지우는 경우 쓰기 상한은 `24 × (250 × 3 + 250) = 24,000`행/일이다. 나머지 71,000행은 동일 계정 내 발신·갱신·기타 사용 여유다. 이 수치는 한도를 다 쓸 때를 가정한 예산이며 계정에서 별도로 예약되지는 않는다. Cron이 밀리지 않는다면 활성 등록은 최악의 경우 등록 상한 1,000개/일 기준 약 90,000개 수준에서 안정된다. 토큰 길이를 제한한 등록 행과 인덱스는 이 정도 규모에서 500MB보다 작을 것으로 예상하지만, 실제 DB 크기와 만료 적체는 운영 중 확인한다.
+- 예시: 하루 등록 100건, `PATCH` 20건, 발신 10,000건(이 중 최초 수락 100건과 무효 삭제 10건), 수동 해지 10건, Cron 만료 등록 100개와 이전 카운터 101개를 가정한다. HTTP 10,130건과 Cron 호출 24회, D1 쓰기는 최대 `500 + 40 + 20,000 + 200 + 30 + 30 + 300 + 101 = 21,201`행이다. 같은 계정의 다른 사용량을 합쳐 무료 한도 안이면 비용은 0이다. KV는 쓰지 않는다. [FCM](https://firebase.google.com/docs/projects/billing/firebase-pricing-plans)은 Spark에서도 무료이고 [전송 한도](https://firebase.google.com/docs/cloud-messaging/throttling-and-quotas)가 따로 적용된다.
+- Worker는 WebCrypto로 서비스 계정 JWT를 RS256 서명한다. OAuth `expires_in`은 최대 3,600초로 계산하고 만료 1분 전까지 같은 isolate에서 재사용한다. 동시 첫 요청이나 서로 다른 isolate에서는 각자 발급할 수 있다. 로컬 Node 26에서 `npm run bench:crypto`로 RSA 2,048비트 경로를 각 100회 측정했다. 키 가져오기·서명은 최초 CPU 6.060ms(p95 1.473ms), 캐시가 비어 있는 FCM 경로는 최초 28.070ms(p95 2.589ms), 캐시 재사용 경로는 p95 0.125ms였다. 가짜 Google 응답을 썼으며 최초 FCM 경로에는 Node Fetch 초기화가 포함되고 D1은 제외된다. 운영 Worker의 10ms 충족을 입증하지 못한다.
+- 별도로 승인된 환경에서 시험 트래픽만 대상으로 일시적으로 추적을 켜고, [트레이스 `cloudflare.cpu_time_ms`](https://developers.cloudflare.com/workers/observability/traces/spans-and-attributes/)로 등록·Cron·최초 발신·캐시 재사용을 검증한 뒤 추적을 다시 끈다. 첫 발급이 10ms를 넘는다면 기존 신뢰 호스트에서 단기 OAuth 토큰을 발급해 인증된 HTTPS로 제공하는 대안을 검토한다. 그 호스트가 없다면 무과금 조건을 유지하면서 이 배포가 가능하다고 가정하지 않는다.
 
 ## 로컬 확인과 배포 준비
 
-`relay/`에서 Node `>=22.12`를 사용해 `npm ci`, `npm run typecheck`, `npm test`, `npm run bench:crypto`를 실행한다. 테스트는 workerd와 로컬 D1을 이용하며 가짜 OAuth·FCM과 테스트용 키만 쓰므로 계정이나 앱이 필요 없다.
+`relay/`에서 Node `>=22.12`를 사용한다. `npm ci`, `npm run typecheck`, `npm test`, `npm run bench:crypto`로 확인한다. 테스트는 workerd와 로컬 D1, 합성 키와 가짜 OAuth·FCM을 사용하므로 계정이나 앱이 필요 없다.
 
-실제 배포는 별도 승인 뒤에 한다. 개발자는 Firebase Spark 프로젝트에 Android 앱을 등록하고, Cloud Messaging API를 켜고, 해당 프로젝트에 FCM 전송 권한(`cloudmessaging.messages.create`)을 가진 전용 서비스 계정을 준비한다. Workers Free 계정에서 `beardr-push-relay` D1 DB를 만든 뒤 `relay/wrangler.jsonc`에서 `database_id`와 `FCM_PROJECT_ID` 자리표시를 바꾸고 `npx wrangler d1 migrations apply DB --remote`를 적용한다. 서비스 계정 메일과 PKCS#8 PEM 키는 `FCM_CLIENT_EMAIL`, `FCM_PRIVATE_KEY`로, 무작위 32바이트를 소문자 16진수 64자로 인코딩한 값은 `FCM_REGISTRATION_KEY`로 저장한다. 이 키를 바꾸면 기존 등록은 복호화할 수 없으므로 전환 계획이 필요하다.
+승인 뒤 Firebase Spark 프로젝트에서 Android 앱과 Cloud Messaging API를 준비하고 `cloudmessaging.messages.create` 권한을 가진 전용 서비스 계정을 만든다. Workers Free에 신규 `beardr-push-relay` D1 DB를 만들고, `relay/wrangler.jsonc`에서 `database_id`와 `FCM_PROJECT_ID` 자리표시를 바꾼 뒤 `npx wrangler d1 migrations apply DB --remote`를 적용한다. 배포 전이므로 최초 마이그레이션에 변경을 반영했다. 이전 버전을 이미 적용한 로컬 DB 대신 신규 격리 DB를 사용한다.
 
-최초 승인 배포 명령은 `relay/`에서 `npx wrangler deploy --secrets-file <보호된-JSON-파일>`이다. 비밀 값은 저장소 밖의 접근 권한이 제한된 파일로 제공하고 커밋하지 않는다. 배포 뒤에는 HTTPS 중계 주소를 앱과 게이트웨이에 고정하고, 앱 수신·복호화·재전송 차단과 캐시가 비어 있는 발신의 CPU를 검증한다. 실제 프로젝트 생성, 로그인, 원격 마이그레이션, 비밀 값 등록, 배포는 이 작업에서 하지 않았다.
+서비스 계정 메일과 PKCS#8 PEM 키는 `FCM_CLIENT_EMAIL`, `FCM_PRIVATE_KEY`로 준비한다. `FCM_REGISTRATION_KEYS`에는 버전마다 독립적인 무작위 32바이트 키를 64자 소문자 16진수로 인코딩한 JSON 객체(예: `{"v1":"<64hex>"}`)를 담는다. 교체할 때는 새 키를 키링에 추가하고 `FCM_REGISTRATION_KEY_VERSION`을 새 버전으로 바꾼다. 이전 키는 해당 버전의 모든 등록이 `PATCH`로 다시 암호화되거나 만료된 이후에 제거한다. 교체일 IP 한도의 분리를 피하려면 UTC 자정 전에 이전·새 키를 함께 등록해 둔 뒤 날짜 경계에서 버전을 전환한다. 전역 일일 상한은 키 교체와 관계없이 적용된다.
+
+최초 배포 명령은 `relay/`에서 `npx wrangler deploy --secrets-file <보호된-JSON-파일>`이다. 비밀 값은 저장소 밖의 권한이 제한된 파일로만 제공한다. 배포 후 주소를 앱과 게이트웨이에 고정하고 연동 완료 조건과 CPU 한도를 확인한다. 이번 작업에서는 실제 로그인, 프로젝트 생성, 원격 마이그레이션, 비밀 값 등록, 배포를 하지 않았다.
