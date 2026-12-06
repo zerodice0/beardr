@@ -150,11 +150,19 @@ pub(super) async fn upgrade(
             let ended = tokio::select! {
                 biased;
                 _ = stop.wait_for(|stopped| *stopped) => Err(super::End::GatewayStopping),
-                _ = app.unauthorized(&access) => Err(super::End::Unauthenticated),
+                failure = app.unauthorized(&access) => Err(super::authorization_end(failure)),
                 result = run(&mut ws, &app, &access) => Ok(result),
             };
             let ended = match ended {
-                Ok(result) => result,
+                Ok(result) => {
+                    if result.is_err() {
+                        if let Err(failure) = app.check_access(&access) {
+                            super::close(&mut ws, super::authorization_end(failure)).await;
+                            return;
+                        }
+                    }
+                    result
+                }
                 Err(reason) => {
                     super::close(&mut ws, reason).await;
                     return;

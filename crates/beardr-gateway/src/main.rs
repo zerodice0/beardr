@@ -584,7 +584,16 @@ async fn run(config: Config) -> Result<()> {
     let router = web::router(app.clone()).into_make_service_with_connect_info::<web::Ingress>();
     let server = tokio::spawn(async move { axum::serve(listener, router).await });
     let mut server = server;
+    let monitor_app_clock = async {
+        let mut observations = tokio::time::interval(app_auth::Apps::CLOCK_OBSERVE_INTERVAL);
+        observations.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            observations.tick().await;
+            app.app_auth.lock().unwrap().observe_clock();
+        }
+    };
     let outcome = tokio::select! {
+        _ = monitor_app_clock => unreachable!(),
         result = &mut server => result.context("join gateway server").and_then(|value| value.context("serve gateway")),
         _ = sigterm.recv() => Ok(()),
         _ = tokio::signal::ctrl_c() => Ok(()),

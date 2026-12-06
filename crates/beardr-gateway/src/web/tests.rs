@@ -2868,6 +2868,18 @@ mod signed_app {
             tag: &str,
             created_delta: i64,
         ) -> HeaderMap {
+            self.headers_for(method, target, payload, nonce, (tag, None), created_delta)
+        }
+
+        fn headers_for(
+            &self,
+            method: &str,
+            target: &str,
+            payload: &[u8],
+            nonce: &str,
+            (tag, image_token): (&str, Option<&str>),
+            created_delta: i64,
+        ) -> HeaderMap {
             let (path, query) = target.split_once('?').unwrap_or((target, ""));
             let query = format!("?{query}");
             let host = "a".repeat(32);
@@ -2886,8 +2898,11 @@ mod signed_app {
                 ("authorization", authorization.as_deref()),
                 (
                     "content-type",
-                    (!payload.is_empty()).then_some("application/json"),
+                    image_token
+                        .map(|_| "application/octet-stream")
+                        .or_else(|| (!payload.is_empty()).then_some("application/json")),
                 ),
+                ("x-beardr-image-token", image_token),
             ] {
                 if let Some(value) = value {
                     components.push(format!("\"{name}\""));
@@ -2972,6 +2987,342 @@ mod signed_app {
             .into()
     }
 
+    async fn pair_by_code(app: &App, router: &Router, index: u8) -> (Client, String) {
+        let mut client = Client::new();
+        app.auth
+            .lock()
+            .unwrap()
+            .issue_at(Instant::now(), Some("https://other.example.ts.net".into()));
+        assert_eq!(
+            json(
+                router
+                    .clone()
+                    .oneshot(client.challenge(index))
+                    .await
+                    .unwrap(),
+                StatusCode::FORBIDDEN
+            )
+            .await["error"]["code"],
+            "pairing_not_open"
+        );
+        let code = app
+            .auth
+            .lock()
+            .unwrap()
+            .issue_at(Instant::now(), Some(ORIGIN.into()));
+        let pair_nonce = nonce(router, &client, index + 1).await;
+        let data = serde_json::to_vec(
+            &json!({"code":code,"public_key":client.spki,"label":"App by code"}),
+        )
+        .unwrap();
+        let request = client.request("POST", "/api/app/v1/pair", &data, &pair_nonce, "pair");
+        let paired = json(
+            router.clone().oneshot(request).await.unwrap(),
+            StatusCode::CREATED,
+        )
+        .await;
+        client.token = Some(paired["token"].as_str().unwrap().into());
+        (client, paired["device_id"].as_str().unwrap().into())
+    }
+
+    fn signed_ws(
+        client: &Client,
+        addr: std::net::SocketAddr,
+        path: &str,
+        nonce: &str,
+    ) -> Request<()> {
+        let mut request = ws_request_path(addr, ORIGIN, path);
+        request.headers_mut().remove("origin");
+        request
+            .headers_mut()
+            .extend(client.headers("GET", path, b"", nonce, "ws", 0));
+        request
+    }
+
+    async fn expect_close(mut socket: Browser, code: u16, reason: &str) {
+        let frame = timeout(Duration::from_secs(3), async {
+            let first = socket.next().await.unwrap().unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&first.into_text().unwrap()).unwrap(),
+                json!({"type":"error","code":reason})
+            );
+            socket.next().await.unwrap().unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(frame, WsMessage::Close(Some(frame)) if u16::from(frame.code) == code && frame.reason == reason)
+        );
+    }
+
+    #[tokio::test]
+    async fn both_app_sockets_distinguish_idle_expiry_from_clock_suspension() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path(), dir.path().join("herdr.sock"));
+        let local = fake_local(&app.local.0).await;
+        let router = tailscale_test_router(app.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let web = tokio::spawn(axum::serve(listener, router.clone()).into_future());
+        for (suspended, pair_index) in [(false, 20), (true, 30)] {
+            let (client, id) = pair_by_code(&app, &router, pair_index).await;
+            let mut sockets = Vec::new();
+            for (path, index) in [("/api/ws", 22), ("/api/graphics", 23)] {
+                let usable = nonce(&router, &client, index).await;
+                for (field, value, status) in [
+                    ("x-forwarded-for", GUEST, StatusCode::UNAUTHORIZED),
+                    ("cookie", "test=synthetic", StatusCode::FORBIDDEN),
+                ] {
+                    let mut request = signed_ws(&client, addr, path, &usable);
+                    request.headers_mut().insert(field, value.parse().unwrap());
+                    let result = tokio_tungstenite::connect_async(request).await;
+                    assert!(
+                        matches!(result, Err(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status() == status)
+                    );
+                }
+                sockets.push(
+                    tokio_tungstenite::connect_async(signed_ws(&client, addr, path, &usable))
+                        .await
+                        .unwrap()
+                        .0,
+                );
+            }
+            let (code, reason) = if suspended {
+                app.app_auth.lock().unwrap().force_clock_suspension();
+                (1013, "app_auth_unavailable")
+            } else {
+                app.app_auth.lock().unwrap().force_expiry(&id);
+                (1008, "unauthenticated")
+            };
+            for socket in sockets {
+                expect_close(socket, code, reason).await;
+            }
+            if suspended {
+                assert!(app.app_auth.lock().unwrap().confirm_clock());
+                assert!(app.app_auth.lock().unwrap().check_active(&id).is_ok());
+            } else {
+                assert_eq!(
+                    crate::app_auth::Apps::load(dir.path()).check_active(&id),
+                    Err(Failure::Unauthorized)
+                );
+            }
+        }
+        web.abort();
+        local.abort();
+    }
+
+    #[tokio::test]
+    async fn web_admin_can_list_and_revoke_an_app_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path(), dir.path().join("herdr.sock"));
+        let local = fake_local(&app.local.0).await;
+        let router = tailscale_test_router(app.clone());
+        let (client, id) = pair_by_code(&app, &router, 20).await;
+        let code = app.auth.lock().unwrap().issue(Instant::now());
+        let pair = router
+            .clone()
+            .oneshot(
+                req("POST", "/api/devices/pair", OWNER)
+                    .header("origin", ORIGIN)
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"code":code}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pair.status(), StatusCode::NO_CONTENT);
+        let cookie = pair.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+        let endpoint = format!("/api/devices/{id}");
+        let revoke = || {
+            router.clone().oneshot(
+                req("DELETE", &endpoint, OWNER)
+                    .header("origin", ORIGIN)
+                    .header("cookie", cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        assert_eq!(revoke().await.unwrap().status(), StatusCode::FORBIDDEN);
+        let promotion = crate::machine_cli::control(&app, &format!("devices-promote {id}\n"))
+            .await
+            .unwrap();
+        let promotion: Value = serde_json::from_str(&promotion).unwrap();
+        assert_eq!(promotion["error"]["code"], "device_admin_unsupported");
+        let web_id = app.auth.lock().unwrap().devices()[0].id.clone();
+        assert!(app.auth.lock().unwrap().set_admin(&web_id, true).unwrap());
+        let list = router
+            .clone()
+            .oneshot(
+                req("GET", "/api/devices", OWNER)
+                    .header("cookie", cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let listing = json(list, StatusCode::OK).await;
+        let entry = listing["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == id)
+            .unwrap();
+        assert_eq!(entry["kind"], "app");
+        assert_eq!(entry["path"], "tailscale");
+        assert!(entry["lastUsedAt"].is_u64());
+        assert_eq!(revoke().await.unwrap().status(), StatusCode::NO_CONTENT);
+        assert_eq!(revoke().await.unwrap().status(), StatusCode::NOT_FOUND);
+        let response = router.oneshot(client.challenge(22)).await.unwrap();
+        assert_eq!(
+            json(response, StatusCode::UNAUTHORIZED).await["error"]["code"],
+            "unauthenticated"
+        );
+        local.abort();
+    }
+
+    #[tokio::test]
+    async fn signed_image_digest_limit_and_paste() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("herdr.sock");
+        let mut app = app(dir.path(), sock.clone());
+        let script = dir.path().join("attach");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nstty raw -echo\nprintf '\\033[?2026h'\nexec cat\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Arc::get_mut(&mut app).unwrap().herdr.binary = script.into();
+        let local = fake_local(&app.local.0).await;
+        let fake = UnixListener::bind(sock).unwrap();
+        let cwd = dir.path().join("pane cwd");
+        std::fs::create_dir(&cwd).unwrap();
+        let rpc_cwd = cwd.clone();
+        let (sent, pasted) = tokio::sync::oneshot::channel();
+        let api = tokio::spawn(async move {
+            // Both attach and paste look up the terminal's current pane ID.
+            for _ in 0..2 {
+                rpc_reply(
+                    rpc_expect(&fake, "pane.list", json!({})).await,
+                    pane_list("p1", "w1"),
+                )
+                .await;
+            }
+            // Paste resolves the PTY foreground directory, then rechecks the pane before sending input.
+            for _ in 0..2 {
+                let mut result = pane_get_result(0);
+                result["result"]["pane"]["foreground_cwd"] = json!(rpc_cwd);
+                rpc_reply(
+                    rpc_expect(&fake, "pane.get", json!({"pane_id":"p1"})).await,
+                    result,
+                )
+                .await;
+            }
+            use tokio::io::{AsyncBufReadExt, BufReader};
+            let (mut conn, _) = fake.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut conn)
+                .read_line(&mut line)
+                .await
+                .unwrap();
+            let message: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(message["method"], "pane.send_text");
+            assert_eq!(message["params"]["pane_id"], "p1");
+            sent.send(message["params"]["text"].as_str().unwrap().to_owned())
+                .unwrap();
+            rpc_reply(conn, json!({"result":{}})).await;
+        });
+        let router = tailscale_test_router(app.clone());
+        let (client, _) = pair_by_code(&app, &router, 20).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let web = tokio::spawn(axum::serve(listener, router.clone()).into_future());
+        let ws_nonce = nonce(&router, &client, 22).await;
+        let mut browser =
+            tokio_tungstenite::connect_async(signed_ws(&client, addr, "/api/ws", &ws_nonce))
+                .await
+                .unwrap()
+                .0;
+        write(
+            &mut browser,
+            json!({"type":"attach","hostId":"local","terminalId":"t1","cols":80,"rows":24}),
+        )
+        .await;
+        let token = loop {
+            let msg = read(&mut browser).await;
+            match msg["type"].as_str() {
+                Some("input-ready") => break msg["imageToken"].as_str().unwrap().to_owned(),
+                Some("snapshot" | "pty-data") => {
+                    write(
+                        &mut browser,
+                        json!({"type":"pty-ack","offset":msg["offset"]}),
+                    )
+                    .await
+                }
+                _ => panic!("unexpected message: {msg}"),
+            }
+        };
+        let target = "/api/pane/image?hostId=local&terminalId=t1";
+        let gif = b"GIF89a fixture";
+        let upload = |index_nonce: &str, body| {
+            let mut request = req("POST", target, OWNER).body(body).unwrap();
+            request.headers_mut().extend(client.headers_for(
+                "POST",
+                target,
+                gif,
+                index_nonce,
+                ("http", Some(&token)),
+                0,
+            ));
+            router.clone().oneshot(request)
+        };
+        let bad = nonce(&router, &client, 23).await;
+        assert_eq!(
+            json(
+                upload(&bad, Body::from("GIF89a altered")).await.unwrap(),
+                StatusCode::BAD_REQUEST
+            )
+            .await["error"]["code"],
+            "app_body_digest_mismatch"
+        );
+        let huge = nonce(&router, &client, 24).await;
+        let block = Bytes::from(vec![0; image::MAX_BYTES / 2]);
+        let stream = futures_util::stream::iter([
+            Ok::<_, std::io::Error>(block.clone()),
+            Ok(block),
+            Ok(Bytes::from_static(b"!")),
+        ]);
+        assert_eq!(
+            json(
+                upload(&huge, Body::from_stream(stream)).await.unwrap(),
+                StatusCode::PAYLOAD_TOO_LARGE
+            )
+            .await["error"]["code"],
+            "image_too_large"
+        );
+        assert!(!cwd.join(".beardr").exists());
+        let good = nonce(&router, &client, 25).await;
+        let response = upload(&good, Body::from(&gif[..])).await.unwrap();
+        assert!(response.headers().contains_key("beardr-next-nonce"));
+        let stored = json(response, StatusCode::OK).await;
+        assert_eq!(stored["usedFallback"], false);
+        let path = stored["path"].as_str().unwrap();
+        assert!(Path::new(path).starts_with(cwd));
+        assert_eq!(std::fs::read(path).unwrap(), gif);
+        assert_eq!(pasted.await.unwrap(), format!("@\"{path}\" "));
+        app.stop.send_replace(true);
+        app.terminals.wait_for_exit().await;
+        web.abort();
+        local.abort();
+        api.await.unwrap();
+    }
+
     #[tokio::test]
     async fn signed_pair_request_nonce_use_and_socket_revocation() {
         let temp = tempfile::tempdir().unwrap();
@@ -3042,6 +3393,20 @@ mod signed_app {
             .insert("signature", "invalid".parse().unwrap());
         assert!(!call(marked).await.unwrap().status().is_success());
         let first = nonce(&router, &client, 3).await;
+        let mut skewed = req("GET", "/api/session", OWNER)
+            .body(Body::empty())
+            .unwrap();
+        skewed.headers_mut().extend(client.headers(
+            "GET",
+            "/api/session",
+            b"",
+            &first,
+            "http",
+            -120,
+        ));
+        let skew = json(call(skewed).await.unwrap(), StatusCode::UNAUTHORIZED).await;
+        assert_eq!(skew["error"]["code"], "app_clock_skew");
+        assert!(skew["error"]["server_time"].is_u64());
         let request = || client.request("GET", "/api/session", b"", &first, "http");
         let mut wrong_node = request();
         wrong_node
@@ -3122,7 +3487,7 @@ mod signed_app {
                 matches!(frame, WsMessage::Close(Some(frame)) if u16::from(frame.code) == 1008 && frame.reason == "unauthenticated")
             );
         }
-        assert!(!crate::app_auth::Apps::load(dir).active(id));
+        assert!(crate::app_auth::Apps::load(dir).check_active(id).is_err());
         serve.abort();
         local.abort();
     }

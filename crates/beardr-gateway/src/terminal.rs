@@ -46,6 +46,7 @@ pub enum End {
     GatewayStopping,
     HeartbeatTimeout,
     Unauthenticated,
+    AppAuthUnavailable,
     Takeover,
     Flow,
     Exited(Option<i32>),

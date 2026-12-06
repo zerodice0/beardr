@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
     io::{self, Write},
     net::IpAddr,
@@ -43,6 +43,7 @@ pub enum Failure {
     Limited(u64),
     Unavailable,
     PairingUnavailable,
+    IdentityLimited,
     TooLarge(bool),
     MediaType(bool),
 }
@@ -60,6 +61,7 @@ impl Failure {
             Skew(_) => (401, "app_clock_skew"),
             Closed => (403, "pairing_not_open"),
             Limited(_) => (429, "app_rate_limited"),
+            IdentityLimited => (429, "identity_rate_limited"),
             Unavailable => (503, "app_auth_unavailable"),
             PairingUnavailable => (503, "pairing_unavailable"),
             TooLarge(true) => (413, "image_too_large"),
@@ -72,7 +74,11 @@ impl Failure {
             body["error"]["server_time"] = now.into();
         }
         let mut response = (StatusCode::from_u16(status).unwrap(), Json(body)).into_response();
-        if let Limited(wait) = self {
+        if let Some(wait) = match self {
+            Limited(wait) => Some(wait),
+            IdentityLimited => Some(1),
+            _ => None,
+        } {
             response
                 .headers_mut()
                 .insert(header::RETRY_AFTER, HeaderValue::from(wait));
@@ -132,8 +138,6 @@ struct Record {
     last_used_at: u64,
     #[serde(skip)]
     observed: u64,
-    #[serde(default)]
-    admin: bool,
 }
 
 #[derive(Clone)]
@@ -262,6 +266,7 @@ pub struct Apps {
     path: PathBuf,
     records: Option<Vec<Record>>,
     clock: Clock,
+    pending_expiry: Option<HashSet<String>>,
     pair: Table,
     request: Table,
 }
@@ -293,16 +298,14 @@ impl Apps {
             .map(|row| row.last_used_at)
             .max()
             .unwrap_or(0);
-        let may_expire = start.is_some_and(|now| {
-            records
-                .iter()
-                .flatten()
-                .any(|row| Self::expired(row, now.wall.as_secs()))
-        });
+        let pending_expiry = start
+            .zip(records.as_deref())
+            .map(|(at, rows)| Self::expiry_candidates(rows, at.wall.as_secs()));
         Self {
             path,
             records,
-            clock: Clock::new(start, floor, may_expire),
+            clock: Clock::new(start, floor),
+            pending_expiry,
             pair: Table::default(),
             request: Table::default(),
         }
@@ -331,18 +334,71 @@ impl Apps {
         now.saturating_sub(row.observed.max(row.last_used_at)) >= IDLE
     }
 
+    pub const CLOCK_OBSERVE_INTERVAL: Duration = clock::OBSERVE_INTERVAL;
+
+    pub fn observe_clock(&mut self) {
+        let _ = self.clock.now();
+    }
+
     fn time(&mut self) -> Result<Sample, Failure> {
         let now = self.clock.now().ok_or(Failure::Unavailable)?;
-        self.expire(now.wall.as_secs())?;
+        self.expire_pending(now, Clock::expiry_ready)?;
         Ok(now)
+    }
+
+    fn expire_pending(
+        &mut self,
+        now: Sample,
+        ready: impl FnOnce(&mut Clock, Sample) -> bool,
+    ) -> Result<(), Failure> {
+        let rows = self.records.as_ref().ok_or(Failure::Unavailable)?;
+        let seconds = now.wall.as_secs();
+        let pending = self
+            .pending_expiry
+            .get_or_insert_with(|| Self::expiry_candidates(rows, seconds));
+        if rows
+            .iter()
+            .any(|row| pending.contains(&row.id) && Self::expired(row, seconds))
+            && ready(&mut self.clock, now)
+        {
+            pending.clear();
+        }
+        self.expire(seconds)
+    }
+
+    fn expiry_candidates(rows: &[Record], now: u64) -> HashSet<String> {
+        rows.iter()
+            .filter(|row| Self::expired(row, now))
+            .map(|row| row.id.clone())
+            .collect()
+    }
+
+    fn check_at(&self, id: &str, now: u64) -> Result<(), Failure> {
+        let rows = self.records.as_ref().ok_or(Failure::Unavailable)?;
+        let row = rows
+            .iter()
+            .find(|row| row.id == id)
+            .ok_or(Failure::Unauthorized)?;
+        if Self::expired(row, now) {
+            // Due for expiry, but not yet confirmed and removed from storage.
+            return Err(Failure::Unavailable);
+        }
+        Ok(())
     }
 
     fn expire(&mut self, now: u64) -> Result<(), Failure> {
         let rows = self.records.as_ref().ok_or(Failure::Unavailable)?;
-        if rows.iter().any(|row| Self::expired(row, now)) {
+        let due = |row: &Record| {
+            Self::expired(row, now)
+                && self
+                    .pending_expiry
+                    .as_ref()
+                    .is_none_or(|pending| !pending.contains(&row.id))
+        };
+        if rows.iter().any(due) {
             let mut retained = Vec::new();
             for row in rows {
-                if Self::expired(row, now) {
+                if due(row) {
                     self.request.remove(&row.id);
                 } else {
                     retained.push(row.clone());
@@ -354,7 +410,40 @@ impl Apps {
     }
 
     pub fn confirm_clock(&mut self) -> bool {
-        self.clock.confirm()
+        clock::sample().is_some_and(|at| self.confirm_at(at).is_ok())
+    }
+
+    fn confirm_at(&mut self, at: Sample) -> io::Result<()> {
+        let now = at.wall.as_secs();
+        let rows = self
+            .records
+            .as_ref()
+            .ok_or_else(|| io::Error::other("app storage unavailable"))?;
+        if rows
+            .iter()
+            .any(|row| row.observed.max(row.last_used_at) > now)
+        {
+            let mut rows = rows.clone();
+            for row in &mut rows {
+                row.created_at = row.created_at.min(now);
+                row.last_used_at = row.last_used_at.min(now);
+                row.observed = row.observed.min(now);
+            }
+            self.persist(rows)?;
+        }
+        let floor = self
+            .records
+            .iter()
+            .flatten()
+            .map(|row| row.last_used_at)
+            .max()
+            .unwrap_or(0);
+        self.clock.confirm(at, floor);
+        self.pending_expiry = Some(HashSet::new());
+        // Do not carry outstanding requests across an operator-confirmed clock change.
+        self.pair = Table::default();
+        self.request = Table::default();
+        Ok(())
     }
 
     pub fn verify(
@@ -384,8 +473,8 @@ impl Apps {
         };
         signed.verify(&key)?;
         let now = self.time()?;
-        if id.as_deref().is_some_and(|id| !self.contains(id)) {
-            return Err(Failure::Unauthorized);
+        if let Some(id) = id.as_deref() {
+            self.check_at(id, now.wall.as_secs())?;
         }
         if now.wall.as_secs().abs_diff(signed.created) > 30 {
             return Err(Failure::Skew(now.wall.as_secs()));
@@ -412,8 +501,8 @@ impl Apps {
 
     pub fn challenge(&mut self, scope: Scope, client_nonce: &str) -> Result<Value, Failure> {
         let now = self.time()?;
-        if scope.device.as_deref().is_some_and(|id| !self.contains(id)) {
-            return Err(Failure::Unauthorized);
+        if let Some(id) = scope.device.as_deref() {
+            self.check_at(id, now.wall.as_secs())?;
         }
         let nonce = self
             .table(&scope)
@@ -422,12 +511,11 @@ impl Apps {
     }
 
     pub fn next(&mut self, scope: Scope) -> Option<String> {
-        let now = self.time().ok()?.boot;
-        if !self.contains(scope.device.as_deref()?) {
-            return None;
-        }
-        self.request.expire(now);
-        self.request.next(scope, now, true).ok()
+        let now = self.time().ok()?;
+        self.check_at(scope.device.as_deref()?, now.wall.as_secs())
+            .ok()?;
+        self.request.expire(now.boot);
+        self.request.next(scope, now.boot, true).ok()
     }
 
     pub fn register(&mut self, scope: &Scope, key: Key, label: &str) -> Result<Value, Failure> {
@@ -465,7 +553,6 @@ impl Apps {
             created_at: now,
             last_used_at: now,
             observed: now,
-            admin: false,
         });
         self.persist(next)
             .map_err(|_| Failure::PairingUnavailable)?;
@@ -476,12 +563,17 @@ impl Apps {
         self.records.iter().flatten().any(|row| row.id == id)
     }
 
-    pub fn active(&mut self, id: &str) -> bool {
-        self.time().is_ok() && self.contains(id)
+    pub fn check_active(&mut self, id: &str) -> Result<(), Failure> {
+        if self.records.is_some() && !self.contains(id) {
+            return Err(Failure::Unauthorized);
+        }
+        let now = self.time()?.wall.as_secs();
+        self.check_at(id, now)
     }
 
     pub fn use_device(&mut self, id: &str) -> Result<(), Failure> {
         let now = self.time()?.wall.as_secs();
+        self.check_at(id, now)?;
         self.use_at(id, now)
     }
 
@@ -500,12 +592,15 @@ impl Apps {
         } else {
             row.observed = row.observed.max(now);
         }
+        if let Some(pending) = &mut self.pending_expiry {
+            pending.remove(id);
+        }
         Ok(())
     }
 
     pub fn devices(&mut self) -> Vec<Value> {
         let _ = self.time();
-        self.records.iter().flatten().map(|row| json!({"id":row.id,"label":row.label,"createdAt":row.created_at,"admin":row.admin,"kind":"app","lastUsedAt":row.observed.max(row.last_used_at),"path":match row.binding { Binding::Tailscale{..} => "tailscale", Binding::Lan{..} => "lan", Binding::Proxy{..} => "proxy" }})).collect()
+        self.records.iter().flatten().map(|row| json!({"id":row.id,"label":row.label,"createdAt":row.created_at,"admin":false,"kind":"app","lastUsedAt":row.observed.max(row.last_used_at),"path":match row.binding { Binding::Tailscale{..} => "tailscale", Binding::Lan{..} => "lan", Binding::Proxy{..} => "proxy" }})).collect()
     }
 
     pub fn revoke(&mut self, id: &str) -> io::Result<bool> {
@@ -514,8 +609,25 @@ impl Apps {
         })
     }
 
-    pub fn set_admin(&mut self, id: &str, admin: bool) -> io::Result<bool> {
-        self.change(id, |rows, i| rows[i].admin = admin)
+    #[cfg(test)]
+    pub fn force_expiry(&mut self, id: &str) {
+        let now = clock::sample().unwrap();
+        let row = self
+            .records
+            .as_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|row| row.id == id)
+            .unwrap();
+        row.observed = now.wall.as_secs() - IDLE;
+        row.last_used_at = row.observed;
+        row.created_at = row.observed;
+    }
+
+    #[cfg(test)]
+    pub fn force_clock_suspension(&mut self) {
+        let now = clock::sample().unwrap();
+        self.clock = Clock::new(Some(now), now.wall.as_secs() + 60);
     }
 
     fn change(
@@ -535,6 +647,9 @@ impl Apps {
         self.persist(next)?;
         if !self.contains(id) {
             self.request.remove(id);
+            if let Some(pending) = &mut self.pending_expiry {
+                pending.remove(id);
+            }
         }
         Ok(true)
     }
@@ -620,6 +735,66 @@ mod tests {
             Apps::load(state.path()).request.take(&first, &next, now),
             Err(Failure::Nonce)
         );
+    }
+
+    fn register(apps: &mut Apps) -> String {
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/app-auth-vectors.json")).unwrap();
+        let key = Key::parse(fixtures["public_key_spki_base64url"].as_str().unwrap()).unwrap();
+        apps.register(&scope(None, 1), key, "Fixture").unwrap()["device_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[test]
+    fn startup_expiry_is_selective_and_does_not_write_until_confirmed() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut apps = Apps::load(temp.path());
+        let old = register(&mut apps);
+        let recent = register(&mut apps);
+        apps.force_expiry(&old);
+        apps.persist(apps.records.clone().unwrap()).unwrap();
+        let stored = std::fs::read(&apps.path).unwrap();
+        let mut apps = Apps::load(temp.path());
+        let now = clock::sample().unwrap();
+        apps.expire_pending(now, |_, _| false).unwrap();
+        assert_eq!(
+            apps.check_at(&old, now.wall.as_secs()),
+            Err(Failure::Unavailable)
+        );
+        assert!(apps.check_active(&recent).is_ok());
+        assert_eq!(stored, std::fs::read(&apps.path).unwrap());
+        apps.expire_pending(now, |_, _| true).unwrap();
+        assert_eq!(
+            apps.check_at(&old, now.wall.as_secs()),
+            Err(Failure::Unauthorized)
+        );
+        assert!(apps.check_active(&recent).is_ok());
+        assert!(!Apps::load(temp.path()).contains(&old));
+    }
+
+    #[test]
+    fn operator_confirmation_recovers_persisted_future_timestamps() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut apps = Apps::load(temp.path());
+        let id = register(&mut apps);
+        let now = clock::sample().unwrap();
+        let future = now.wall.as_secs() + 86400;
+        let mut rows = apps.records.clone().unwrap();
+        rows[0].created_at = future;
+        rows[0].last_used_at = future;
+        rows[0].observed = future;
+        apps.persist(rows).unwrap();
+        let mut apps = Apps::load(temp.path());
+        assert_eq!(apps.check_active(&id), Err(Failure::Unavailable));
+        apps.confirm_at(now).unwrap();
+        assert!(apps.check_active(&id).is_ok());
+        let mut apps = Apps::load(temp.path());
+        assert!(apps.check_active(&id).is_ok());
+        let row = &apps.records.unwrap()[0];
+        assert_eq!(row.created_at, now.wall.as_secs());
+        assert_eq!(row.last_used_at, now.wall.as_secs());
     }
 
     #[test]

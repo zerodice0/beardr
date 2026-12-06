@@ -303,17 +303,29 @@ impl App {
     }
 
     fn active(&self, access: &Access) -> bool {
-        match access {
+        self.check_access(access).is_ok()
+    }
+
+    fn check_access(&self, access: &Access) -> Result<(), Failure> {
+        let active = match access {
             Access::Owner(generation) => self.owner_auth.generation() == Some(*generation),
             Access::Device(id) => self.auth.lock().unwrap().active(id),
-            Access::AppDevice(id) => self.app_auth.lock().unwrap().active(id),
+            Access::AppDevice(id) => return self.app_auth.lock().unwrap().check_active(id),
+        };
+        if active {
+            Ok(())
+        } else {
+            Err(Failure::Unauthorized)
         }
     }
 
-    async fn unauthorized(&self, access: &Access) {
+    async fn unauthorized(&self, access: &Access) -> Failure {
         let mut revocations = self.revocations.subscribe();
         let mut expiry = time::interval(Duration::from_secs(1));
-        while self.active(access) {
+        loop {
+            if let Err(failure) = self.check_access(access) {
+                return failure;
+            }
             tokio::select! {
                 _ = revocations.changed() => {},
                 _ = expiry.tick(), if !matches!(access, Access::Owner(_)) => {},
@@ -1125,7 +1137,7 @@ async fn pane_image(
     let mut stop = app.stop.subscribe();
     let body = tokio::select! {
         biased;
-        _ = app.unauthorized(&access) => return unauth(),
+        failure = app.unauthorized(&access) => return if failure == Failure::Unavailable { failure.response() } else { unauth() },
         _ = stop.wait_for(|stopped| *stopped) => return error(StatusCode::CONFLICT, "input_not_ready"),
         end = target.end.wait_for(Option::is_some) => return image_error(ImageTarget::ended(end.ok().as_deref().and_then(Option::as_ref))),
         result = timeout(app.image_uploads.body_timeout, async {
@@ -1392,6 +1404,7 @@ async fn close(ws: &mut WebSocket, end: End) {
         End::GatewayStopping => (1001, "gateway-stopping"),
         End::HeartbeatTimeout => (1011, "ping-timeout"),
         End::Unauthenticated => (1008, "unauthenticated"),
+        End::AppAuthUnavailable => (1013, "app_auth_unavailable"),
         End::Takeover => (4009, "takeover"),
         End::Flow => (4008, "flow-control"),
         End::Exited(_) => (1000, "pty-exit"),
@@ -1405,9 +1418,12 @@ async fn close(ws: &mut WebSocket, end: End) {
             Some(json!({"type":"pty-exit", "reason":reason, "exitCode":exit_code}))
         }
         End::GatewayStopping | End::HeartbeatTimeout => None,
-        End::Unauthenticated | End::Busy | End::PaneNotFound | End::Machine(_) | End::Error => {
-            Some(json!({"type":"error", "code":reason}))
-        }
+        End::Unauthenticated
+        | End::AppAuthUnavailable
+        | End::Busy
+        | End::PaneNotFound
+        | End::Machine(_)
+        | End::Error => Some(json!({"type":"error", "code":reason})),
         _ => Some(json!({"type":"pty-exit", "reason":reason})),
     };
     // A blocked write should not keep holding a PTY subscription during teardown.
@@ -1476,6 +1492,13 @@ fn input_error_code(error: &anyhow::Error) -> &'static str {
     }
 }
 
+fn authorization_end(failure: Failure) -> End {
+    match failure {
+        Failure::Unavailable => End::AppAuthUnavailable,
+        _ => End::Unauthenticated,
+    }
+}
+
 async fn socket(ws: &mut WebSocket, app: &App, access: &Access) -> Result<End, End> {
     use ClientMessage as C;
     let receive = timeout(Duration::from_secs(5), async {
@@ -1487,7 +1510,7 @@ async fn socket(ws: &mut WebSocket, app: &App, access: &Access) -> Result<End, E
     });
     let attach = tokio::select! {
         biased;
-        _ = app.unauthorized(access) => return Err(End::Unauthenticated),
+        failure = app.unauthorized(access) => return Err(authorization_end(failure)),
         result = receive => result.map_err(|_| End::Error)??,
     };
     let takeover = matches!(attach, C::TakeOver { .. });
@@ -1509,9 +1532,7 @@ async fn socket(ws: &mut WebSocket, app: &App, access: &Access) -> Result<End, E
     if terminal_id.len() > 128 || !dimensions(cols, rows) {
         return Err(End::Error);
     }
-    if !app.active(access) {
-        return Err(End::Unauthenticated);
-    }
+    app.check_access(access).map_err(authorization_end)?;
     let herdr = if host_id == "local" {
         app.herdr.clone()
     } else {
@@ -1522,7 +1543,7 @@ async fn socket(ws: &mut WebSocket, app: &App, access: &Access) -> Result<End, E
         .attach((&host_id, &herdr), &terminal_id, cols, rows, takeover);
     let sub = tokio::select! {
         biased;
-        _ = app.unauthorized(access) => return Err(End::Unauthenticated),
+        failure = app.unauthorized(access) => return Err(authorization_end(failure)),
         result = attach => result,
     }
     .map_err(|error| {
@@ -1540,10 +1561,10 @@ async fn socket(ws: &mut WebSocket, app: &App, access: &Access) -> Result<End, E
     let _viewing = app.push.notifications.viewing(&host_id, &terminal_id);
     let result = tokio::select! {
         biased;
-        _ = app.unauthorized(access) => Err(End::Unauthenticated),
+        failure = app.unauthorized(access) => Err(authorization_end(failure)),
         result = attached_socket(ws, app, access, &sub) => result,
     };
-    if result == Err(End::Unauthenticated) {
+    if matches!(result, Err(End::Unauthenticated | End::AppAuthUnavailable)) {
         sub.detach();
     }
     result
@@ -1572,9 +1593,7 @@ async fn attached_socket(
         if let Some(reason) = sub.stopped() {
             return Err(reason);
         }
-        if !app.active(access) {
-            return Err(End::Unauthenticated);
-        }
+        app.check_access(access).map_err(authorization_end)?;
         let deadline = ping.as_ref().map(|(_, deadline)| *deadline);
         if deadline.is_some_and(|deadline| time::Instant::now() >= deadline) {
             return Err(End::HeartbeatTimeout);
@@ -1611,9 +1630,7 @@ async fn attached_socket(
                     }
                 }
                 let Some(message) = decode(message)? else { continue; };
-                if !app.active(access) {
-                    return Err(End::Unauthenticated);
-                }
+                app.check_access(access).map_err(authorization_end)?;
                 let request = match message {
                     C::Detach => {
                         sub.detach();
@@ -1635,7 +1652,7 @@ async fn attached_socket(
                     C::Resize { cols, rows } => {
                         // Do not displace an in-flight write; apply resize independently.
                         if ready && sub.ready() && dimensions(cols, rows) {
-                            app.touch(access).map_err(|_| End::Unauthenticated)?;
+                            app.touch(access).map_err(authorization_end)?;
                             sub.resize(cols, rows);
                         }
                         None

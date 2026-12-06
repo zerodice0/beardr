@@ -156,7 +156,7 @@ async fn signed(app: &App, req: Request, next: Next) -> Result<Response, Failure
         .lookup_peer(ingress.address, None)
         .await
         .map_err(|err| match err {
-            IdentityError::Busy => Failure::Limited(1),
+            IdentityError::Busy => Failure::IdentityLimited,
             _ => Failure::Unauthorized,
         })?;
     let connection = Connection {
@@ -238,18 +238,17 @@ async fn signed(app: &App, req: Request, next: Next) -> Result<Response, Failure
                 (None, Some(code)) => Credential::Code(scope.connection.ip, code),
                 _ => return Err(Failure::Invalid),
             };
-            let result = app.auth.lock().unwrap().pair_with(
-                credential,
-                &scope.connection.origin,
-                true,
-                Instant::now(),
-                |_| {
-                    app.app_auth
-                        .lock()
-                        .unwrap()
-                        .register(&scope, key.unwrap(), &pair.label)
-                },
-            );
+            let mut auth = app.auth.lock().unwrap();
+            let now = Instant::now();
+            if !auth.pairing_open(&scope.connection.origin, now) {
+                return Err(Failure::Closed);
+            }
+            let result = auth.pair_with(credential, &scope.connection.origin, true, now, |_| {
+                app.app_auth
+                    .lock()
+                    .unwrap()
+                    .register(&scope, key.unwrap(), &pair.label)
+            });
             match result {
                 Ok(registration) => Ok((StatusCode::CREATED, Json(registration)).into_response()),
                 Err(PairFailure::Credential(err)) => Ok(super::pair_error(err)),

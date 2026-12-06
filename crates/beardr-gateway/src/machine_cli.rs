@@ -72,10 +72,7 @@ pub async fn control(app: &Arc<App>, command: &str) -> Option<String> {
                 if action == "devices-revoke" {
                     app.revoke_app(id)
                 } else {
-                    app.app_auth
-                        .lock()
-                        .unwrap()
-                        .set_admin(id, action == "devices-promote")
+                    return Some(json!({"error":{"code":"device_admin_unsupported","help":"Only paired web browsers can manage other devices."}}).to_string());
                 }
             } else if action == "devices-revoke" {
                 app.revoke_device(&mut auth, id)
@@ -92,7 +89,7 @@ pub async fn control(app: &Arc<App>, command: &str) -> Option<String> {
             return Some(if app.app_auth.lock().unwrap().confirm_clock() {
                 json!({"result":true})
             } else {
-                json!({"error":{"code":"app_auth_unavailable","help":"Check server UTC against a trusted clock; it must not predate stored app device activity."}})
+                json!({"error":{"code":"app_auth_unavailable","help":"Check server UTC against a trusted clock and check app device storage."}})
             }.to_string());
         }
         "owner-auth-status" if id.is_empty() => Ok(json!(app.owner_auth.enabled())),
@@ -282,7 +279,7 @@ pub async fn app_clock(config: &Config, mut args: impl Iterator<Item = String>) 
         io::stdin().is_terminal(),
         "Clock confirmation requires an interactive terminal."
     );
-    println!("Confirm only after checking current server UTC against a trusted source. An incorrect time can permanently expire app devices.");
+    println!("Confirm only after checking current server UTC against a trusted source. A corrected time clamps future app device timestamps to the current UTC. An incorrect time can permanently expire app devices.");
     print!("Type yes to confirm: ");
     io::stdout().flush()?;
     let mut response = String::new();

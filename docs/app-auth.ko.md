@@ -123,6 +123,7 @@ QR 전체는 `BEARDR-LAN1 <payload>`라는 ASCII 한 줄이다. 접두어와 페
 | 409 | `push_registration_conflict` | 이미 연결한 중계 식별자는 다른 기기·키·권한으로 덮어쓰지 않는다. 해당 호스트만 푸시를 다시 등록한다. |
 | 429 | `app_rate_limited`, `identity_rate_limited`, `rate_limited` | 게이트웨이의 `Retry-After`(초)를 따른다. nonce가 만료됐으면 다시 받는다. 수동 코드 제한과 중계 제한을 혼동하지 않는다. |
 | 503 | `pairing_unavailable`, `app_auth_unavailable`, `push_unavailable` | 호스트의 시간, 상태 디렉터리와 저장 권한을 확인한다. 페어링·토큰·푸시 정리에 실패한 것을 성공으로 응답하지 않는다. |
+| WebSocket 1013 | `app_auth_unavailable` | 앱 인증을 일시적으로 확인할 수 없다. 저장한 자격 증명을 지우지 말고 연결을 다시 시도한다. 해지·만료에 쓰는 1008 `unauthenticated`와 구분한다. |
 
 ## 8. 구현 순서와 확인 계획
 
@@ -143,9 +144,9 @@ QR 전체는 `BEARDR-LAN1 <payload>`라는 ASCII 한 줄이다. 접두어와 페
 ### 게이트웨이 상한과 시계 확인
 
 - 게이트웨이 한 개에서 활성 앱 등록을 최대 128개까지 저장한다. 앱 기기마다 미사용 요청 nonce는 최대 8개이며, 그중 응답에 붙이는 nonce는 최대 4개다. 나머지 몫은 앱 재시작이나 응답 유실 뒤 명시적으로 nonce를 받을 때 쓸 수 있다. 페어링용 표는 요청용 표와 분리한다.
-- Linux에서는 `CLOCK_BOOTTIME`, macOS에서는 `CLOCK_MONOTONIC_RAW`로 절전을 포함한 경과 시간을 잰다. 시계가 비정상 상태에 진입하면 30초간 안정된 뒤 커널 시각 동기화 상태를 확인한다. Linux는 `adjtimex`가 시계 오류를 보고하지 않고 `STA_UNSYNC`와 `STA_CLOCKERR`가 없으며, macOS는 `ntp_gettime`이 시계 오류를 보고하지 않아야 한다. 두 플랫폼 모두 최대 오차 보고값이 1초 이하여야 한다. 저장한 마지막 사용 시각보다 앞선 UTC는 받아들이지 않는다.
-- 커널 동기화 상태로 복구할 수 없다면 운영자는 서버의 UTC를 신뢰할 수 있는 시계와 비교하고, 호스트 터미널에서 `beardr-gateway app-clock confirm`을 실행한다. 잘못된 시각을 확인하면 만료된 기기가 영구 해지될 수 있다.
-- 공통 벡터는 [`app-auth-vectors.json`](../crates/beardr-gateway/tests/fixtures/app-auth-vectors.json)에 있다. 합성 개인키는 이 벡터를 검증하는 데만 쓴다. `valid` 항목은 원본 요청, 서명 입력, DER과 `r || s`를 담는다. `reject` 항목은 `from`으로 지정한 요청에서 필드 하나를 바꾼다(`header_append`는 기존 값을 남기고 추가한다).
+- Linux에서는 `CLOCK_BOOTTIME`, macOS에서는 `CLOCK_MONOTONIC_RAW`로 절전을 포함한 경과 시간을 잰다. 요청이 없어도 한 시간마다 시계를 관측하고, 정상 관측값으로 기준점을 다시 잡아 장기간의 오차 누적을 막는다. 30초 점프 기준은 그대로 적용한다. 시계가 비정상 상태에 진입하면 30초간 안정된 뒤 커널의 시각 동기화 상태를 확인한다. Linux는 `adjtimex`가 시계 오류를 보고하지 않고 `STA_UNSYNC`와 `STA_CLOCKERR`가 없으며, macOS는 `ntp_gettime`이 시계 오류를 보고하지 않아야 한다. 두 플랫폼 모두 최대 오차 보고값이 1초 이하여야 한다.
+- 재시작할 때 발생한 만료 후보는 시각을 확인할 때까지 해당 기기의 인증만 보류한다. UTC가 저장한 마지막 사용 시각보다 앞서면 모든 앱 인증을 보류한다. 자동으로 복구할 수 없다면 운영자는 서버의 UTC를 신뢰할 수 있는 시계와 비교하고, 호스트 터미널에서 `beardr-gateway app-clock confirm`을 실행한다. 확인한 UTC보다 뒤인 등록·사용 시각은 그 UTC로 낮추고, 기존 nonce는 폐기한다. 잘못된 시각을 확인하면 기기가 영구 만료될 수 있으며, 이미 만료로 삭제된 기기는 복원하지 않는다.
+- 공통 벡터는 [`app-auth-vectors.json`](../crates/beardr-gateway/tests/fixtures/app-auth-vectors.json)에 있다. 합성 개인키는 이 벡터를 검증하는 데만 쓴다. `valid` 항목은 챌린지·페어링·HTTP·두 WebSocket의 요청 바이트, 서명 입력, DER과 `r || s`를 담는다. `reject` 항목은 `from`으로 지정한 요청에서 필드 하나를 바꾸고(`header_append`는 기존 값을 남기고 추가한다), `reject_der` 항목은 잘못 인코딩된 DER을 제공한다.
 
 ## 9. 결정됨 (2026-12-07)
 
