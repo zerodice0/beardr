@@ -14,7 +14,9 @@ use p256::elliptic_curve::sec1::ToEncodedPoint;
 use reqwest::{redirect::Policy, Client, StatusCode, Url};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::{sync::Semaphore, time::Instant};
-use web_push::{ContentEncoding, SubscriptionInfo, VapidSignatureBuilder, WebPushMessageBuilder};
+use web_push::{
+    ContentEncoding, SubscriptionInfo, Urgency, VapidSignatureBuilder, WebPushMessageBuilder,
+};
 
 mod panes;
 #[cfg(test)]
@@ -373,7 +375,7 @@ fn encrypted_message(
         &subscription.keys.auth,
     );
     let mut signature = VapidSignatureBuilder::from_base64(private, &info)?;
-    signature.add_claim("sub", "mailto:zerodice0@gmail.com");
+    signature.add_claim("sub", "https://github.com/zerodice0/beardr");
     signature.add_claim(
         "aud",
         Url::parse(&subscription.endpoint)?
@@ -385,6 +387,9 @@ fn encrypted_message(
     message.set_payload(ContentEncoding::Aes128Gcm, &bytes);
     message.set_vapid_signature(signature.build()?);
     message.set_ttl(300);
+    if payload.pane_id.is_some() {
+        message.set_urgency(Urgency::High);
+    }
     // web-push 0.11 uses http 0.2; the gateway and its HTTPS client use http 1.
     let request = web_push::request_builder::build_request::<Vec<u8>>(message.build()?);
     let mut converted = axum::http::Request::post(request.uri().to_string());
@@ -407,6 +412,7 @@ struct Payload {
 pub enum State {
     Blocked,
     Done,
+    Working,
     Other,
 }
 
@@ -415,6 +421,7 @@ impl State {
         match value {
             Some("blocked") => Self::Blocked,
             Some("done") => Self::Done,
+            Some("working") => Self::Working,
             _ => Self::Other,
         }
     }
@@ -490,15 +497,17 @@ impl Notifications {
         now: Instant,
     ) {
         let mut state = self.0.lock().unwrap();
-        // Once input is no longer needed, a pending blocked alert is stale.
-        // Done describes a completed turn and survives the next turn starting.
-        state
-            .waiting
-            .retain(|item| item.pane != pane || item.state != State::Blocked);
+        // A new turn makes a pending completion alert stale. Leaving blocked
+        // also means the pane no longer needs input for that alert.
+        state.waiting.retain(|item| {
+            item.pane != pane
+                || (item.state != State::Blocked
+                    && !matches!(next, State::Working | State::Blocked))
+        });
         let seconds = match next {
             State::Blocked => 10,
             State::Done => 60,
-            State::Other => return,
+            State::Working | State::Other => return,
         };
         if !state.viewers.contains_key(&terminal) {
             state.waiting.push(Waiting {

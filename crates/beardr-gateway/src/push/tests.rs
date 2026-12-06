@@ -63,6 +63,31 @@ fn waits_for_each_done_and_cancels_when_any_device_views() {
     assert_eq!(notifications.take_due(after(261), 10).len(), 1);
 }
 
+#[test]
+fn cancels_stale_alerts_when_the_pane_starts_working_or_changes_alert_status() {
+    for (previous, next, expected) in [
+        ("done", "working", None),
+        ("done", "blocked", Some("입력을 기다립니다")),
+        ("blocked", "working", None),
+        ("blocked", "done", Some("작업이 끝났습니다")),
+    ] {
+        let notifications = Notifications::default();
+        let now = Instant::now();
+        transition(&notifications, State::parse(Some(previous)), now);
+        transition(
+            &notifications,
+            State::parse(Some(next)),
+            now + Duration::from_secs(1),
+        );
+        let due = notifications.take_due(now + Duration::from_secs(61), 10);
+        assert_eq!(
+            due.iter().map(|payload| payload.body).collect::<Vec<_>>(),
+            expected.into_iter().collect::<Vec<_>>(),
+            "{previous} to {next}"
+        );
+    }
+}
+
 fn browser_subscription(endpoint: String) -> (Subscription, EcKeyComponents, [u8; 16]) {
     let (key, auth) = ece::generate_keypair_and_auth_secret().unwrap();
     let subscription = Subscription {
@@ -96,7 +121,9 @@ fn verify(
     let (header, claims) = signed.split_once('.').unwrap();
     let json = |value| serde_json::from_slice::<Value>(&B64.decode(value).unwrap()).unwrap();
     assert_eq!(json(header)["alg"], "ES256");
-    assert_eq!(json(claims)["aud"], origin);
+    let claims = json(claims);
+    assert_eq!(claims["aud"], origin);
+    assert_eq!(claims["sub"], "https://github.com/zerodice0/beardr");
     VerifyingKey::from_sec1_bytes(&B64.decode(public_key).unwrap())
         .unwrap()
         .verify(
@@ -145,6 +172,7 @@ async fn sends_encrypted_transition_and_test_then_removes_404_and_410() {
         Delivery::Sent
     );
     let (headers, body) = messages.recv().await.unwrap();
+    assert!(!headers.contains_key("urgency"));
     assert_eq!(
         verify(headers, body, &public_key, &origin, &keys, &auth),
         json!({
@@ -152,22 +180,28 @@ async fn sends_encrypted_transition_and_test_then_removes_404_and_410() {
         })
     );
 
-    transition(
-        &push.notifications,
-        State::Done,
-        Instant::now() - Duration::from_secs(60),
-    );
-    let receive = tokio::time::timeout(Duration::from_secs(4), messages.recv());
-    let (headers, body) = tokio::select! {
-        () = push.run(|_| true) => panic!("delivery loop returned"),
-        message = receive => message.unwrap().unwrap(),
-    };
-    assert_eq!(
-        verify(headers, body, &public_key, &origin, &keys, &auth),
-        json!({
-            "title":"편집기","body":"작업이 끝났습니다","tag":"local/w1:p1","machine_id":"local","pane_id":"w1:p1"
-        })
-    );
+    for (state, message_body) in [
+        (State::Blocked, "입력을 기다립니다"),
+        (State::Done, "작업이 끝났습니다"),
+    ] {
+        transition(
+            &push.notifications,
+            state,
+            Instant::now() - Duration::from_secs(60),
+        );
+        let receive = tokio::time::timeout(Duration::from_secs(4), messages.recv());
+        let (headers, body) = tokio::select! {
+            () = push.run(|_| true) => panic!("delivery loop returned"),
+            message = receive => message.unwrap().unwrap(),
+        };
+        assert_eq!(headers["urgency"], "high");
+        assert_eq!(
+            verify(headers, body, &public_key, &origin, &keys, &auth),
+            json!({
+                "title":"편집기","body":message_body,"tag":"local/w1:p1","machine_id":"local","pane_id":"w1:p1"
+            })
+        );
+    }
 
     for status in [404, 410] {
         let expired = Subscription {

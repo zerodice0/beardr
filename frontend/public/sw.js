@@ -1,5 +1,6 @@
 self.addEventListener('install', event => { event.waitUntil(self.skipWaiting()); });
 self.addEventListener('activate', event => { event.waitUntil(self.clients.claim()); });
+self.addEventListener('fetch', () => { /* Network only: let the browser handle the request. */ });
 
 self.addEventListener('push', event => {
   if (!event.data) return;

@@ -4,9 +4,9 @@ beardr(bear + herdr)는 herdr pane을 원격에서 보고 입력하는 최소 �
 
 ## 범위
 
-- 넣는 것: pane 목록, `herdr terminal attach` 터미널(ghostty-web), 편집할 수 있는 키 바, 한글 입력, 앱 QR 페어링, 웹 최소 게이트웨이.
+- 넣는 것: pane 목록, `herdr terminal attach` 터미널(ghostty-web), 편집할 수 있는 키 바, 한글 입력, 앱 QR 페어링, 웹 최소 게이트웨이, pane 상태를 알리는 웹 푸시.
 - 에이전트는 pi가 우선이다. Claude Code와 Codex는 기본 동작만 보장한다.
-- Ovis(herdr-web-ui)에 있다는 이유로 기능을 넣지 않는다. 채팅, 파일 보기, 푸시, 사용량, 음성 입력, 워크스페이스 관리, 입력 줄 모드, 테마는 범위 밖이다. 필요해 보이면 사용자에게 먼저 묻는다.
+- Ovis(herdr-web-ui)에 있다는 이유로 기능을 넣지 않는다. 채팅, 파일 보기, 사용량, 음성 입력, 워크스페이스 관리, 입력 줄 모드, 테마는 범위 밖이다. 필요해 보이면 사용자에게 먼저 묻는다.
 
 ## 저장소 구성
 

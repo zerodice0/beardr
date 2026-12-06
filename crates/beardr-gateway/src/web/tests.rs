@@ -157,10 +157,16 @@ async fn owner_whois_pair_cookie_revoke_and_origin() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    assert!(response.headers()[header::CONTENT_SECURITY_POLICY]
+    let csp = response.headers()[header::CONTENT_SECURITY_POLICY]
         .to_str()
-        .unwrap()
-        .contains("'wasm-unsafe-eval'"));
+        .unwrap();
+    assert!(csp.contains("'wasm-unsafe-eval'"));
+    assert_eq!(
+        csp.split(';')
+            .map(str::trim)
+            .find(|directive| directive.starts_with("connect-src ")),
+        Some("connect-src 'self'")
+    );
     for ip in [
         GUEST,
         "100.64.0.3",
