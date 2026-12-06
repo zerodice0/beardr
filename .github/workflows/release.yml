@@ -1,0 +1,158 @@
+name: Release
+
+on:
+  push:
+    tags: ['v[0-9]*']
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            platform: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            platform: linux-aarch64
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            platform: macos-arm64
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            platform: macos-x86_64
+    runs-on: ${{ matrix.runner }}
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      RUST_TARGET: ${{ matrix.target }}
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check release tag
+        shell: bash
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          plugin_version=$(awk -F '"' '/^version = / {print $2; exit}' herdr-plugin.toml)
+          cargo_version=$(awk -F '"' '/^version = / {print $2; exit}' Cargo.toml)
+          [[ "$GITHUB_REF_NAME" == "v$plugin_version" && "$plugin_version" == "$cargo_version" ]]
+          test -s scripts/release-minisign.pub
+          ! grep -qx BEARDR_RELEASE_PUBLIC_KEY_NOT_CONFIGURED scripts/release-minisign.pub
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+      - name: Install native musl compiler
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y musl-tools perl make
+      - name: Build gateway and check runtime linkage
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '13.0'
+        run: |
+          rustup target add "$RUST_TARGET"
+          binary="target/$RUST_TARGET/release/beardr-gateway"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            # A static musl executable works without the runner's glibc or OpenSSL.
+            env "CC_${RUST_TARGET//-/_}=musl-gcc" RUSTFLAGS='-C linker=musl-gcc -C target-feature=+crt-static' \
+              cargo build --locked --release --target "$RUST_TARGET" -p beardr-gateway --features vendored-openssl
+            headers=$(readelf -lW "$binary")
+            dynamic=$(readelf -dW "$binary")
+            [[ "$headers" != *INTERP* && "$dynamic" != *NEEDED* ]]
+          else
+            cargo build --locked --release --target "$RUST_TARGET" -p beardr-gateway --features vendored-openssl
+            [[ $(lipo -archs "$binary") == "${PLATFORM#macos-}" ]]
+            otool -L "$binary" | awk 'NR > 1 && $1 !~ /^\/(usr\/lib|System\/Library)\// {print; bad=1} END {exit bad}'
+          fi
+      - name: Package gateway and web assets
+        shell: bash
+        run: |
+          staging=$(mktemp -d)
+          trap 'rm -rf "$staging"' EXIT
+          mkdir -p "$staging/frontend" release
+          cp "target/$RUST_TARGET/release/beardr-gateway" "$staging/beardr-gateway"
+          cp -R frontend/dist "$staging/frontend/dist"
+          cp LICENSE THIRD_PARTY_NOTICES.md "$staging/"
+          openssl_version=$(awk -F '"' '/^name = "openssl-src"$/ {getline; print $2; exit}' Cargo.lock)
+          openssl_license=$(find "${CARGO_HOME:-$HOME/.cargo}/registry/src" \
+            -path "*/openssl-src-$openssl_version/openssl/LICENSE.txt" -print -quit)
+          cp "$openssl_license" "$staging/OPENSSL-LICENSE.txt"
+          test -f "$staging/frontend/dist/index.html"
+          archive="beardr-gateway-$GITHUB_REF_NAME-$PLATFORM.tar.gz"
+          tar -czf "release/$archive" -C "$staging" beardr-gateway frontend LICENSE THIRD_PARTY_NOTICES.md OPENSSL-LICENSE.txt
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: ${{ matrix.platform }}
+          path: release/*.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    if: github.repository == 'zerodice0/beardr'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          path: release
+      - name: Install minisign
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y minisign
+      - name: Sign and verify each checksum
+        shell: bash
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          umask 077
+          keyfile=$(mktemp)
+          trap 'rm -f "$keyfile"' EXIT
+          test -n "$MINISIGN_SECRET_KEY"
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$keyfile"
+          unset MINISIGN_SECRET_KEY
+          commit=$(git rev-parse HEAD)
+          public_key="$GITHUB_WORKSPACE/scripts/release-minisign.pub"
+          for platform in linux-x86_64 linux-aarch64 macos-arm64 macos-x86_64; do
+            (
+              cd "release/$platform"
+              archive="beardr-gateway-$GITHUB_REF_NAME-$platform.tar.gz"
+              manifest="$archive.sha256"
+              comment="beardr version=$GITHUB_REF_NAME target=$platform commit=$commit"
+              sha256sum "$archive" > "$manifest"
+              minisign -S -s "$keyfile" -t "$comment" -m "$manifest" -x "$manifest.minisig" </dev/null
+              [[ $(minisign -VQ -p "$public_key" -m "$manifest" -x "$manifest.minisig") == "$comment" ]]
+            )
+          done
+      - name: Publish Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          assets=()
+          for platform in linux-x86_64 linux-aarch64 macos-arm64 macos-x86_64; do
+            archive="release/$platform/beardr-gateway-$GITHUB_REF_NAME-$platform.tar.gz"
+            assets+=("$archive" "$archive.sha256" "$archive.sha256.minisig")
+          done
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes "${assets[@]}"
