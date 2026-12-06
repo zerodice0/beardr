@@ -4,6 +4,7 @@ import { createAgentPicker } from './agent-picker.ts';
 import { byId, createEditor } from './editor.ts';
 import { bindImageAttachment } from './image-attachment.ts';
 import { bindKeyGesture } from './key-gesture.ts';
+import { findSelectablePane, initialPane, rememberPane } from './last-pane.ts';
 import { bindMachineSettings } from './machine-settings.ts';
 import { keyFace, loadEntries, paneProfile, parseKeybindings, profileNames, resolveEntry, saveEntries,
   type Keybindings, type KeyEntry, type Profile } from './keybar-model.ts';
@@ -168,6 +169,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
   const paths = new Map<string, string>();
   let storage: Storage | undefined;
   try { storage = localStorage; } catch { /* Storage may be blocked by the browser. */ }
+  const lastPaneStorage = options.demo ? undefined : storage;
   const preferences = loadTerminalPreferences(storage);
   const graphicsSettings = byId<HTMLDetailsElement>('inline-images');
   const graphicsCheckbox = byId<HTMLInputElement>('inline-images-enabled');
@@ -1097,6 +1099,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     if (!hostAllowsPane(pane.host.id, hosts)) return;
     const selected = panes.find(candidate => paneKey(candidate) === paneKey(pane));
     if (!selected) return;
+    rememberPane(lastPaneStorage, selected);
     selectPane(selected);
     sidebar.closeDrawer();
   }
@@ -1118,21 +1121,21 @@ export async function start(transport: Transport, options: { demo?: boolean; che
   });
   agentPicker.update(panes, hosts);
   function pushedPane() {
-    const target = pendingPush;
-    return target && hostAllowsPane(target.machineId, hosts)
-      ? panes.find(pane => pane.host.id === target.machineId && pane.paneId === target.paneId)
-      : undefined;
+    return findSelectablePane(panes, hosts, pendingPush);
   }
   function applyPush() {
     const pane = pushedPane();
     pendingPush = undefined;
     if (pane) choosePane(pane);
   }
-  const pushed = pushedPane();
-  if (pushed) pendingPush = undefined;
-  const firstPane = pushed ?? panes.find(pane => hostAllowsPane(pane.host.id, hosts));
-  if (firstPane) selectPane(firstPane);
-  else setStatus('선택할 pane이 없습니다.');
+  const { pane: firstPane, fromPush } = initialPane(panes, hosts, lastPaneStorage, pendingPush);
+  if (firstPane) {
+    if (fromPush) {
+      pendingPush = undefined;
+      rememberPane(lastPaneStorage, firstPane);
+    }
+    selectPane(firstPane);
+  } else setStatus('선택할 pane이 없습니다.');
   if (hidden) hideTab();
   const openMachines = options.demo ? undefined : bindMachineSettings();
   const sidebar = bindSidebar({

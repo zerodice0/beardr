@@ -1,0 +1,39 @@
+import { hostAllowsPane, type HostStatus, type PaneInfo } from './transport.ts';
+
+const storageKey = 'beardr.last-pane.v1';
+type PaneTarget = { machineId: string; paneId: string };
+type PaneStorage = Pick<Storage, 'getItem' | 'setItem'>;
+
+function loadLastPane(storage: PaneStorage | undefined): PaneTarget | undefined {
+  try {
+    const raw = storage?.getItem(storageKey);
+    const value: unknown = raw ? JSON.parse(raw) : undefined;
+    if (value && typeof value === 'object' &&
+        'machineId' in value && typeof value.machineId === 'string' && value.machineId &&
+        'paneId' in value && typeof value.paneId === 'string' && value.paneId) {
+      return { machineId: value.machineId, paneId: value.paneId };
+    }
+  } catch { /* Fall back to the first selectable pane. */ }
+}
+
+export function rememberPane(storage: PaneStorage | undefined, pane: PaneInfo) {
+  try {
+    storage?.setItem(storageKey, JSON.stringify({ machineId: pane.host.id, paneId: pane.paneId }));
+  } catch { /* Selection still works without storage. */ }
+}
+
+export function findSelectablePane(panes: readonly PaneInfo[], hosts: readonly HostStatus[] | undefined,
+  target: PaneTarget | undefined): PaneInfo | undefined {
+  if (!target || !hostAllowsPane(target.machineId, hosts)) return undefined;
+  return panes.find(pane => pane.host.id === target.machineId && pane.paneId === target.paneId);
+}
+
+export function initialPane(panes: readonly PaneInfo[], hosts: readonly HostStatus[] | undefined,
+  storage: PaneStorage | undefined, pushed?: PaneTarget) {
+  const pushedPane = findSelectablePane(panes, hosts, pushed);
+  if (pushedPane) return { pane: pushedPane, fromPush: true };
+  return {
+    pane: findSelectablePane(panes, hosts, loadLastPane(storage)) ?? panes.find(pane => hostAllowsPane(pane.host.id, hosts)),
+    fromPush: false,
+  };
+}

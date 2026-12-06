@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as pause } from 'node:timers/promises';
 import { chromium, type Page } from 'playwright';
+import type { PaneInfo } from '../src/transport.ts';
 import { withGateway } from './gateway-fixture.ts';
 import { closeSettings, openSettings } from './sidebar-browser.ts';
 import { checkRenderedFont, recordTerminalFont } from './terminal-font-browser.ts';
@@ -16,7 +17,8 @@ const reconnectEvidence = fileURLToPath(new URL('../../spike/output/reconnect/',
 const fontEvidence = fileURLToPath(new URL('../../spike/output/font/', import.meta.url));
 const pasteEvidence = fileURLToPath(new URL('../../spike/output/paste/', import.meta.url));
 const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jaxsAAAAASUVORK5CYII=', 'base64');
-type Frame = { type: string; id?: number; offset?: number; data?: string; keys?: string[]; cols?: number; rows?: number; role?: string; scroll?: { action: string; steps?: number } };
+type Frame = { type: string; id?: number; offset?: number; data?: string; keys?: string[]; cols?: number; rows?: number; role?: string;
+  hostId?: string; terminalId?: string; scroll?: { action: string; steps?: number } };
 const ready = (page: Page) => page.locator('#connection-indicator[data-ready="true"]').waitFor();
 const observe = (page: Page) => {
   const sent: Frame[] = [], received: Frame[] = [];
@@ -83,6 +85,51 @@ async function pasteImage(page: Page, source: 'paste' | 'beforeinput') {
 }
 
 const isImageUpload = (url: URL) => url.pathname === '/api/pane/image';
+
+await withGateway(join(evidence, 'last-pane'), async ({ origin, herdr }) => {
+  const focused = JSON.parse(herdr('api', 'snapshot')).result.snapshot.focused_pane_id as string;
+  herdr('pane', 'split', '--pane', focused, '--direction', 'right');
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH || undefined,
+    args: ['--no-proxy-server', '--host-resolver-rules=MAP *.beardr.test.ts.net 127.0.0.1', ...(process.platform === 'linux'
+      ? ['--use-gl=angle', '--use-angle=gl-egl', '--ignore-gpu-blocklist', '--enable-gpu-rasterization'] : [])] });
+  try {
+    const page = await browser.newPage({ ignoreHTTPSErrors: true, viewport: { width: 1440, height: 900 } });
+    const frames = observe(page);
+    const url = `https://owner.${origin}/`;
+    const listed = page.waitForResponse('**/api/panes');
+    await page.goto(url);
+    const panes = await (await listed).json() as PaneInfo[];
+    assert.equal(panes.length, 2);
+    const [first, last] = panes;
+    async function assertAttach(from: number, pane: PaneInfo) {
+      const attachment = () => frames.sent.slice(from).find(frame => frame.type === 'attach' || frame.type === 'take-over');
+      await until(attachment, 'No pane attachment was sent');
+      const { type, hostId, terminalId } = attachment()!;
+      assert.deepEqual({ type, hostId, terminalId }, { type: 'attach', hostId: pane.host.id, terminalId: pane.terminalId });
+      await ready(page);
+    }
+    await assertAttach(0, first);
+    let from = frames.sent.length;
+    await page.locator('.pane-choice[aria-current="false"]').click();
+    await assertAttach(from, last);
+    from = frames.sent.length;
+    await page.reload();
+    await assertAttach(from, last);
+
+    from = frames.sent.length;
+    await page.locator('.pane-choice[aria-current="false"]').click();
+    await assertAttach(from, first);
+    const push = new URLSearchParams({ 'push-machine': last.host.id, 'push-pane': last.paneId });
+    from = frames.sent.length;
+    await page.goto(`${url}?${push}`);
+    await assertAttach(from, last);
+    assert.equal(page.url(), url);
+    from = frames.sent.length;
+    await page.reload();
+    await assertAttach(from, last);
+    console.log('last pane: reload restored the explicit choice; a push target took priority and became the last pane');
+  } finally { await browser.close(); }
+});
 
 await withGateway(evidence, async ({ origin, issueCode, issueQr, revokeQr, issueProbe, paneCwd, root, herdr, killGateway, stopGateway, startGateway }) => {
   async function uploaded(page: Page, select: () => Promise<void>) {
