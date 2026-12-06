@@ -141,6 +141,7 @@ function message(error: unknown): string {
 }
 
 export async function start(transport: Transport, options: { demo?: boolean; checkAccess?: () => Promise<boolean> } = {}) {
+  const startedAt = performance.now();
   let pendingPush: PushSelection | undefined;
   let selectFromPush: (() => void) | undefined;
   if (!options.demo) {
@@ -1033,9 +1034,9 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     if (refreshing || hidden) return;
     refreshing = true;
     try {
-      const nextPanes = await readPanes().catch(() => panes);
+      const nextPanes = await readPanes().catch(() => undefined);
       const nextHosts = await transport.listHosts?.().catch(() => undefined);
-      panes = nextPanes;
+      panes = nextPanes ?? panes;
       hosts = nextHosts;
       renderPanes();
       agentPicker.update(panes, hosts, session?.pane);
@@ -1047,7 +1048,11 @@ export async function start(transport: Transport, options: { demo?: boolean; che
       }
       shortcuts.update(panes, hosts, fresh ?? current?.pane);
       scheduleRefresh();
-      if (pendingPush && !hidden) applyPush();
+      if (!hidden) {
+        if (pendingPush) applyPush();
+        const restored = deferred?.take(nextPanes ?? [], hosts, performance.now());
+        if (restored) selectPane(restored);
+      }
     } finally { refreshing = false; }
   }
   renderPanes();
@@ -1099,6 +1104,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     if (!hostAllowsPane(pane.host.id, hosts)) return;
     const selected = panes.find(candidate => paneKey(candidate) === paneKey(pane));
     if (!selected) return;
+    deferred?.cancel();
     rememberPane(lastPaneStorage, selected);
     selectPane(selected);
     sidebar.closeDrawer();
@@ -1128,7 +1134,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     pendingPush = undefined;
     if (pane) choosePane(pane);
   }
-  const { pane: firstPane, fromPush } = initialPane(panes, hosts, lastPaneStorage, pendingPush);
+  const { pane: firstPane, fromPush, deferred } = initialPane(panes, hosts, lastPaneStorage, pendingPush, startedAt);
   if (firstPane) {
     if (fromPush) {
       pendingPush = undefined;

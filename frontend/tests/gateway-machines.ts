@@ -6,11 +6,11 @@ import { connect } from 'node:net';
 import { join } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { chromium } from 'playwright';
+import { chromium, type Browser } from 'playwright';
 import { withGateway } from './gateway-fixture.ts';
 import { openSettings } from './sidebar-browser.ts';
 import { startLoopbackSsh } from './loopback-sshd.ts';
-import type { PaneInfo } from '../src/transport.ts';
+import type { HostStatus, PaneInfo } from '../src/transport.ts';
 
 const evidence = fileURLToPath(new URL('../../spike/output/machines-ssh/', import.meta.url));
 const gateway = fileURLToPath(new URL('../../target/debug/beardr-gateway', import.meta.url));
@@ -51,6 +51,57 @@ function control(root: string, command: string): Promise<{ result?: unknown; err
   });
 }
 
+async function testLastRemotePane(browser: Browser, base: string, local: PaneInfo, remote: PaneInfo) {
+  const page = await browser.newPage({ ignoreHTTPSErrors: true, viewport: { width: 1200, height: 800 } });
+  const attachments: { type: string; hostId: string; terminalId: string }[] = [];
+  page.on('websocket', ws => {
+    if (new URL(ws.url()).pathname !== '/api/ws') return;
+    ws.on('framesent', ({ payload }) => {
+      const { type, hostId, terminalId } = JSON.parse(payload.toString());
+      if (type === 'attach' || type === 'take-over') attachments.push({ type, hostId, terminalId });
+    });
+  });
+  const ready = page.locator('#connection-indicator[data-ready="true"]');
+  const remoteChoice = page.locator('.host').filter({ has: page.getByText(sharedLabel, { exact: true }) }).locator('.pane-choice');
+  const localChoice = page.locator('.host').filter({ has: page.getByText(local.host.label, { exact: true }) }).locator('.pane-choice');
+  const assertAttach = async (index: number, pane: PaneInfo) => {
+    await until(async () => attachments[index], `No attachment to ${pane.host.id} at index ${index}`, 150);
+    assert.deepEqual(attachments[index], { type: 'attach', hostId: pane.host.id, terminalId: pane.terminalId });
+    await ready.waitFor({ timeout: 8000 });
+  };
+  try {
+    await page.goto(`${base}/`);
+    await assertAttach(0, local);
+    await remoteChoice.click();
+    await assertAttach(1, remote);
+    await page.reload();
+    await assertAttach(2, remote);
+
+    // Hold back only the browser's readiness view. Attachments still use the real gateway and SSH daemon.
+    let connecting = true;
+    const hosts = await page.evaluate(async () => await (await fetch('/api/hosts')).json() as HostStatus[]);
+    const waitingHosts = hosts.map(host => host.id === hostId ? { ...host, status: 'connecting' } : host);
+    await page.route('**/api/panes', route => connecting ? route.fulfill({ json: [local] }) : route.continue());
+    await page.route('**/api/hosts', route => connecting ? route.fulfill({ json: waitingHosts }) : route.continue());
+    await page.reload();
+    await assertAttach(3, local);
+    connecting = false;
+    await assertAttach(4, remote);
+    await remoteChoice.and(page.locator('[aria-current="true"]')).waitFor();
+
+    // Explicitly choosing even the current local pane supersedes the pending restore.
+    connecting = true;
+    await page.reload();
+    await assertAttach(5, local);
+    await localChoice.click();
+    connecting = false;
+    await remoteChoice.waitFor({ timeout: 12_000 });
+    assert.equal(await localChoice.getAttribute('aria-current'), 'true');
+    assert.equal(attachments.length, 6);
+    console.log('last pane: shared SSH pane restored directly and once after readiness; explicit local choice cancelled it');
+  } finally { await page.close(); }
+}
+
 let fixtureEnv: NodeJS.ProcessEnv;
 await withGateway(evidence, async ({ root, origin, issueCode }) => {
   for (const { digit, code } of fixtures) {
@@ -86,6 +137,9 @@ await withGateway(evidence, async ({ root, origin, issueCode }) => {
       return await response.json() as PaneInfo[];
     });
     const pane = await until(async () => (await panes()).find(p => p.host.id === hostId), 'Shared SSH pane did not appear');
+    const localPane = (await panes()).find(p => p.host.id === 'local');
+    assert.ok(localPane);
+    await testLastRemotePane(browser, base, localPane, pane);
     await page.evaluate(({ hostId, terminalId }) => new Promise<void>((resolve, reject) => {
       const ws = new WebSocket(`wss://${location.host}/api/ws`);
       const state = document.body.dataset;

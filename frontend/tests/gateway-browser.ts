@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as pause } from 'node:timers/promises';
 import { chromium, type Page } from 'playwright';
 import type { PaneInfo } from '../src/transport.ts';
-import { withGateway } from './gateway-fixture.ts';
+import { withGateway, type PrepareGateway } from './gateway-fixture.ts';
 import { closeSettings, openSettings } from './sidebar-browser.ts';
 import { checkRenderedFont, recordTerminalFont } from './terminal-font-browser.ts';
 import { testGatewayGraphics } from './gateway-graphics-browser.ts';
@@ -18,7 +18,7 @@ const fontEvidence = fileURLToPath(new URL('../../spike/output/font/', import.me
 const pasteEvidence = fileURLToPath(new URL('../../spike/output/paste/', import.meta.url));
 const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jaxsAAAAASUVORK5CYII=', 'base64');
 type Frame = { type: string; id?: number; offset?: number; data?: string; keys?: string[]; cols?: number; rows?: number; role?: string;
-  hostId?: string; terminalId?: string; scroll?: { action: string; steps?: number } };
+  hostId?: string; terminalId?: string; code?: string; scroll?: { action: string; steps?: number } };
 const ready = (page: Page) => page.locator('#connection-indicator[data-ready="true"]').waitFor();
 const observe = (page: Page) => {
   const sent: Frame[] = [], received: Frame[] = [];
@@ -86,7 +86,8 @@ async function pasteImage(page: Page, source: 'paste' | 'beforeinput') {
 
 const isImageUpload = (url: URL) => url.pathname === '/api/pane/image';
 
-await withGateway(join(evidence, 'last-pane'), async ({ origin, herdr }) => {
+let lastPaneFixture: Parameters<PrepareGateway>[0];
+await withGateway(join(evidence, 'last-pane'), async ({ origin, herdr, root }) => {
   const focused = JSON.parse(herdr('api', 'snapshot')).result.snapshot.focused_pane_id as string;
   herdr('pane', 'split', '--pane', focused, '--direction', 'right');
   const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH || undefined,
@@ -101,11 +102,12 @@ await withGateway(join(evidence, 'last-pane'), async ({ origin, herdr }) => {
     const panes = await (await listed).json() as PaneInfo[];
     assert.equal(panes.length, 2);
     const [first, last] = panes;
+    const attachments = (from: number) => frames.sent.slice(from).filter(frame => frame.type === 'attach' || frame.type === 'take-over')
+      .map(({ type, hostId, terminalId }) => ({ type, hostId, terminalId }));
+    const expectedAttach = (pane: PaneInfo) => ({ type: 'attach', hostId: pane.host.id, terminalId: pane.terminalId });
     async function assertAttach(from: number, pane: PaneInfo) {
-      const attachment = () => frames.sent.slice(from).find(frame => frame.type === 'attach' || frame.type === 'take-over');
-      await until(attachment, 'No pane attachment was sent');
-      const { type, hostId, terminalId } = attachment()!;
-      assert.deepEqual({ type, hostId, terminalId }, { type: 'attach', hostId: pane.host.id, terminalId: pane.terminalId });
+      await until(() => attachments(from).length, 'No pane attachment was sent');
+      assert.deepEqual(attachments(from), [expectedAttach(pane)]);
       await ready(page);
     }
     await assertAttach(0, first);
@@ -128,8 +130,49 @@ await withGateway(join(evidence, 'last-pane'), async ({ origin, herdr }) => {
     await page.reload();
     await assertAttach(from, last);
     console.log('last pane: reload restored the explicit choice; a push target took priority and became the last pane');
+
+    // A second gateway browser joins as observer. A native client makes herdr return attach_busy.
+    await page.goto(`${url}api/build`);
+    const attached = join(root, 'native-attached');
+    const native = lastPaneFixture.start('native-attach', 'python3', ['-c', `
+import fcntl, os, pty, signal, struct, sys, termios
+child, fd = pty.fork()
+if child == 0:
+    fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 80, 0, 0))
+    os.environ['HERDR_SOCKET_PATH'] = os.environ['BEARDR_HERDR_SOCKET']
+    os.execvp('herdr', ['herdr', 'terminal', 'attach', sys.argv[1], '--takeover'])
+signal.signal(signal.SIGTERM, lambda *_: os.close(fd))
+seen = b''
+try:
+    while data := os.read(fd, 4096):
+        if seen is None: continue
+        seen += data
+        if b'\\x1b[?2026h' in seen:
+            open(sys.argv[2], 'w').close()
+            seen = None
+except OSError:
+    if seen is not None:
+        print(repr(seen), file=sys.stderr)
+        raise
+finally:
+    os.waitpid(child, 0)
+`, last.terminalId, attached]);
+    await until(() => {
+      assert.equal(native.exitCode, null, 'Native attach exited; see native-attach.log');
+      return stat(attached).then(() => true, () => false);
+    }, 'Native fixture never occupied the terminal');
+    from = frames.sent.length;
+    const received = frames.received.length;
+    await page.goto(url);
+    await page.getByText('다른 클라이언트가 이 pane에 연결되어 있습니다.', { exact: true }).waitFor({ timeout: 8500 });
+    await page.getByRole('button', { name: '연결 가져오기', exact: true }).waitFor({ timeout: 8500 });
+    assert.ok(frames.received.slice(received).some(frame => frame.type === 'error' && frame.code === 'attach_busy'));
+    assert.deepEqual(attachments(from), [expectedAttach(last)]);
+    assert.equal(native.exitCode, null);
+    assert.equal(native.signalCode, null);
+    console.log('last pane: a native client kept its connection; reload showed attach_busy without sending take-over');
   } finally { await browser.close(); }
-});
+}, async fixture => { lastPaneFixture = fixture; });
 
 await withGateway(evidence, async ({ origin, issueCode, issueQr, revokeQr, issueProbe, paneCwd, root, herdr, killGateway, stopGateway, startGateway }) => {
   async function uploaded(page: Page, select: () => Promise<void>) {

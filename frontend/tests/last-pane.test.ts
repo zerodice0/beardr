@@ -55,6 +55,35 @@ test('a remembered remote pane must still be shared and selectable', () => {
   }
 });
 
+test('an absent or connecting remote host can restore its exact pane once after it becomes selectable', () => {
+  const { storage } = storageWith();
+  rememberPane(storage, last);
+  for (const currentHosts of [undefined, [hosts[0]], [hosts[0], { ...hosts[1], status: 'connecting' as const }]]) {
+    const { pane, deferred } = initialPane(panes, currentHosts, storage, undefined, 1000);
+    assert.equal(pane, first);
+    assert.ok(deferred);
+    assert.equal(deferred.take(panes, currentHosts, 2000), undefined);
+    assert.equal(deferred.take([first, sameId, sameHost], hosts, 3000), undefined);
+    assert.equal(deferred.take(panes, hosts, 30_999), last);
+    assert.equal(deferred.take(panes, hosts, 30_999), undefined);
+  }
+});
+
+test('deferred restore expires, can be cancelled, and does not override a usable push target', () => {
+  const { storage } = storageWith();
+  rememberPane(storage, last);
+  const waiting = [hosts[0], { ...hosts[1], status: 'connecting' as const }];
+  const { deferred: expired } = initialPane(panes, waiting, storage, undefined, 1000);
+  assert.ok(expired);
+  assert.equal(expired.take(panes, hosts, 31_000), undefined);
+  const { deferred: cancelled } = initialPane(panes, waiting, storage);
+  assert.ok(cancelled);
+  cancelled.cancel();
+  assert.equal(cancelled.take(panes, hosts, performance.now()), undefined);
+  assert.equal(initialPane(panes, waiting, storage, { machineId: 'local', paneId: 'first' }).deferred, undefined);
+  assert.equal(initialPane([first], hosts, storage).deferred, undefined, 'A ready host with a missing pane does not defer');
+});
+
 test('a selectable pushed pane wins over the last pane, but a missing pushed pane does not', () => {
   const { storage } = storageWith();
   rememberPane(storage, last);

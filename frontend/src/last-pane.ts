@@ -28,12 +28,33 @@ export function findSelectablePane(panes: readonly PaneInfo[], hosts: readonly H
   return panes.find(pane => pane.host.id === target.machineId && pane.paneId === target.paneId);
 }
 
+const remoteRestoreWindow = 30_000;
+
+function deferredRestore(target: PaneTarget, startedAt: number) {
+  let pending = true;
+  return {
+    cancel() { pending = false; },
+    take(panes: readonly PaneInfo[], hosts: readonly HostStatus[] | undefined, now: number) {
+      if (now - startedAt >= remoteRestoreWindow) pending = false;
+      if (!pending) return undefined;
+      const pane = findSelectablePane(panes, hosts, target);
+      if (pane) pending = false;
+      return pane;
+    },
+  };
+}
+
 export function initialPane(panes: readonly PaneInfo[], hosts: readonly HostStatus[] | undefined,
-  storage: PaneStorage | undefined, pushed?: PaneTarget) {
+  storage: PaneStorage | undefined, pushed?: PaneTarget, startedAt = performance.now()) {
   const pushedPane = findSelectablePane(panes, hosts, pushed);
   if (pushedPane) return { pane: pushedPane, fromPush: true };
+  const target = loadLastPane(storage);
+  const remembered = findSelectablePane(panes, hosts, target);
+  const deferred = target && target.machineId !== 'local' && !hostAllowsPane(target.machineId, hosts)
+    ? deferredRestore(target, startedAt) : undefined;
   return {
-    pane: findSelectablePane(panes, hosts, loadLastPane(storage)) ?? panes.find(pane => hostAllowsPane(pane.host.id, hosts)),
+    pane: remembered ?? panes.find(pane => hostAllowsPane(pane.host.id, hosts)),
     fromPush: false,
+    ...(deferred && { deferred }),
   };
 }
