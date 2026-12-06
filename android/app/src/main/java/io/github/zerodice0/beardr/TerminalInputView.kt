@@ -1,10 +1,7 @@
 package io.github.zerodice0.beardr
 
-import android.content.ActivityNotFoundException
 import android.content.Context
-import android.content.Intent
 import android.graphics.Color
-import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.text.Editable
@@ -34,7 +31,8 @@ import kotlin.math.roundToInt
 /** Mirrors only the editable input suffix. Preedit stays on the phone until committed. */
 internal class TerminalInputView(context: Context, private val surface: TerminalSurface, private val onText: (String) -> Unit,
     private val onKeys: (String) -> Unit, private val onScroll: (Int, Int, Int) -> Unit,
-    private val onPinch: (Int?) -> Unit, private val onFont: (Int) -> Unit, private val onInteract: () -> Unit) : FrameLayout(context) {
+    private val onPinch: (Int?) -> Unit, private val onFont: (Int) -> Unit, private val onInteract: () -> Unit,
+    private val onLink: (TerminalLink) -> Unit) : FrameLayout(context) {
     private val imm = context.getSystemService(InputMethodManager::class.java)
     private val preedit = TextView(context).apply {
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
@@ -117,13 +115,6 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
     private fun readLink(x: Float, y: Float, onLink: (TerminalLink?) -> Unit) =
         surface.readLink(floor(x / cellSize[0]).toInt(), floor(y / cellSize[1]).toInt(), onLink)
 
-    private fun openLink(link: TerminalLink) {
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(link.url)).addCategory(Intent.CATEGORY_BROWSABLE)
-        try { context.startActivity(intent) }
-        catch (_: ActivityNotFoundException) { /* No installed app handles web URLs. */ }
-        catch (_: SecurityException) { /* The system blocked this handler. */ }
-    }
-
     override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
         if (ev.actionMasked != MotionEvent.ACTION_DOWN) return false
         val button = selection.button
@@ -178,7 +169,7 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
                         readLink(event.x, event.y) { last ->
                             if (tap !== candidate) return@readLink
                             tap = null
-                            if (last != null && last == candidate.firstLink) openLink(last)
+                            if (last != null && last == candidate.firstLink) onLink(last)
                             else if (last == null && candidate.firstLink == null && candidate.nearCursor && endCursor) performClick()
                         }
                     }

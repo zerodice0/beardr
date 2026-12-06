@@ -1,5 +1,7 @@
 package io.github.zerodice0.beardr
 
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -9,15 +11,52 @@ class TerminalLinksTest {
         TerminalLinks.Row(text.padEnd(width).map { TerminalLinks.Cell(it.toString(), flags = flags) }, wrapped)
 
     @Test fun onlyHttpDestinationsOpenAndExplicitLabelsDoNotFallThrough() {
-        assertNull(TerminalLinks.explicit("mailto:a@example.test"))
-        assertNull(TerminalLinks.explicit("javascript:alert(1)"))
+        assertNull(TerminalLinks.explicit("mailto:a@example.test", "https://visible.test"))
+        assertNull(TerminalLinks.explicit("javascript:alert(1)", "https://visible.test"))
         assertNull(TerminalLinks.hit(listOf(row("https://visible.test/page", flags = 2)), 0, 0, 4))
-        val encoded = byteArrayOf(1) + "https://hidden.test/target".toByteArray()
-        assertEquals("https://hidden.test/target", TerminalLinks.decode(encoded, 4)?.url)
         val lines = listOf(row("https://visible.test/page)."))
-        assertEquals("https://visible.test/page", TerminalLinks.hit(lines, 0, 0, 4)?.url)
+        assertEquals(TerminalLink("https://visible.test/page", "url:0:0"), TerminalLinks.hit(lines, 0, 0, 4))
         assertNull(TerminalLinks.hit(lines, 0, 0, 25))
         assertNull(TerminalLinks.hit(listOf(row("ftp://files.test/path")), 0, 0, 5))
+    }
+
+    @Test fun explicitLinksConfirmOnlyWhenTheLabelDiffersAfterParsing() {
+        data class Case(val label: String, val uri: String, val expectedHost: String?)
+        val uri = "https://example.test/docs"
+        val idn = "https://xn--bcher-kva.test/docs"
+        val cases = listOf(
+            Case(uri, uri, null),
+            Case("  HTTPS://EXAMPLE.TEST/docs  ", uri, null),
+            Case("$uri/", uri, null),
+            Case("$uri//", uri, "example.test"),
+            Case("example.test/docs", uri, null),
+            Case("example.test:443/docs", uri, null),
+            Case("https://other.test/docs", uri, "example.test"),
+            Case("https://example.test/login", uri, "example.test"),
+            Case("http://example.test/docs", uri, "example.test"),
+            Case("https://example.test/docs?next=yes", uri, "example.test"),
+            Case("https://example.test/docs#part", uri, "example.test"),
+            Case("Read the docs", uri, "example.test"),
+            Case("", uri, "example.test"),
+            Case("https://bücher.test/docs", idn, null),
+            Case("Read the docs", "https://bücher.test/docs", "xn--bcher-kva.test"),
+        )
+        for ((label, destination, expected) in cases) {
+            val hit = checkNotNull(TerminalLinks.explicit(destination, label))
+            assertEquals(label, expected, hit.confirmationHost)
+        }
+    }
+
+    @Test fun explicitGridPayloadIncludesLabelAndRunStart() {
+        val uri = "https://example.test/docs".toByteArray()
+        val label = "문서 열기".toByteArray()
+        fun payload(row: Int, uriSize: Int = uri.size) = ByteBuffer.allocate(11 + uri.size + label.size)
+            .order(ByteOrder.LITTLE_ENDIAN).put(1).putInt(row).putShort(3).putInt(uriSize).put(uri).put(label).array()
+        val first = TerminalLinks.decode(payload(7), 4)
+        assertEquals(TerminalLink(String(uri), "osc:7:3", "example.test"), first)
+        assertEquals(first, TerminalLinks.decode(payload(7), 9))
+        assertEquals(first?.copy(key = "osc:8:3"), TerminalLinks.decode(payload(8), 4))
+        assertNull(TerminalLinks.decode(payload(7, Int.MAX_VALUE), 4))
     }
 
     @Test fun softWrapJoinsRealRowsAndBothHalvesHaveTheSameTapIdentity() {

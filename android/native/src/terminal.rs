@@ -87,6 +87,67 @@ impl Terminal {
         }
         Ok(wrapped)
     }
+    fn osc_label(&self, at: GhosttyPointCoordinate, cols: u16, screen_end: u32, uri: &[u8])
+        -> Result<(u16, u32, String), String> {
+        let grid = |x, y| self.grid_ref(GHOSTTY_POINT_TAG_SCREEN, x, y);
+        let mut probe = vec![0; uri.len()];
+        let mut same_link = |cell: &GhosttyGridRef| -> Result<bool, String> {
+            let mut len = 0;
+            let result = unsafe { ghostty_grid_ref_hyperlink_uri(cell, probe.as_mut_ptr(), probe.len(), &mut len) };
+            if result == GHOSTTY_OUT_OF_SPACE { return Ok(false); }
+            check(result)?;
+            Ok(len == uri.len() && probe == uri)
+        };
+        // Limit both grid work and repeated URI copies. A partial label must never bypass confirmation.
+        let limit = (8 * 1024 * 1024 / uri.len()).min(65_536);
+        let (mut x, mut y) = (at.x, at.y);
+        for n in 0..limit {
+            let previous = if x > 0 { (x - 1, y) } else {
+                if y == 0 {
+                    if self.wrapped(&grid(x, y)?)? { return Err("OSC label starts before retained scrollback".into()); }
+                    break;
+                }
+                (cols - 1, y - 1)
+            };
+            if !same_link(&grid(previous.0, previous.1)?)? { break; }
+            if n + 1 == limit { return Err("OSC label exceeds scan limit".into()); }
+            (x, y) = previous;
+        }
+        let start = (x, y);
+        let mut label = String::new();
+        let mut scratch = vec![0u32; 8];
+        for _ in 0..limit {
+            let cell = grid(x, y)?;
+            let mut raw = 0;
+            let mut wide = GHOSTTY_CELL_WIDE_NARROW;
+            let mut len = 0;
+            unsafe {
+                check(ghostty_grid_ref_cell(&cell, &mut raw))?;
+                check(ghostty_cell_get(raw, GHOSTTY_CELL_DATA_WIDE, val(&mut wide)))?;
+                if wide != GHOSTTY_CELL_WIDE_SPACER_HEAD && wide != GHOSTTY_CELL_WIDE_SPACER_TAIL {
+                    let mut style = GhosttyStyle { size: size_of::<GhosttyStyle>(), ..Default::default() };
+                    check(ghostty_grid_ref_style(&cell, &mut style))?;
+                    if style.invisible { return Err("OSC label contains hidden text".into()); }
+                    let result = ghostty_grid_ref_graphemes(&cell, scratch.as_mut_ptr(), scratch.len(), &mut len);
+                    if result == GHOSTTY_OUT_OF_SPACE && len <= 4096 {
+                        scratch.resize(len, 0);
+                        check(ghostty_grid_ref_graphemes(&cell, scratch.as_mut_ptr(), scratch.len(), &mut len))?;
+                    } else { check(result)?; }
+                    if len == 0 { label.push(' '); }
+                    else { label.extend(scratch[..len].iter().copied().filter_map(char::from_u32)); }
+                }
+            }
+            if label.len() > 65_536 { return Err("OSC label exceeds byte limit".into()); }
+            // A TUI redraw can erase wrap metadata while preserving adjacent OSC cells.
+            let next = if x + 1 < cols { (x + 1, y) } else {
+                if y == screen_end { return Ok((start.0, start.1, label)); }
+                (0, y + 1)
+            };
+            if !same_link(&grid(next.0, next.1)?)? { return Ok((start.0, start.1, label)); }
+            (x, y) = next;
+        }
+        Err("OSC label exceeds scan limit".into())
+    }
     pub fn link_grid(&self, x: u16, y: u32) -> Result<Vec<u8>, String> {
         if x >= self.frame.width || y >= u32::from(self.frame.height) { return Err("link hit outside viewport".into()); }
         let hit = self.grid_ref(GHOSTTY_POINT_TAG_VIEWPORT, x, y)?;
@@ -104,18 +165,26 @@ impl Terminal {
             check(ghostty_grid_ref_cell(&hit, &mut cell))?;
             check(ghostty_cell_get(cell, GHOSTTY_CELL_DATA_HAS_HYPERLINK, val(&mut has_link)))?;
         }
+        let screen_end = (total as u32).saturating_sub(1);
         if has_link {
             let mut len = 0usize;
             let mut data = vec![1];
             let result = unsafe { ghostty_grid_ref_hyperlink_uri(&hit, null_mut(), 0, &mut len) };
-            if result != GHOSTTY_OUT_OF_SPACE || len > 64 * 1024 { return Ok(data); }
-            data.resize(1 + len, 0);
-            unsafe { check(ghostty_grid_ref_hyperlink_uri(&hit, data[1..].as_mut_ptr(), len, &mut len))?; }
+            if result != GHOSTTY_OUT_OF_SPACE || len == 0 || len > 65_536 { return Ok(data); }
+            let mut uri = vec![0; len];
+            unsafe { check(ghostty_grid_ref_hyperlink_uri(&hit, uri.as_mut_ptr(), len, &mut len))?; }
+            let (start_x, start_y, label) = self.osc_label(at, cols, screen_end, &uri)
+                .unwrap_or_else(|_| (at.x, at.y, String::new()));
+            // Little-endian: start cell, length-prefixed destination, then the label's UTF-8 bytes.
+            data.extend(start_y.to_le_bytes());
+            data.extend(start_x.to_le_bytes());
+            data.extend((uri.len() as u32).to_le_bytes());
+            data.extend(uri);
+            data.extend(label.as_bytes());
             return Ok(data);
         }
         const JOIN_CONTEXT: u32 = 23;
         const MAX_WRAPPED_ROWS: u32 = 512;
-        let screen_end = (total as u32).saturating_sub(1);
         let row_ref = |row| self.grid_ref(GHOSTTY_POINT_TAG_SCREEN, 0, row);
         let mut first = at.y;
         let mut last = at.y;

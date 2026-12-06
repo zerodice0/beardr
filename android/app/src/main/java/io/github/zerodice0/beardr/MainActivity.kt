@@ -1,9 +1,11 @@
 package io.github.zerodice0.beardr
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.res.Configuration
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
 import android.view.MotionEvent
 import androidx.activity.ComponentActivity
@@ -14,9 +16,12 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import io.github.zerodice0.beardr.connection.Gateway
 import io.github.zerodice0.beardr.connection.GatewayFailure
@@ -84,7 +89,7 @@ class MainActivity : ComponentActivity() {
         reporting = CrashReporting(applicationContext)
         runCatching { reporting.restore() }
         consent = reporting.consent
-        terminal = TerminalScreen(this, diagnostics::record, keys::size)
+        terminal = TerminalScreen(this, diagnostics::record, keys::size, ::terminalLink)
         val preferences = getSharedPreferences("local_settings", MODE_PRIVATE)
         inlineImages = preferences.getBoolean("beardr.inline-images.v1", true)
         terminal.graphicsEnabled(inlineImages)
@@ -181,6 +186,36 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    private fun terminalLink(link: TerminalLink) {
+        if (route != Route.TERMINAL || !resumed || dialog != null) return
+        val host = link.confirmationHost
+        if (host == null) {
+            openTerminalUrl(link.url)
+            return
+        }
+        terminal.closeEditor()
+        dialog = {
+            Modal({ dialog = null }) {
+                Heading("다른 주소로 연결되는 링크", 15)
+                Copy(host, size = 15, mono = true, weight = FontWeight.Bold)
+                Copy(link.url, Modifier.heightIn(max = 120.dp).verticalScroll(rememberScrollState()),
+                    color = Ink.dim, mono = true)
+                Seam()
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Action("취소", Modifier.weight(1f)) { dialog = null }
+                    Action("열기", Modifier.weight(1f), primary = true) { dialog = null; openTerminalUrl(link.url) }
+                }
+            }
+        }
+    }
+
+    private fun openTerminalUrl(url: String) {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE)
+        try { startActivity(intent) }
+        catch (_: ActivityNotFoundException) { /* No installed app handles web URLs. */ }
+        catch (_: SecurityException) { /* The system blocked this handler. */ }
     }
 
     private fun forgetHost(host: HostIdentity, pairAgain: Boolean) = work.launch {

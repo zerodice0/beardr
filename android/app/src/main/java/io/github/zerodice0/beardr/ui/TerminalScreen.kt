@@ -4,6 +4,7 @@ import android.app.Activity
 import androidx.compose.runtime.*
 import io.github.zerodice0.beardr.GraphicsResult
 import io.github.zerodice0.beardr.TerminalInputView
+import io.github.zerodice0.beardr.TerminalLink
 import io.github.zerodice0.beardr.TerminalSurface
 import io.github.zerodice0.beardr.connection.GRAPHICS_IDLE
 import io.github.zerodice0.beardr.connection.Gateway
@@ -17,7 +18,7 @@ internal data class TerminalStatus(val code: String, val guidance: String, val r
 
 /** Owns the native renderer and editor independently of Compose's layout and hierarchy. */
 internal class TerminalScreen(private val activity: Activity, private val record: (String) -> Unit,
-    private val setFont: (Int) -> Unit) {
+    private val setFont: (Int) -> Unit, private val onLink: (TerminalLink) -> Unit) {
     private lateinit var surface: TerminalSurface
     lateinit var input: TerminalInputView
         private set
@@ -101,7 +102,7 @@ internal class TerminalScreen(private val activity: Activity, private val record
                 }
             }, connection::graphicsContextLost)
             input = TerminalInputView(activity, surface, connection::text, connection::keys, connection::scroll,
-                { pinchFont = it }, setFont, connection::interact)
+                { pinchFont = it }, setFont, connection::interact, onLink)
         }
         open = true
         status = TerminalStatus("ws_connecting", "연결 중", false)

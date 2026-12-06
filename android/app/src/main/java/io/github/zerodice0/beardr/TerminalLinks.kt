@@ -4,7 +4,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
-internal data class TerminalLink(val url: String, val key: String)
+internal data class TerminalLink(val url: String, val key: String, val confirmationHost: String? = null)
 
 internal object TerminalLinks {
     // JavaScript’s URL patterns use ASCII word and digit classes; Android’s regex engine does not.
@@ -39,15 +39,40 @@ internal object TerminalLinks {
     internal data class Row(val cells: List<Cell>, val wrapped: Boolean = false)
     private data class Line(val row: Row, val text: String, val end: Int)
 
-    fun explicit(uri: String): TerminalLink? = http(uri)?.let { TerminalLink(it, "osc:$it") }
+    private const val maxLinkBytes = 65_536
+    private val scheme = Regex("^[a-z][a-z0-9+.-]*:", RegexOption.IGNORE_CASE)
+    private val hostWithPort = Regex("^[^/?#:@]+:[0-9]+(?:[/?#]|$)")
+    private val httpScheme = Regex("^https?:", RegexOption.IGNORE_CASE)
 
-    private fun http(uri: String): String? = uri.takeIf { it.length <= 65536 }?.toHttpUrlOrNull()?.toString()
+    fun explicit(uri: String, label: String, key: String = "osc"): TerminalLink? {
+        val target = uri.takeIf { it.length <= maxLinkBytes }?.toHttpUrlOrNull() ?: return null
+        val text = label.trim()
+        val bareHostWithPort = hostWithPort.containsMatchIn(text) && !httpScheme.containsMatchIn(text)
+        val visible = if (text.isEmpty()) null else
+            http(if (scheme.containsMatchIn(text) && !bareHostWithPort) text else "https://$text")
+        val url = target.toString()
+        // HttpUrl canonicalizes the scheme and host, including ASCII encoding of IDNs.
+        val confirmationHost = target.host.takeUnless { visible?.removeSuffix("/") == url.removeSuffix("/") }
+        return TerminalLink(url, key, confirmationHost)
+    }
+
+    private fun http(uri: String): String? = uri.takeIf { it.length <= maxLinkBytes }?.toHttpUrlOrNull()?.toString()
 
     fun decode(bytes: ByteArray?, col: Int): TerminalLink? {
-        if (bytes == null || bytes.isEmpty()) return null
-        if (bytes[0].toInt() == 1) return explicit(String(bytes, 1, bytes.size - 1, Charsets.UTF_8))
-        if (bytes[0].toInt() != 0 || bytes.size < 11) return null
+        if (bytes == null || bytes.size < 11) return null
         val input = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).apply { position(1) }
+        if (bytes[0].toInt() == 1) {
+            val row = input.int
+            val start = input.short.toInt()
+            val uriSize = input.int
+            if (row < 0 || start !in 0 until 500 || uriSize !in 1..minOf(maxLinkBytes, input.remaining()) ||
+                input.remaining() - uriSize > maxLinkBytes) return null
+            val uri = String(bytes, input.position(), uriSize, Charsets.UTF_8)
+            input.position(input.position() + uriSize)
+            val label = String(bytes, input.position(), input.remaining(), Charsets.UTF_8)
+            return explicit(uri, label, "osc:$row:$start")
+        }
+        if (bytes[0].toInt() != 0) return null
         val first = input.int
         val cols = input.short.toInt()
         val count = input.short.toInt()
