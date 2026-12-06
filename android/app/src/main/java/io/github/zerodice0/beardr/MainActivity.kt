@@ -450,11 +450,10 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-        if (route == Route.CONFIRM && event.flags and MotionEvent.FLAG_WINDOW_IS_OBSCURED != 0) return false
-        if (route == Route.FIRST || settings || licenses) {
-            if (event.flags and MotionEvent.FLAG_WINDOW_IS_OBSCURED != 0) return false
-            if (android.os.Build.VERSION.SDK_INT >= 29 && event.flags and MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED != 0) return false
-        }
+        // Drop touches only where another window covers the touch point, like filterTouchesWhenObscured.
+        // Partially obscured windows (chat heads, recorders) would otherwise block these screens silently.
+        val guarded = route == Route.CONFIRM || route == Route.FIRST || settings || licenses
+        if (guarded && event.flags and MotionEvent.FLAG_WINDOW_IS_OBSCURED != 0) return false
         return super.dispatchTouchEvent(event)
     }
 
