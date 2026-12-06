@@ -56,6 +56,12 @@ command = "io.github.zerodice0.beardr.phone"
 
 연결되지 않으면 PC 터미널에서 `beardr-gateway doctor`를 실행하세요. 실패한 점검마다 [오류 코드와 해결 방법](docs/error-codes.md)을 보여 줍니다. 이미 설정된 접속 주소와 `phone` 명령의 전체 경로는 herdr의 **beardr: Gateway status** 동작 또는 `beardr-gateway status`에서 확인할 수 있습니다. 실행 파일이 `PATH`에 없다면 `status`가 안내하는 전체 경로를 사용하세요. herdr 0.9.5의 설치 명령은 성공한 빌드의 출력을 표시하지 않습니다.
 
+### 원격 머신 공유
+
+호스트에서 `beardr-gateway machines list`를 실행하면 herdr에 저장한 머신의 공유 상태와 SSH 준비 조건을 확인할 수 있습니다. `beardr-gateway machines share <이름 또는 ID>`와 `beardr-gateway machines unshare <이름 또는 ID>`로 공유를 켜고 끄세요. 공유를 켜면 **페어링된 모든 기기가 해당 머신의 셸에 접근할 수 있습니다.**
+
+웹의 **설정 → 원격 머신**에서도 준비 조건을 점검하고 공유를 바꿀 수 있습니다. 공유를 바꾸려면 해당 브라우저에서 Phone setup의 QR을 열어 페어링한 뒤, 호스트에서 `beardr-gateway devices list`로 ID를 찾아 `beardr-gateway devices promote <기기 ID>`를 실행하세요. `demote`는 관리자 표시만 뗍니다. 이 표시는 실수로 설정을 바꾸지 않도록 하는 장치이며 셸 접근을 제한하지 않습니다. [자세한 준비 조건과 이전 설정을 옮기는 방법](docs/gateway-protocol.md#저장-머신-공유)도 확인하세요.
+
 연결된 pane에 PNG, JPEG, GIF, WebP 이미지를 첨부하거나 붙여넣을 수 있습니다(최대 32 MiB). 허용된 SSH 머신에서는 원격 pane의 작업 폴더 아래 `.beardr/`에 저장하며, 그곳에 안전하게 저장할 수 없으면 경로를 입력하지 않습니다. 원격 머신의 비대화형 SSH 세션에서 `python3`를 실행할 수 있어야 합니다.
 
 포크를 직접 수정해 시험하려면 로컬에서 포크를 빌드한 뒤 `frontend/package.json`의 `@zerodice0/ghostty-web` 버전을 `file:<포크 경로>`로 잠시 바꾸고 `npm install --ignore-scripts`를 실행합니다.

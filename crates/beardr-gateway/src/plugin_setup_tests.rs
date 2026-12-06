@@ -39,10 +39,7 @@ fn phone_fixture(root: &Path) -> Config {
             label: "fixture".into(),
             remote: None,
         },
-        machines: crate::machines::Policy {
-            file: None,
-            env_override: None,
-        },
+        machines: crate::machines::Policy::default(),
     }
 }
 

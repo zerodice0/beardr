@@ -1,7 +1,8 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
-    fs, io,
+    fs,
+    io::{self, Read, Write},
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
@@ -11,7 +12,10 @@ use std::{
 
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
+
+mod sharing;
 use serde_json::{json, Value};
+pub use sharing::{ShareRow, Sharing};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::{Child, Command},
@@ -34,6 +38,8 @@ const PROTOCOL: u64 = 22;
 const HOST_PREFIX: &str = "ssh:";
 const GENERATION_PREFIX: &str = "s";
 const FAILURE_LIMIT: u8 = 2;
+const POLICY_SIZE: u64 = 1024 * 1024;
+pub const SHARE_WARNING: &str = "Sharing gives every paired device shell access to this machine.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MachineError {
@@ -46,6 +52,18 @@ pub enum MachineError {
     TargetChanged,
     SessionRefused,
     Incompatible,
+    HerdrVersion,
+    NamedSession,
+    StreamLocal,
+    Disabled,
+    Ambiguous,
+    Catalog,
+    Policy,
+    Legacy,
+    CheckBusy,
+    CheckTimeout,
+    PolicyChanged,
+    AdminRequired,
 }
 
 impl MachineError {
@@ -60,7 +78,48 @@ impl MachineError {
             Self::TargetChanged => "machine_target_changed",
             Self::SessionRefused => "machine_session_refused",
             Self::Incompatible => "machine_incompatible",
+            Self::HerdrVersion => "machine_herdr_unsupported",
+            Self::NamedSession => "machine_named_session_required",
+            Self::StreamLocal => "machine_streamlocal_unavailable",
+            Self::Disabled => "machine_profile_disabled",
+            Self::Ambiguous => "machine_name_ambiguous",
+            Self::Catalog => "machine_catalog_unavailable",
+            Self::Policy => "machine_policy_invalid",
+            Self::Legacy => "machine_shared_by_env",
+            Self::CheckBusy => "machine_check_busy",
+            Self::CheckTimeout => "machine_check_timeout",
+            Self::PolicyChanged => "machine_policy_changed",
+            Self::AdminRequired => "machine_admin_required",
         }
+    }
+}
+
+impl MachineError {
+    pub fn help(self) -> &'static str {
+        match self {
+            Self::Unknown => "Check the saved profile ID or name in herdr machine list.",
+            Self::Unavailable | Self::CheckTimeout => "Check that the SSH target is reachable, then retry.",
+            Self::Authentication => "Configure a key or SSH agent that works with BatchMode=yes for the gateway account.",
+            Self::HostKey => "Verify the SSH host key and register it in known_hosts for the gateway account.",
+            Self::SshVersion => "Install OpenSSH 8.7 or later on the gateway host.",
+            Self::HerdrMissing | Self::HerdrVersion => "Install herdr 0.9.5 on the remote host and restart the named session with it.",
+            Self::NamedSession => "Start a named herdr session on the remote host and select that session in the saved profile.",
+            Self::StreamLocal => "Allow local Unix-socket forwarding in sshd (AllowStreamLocalForwarding and key restrictions) and check the herdr socket.",
+            Self::TargetChanged => "Review the saved SSH target and session before sharing this machine again.",
+            Self::SessionRefused | Self::Incompatible => "Check that the saved target and named session match a supported herdr server.",
+            Self::Disabled => "Enable the saved profile in herdr first.",
+            Self::Ambiguous => "More than one profile has this name. Use its profile ID.",
+            Self::Catalog => "Check that herdr machine list --json works on the gateway host.",
+            Self::Policy => "Check machines.json (mode 0600), BEARDR_ALLOWED_MACHINES and the gateway state directory.",
+            Self::Legacy => "Remove this profile ID from BEARDR_ALLOWED_MACHINES before unsharing it here.",
+            Self::CheckBusy => "Wait for the other machine checks to finish and retry.",
+            Self::PolicyChanged => "The sharing policy changed during the check. Review the current policy and retry.",
+            Self::AdminRequired => "Promote this paired device with beardr-gateway devices promote on the host.",
+        }
+    }
+
+    pub fn report(self) -> Value {
+        json!({"code": self.code(), "help": self.help()})
     }
 }
 
@@ -74,13 +133,14 @@ impl std::error::Error for MachineError {}
 
 type MachineResult<T> = std::result::Result<T, MachineError>;
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Policy {
     pub file: Option<PathBuf>,
     pub env_override: Option<OsString>,
+    pub saved: Option<PathBuf>,
 }
 
-fn profile_id(id: &str) -> bool {
+pub fn profile_id(id: &str) -> bool {
     id.len() == 32
         && id
             .bytes()
@@ -88,7 +148,7 @@ fn profile_id(id: &str) -> bool {
 }
 
 impl Policy {
-    pub(crate) fn read(&self) -> Result<BTreeSet<String>> {
+    fn legacy(&self) -> Result<BTreeSet<String>> {
         let values = match &self.env_override {
             Some(value) => value
                 .to_str()
@@ -112,6 +172,67 @@ impl Policy {
                 Ok(id.to_owned())
             })
             .collect()
+    }
+
+    pub(crate) fn read(&self) -> Result<BTreeSet<String>> {
+        let mut ids = self.legacy()?;
+        ids.extend(self.saved()?);
+        Ok(ids)
+    }
+
+    fn saved(&self) -> Result<BTreeSet<String>> {
+        let Some(path) = &self.saved else {
+            return Ok(BTreeSet::new());
+        };
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+            Err(error) => return Err(error).context("open machines.json"),
+        };
+        let meta = file.metadata()?;
+        ensure!(
+            meta.is_file()
+                && meta.uid() == nix::unistd::geteuid().as_raw()
+                && meta.mode() & 0o777 == 0o600,
+            "machines.json must be a regular file owned by the gateway account with mode 0600"
+        );
+        let mut bytes = Vec::new();
+        file.take(POLICY_SIZE + 1).read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() as u64 <= POLICY_SIZE,
+            "machines.json is too large"
+        );
+        let ids: BTreeSet<String> =
+            serde_json::from_slice(&bytes).context("decode machines.json")?;
+        ensure!(
+            ids.iter().all(|id| profile_id(id)),
+            "invalid profile ID in machines.json"
+        );
+        Ok(ids)
+    }
+
+    fn save(&self, ids: &BTreeSet<String>) -> Result<()> {
+        let path = self.saved.as_ref().context("missing machines.json path")?;
+        let parent = path.parent().context("missing machine state directory")?;
+        let bytes = serde_json::to_vec(ids)?;
+        ensure!(
+            bytes.len() as u64 <= POLICY_SIZE,
+            "machines.json is too large"
+        );
+        let mut file = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o600))
+            .tempfile_in(parent)?;
+        file.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(&bytes)?;
+        file.as_file().sync_all()?;
+        file.persist(path)?;
+        Ok(())
     }
 }
 
@@ -216,7 +337,7 @@ async fn command_io(
         )
     })
     .await
-    .map_err(|_| MachineError::Unavailable)?
+    .map_err(|_| MachineError::CheckTimeout)?
     .map_err(|_| MachineError::Unavailable)?;
     if stdout.len() > limit || (status.success() && sent.is_err()) {
         return Err(MachineError::Unavailable);
@@ -529,7 +650,7 @@ if ! usable "$binary"; then
     done
     [ -n "$binary" ] || exit 127
 fi
-printf '%s\n' "$binary" && uname -sr && exec "$binary" --session "$1" status server --json
+printf '%s\n' "$binary" && uname -sr && "$binary" --version && exec "$binary" --session "$1" status server --json
 "#;
 
 async fn discover(
@@ -555,7 +676,7 @@ async fn discover(
             _ => classify_stderr(&output.stderr),
         });
     }
-    let mut lines = output.stdout.splitn(3, |b| *b == b'\n');
+    let mut lines = output.stdout.splitn(4, |b| *b == b'\n');
     let binary = lines
         .next()
         .and_then(|line| std::str::from_utf8(line).ok())
@@ -567,6 +688,9 @@ async fn discover(
         .ok_or(MachineError::Incompatible)?;
     let os = String::from_utf8_lossy(lines.next().ok_or(MachineError::Incompatible)?)
         .to_ascii_lowercase();
+    if lines.next() != Some(b"herdr 0.9.5") {
+        return Err(MachineError::HerdrVersion);
+    }
     let status = lines.next().ok_or(MachineError::Incompatible)?;
     let platform = if os.starts_with("darwin ") {
         "macos"
@@ -578,15 +702,11 @@ async fn discover(
         return Err(MachineError::Incompatible);
     };
     let status: Value = serde_json::from_slice(status).map_err(|_| MachineError::Incompatible)?;
-    if status["running"] == false {
-        return Err(MachineError::Unavailable);
+    if status["running"] == false || !same_session(&status["session"], &profile.session) {
+        return Err(MachineError::NamedSession);
     }
-    if status["running"] != true
-        || status["compatible"] != true
-        || !same_session(&status["session"], &profile.session)
-        || !supported(&status)
-    {
-        return Err(MachineError::Incompatible);
+    if status["running"] != true || status["compatible"] != true || !supported(&status) {
+        return Err(MachineError::HerdrVersion);
     }
     let remote = status["socket"]
         .as_str()
@@ -613,7 +733,7 @@ async fn forward_socket(
         .args(["--", "beardr.invalid"]);
     let output = command(forward, 8192).await?;
     if !output.status.success() {
-        return Err(MachineError::Unavailable);
+        return Err(MachineError::StreamLocal);
     }
     Ok(())
 }
@@ -683,6 +803,8 @@ impl Entry {
 struct Registry {
     entries: BTreeMap<String, Arc<Entry>>,
     targets: BTreeMap<String, String>,
+    checked_sessions: BTreeMap<String, String>,
+    revision: u64,
     allowed: BTreeSet<String>,
     known: Vec<Profile>,
     policy_error: Option<String>,
@@ -700,7 +822,7 @@ impl Cache {
             Some(MachineError::SshVersion) => "ssh_unsupported",
             Some(MachineError::HerdrMissing) => "herdr_missing",
             Some(MachineError::TargetChanged) => "target_changed",
-            Some(MachineError::Incompatible) => "incompatible",
+            Some(MachineError::Incompatible | MachineError::HerdrVersion) => "incompatible",
             Some(_) => "unavailable",
             None if self.herdr.is_some() => "connected",
             None => "connecting",
@@ -800,15 +922,15 @@ impl Machines {
             .collect()
     }
 
-    fn reconcile(&self, profiles: Vec<Profile>, allowed: &BTreeSet<String>) -> Vec<Arc<Entry>> {
+    fn reconcile(&self, profiles: Vec<Profile>) -> Vec<Arc<Entry>> {
+        let mut registry = self.0.lock().unwrap();
         let mut desired = BTreeMap::new();
         for profile in profiles
             .into_iter()
-            .filter(|row| row.enabled && allowed.contains(&row.id))
+            .filter(|row| row.enabled && profile_id(&row.id) && registry.allowed.contains(&row.id))
         {
             desired.insert(profile.id.clone(), profile);
         }
-        let mut registry = self.0.lock().unwrap();
         registry.entries.retain(|id, entry| {
             let same = desired.get(id).is_some_and(|profile| {
                 profile.target == entry.profile.target && profile.session == entry.profile.session
@@ -827,7 +949,11 @@ impl Machines {
                     .targets
                     .entry(profile.id.clone())
                     .or_insert_with(|| profile.target.clone());
-                let changed = *target != profile.target;
+                let changed = *target != profile.target
+                    || registry
+                        .checked_sessions
+                        .get(&profile.id)
+                        .is_some_and(|session| session != &profile.session);
                 let (stop, _) = watch::channel(false);
                 let entry = Arc::new(Entry {
                     label: Mutex::new(profile.label.clone()),
@@ -849,15 +975,9 @@ impl Machines {
             .collect()
     }
 
-    pub async fn run(
-        &self,
-        policy: Policy,
-        herdr: OsString,
-        ssh: OsString,
-        state: PathBuf,
-        mut stop: watch::Receiver<bool>,
-    ) {
+    pub async fn run(&self, sharing: Arc<Sharing>, mut stop: watch::Receiver<bool>) {
         let mut workers = JoinSet::new();
+        let mut changed = sharing.changed.subscribe();
         let mut tick = interval(REFRESH);
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let permits = Arc::new(Semaphore::new(4));
@@ -865,25 +985,13 @@ impl Machines {
             tokio::select! {
                 _ = async { let _ = stop.wait_for(|stopped| *stopped).await; } => break,
                 _ = workers.join_next(), if !workers.is_empty() => {},
-                _ = tick.tick() => {
-                    let (allowed, policy_error) = match policy.read() {
-                        Ok(ids) => (ids, None),
-                        Err(err) => (BTreeSet::new(), Some(format!("{err:#}"))),
-                    };
-                    {
-                        let mut registry = self.0.lock().unwrap();
-                        registry.allowed.clone_from(&allowed);
-                        registry.policy_error = policy_error;
-                        // Revoke removed IDs before waiting on the catalog command.
-                        registry.entries.retain(|id, entry| {
-                            let keep = allowed.contains(id);
-                            if !keep { entry.stop(); }
-                            keep
-                        });
-                    }
+                _ = async { tokio::select! { _ = tick.tick() => {}, _ = changed.changed() => {} } } => {
+                    // Revoke removed IDs before waiting on the catalog command.
+                    self.0.lock().unwrap().apply_policy(sharing.policy.read());
                     let result = tokio::select! {
                         _ = stop.wait_for(|stopped| *stopped) => break,
-                        rows = catalog(&herdr) => rows,
+                        _ = changed.changed() => { tick.reset_immediately(); continue; }
+                        rows = catalog(&sharing.herdr) => rows,
                     };
                     let rows = {
                         let mut registry = self.0.lock().unwrap();
@@ -900,13 +1008,13 @@ impl Machines {
                             }
                         }
                     };
-                    for entry in self.reconcile(rows, &allowed) {
-                        workers.spawn(worker(entry, state.clone(), ssh.clone(), permits.clone()));
+                    for entry in self.reconcile(rows) {
+                        workers.spawn(worker(entry, sharing.state.clone(), sharing.ssh.clone(), permits.clone()));
                     }
                 }
             }
         }
-        self.reconcile(Vec::new(), &BTreeSet::new());
+        self.reconcile(Vec::new());
         while workers.join_next().await.is_some() {}
     }
 }
@@ -980,7 +1088,11 @@ async fn generation(
             _ = async { let _ = stop.wait_for(|s| *s).await; } => return Err(MachineError::Unknown),
             _ = master.child.wait() => return Err(master.failure().await),
             result = timeout(COMMAND_LIMIT, discover(&entry.profile, ssh, &control, &socket)) => {
-                result.map_err(|_| MachineError::Unavailable)??
+                result.map_err(|_| MachineError::Unavailable)?.map_err(|error| match error {
+                    MachineError::HerdrVersion => MachineError::Incompatible,
+                    MachineError::NamedSession | MachineError::StreamLocal | MachineError::CheckTimeout => MachineError::Unavailable,
+                    other => other,
+                })?
             }
         };
         // Use the sibling of the verified session's API socket. An optional
@@ -1105,7 +1217,7 @@ mod tests {
     fn reconcile_changes_labels_without_preserving_disabled_or_removed_profiles() {
         let machines = Machines::default();
         let id = "1234567890abcdef1234567890abcdef";
-        let allowed = BTreeSet::from([id.to_owned()]);
+        machines.0.lock().unwrap().allowed.insert(id.into());
         let mut profile = Profile {
             id: id.into(),
             label: "Before".into(),
@@ -1113,23 +1225,19 @@ mod tests {
             session: "saved-session".into(),
             enabled: true,
         };
-        let mut new_entries = machines.reconcile(vec![profile.clone()], &allowed);
+        let mut new_entries = machines.reconcile(vec![profile.clone()]);
         let entry = new_entries.pop().unwrap();
         profile.label = "After".into();
-        assert!(machines
-            .reconcile(vec![profile.clone()], &allowed)
-            .is_empty());
+        assert!(machines.reconcile(vec![profile.clone()]).is_empty());
         assert_eq!(machines.hosts()[0]["label"], "After");
         assert!(!*entry.stop.borrow());
         profile.enabled = false;
-        assert!(machines
-            .reconcile(vec![profile.clone()], &allowed)
-            .is_empty());
+        assert!(machines.reconcile(vec![profile.clone()]).is_empty());
         assert!(*entry.stop.borrow());
         assert!(machines.hosts().is_empty());
         profile.enabled = true;
-        let entry = machines.reconcile(vec![profile], &allowed).pop().unwrap();
-        assert!(machines.reconcile(Vec::new(), &allowed).is_empty());
+        let entry = machines.reconcile(vec![profile]).pop().unwrap();
+        assert!(machines.reconcile(Vec::new()).is_empty());
         assert!(*entry.stop.borrow());
         assert!(machines.hosts().is_empty());
     }

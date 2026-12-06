@@ -79,7 +79,7 @@ pub const TS_ROUTE: Issue = Issue::new(
 );
 pub const TS_VERIFY: Issue = Issue::new(
     "tailscale_https_probe_failed",
-    "Check Tailscale reachability, HTTPS certificates and the Serve route, then reopen beardr: Phone setup in herdr.",
+    "Check Tailscale reachability, HTTPS certificates and the Serve route, then reopen beardr: Phone setup in herdr. In userspace-networking mode, the host may not be able to reach its own Tailscale IP.",
 );
 pub const FRONTEND: Issue = Issue::new(
     "frontend_build_missing",
@@ -280,6 +280,7 @@ pub(crate) async fn doctor_with(
     let policy = machines::Policy {
         file: settings,
         env_override: var(machines::ALLOW),
+        saved: state.as_ref().map(|state| state.join("machines.json")),
     };
     checks.report(
         "machine_policy",

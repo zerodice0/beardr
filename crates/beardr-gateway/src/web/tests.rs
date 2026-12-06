@@ -66,6 +66,12 @@ fn app(dir: &Path, socket: PathBuf) -> Arc<App> {
             remote: None,
         },
         machines: Arc::default(),
+        sharing: Arc::new(Sharing::new(
+            Default::default(),
+            "herdr".into(),
+            "ssh".into(),
+            dir.to_owned(),
+        )),
         local_list_failed: Default::default(),
         home: dir.into(),
         pi_dir: dir.into(),
@@ -1804,7 +1810,7 @@ case " $* " in
                 case "$last" in "/bin/sh -c "*" beardr 'machine-test'") ;; *) exit 43;; esac
                 version=0.9.5
                 case "$(cat "$control.start")" in incompatible*) version=0.9.4;; missing*) exit 127;; esac
-                printf '/test bin/herdr\nLinux test\n{"running":true,"compatible":true,"session":"machine-test","socket":"/dummy/herdr.sock","version":"%s","protocol":22}\n' "$version"
+                printf '/test bin/herdr\nLinux test\nherdr 0.9.5\n{"running":true,"compatible":true,"session":"machine-test","socket":"/dummy/herdr.sock","version":"%s","protocol":22}\n' "$version"
                 ;;
             beardr.invalid) case " $* " in *' -O forward '*) exit 0;; *) exit 44;; esac;;
             "/bin/sh -c "*" beardr '/test bin/herdr' --session 'machine-test' terminal attach 'term_abcd'"*)
@@ -1852,13 +1858,15 @@ esac
     let manager = tokio::spawn(async move {
         registry
             .run(
-                Policy {
-                    file: Some(cfg),
-                    env_override: None,
-                },
-                herdr,
-                ssh,
-                manager_state,
+                Arc::new(Sharing::new(
+                    Policy {
+                        file: Some(cfg),
+                        ..Policy::default()
+                    },
+                    herdr,
+                    ssh,
+                    manager_state,
+                )),
                 stop,
             )
             .await;
@@ -2303,5 +2311,77 @@ esac
     app.terminals.wait_for_exit().await;
     fixture.abort();
     web.abort();
+    local.abort();
+}
+
+#[tokio::test]
+async fn machine_changes_need_an_admin_mark_and_an_origin() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(dir.path(), dir.path().join("no-herdr.sock"));
+    let local = fake_local(&app.local.0).await;
+    let router = tailscale_test_router(app.clone());
+    let id = "11111111111111111111111111111111";
+    let call = |method: &'static str, path: String, cookie: Option<String>, origin: bool| {
+        let router = router.clone();
+        async move {
+            let mut request = req(method, &path, GUEST).header("content-type", "application/json");
+            if origin {
+                request = request.header("origin", ORIGIN);
+            }
+            if let Some(cookie) = cookie {
+                request = request.header("cookie", cookie);
+            }
+            router
+                .oneshot(request.body(Body::from(r#"{"confirmed":true}"#)).unwrap())
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    let (token, device) = {
+        let mut auth = app.auth.lock().unwrap();
+        let code = auth.issue(Instant::now());
+        let token = auth
+            .pair(
+                "100.64.0.2".parse().unwrap(),
+                crate::host::NodeIdentity {
+                    stable_id: "guest".into(),
+                    user: 2,
+                },
+                &code,
+                "test",
+                Instant::now(),
+            )
+            .unwrap();
+        let device = auth.devices()[0].id.clone();
+        (token, device)
+    };
+    let cookie = Some(format!("{COOKIE_NAME}={token}"));
+    let path = format!("/api/machines/{id}/share");
+    assert_eq!(
+        call("POST", path.clone(), cookie.clone(), true).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call("DELETE", path.clone(), cookie.clone(), true).await,
+        StatusCode::FORBIDDEN
+    );
+    app.auth.lock().unwrap().set_admin(&device, true).unwrap();
+    assert_eq!(
+        call("POST", path.clone(), cookie.clone(), false).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_ne!(
+        call("POST", path.clone(), cookie.clone(), true).await,
+        StatusCode::FORBIDDEN
+    );
+    let owner = req("DELETE", &path, OWNER)
+        .header("origin", ORIGIN)
+        .body(body())
+        .unwrap();
+    assert_eq!(
+        router.clone().oneshot(owner).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
     local.abort();
 }

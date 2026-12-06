@@ -33,6 +33,7 @@ pub struct Device {
     pub id: String,
     label: String,
     created_at: u64,
+    pub admin: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -43,6 +44,8 @@ struct Stored {
     hash: [u8; 32],
     #[serde(default)]
     node: Option<NodeIdentity>,
+    #[serde(default)]
+    admin: bool,
 }
 
 impl Stored {
@@ -51,6 +54,7 @@ impl Stored {
             id: self.id.clone(),
             label: self.label.clone(),
             created_at: self.created_at,
+            admin: self.admin,
         }
     }
     fn active(&self) -> bool {
@@ -307,6 +311,7 @@ impl Auth {
             created_at: unix_time(),
             hash: digest(&token),
             node: Some(node),
+            admin: false,
         });
         self.save(&devices).map_err(|_| PairError::Storage)?;
         self.devices = devices;
@@ -332,6 +337,28 @@ impl Auth {
         self.devices
             .iter()
             .any(|entry| entry.id == id && entry.active())
+    }
+
+    pub fn is_admin(&self, id: &str) -> bool {
+        self.devices
+            .iter()
+            .any(|entry| entry.id == id && entry.admin && entry.active())
+    }
+
+    pub fn set_admin(&mut self, id: &str, admin: bool) -> io::Result<bool> {
+        let mut next = self.devices.clone();
+        let Some(entry) = next
+            .iter_mut()
+            .find(|entry| entry.id == id && entry.active())
+        else {
+            return Ok(false);
+        };
+        if entry.admin != admin {
+            entry.admin = admin;
+            self.save(&next)?;
+            self.devices = next;
+        }
+        Ok(true)
     }
 
     pub fn devices(&self) -> Vec<Device> {

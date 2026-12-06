@@ -995,11 +995,11 @@ async fn request_probe(
     nonce: &str,
 ) -> Result<()> {
     let timeout = || {
-        TS_VERIFY.with_fix("The HTTPS request timed out. First certificate issuance can take longer; wait and retry, and check Tailscale connectivity and policy.")
+        TS_VERIFY.with_fix("The HTTPS request timed out. First certificate issuance can take longer; wait and retry, and check Tailscale connectivity and policy. In userspace-networking mode, the host may not be able to reach its own Tailscale IP.")
     };
     let mut response = client.get(url).query(&[("probe", key)]).send().await.map_err(|error| {
         let issue = if error.is_timeout() { timeout() } else {
-            TS_VERIFY.with_fix("Could not connect with a valid HTTPS certificate. Check the local Tailscale listener, access policy and certificate status; first issuance can take time.")
+            TS_VERIFY.with_fix("Could not connect with a valid HTTPS certificate. Check the local Tailscale listener, access policy and certificate status; first issuance can take time. In userspace-networking mode, the host may not be able to reach its own Tailscale IP.")
         };
         anyhow::Error::new(error.without_url()).context(RetryProbe).context(issue)
     })?;

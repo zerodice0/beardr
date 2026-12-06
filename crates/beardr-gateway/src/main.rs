@@ -3,6 +3,7 @@ mod diagnostic;
 mod graphics;
 mod host;
 mod image;
+mod machine_cli;
 mod machines;
 mod plugin;
 mod pty;
@@ -62,7 +63,8 @@ impl Config {
         let status_only = command == "status";
         let home = absolute(env::var_os("HOME").context("missing HOME")?, "HOME")?;
         let executable = resolved_executable();
-        let installed_root = (command == "phone")
+        let maintenance = matches!(command, "machines" | "devices");
+        let installed_root = (command == "phone" || maintenance)
             .then(|| executable.as_deref().and_then(plugin::installed_root))
             .flatten();
         let root = match env::var_os("HERDR_PLUGIN_ROOT")
@@ -94,17 +96,20 @@ impl Config {
         let herdr_binary = get("BEARDR_HERDR_BIN")
             .or_else(|| env::var_os("HERDR_BIN_PATH"))
             .unwrap_or_else(|| "herdr".into());
-        let herdr_path = match get("BEARDR_HERDR_SOCKET")
-            .or_else(|| env::var_os("HERDR_SOCKET_PATH"))
-        {
-            None if command == "phone" => Some(plugin::herdr_server_socket(&herdr_binary).await?),
-            path => path,
-        };
+        let override_path = plugin::state_override(&get)?;
+        let herdr_path =
+            match get("BEARDR_HERDR_SOCKET").or_else(|| env::var_os("HERDR_SOCKET_PATH")) {
+                None if command == "phone"
+                    || (maintenance && plugin_dir.is_none() && override_path.is_none()) =>
+                {
+                    Some(plugin::herdr_server_socket(&herdr_binary).await?)
+                }
+                path => path,
+            };
         let key = plugin_dir
             .clone()
             .or_else(|| herdr_path.clone())
             .unwrap_or_else(|| root.clone().into());
-        let override_path = plugin::state_override(&get)?;
         let state = state_path(&home, &key, override_path.as_deref())?;
         let devices_dir = if let Some(path) = plugin_dir
             .as_ref()
@@ -128,8 +133,12 @@ impl Config {
                 .parse()?,
             None => 0,
         };
-        let herdr_path =
-            herdr_path.context("set BEARDR_HERDR_SOCKET or run from a herdr plugin")?;
+        let herdr_path = if maintenance {
+            // Commands only use the existing server's control socket.
+            herdr_path.unwrap_or_else(|| state.join("unused").into())
+        } else {
+            herdr_path.context("set BEARDR_HERDR_SOCKET or run from a herdr plugin")?
+        };
         let herdr = Herdr {
             socket: absolute(herdr_path, "herdr socket")?,
             binary: herdr_binary,
@@ -139,6 +148,7 @@ impl Config {
         let machines = machines::Policy {
             file: settings_file,
             env_override: env::var_os(machines::ALLOW),
+            saved: Some(state.join("machines.json")),
         };
         let default_dist = executable
             .as_deref()
@@ -408,13 +418,21 @@ async fn control(listener: UnixListener, app: Arc<App>, status: String) {
         let app = app.clone();
         let status = status.clone();
         tokio::spawn(async move {
-            let _ = timeout(Duration::from_secs(2), async {
-                let mut command = String::new();
-                BufReader::new(&mut socket)
-                    .take(64)
-                    .read_line(&mut command)
-                    .await?;
-                let response = match command.as_str() {
+            let mut command = String::new();
+            if !matches!(
+                timeout(
+                    Duration::from_secs(2),
+                    BufReader::new(&mut socket).take(64).read_line(&mut command)
+                )
+                .await,
+                Ok(Ok(_))
+            ) {
+                return;
+            }
+            let response = if let Some(response) = machine_cli::control(&app, &command).await {
+                response
+            } else {
+                match command.as_str() {
                     "status\n" => {
                         let machines = app.machines.status();
                         if machines.is_empty() {
@@ -442,14 +460,16 @@ async fn control(listener: UnixListener, app: Arc<App>, status: String) {
                         }
                         _ => "invalid".into(),
                     },
-                };
-                let write = socket.write_all(format!("{response}\n").as_bytes()).await;
-                if command == "stop\n" {
-                    app.stop.send_replace(true);
                 }
-                write
-            })
+            };
+            let _ = timeout(
+                Duration::from_secs(2),
+                socket.write_all(format!("{response}\n").as_bytes()),
+            )
             .await;
+            if command == "stop\n" {
+                app.stop.send_replace(true);
+            }
         });
     }
 }
@@ -487,17 +507,17 @@ async fn run(config: Config) -> Result<()> {
     let (revocations, _) = watch::channel(0);
     let push = push::Push::load(&config.state).context("load Web Push state")?;
     let machines = Arc::new(machines::Machines::new(push.notifications.clone()));
+    let sharing = Arc::new(machines::Sharing::new(
+        config.machines,
+        config.herdr.binary.clone(),
+        "ssh".into(),
+        config.state.clone(),
+    ));
     let machine_task = {
         let machines = machines.clone();
-        let policy = config.machines;
-        let binary = config.herdr.binary.clone();
+        let sharing = sharing.clone();
         let stop = shutdown.clone();
-        let state = config.state.clone();
-        tokio::spawn(async move {
-            machines
-                .run(policy, binary, "ssh".into(), state, stop)
-                .await
-        })
+        tokio::spawn(async move { machines.run(sharing, stop).await })
     };
     let app = Arc::new(App {
         auth: Mutex::new(auth),
@@ -507,6 +527,7 @@ async fn run(config: Config) -> Result<()> {
         herdr: config.herdr,
         local_list_failed: Default::default(),
         machines,
+        sharing,
         home: config.home,
         pi_dir: config.pi_dir,
         dist: config.dist,
@@ -564,7 +585,9 @@ async fn ask(config: &Config, command: &str) -> Result<String> {
 }
 
 async fn ask_at(socket: &Path, command: &str) -> Result<String> {
-    timeout(Duration::from_secs(2), async {
+    let management = machine_cli::is_management(command);
+    let deadline = Duration::from_secs(if management { 32 } else { 2 });
+    timeout(deadline, async {
         let mut stream = UnixStream::connect(socket).await?;
         ensure!(
             stream.peer_cred()?.uid() == geteuid().as_raw(),
@@ -572,7 +595,7 @@ async fn ask_at(socket: &Path, command: &str) -> Result<String> {
         );
         stream.write_all(format!("{command}\n").as_bytes()).await?;
         let mut response = String::new();
-        if command == "status" {
+        if command == "status" || management {
             const STATUS_LIMIT: u64 = 8 * 1024 * 1024;
             stream
                 .take(STATUS_LIMIT + 1)
@@ -671,7 +694,11 @@ async fn main() -> Result<()> {
         }
         "phone" => plugin::phone(&config, manual_code, false).await,
         "phone-setup" => plugin::phone_setup(&config).await,
-        _ => bail!("usage: beardr-gateway [run|start|stop|status|phone [--code]|doctor]"),
+        "machines" => machine_cli::machines(&config, env::args().skip(2)).await,
+        "devices" => machine_cli::devices(&config, env::args().skip(2)).await,
+        _ => bail!(
+            "usage: beardr-gateway [run|start|stop|status|phone [--code]|doctor|machines|devices]"
+        ),
     }
 }
 

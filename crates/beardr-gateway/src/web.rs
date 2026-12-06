@@ -35,7 +35,7 @@ use crate::{
     auth::{Access, Auth, PairError, COOKIE_AGE, COOKIE_NAME},
     host::{self, Herdr, LocalApi, NodeIdentity, SelfCache},
     image::{self, ImageError},
-    machines::{MachineError, Machines},
+    machines::{MachineError, Machines, Sharing},
     push::{self, Push},
     terminal::{Chunk, End, ImageTarget, Input, PaneNotFound, Scroll, Subscription, Terminals},
 };
@@ -50,6 +50,7 @@ pub struct App {
     pub herdr: Herdr,
     pub local_list_failed: AtomicBool,
     pub machines: Arc<Machines>,
+    pub sharing: Arc<Sharing>,
     pub home: PathBuf,
     pub pi_dir: PathBuf,
     pub dist: PathBuf,
@@ -105,6 +106,16 @@ impl TailscaleRequest {
     fn same_origin(&self) -> bool {
         one(&self.headers, "origin").and_then(|origin| origin.strip_prefix("https://"))
             == Some(self.ingress.authority.as_str())
+    }
+
+    fn device_token(&self) -> Option<&str> {
+        self.headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|cookie| cookie.split(';'))
+            .filter_map(|pair| pair.trim().split_once('='))
+            .find_map(|(name, value)| (name == COOKIE_NAME).then_some(value))
     }
 }
 
@@ -248,17 +259,9 @@ impl App {
             .identify(address, &self.self_cache)
             .await
             .map_err(|_| IdentityError::Unknown)?;
-        let token = request
-            .headers
-            .get_all(header::COOKIE)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .flat_map(|cookie| cookie.split(';'))
-            .filter_map(|pair| pair.trim().split_once('='))
-            .find_map(|(name, value)| (name == COOKIE_NAME).then_some(value));
         let access = if owner {
             Some(Access::Owner)
-        } else if let Some(token) = token {
+        } else if let Some(token) = request.device_token() {
             self.auth
                 .lock()
                 .unwrap()
@@ -350,6 +353,12 @@ pub fn router(app: Shared) -> Router {
         .route("/api/devices/{id}", delete(revoke))
         .route("/api/panes", get(panes))
         .route("/api/hosts", get(hosts))
+        .route("/api/machines", get(machine_list))
+        .route("/api/machines/{id}/check", post(machine_check))
+        .route(
+            "/api/machines/{id}/share",
+            post(machine_share).delete(machine_unshare),
+        )
         .route("/api/keybindings", get(bindings))
         .route("/api/pane/image", post(pane_image))
         .route("/api/push/vapid-public-key", get(push_key))
@@ -491,6 +500,158 @@ async fn revoke(
         },
         Ok(Access::Device(_)) => error(StatusCode::FORBIDDEN, "owner_required"),
         Err(err) => err.response(),
+    }
+}
+
+struct MachineAccess {
+    owner: bool,
+    device: Option<String>,
+}
+
+impl MachineAccess {
+    fn admin(&self, auth: &Auth) -> bool {
+        self.device.as_deref().is_some_and(|id| auth.is_admin(id))
+    }
+}
+
+async fn machine_access(
+    app: &App,
+    request: &TailscaleRequest,
+) -> Result<MachineAccess, IdentityError> {
+    let (_, node, access) = app.identify(request).await?;
+    match access.ok_or(IdentityError::Unknown)? {
+        Access::Device(id) => Ok(MachineAccess {
+            owner: false,
+            device: Some(id),
+        }),
+        // Automatic owner authentication is not an administrator mark. The
+        // same browser may also present a paired, explicitly promoted cookie.
+        Access::Owner => Ok(MachineAccess {
+            owner: true,
+            device: request
+                .device_token()
+                .and_then(|token| app.auth.lock().unwrap().check(token, &node)),
+        }),
+    }
+}
+
+fn machine_problem(problem: MachineError) -> Response {
+    let status = match problem {
+        MachineError::Unknown => StatusCode::NOT_FOUND,
+        MachineError::AdminRequired => StatusCode::FORBIDDEN,
+        MachineError::CheckBusy => StatusCode::TOO_MANY_REQUESTS,
+        MachineError::Policy | MachineError::Catalog => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::CONFLICT,
+    };
+    (status, Json(json!({"error": problem.report()}))).into_response()
+}
+
+async fn machine_list(State(app): State<Shared>, request: TailscaleRequest) -> Response {
+    let access = match machine_access(&app, &request).await {
+        Ok(access) => access,
+        Err(err) => return err.response(),
+    };
+    if !access.owner && !access.admin(&app.auth.lock().unwrap()) {
+        return machine_problem(MachineError::AdminRequired);
+    }
+    match app.sharing.list().await {
+        Ok(machines) => {
+            let admin = access.admin(&app.auth.lock().unwrap());
+            if !access.owner && !admin {
+                return machine_problem(MachineError::AdminRequired);
+            }
+            Json(json!({"canManage": admin, "machines": machines})).into_response()
+        }
+        Err(err) => machine_problem(err),
+    }
+}
+
+async fn machine_check(
+    State(app): State<Shared>,
+    request: TailscaleRequest,
+    Path(id): Path<String>,
+) -> Response {
+    if !request.same_origin() {
+        return forbidden();
+    }
+    let access = match machine_access(&app, &request).await {
+        Ok(access) => access,
+        Err(err) => return err.response(),
+    };
+    if !access.owner && !access.admin(&app.auth.lock().unwrap()) {
+        return machine_problem(MachineError::AdminRequired);
+    }
+    let result = app.sharing.check(&app.machines, &id, false).await;
+    if !access.owner && !access.admin(&app.auth.lock().unwrap()) {
+        return machine_problem(MachineError::AdminRequired);
+    }
+    match result {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => machine_problem(err),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfirmShare {
+    confirmed: bool,
+}
+
+async fn machine_share(
+    State(app): State<Shared>,
+    request: TailscaleRequest,
+    Path(id): Path<String>,
+    Json(input): Json<ConfirmShare>,
+) -> Response {
+    if !request.same_origin() {
+        return forbidden();
+    }
+    let access = match machine_access(&app, &request).await {
+        Ok(access) => access,
+        Err(err) => return err.response(),
+    };
+    if !access.admin(&app.auth.lock().unwrap()) {
+        return machine_problem(MachineError::AdminRequired);
+    }
+    if !input.confirmed {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "machine_share_confirmation_required",
+        );
+    }
+    let checked = match app.sharing.check(&app.machines, &id, true).await {
+        Ok(checked) => checked,
+        Err(err) => return machine_problem(err),
+    };
+    let auth = app.auth.lock().unwrap();
+    if !access.admin(&auth) {
+        return machine_problem(MachineError::AdminRequired);
+    }
+    match app.sharing.share(&app.machines, checked) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => machine_problem(err),
+    }
+}
+
+async fn machine_unshare(
+    State(app): State<Shared>,
+    request: TailscaleRequest,
+    Path(id): Path<String>,
+) -> Response {
+    if !request.same_origin() {
+        return forbidden();
+    }
+    let access = match machine_access(&app, &request).await {
+        Ok(access) => access,
+        Err(err) => return err.response(),
+    };
+    let auth = app.auth.lock().unwrap();
+    if !access.admin(&auth) {
+        return machine_problem(MachineError::AdminRequired);
+    }
+    match app.sharing.unshare(&app.machines, &id) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => machine_problem(err),
     }
 }
 
