@@ -20,7 +20,12 @@
       },
       "signature_base": "\"@method\": GET\n\"@path\": /api/session\n\"@query\": ?\n\"beardr-origin\": https://fixture.example.test\n\"beardr-host-id\": aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\"content-digest\": sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:\n\"authorization\": Beardr bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n\"@signature-params\": (\"@method\" \"@path\" \"@query\" \"beardr-origin\" \"beardr-host-id\" \"content-digest\" \"authorization\");created=1700000000;nonce=\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYX\";keyid=\"5cd252fb0ce8932436faf8ccd1040981b89ee4ad6b9fe9e2a2b7e71aacb27cd3\";alg=\"ecdsa-p256-sha256\";tag=\"beardr-app-http-v1\"",
       "signature_der_base64": "MEUCIEfodmz5/OjByyoogCMLi6P7OfvmaGMylvFJE7Y0mIRpAiEAzYxyaOH5LZid7dBOukSWRg/BbCAqSaYDjYX5yghRIEo=",
-      "signature_raw_base64": "R+h2bPn86MHLKiiAIwuLo/s5++ZoYzKW8UkTtjSYhGnNjHJo4fktmJ3t0E66RJZGD8FsICpJpgONhfnKCFEgSg=="
+      "signature_raw_base64": "R+h2bPn86MHLKiiAIwuLo/s5++ZoYzKW8UkTtjSYhGnNjHJo4fktmJ3t0E66RJZGD8FsICpJpgONhfnKCFEgSg==",
+      "der_integer_lengths": [
+        32,
+        33
+      ],
+      "high_s": true
     },
     {
       "id": "original_query",
@@ -37,7 +42,12 @@
       },
       "signature_base": "\"@method\": GET\n\"@path\": /api/keybindings\n\"@query\": ?path=%2Ftest%2Fa+b&hostId=local\n\"beardr-origin\": https://fixture.example.test\n\"beardr-host-id\": aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\"content-digest\": sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:\n\"authorization\": Beardr bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n\"@signature-params\": (\"@method\" \"@path\" \"@query\" \"beardr-origin\" \"beardr-host-id\" \"content-digest\" \"authorization\");created=1700000000;nonce=\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYX\";keyid=\"5cd252fb0ce8932436faf8ccd1040981b89ee4ad6b9fe9e2a2b7e71aacb27cd3\";alg=\"ecdsa-p256-sha256\";tag=\"beardr-app-http-v1\"",
       "signature_der_base64": "MEUCIQCRUuORVQVbOgLfVLaAwl4EftYTNi87UVgdPYXfvQxTPAIgNdYw5MjeedvU7bzJK4HBmLlhjD65PW6he+et+dVa/Gw=",
-      "signature_raw_base64": "kVLjkVUFWzoC31S2gMJeBH7WEzYvO1FYHT2F370MUzw11jDkyN5529TtvMkrgcGYuWGMPrk9bqF756351Vr8bA=="
+      "signature_raw_base64": "kVLjkVUFWzoC31S2gMJeBH7WEzYvO1FYHT2F370MUzw11jDkyN5529TtvMkrgcGYuWGMPrk9bqF756351Vr8bA==",
+      "der_integer_lengths": [
+        33,
+        32
+      ],
+      "high_s": false
     },
     {
       "id": "image",
@@ -56,7 +66,123 @@
       },
       "signature_base": "\"@method\": POST\n\"@path\": /api/pane/image\n\"@query\": ?hostId=local&terminalId=fixture\n\"beardr-origin\": https://fixture.example.test\n\"beardr-host-id\": aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\"content-digest\": sha-256=:BU7ewdAhH2JP7Qy8qdT5QAsOSRxDdCryxbCr6/DJkNg=:\n\"authorization\": Beardr bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n\"content-type\": application/octet-stream\n\"x-beardr-image-token\": cccccccccccccccccccccccccccccccc\n\"@signature-params\": (\"@method\" \"@path\" \"@query\" \"beardr-origin\" \"beardr-host-id\" \"content-digest\" \"authorization\" \"content-type\" \"x-beardr-image-token\");created=1700000000;nonce=\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYX\";keyid=\"5cd252fb0ce8932436faf8ccd1040981b89ee4ad6b9fe9e2a2b7e71aacb27cd3\";alg=\"ecdsa-p256-sha256\";tag=\"beardr-app-http-v1\"",
       "signature_der_base64": "MEUCIC9bqj2gpbDgGogg0ShyoeuTJDiDZkkHJf9ELKlVqoUTAiEAhbfWMsqBKgz4wxjcuacAD3xSmBPN7gw45TK2rBSh6dQ=",
-      "signature_raw_base64": "L1uqPaClsOAaiCDRKHKh65MkOINmSQcl/0QsqVWqhROFt9YyyoEqDPjDGNy5pwAPfFKYE83uDDjlMrasFKHp1A=="
+      "signature_raw_base64": "L1uqPaClsOAaiCDRKHKh65MkOINmSQcl/0QsqVWqhROFt9YyyoEqDPjDGNy5pwAPfFKYE83uDDjlMrasFKHp1A==",
+      "der_integer_lengths": [
+        32,
+        33
+      ],
+      "high_s": true
+    },
+    {
+      "id": "challenge_pair",
+      "method": "POST",
+      "target": "/api/app/v1/challenge",
+      "body_base64": "eyJwdXJwb3NlIjoicGFpciIsInB1YmxpY19rZXkiOiJNRmt3RXdZSEtvWkl6ajBDQVFZSUtvWkl6ajBEQVFjRFFnQUVheGZSOHVFc1FrZjR2T2JsWTZSQThuY0RmWUV0NnpPZzlLRTVSZGlZd3BaUDQwTGlfaHBfbTQ3bjYwcDhENTRXSzg0elYyc3hYczdMdGtCb043OVI5USJ9",
+      "headers": {
+        "beardr-origin": "https://fixture.example.test",
+        "beardr-host-id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "content-digest": "sha-256=:ByAvR35xkdcwTcwn+d0gCCjLL7K0y9HVAGDrLMpJ/r8=:",
+        "content-type": "application/json",
+        "signature-input": "beardr=(\"@method\" \"@path\" \"@query\" \"beardr-origin\" \"beardr-host-id\" \"content-digest\" \"content-type\");created=1700000000;nonce=\"AAECAwQFBgcICQoLDA0ODw\";keyid=\"5cd252fb0ce8932436faf8ccd1040981b89ee4ad6b9fe9e2a2b7e71aacb27cd3\";alg=\"ecdsa-p256-sha256\";tag=\"beardr-app-challenge-v1\"",
+        "signature": "beardr=:MWAE1k2r7aSKsjzlFz01JX9mEI1ftGDizsYOm4jyxwXdPK4iIfYnmD5HTSuvYgi0XIa8C995n3252ptJ+P50uw==:"
+      },
+      "signature_base": "\"@method\": POST\n\"@path\": /api/app/v1/challenge\n\"@query\": ?\n\"beardr-origin\": https://fixture.example.test\n\"beardr-host-id\": aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\"content-digest\": sha-256=:ByAvR35xkdcwTcwn+d0gCCjLL7K0y9HVAGDrLMpJ/r8=:\n\"content-type\": application/json\n\"@signature-params\": (\"@method\" \"@path\" \"@query\" \"beardr-origin\" \"beardr-host-id\" \"content-digest\" \"content-type\");created=1700000000;nonce=\"AAECAwQFBgcICQoLDA0ODw\";keyid=\"5cd252fb0ce8932436faf8ccd1040981b89ee4ad6b9fe9e2a2b7e71aacb27cd3\";alg=\"ecdsa-p256-sha256\";tag=\"beardr-app-challenge-v1\"",
+      "signature_der_base64": "MEUCIDFgBNZNq+2kirI85Rc9NSV/ZhCNX7Rg4s7GDpuI8scFAiEA3TyuIiH2J5g+R00rr2IItFyGvAvfeZ99udqbSfj+dLs=",
+      "signature_raw_base64": "MWAE1k2r7aSKsjzlFz01JX9mEI1ftGDizsYOm4jyxwXdPK4iIfYnmD5HTSuvYgi0XIa8C995n3252ptJ+P50uw==",
+      "der_integer_lengths": [
+        32,
+        33
+      ],
+      "high_s": true
+    },
+    {
+      "id": "challenge_request",
+      "method": "POST",
+      "target": "/api/app/v1/challenge",
+      "body_base64": "eyJwdXJwb3NlIjoicmVxdWVzdCJ9",
+      "headers": {
+        "beardr-origin": "https://fixture.example.test",
+        "beardr-host-id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "content-digest": "sha-256=:k9sqFBYFv3L6qGDByXa3mx2seita6PJeZIwjGSD9QSY=:",
+        "authorization": "Beardr bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "content-type": "application/json",
+        "signature-input": "beardr=(\"@method\" \"@path\" \"@query\" \"beardr-origin\" \"beardr-host-id\" \"content-digest\" \"authorization\" \"content-type\");created=1700000000;nonce=\"AAECAwQFBgcICQoLDA0ODw\";keyid=\"5cd252fb0ce8932436faf8ccd1040981b89ee4ad6b9fe9e2a2b7e71aacb27cd3\";alg=\"ecdsa-p256-sha256\";tag=\"beardr-app-challenge-v1\"",
+        "signature": "beardr=:QnhLxdL+XlIde4dT4APitXKqRYfJKWpBUS7hKirpgaWvdrlKhkfNQmy6mbgsdlh6iHSGLd57wJt3BdSIQ/0UPQ==:"
+      },
+      "signature_base": "\"@method\": POST\n\"@path\": /api/app/v1/challenge\n\"@query\": ?\n\"beardr-origin\": https://fixture.example.test\n\"beardr-host-id\": aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\"content-digest\": sha-256=:k9sqFBYFv3L6qGDByXa3mx2seita6PJeZIwjGSD9QSY=:\n\"authorization\": Beardr bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n\"content-type\": application/json\n\"@signature-params\": (\"@method\" \"@path\" \"@query\" \"beardr-origin\" \"beardr-host-id\" \"content-digest\" \"authorization\" \"content-type\");created=1700000000;nonce=\"AAECAwQFBgcICQoLDA0ODw\";keyid=\"5cd252fb0ce8932436faf8ccd1040981b89ee4ad6b9fe9e2a2b7e71aacb27cd3\";alg=\"ecdsa-p256-sha256\";tag=\"beardr-app-challenge-v1\"",
+      "signature_der_base64": "MEUCIEJ4S8XS/l5SHXuHU+AD4rVyqkWHySlqQVEu4Soq6YGlAiEAr3a5SoZHzUJsupm4LHZYeoh0hi3ee8CbdwXUiEP9FD0=",
+      "signature_raw_base64": "QnhLxdL+XlIde4dT4APitXKqRYfJKWpBUS7hKirpgaWvdrlKhkfNQmy6mbgsdlh6iHSGLd57wJt3BdSIQ/0UPQ==",
+      "der_integer_lengths": [
+        32,
+        33
+      ],
+      "high_s": true
+    },
+    {
+      "id": "pair",
+      "method": "POST",
+      "target": "/api/app/v1/pair",
+      "body_base64": "eyJzZWNyZXQiOiJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYiIsInB1YmxpY19rZXkiOiJNRmt3RXdZSEtvWkl6ajBDQVFZSUtvWkl6ajBEQVFjRFFnQUVheGZSOHVFc1FrZjR2T2JsWTZSQThuY0RmWUV0NnpPZzlLRTVSZGlZd3BaUDQwTGlfaHBfbTQ3bjYwcDhENTRXSzg0elYyc3hYczdMdGtCb043OVI5USIsImxhYmVsIjoiRml4dHVyZSJ9",
+      "headers": {
+        "beardr-origin": "https://fixture.example.test",
+        "beardr-host-id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "content-digest": "sha-256=:PyUYkzCEW25xUuG4iO742MbJN0zjguUzjlEk9sJ7CS0=:",
+        "content-type": "application/json",
+        "signature-input": "beardr=(\"@method\" \"@path\" \"@query\" \"beardr-origin\" \"beardr-host-id\" \"content-digest\" \"content-type\");created=1700000000;nonce=\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYX\";keyid=\"5cd252fb0ce8932436faf8ccd1040981b89ee4ad6b9fe9e2a2b7e71aacb27cd3\";alg=\"ecdsa-p256-sha256\";tag=\"beardr-app-pair-v1\"",
+        "signature": "beardr=:juyjQEZLPGpY/MeFluFmhHDQkW83yvE4M3TCkELY+CiEWwpmclTfJSSrh8ECb0Q6wjTjKBS6P0TZYWpKq/cYEA==:"
+      },
+      "signature_base": "\"@method\": POST\n\"@path\": /api/app/v1/pair\n\"@query\": ?\n\"beardr-origin\": https://fixture.example.test\n\"beardr-host-id\": aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\"content-digest\": sha-256=:PyUYkzCEW25xUuG4iO742MbJN0zjguUzjlEk9sJ7CS0=:\n\"content-type\": application/json\n\"@signature-params\": (\"@method\" \"@path\" \"@query\" \"beardr-origin\" \"beardr-host-id\" \"content-digest\" \"content-type\");created=1700000000;nonce=\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYX\";keyid=\"5cd252fb0ce8932436faf8ccd1040981b89ee4ad6b9fe9e2a2b7e71aacb27cd3\";alg=\"ecdsa-p256-sha256\";tag=\"beardr-app-pair-v1\"",
+      "signature_der_base64": "MEYCIQCO7KNARks8alj8x4WW4WaEcNCRbzfK8TgzdMKQQtj4KAIhAIRbCmZyVN8lJKuHwQJvRDrCNOMoFLo/RNlhakqr9xgQ",
+      "signature_raw_base64": "juyjQEZLPGpY/MeFluFmhHDQkW83yvE4M3TCkELY+CiEWwpmclTfJSSrh8ECb0Q6wjTjKBS6P0TZYWpKq/cYEA==",
+      "der_integer_lengths": [
+        33,
+        33
+      ],
+      "high_s": true
+    },
+    {
+      "id": "ws_terminal_short_r_high_s",
+      "method": "GET",
+      "target": "/api/ws",
+      "body_base64": "",
+      "headers": {
+        "beardr-origin": "https://fixture.example.test",
+        "beardr-host-id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "content-digest": "sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:",
+        "authorization": "Beardr bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "signature-input": "beardr=(\"@method\" \"@path\" \"@query\" \"beardr-origin\" \"beardr-host-id\" \"content-digest\" \"authorization\");created=1700000000;nonce=\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYX\";keyid=\"5cd252fb0ce8932436faf8ccd1040981b89ee4ad6b9fe9e2a2b7e71aacb27cd3\";alg=\"ecdsa-p256-sha256\";tag=\"beardr-app-ws-v1\"",
+        "signature": "beardr=:ADMcJcchdJPD0C6bE8koHdFHdVQUQMm4ZtHgxDS3S9O5v6KitEXUXYtgRcPgGZWH0fQ1xiDWgudbaB2rae6Agw==:"
+      },
+      "signature_base": "\"@method\": GET\n\"@path\": /api/ws\n\"@query\": ?\n\"beardr-origin\": https://fixture.example.test\n\"beardr-host-id\": aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\"content-digest\": sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:\n\"authorization\": Beardr bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n\"@signature-params\": (\"@method\" \"@path\" \"@query\" \"beardr-origin\" \"beardr-host-id\" \"content-digest\" \"authorization\");created=1700000000;nonce=\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYX\";keyid=\"5cd252fb0ce8932436faf8ccd1040981b89ee4ad6b9fe9e2a2b7e71aacb27cd3\";alg=\"ecdsa-p256-sha256\";tag=\"beardr-app-ws-v1\"",
+      "signature_der_base64": "MEQCHzMcJcchdJPD0C6bE8koHdFHdVQUQMm4ZtHgxDS3S9MCIQC5v6KitEXUXYtgRcPgGZWH0fQ1xiDWgudbaB2rae6Agw==",
+      "signature_raw_base64": "ADMcJcchdJPD0C6bE8koHdFHdVQUQMm4ZtHgxDS3S9O5v6KitEXUXYtgRcPgGZWH0fQ1xiDWgudbaB2rae6Agw==",
+      "der_integer_lengths": [
+        31,
+        33
+      ],
+      "high_s": true
+    },
+    {
+      "id": "ws_graphics",
+      "method": "GET",
+      "target": "/api/graphics",
+      "body_base64": "",
+      "headers": {
+        "beardr-origin": "https://fixture.example.test",
+        "beardr-host-id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "content-digest": "sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:",
+        "authorization": "Beardr bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "signature-input": "beardr=(\"@method\" \"@path\" \"@query\" \"beardr-origin\" \"beardr-host-id\" \"content-digest\" \"authorization\");created=1700000000;nonce=\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYX\";keyid=\"5cd252fb0ce8932436faf8ccd1040981b89ee4ad6b9fe9e2a2b7e71aacb27cd3\";alg=\"ecdsa-p256-sha256\";tag=\"beardr-app-ws-v1\"",
+        "signature": "beardr=:D+N1i6D84ExQj4crA/NUqR5xyTuaSHQCNnI4uWOcMb8rbkaZ5brI4IMVNX4sShCA8PVn6Y+9w1LGZuYLofn2yw==:"
+      },
+      "signature_base": "\"@method\": GET\n\"@path\": /api/graphics\n\"@query\": ?\n\"beardr-origin\": https://fixture.example.test\n\"beardr-host-id\": aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\"content-digest\": sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:\n\"authorization\": Beardr bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n\"@signature-params\": (\"@method\" \"@path\" \"@query\" \"beardr-origin\" \"beardr-host-id\" \"content-digest\" \"authorization\");created=1700000000;nonce=\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYX\";keyid=\"5cd252fb0ce8932436faf8ccd1040981b89ee4ad6b9fe9e2a2b7e71aacb27cd3\";alg=\"ecdsa-p256-sha256\";tag=\"beardr-app-ws-v1\"",
+      "signature_der_base64": "MEQCIA/jdYug/OBMUI+HKwPzVKkecck7mkh0AjZyOLljnDG/AiArbkaZ5brI4IMVNX4sShCA8PVn6Y+9w1LGZuYLofn2yw==",
+      "signature_raw_base64": "D+N1i6D84ExQj4crA/NUqR5xyTuaSHQCNnI4uWOcMb8rbkaZ5brI4IMVNX4sShCA8PVn6Y+9w1LGZuYLofn2yw==",
+      "der_integer_lengths": [
+        32,
+        32
+      ],
+      "high_s": false
     }
   ],
   "reject": [
@@ -158,6 +284,61 @@
         "beardr-other",
         "test"
       ]
+    },
+    {
+      "id": "ws_tag_replaced_with_http",
+      "from": "ws_terminal_short_r_high_s",
+      "header_set": [
+        "signature-input",
+        "beardr=(\"@method\" \"@path\" \"@query\" \"beardr-origin\" \"beardr-host-id\" \"content-digest\" \"authorization\");created=1700000000;nonce=\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYX\";keyid=\"5cd252fb0ce8932436faf8ccd1040981b89ee4ad6b9fe9e2a2b7e71aacb27cd3\";alg=\"ecdsa-p256-sha256\";tag=\"beardr-app-http-v1\""
+      ]
+    },
+    {
+      "id": "http_tag_replaced_with_ws",
+      "from": "empty",
+      "header_set": [
+        "signature-input",
+        "beardr=(\"@method\" \"@path\" \"@query\" \"beardr-origin\" \"beardr-host-id\" \"content-digest\" \"authorization\");created=1700000000;nonce=\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYX\";keyid=\"5cd252fb0ce8932436faf8ccd1040981b89ee4ad6b9fe9e2a2b7e71aacb27cd3\";alg=\"ecdsa-p256-sha256\";tag=\"beardr-app-ws-v1\""
+      ]
+    },
+    {
+      "id": "created_leading_zero",
+      "from": "empty",
+      "header_set": [
+        "signature-input",
+        "beardr=(\"@method\" \"@path\" \"@query\" \"beardr-origin\" \"beardr-host-id\" \"content-digest\" \"authorization\");created=01700000000;nonce=\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYX\";keyid=\"5cd252fb0ce8932436faf8ccd1040981b89ee4ad6b9fe9e2a2b7e71aacb27cd3\";alg=\"ecdsa-p256-sha256\";tag=\"beardr-app-http-v1\""
+      ]
+    },
+    {
+      "id": "json_charset",
+      "from": "challenge_pair",
+      "header_set": [
+        "content-type",
+        "application/json; charset=utf-8"
+      ]
+    }
+  ],
+  "format": {
+    "valid": "Sign signature_base as UTF-8 with SHA256withECDSA. Decode body_base64 as exact wire bytes. DER lengths include any required sign octet. Strip a required leading zero from a 33-byte positive integer, and left-pad short integers with zeros to 32 bytes each. Send r || s, not DER. ECDSA signatures need not be byte-identical when generated with another nonce. WS examples contain the signed headers only; add normal unsigned HTTP upgrade headers.",
+    "reject": "Copy valid[from] and apply the one indicated mutation without resigning; header_append adds another field with the same name.",
+    "reject_der": "Reject the encoded DER as a P-256 signature; do not truncate or mask integers to make them fit."
+  },
+  "reject_der": [
+    {
+      "id": "negative_r",
+      "der_base64": "MAYCAYACAQE="
+    },
+    {
+      "id": "nonminimal_sign_padding",
+      "der_base64": "MAcCAgABAgEB"
+    },
+    {
+      "id": "oversized_r",
+      "der_base64": "MCYCIQEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIBAQ=="
+    },
+    {
+      "id": "zero_r",
+      "der_base64": "MAYCAQACAQE="
     }
   ]
 }

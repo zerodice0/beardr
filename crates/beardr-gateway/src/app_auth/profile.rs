@@ -394,11 +394,31 @@ mod tests {
                 .decode(example["signature_der_base64"].as_str().unwrap())
                 .unwrap();
             let raw = Signature::from_der(&der).unwrap();
+            let r_length = der[3];
+            let s_length = der[5 + usize::from(r_length)];
+            assert_eq!(
+                example["der_integer_lengths"],
+                serde_json::json!([r_length, s_length])
+            );
+            assert_eq!(example["high_s"], raw.normalize_s().is_some());
+            if example["id"] == "ws_terminal_short_r_high_s" {
+                assert!(r_length <= 31 && s_length == 33 && raw.normalize_s().is_some());
+            }
             assert_eq!(
                 STANDARD.encode(raw.to_bytes()),
                 example["signature_raw_base64"]
             );
             assert_eq!(raw, signed.signature);
+        }
+        for reject in fixtures["reject_der"].as_array().unwrap() {
+            let der = STANDARD
+                .decode(reject["der_base64"].as_str().unwrap())
+                .unwrap();
+            assert!(
+                Signature::from_der(&der).is_err(),
+                "unexpected DER success: {}",
+                reject["id"]
+            );
         }
         for reject in fixtures["reject"].as_array().unwrap() {
             let example = examples
