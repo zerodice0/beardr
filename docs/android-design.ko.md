@@ -109,7 +109,7 @@ Material 3 구성 요소를 쓸 때를 위해 `darkColorScheme`도 같은 값으
 | 헤더 높이 | 48dp + 상태 표시줄 inset | |
 | 키캡 | 그린 높이 28dp, 터치 48dp, 최소 폭 48dp, 좌우 안쪽 8dp(600dp 이상 10dp) | |
 | 드로어 폭 | min(320dp, 화면 폭 − 48dp) | |
-| 레일 폭 | 264dp | 1024dp 이상 |
+| 레일 폭 | 264dp | Android 840dp 이상 |
 | 대화상자 폭 | 에이전트 선택 min(544dp, 폭 − 24dp), 키 편집기 min(560dp, 폭 − 16dp), 기타 min(448dp, 폭 − 24dp) | |
 | 반경 | 키캡 5dp, 버튼·입력란 6dp, 행·헤더 누름·면 8dp, 대화상자·안내 상자 10dp | |
 | 선 | 1dp. 비활성 키캡은 1dp 점선. 편집기 키캡 미리보기는 아래 2dp | |
@@ -138,10 +138,10 @@ Material 3 구성 요소를 쓸 때를 위해 `darkColorScheme`도 같은 값으
 |---|---|---|---|
 | UI 글꼴 | `'Noto Sans KR', 'Noto Sans CJK KR', system-ui`. 파일을 싣지 않고 시스템 글꼴을 쓴다 | `FontFamily.Default` | 같은 휴대전화에서 웹도 시스템 한글 글꼴로 그려지므로 시스템 글꼴을 쓰는 쪽이 웹과 같다. 앱에 싣지 않는다 |
 | UI 고정폭 | `ui-monospace, 'Cascadia Mono', 'DejaVu Sans Mono', monospace` | `FontFamily.Monospace` | 시스템 글꼴. 키 바 짧은 표기, 머신 행, 코드 표시, 열×행 안내에 쓴다 |
-| 터미널 | D2KodingLigature Nerd Font Mono Regular/Bold(Nerd Fonts v3.5.1, WOFF2) | 현재 앱은 공식 D2Coding 1.4.0 Regular/Bold와 `Herdr Symbols`를 `res/font`에 싣고 네이티브 렌더러에 바이트로 넘긴다 | 모두 OFL-1.1이다(Herdr Symbols의 아이콘 세트별 출처는 `THIRD_PARTY_NOTICES.md`). OFL 원문과 출처 파일을 APK `assets/licenses/`에 함께 넣는다. 글꼴 이름을 바꾸지 않고, 글꼴만 따로 팔지 않는다 |
+| 터미널 | D2KodingLigature Nerd Font Mono Regular/Bold(Nerd Fonts v3.5.1, WOFF2) | 같은 Nerd Fonts v3.5.1 Regular/Bold를 TTF로 `res/font`에 싣고, `Herdr Symbols` 폴백과 함께 네이티브 렌더러에 바이트로 넘긴다 | 모두 OFL-1.1이다(Herdr Symbols의 아이콘 세트별 출처는 `THIRD_PARTY_NOTICES.md`). OFL 원문과 출처 파일을 APK `assets/licenses/`에 함께 넣는다. 글꼴 이름을 바꾸지 않고, 글꼴만 따로 팔지 않는다 |
 
 - 터미널 글꼴은 Compose `Text`에 쓰지 않는다. GL 렌더러와 IME 조합 표시(`TerminalInputView`)만 쓴다.
-- 웹과 앱의 터미널 글꼴 파일이 다르다. Nerd 아이콘과 합자 모양이 조금 다를 수 있다. 같은 파일로 맞출지는 9절에서 확인한다.
+- 웹과 앱은 같은 원본을 쓴다. WOFF2와 TTF의 컨테이너 및 두 렌더러의 차이 때문에 모양을 비교하는 실기기 시험은 별도로 한다.
 
 ## 4. 공통 구성 요소
 
@@ -264,7 +264,7 @@ Material 물결(ripple)은 쓰지 않는다. 눌림은 위 표의 바탕색 변�
 
 ### 5.2 드로어와 레일 (`02`, `14`)
 
-같은 내용(`PanePanel`)을 좁은 화면에서는 드로어로, 1024dp 이상에서는 고정 레일로 보인다(웹의 `max-width: 1023px` 기준과 같다). 폴더블 안쪽 화면 세로(약 884dp)는 드로어다(`15`).
+같은 내용(`PanePanel`)을 좁은 화면에서는 드로어로, 840dp 이상에서는 고정 레일로 보인다. 웹의 기준은 1024px이므로 884px인 웹 캡처(`15`)에는 드로어가 보이지만, 같은 논리 폭의 Android 폴더블에는 9절 결정에 따라 레일이 보인다.
 
 - 드로어: 왼쪽에서 열린다. 폭 min(320dp, 화면 − 48dp), 바탕 `bezel`, 오른쪽 1dp `seamStrong`, 배경막 `scrimDrawer`. 열 때 목록을 새로 고친다.
 - 레일: 폭 264dp, 오른쪽 1dp `seam`, 헤더·칩 줄·터미널 왼쪽에 놓인다.
@@ -379,7 +379,7 @@ Material 물결(ripple)은 쓰지 않는다. 눌림은 위 표의 바탕색 변�
 
 ### 6.4 넓은 화면과 폴더블
 
-- 폭 1024dp 이상: 레일 고정(5.2절). 그 미만: 드로어. 웹과 같은 기준이다.
+- 폭 840dp 이상: 레일 고정(5.2절). 그 미만: 드로어. 웹의 1024px 기준과는 다르다.
 - 600dp 이상: 터미널 여백과 키 바 좌우 여백을 넓힌다(5.1절).
 - 펼침·접힘과 회전에서 Activity를 다시 만들지 않거나, 다시 만들어도 연결과 터미널 View를 유지한다. 현재 pane, 드로어·설정 열림, 키 바 접힘 상태는 `rememberSaveable`로 지킨다.
 
@@ -436,7 +436,7 @@ BeardrTheme
    ├─ HostListScreen / AddHostScreen / QrScanScreen / ManualEntryScreen / InstallGuideScreen
    ├─ ConfirmHostScreen → DiagnosticsScreen
    ├─ WorkbenchScreen
-   │  ├─ (폭 ≥ 1024dp) Row { PanePanel(rail), WorkbenchColumn }
+   │  ├─ (폭 ≥ 840dp) Row { PanePanel(rail), WorkbenchColumn }
    │  └─ (그 외) ModalNavigationDrawer(PanePanel) { WorkbenchColumn }
    │     WorkbenchColumn: TopBar → PaneChips → Box { TerminalHost, ConnectionBanner, TerminalOverlays } → KeyDeck
    ├─ SettingsScreen (WorkbenchScreen 위에 덮는다. 터미널 View는 구성에서 빼지 않는다)
