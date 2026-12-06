@@ -936,9 +936,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
         space.className = workspace.indented ? 'space worktree' : 'space';
         const row = document.createElement('div');
         row.className = 'space-row';
-        const spaceState = agentStatus(workspace.name.agentStatus);
-        row.append(span('ws-label', workspaceName(workspace.name)), glyph(spaceState));
-        if (spaceState) row.title = statusNames[spaceState];
+        row.append(span('ws-label', workspaceName(workspace.name)));
         space.append(row);
         spaces.append(space);
         if (!workspace.items.length) {

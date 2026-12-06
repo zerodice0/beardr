@@ -188,7 +188,7 @@ button:not(:disabled):hover { border-color: rgba(255, 255, 255, .24); }
 .host-state { margin-inline-start: auto; color: var(--faint); font: 400 var(--text-caption)/1.4 'Noto Sans KR', 'Noto Sans CJK KR', system-ui, sans-serif; text-align: end; }
 .space-row { display: flex; align-items: center; gap: 6px; min-width: 0; padding: 8px 8px 2px; color: var(--dim); font-size: var(--text-meta); font-weight: 600; }
 .space-row .ws-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.space-row .state-glyph { margin-inline-start: auto; }
+.space-row .state-glyph { display: none; }
 .space.worktree { margin-inline-start: 16px; border-inline-start: 1px solid var(--seam-strong); }
 .empty-workspace { display: block; padding-inline: 8px; color: var(--faint); font-size: var(--text-meta); }
 .tab > ul { padding-inline-start: 18px; }
