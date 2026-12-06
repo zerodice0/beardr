@@ -939,14 +939,28 @@ export async function start(transport: Transport, options: { demo?: boolean; che
       const spaces = document.createElement('ul');
       section.append(head, spaces);
       tree.append(section);
+      let parentSpace: HTMLLIElement | undefined;
+      let worktrees: HTMLUListElement | undefined;
       for (const workspace of workspaceRows(listed.get(machine.id)?.items ?? [])) {
         const space = document.createElement('li');
-        space.className = workspace.indented ? 'space worktree' : 'space';
+        space.className = 'space';
+        if (workspace.indented && parentSpace) {
+          if (!worktrees) {
+            worktrees = document.createElement('ul');
+            worktrees.className = 'worktrees';
+            parentSpace.append(worktrees);
+          }
+          space.classList.add('worktree');
+          worktrees.append(space);
+        } else {
+          parentSpace = space;
+          worktrees = undefined;
+          spaces.append(space);
+        }
         const row = document.createElement('div');
         row.className = 'space-row';
         row.append(span('ws-label', workspaceName(workspace.name)));
         space.append(row);
-        spaces.append(space);
         if (!workspace.items.length) {
           space.append(span('empty-workspace', '열 수 있는 pane 없음'));
           continue;

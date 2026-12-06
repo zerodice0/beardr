@@ -83,11 +83,42 @@ export async function checkSidebar(browser: Browser, origin: string) {
 
   const desktop = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   try {
+    await desktop.route('**/src/bootstrap.ts', route => route.fulfill({ contentType: 'application/javascript', body: `
+      import { FakeTransport } from '/src/fake-transport.ts';
+      import { start, showStartupError } from '/src/main.ts';
+      const transport = new FakeTransport();
+      const panes = await transport.listPanes();
+      for (const pane of panes.filter(pane => pane.host.id === 'local')) {
+        if (pane.paneId === 'p3') pane.workspace = { ...pane.workspace, id: 'linked', label: 'linked',
+          worktree: { repoKey: 'repo', isLinkedWorktree: true } };
+        else if (pane.paneId === 'p4') pane.workspace = { ...pane.workspace, id: 'other', label: 'other' };
+        else pane.workspace = { ...pane.workspace, worktree: { repoKey: 'repo', isLinkedWorktree: false } };
+      }
+      transport.listPanes = async () => panes;
+      for (const id of ['workbench', 'pane-toggle']) document.getElementById(id).hidden = false;
+      document.getElementById('access-screen').hidden = true;
+      start(transport, { demo: true }).catch(showStartupError);` }));
     await desktop.goto(origin);
     await desktop.locator('#connection-indicator[data-ready="true"]').waitFor();
     const panel = desktop.locator('#pane-panel');
     assert.equal(await panel.isVisible(), true);
     assert.equal(await desktop.locator('#pane-menu').isVisible(), false);
+    // Linked worktrees remain inside the parent surface; unrelated workspaces start a new one.
+    const spaces = panel.locator('.host').first().locator(':scope > ul > .space');
+    assert.equal(await spaces.count(), 2);
+    const parent = spaces.first();
+    const linked = parent.locator(':scope > .worktrees > .worktree');
+    assert.equal(await linked.locator('.ws-label').textContent(), 'linked');
+    assert.equal(await linked.evaluate(el => getComputedStyle(el).backgroundColor), 'rgba(0, 0, 0, 0)');
+    assert.notEqual(await parent.evaluate(el => getComputedStyle(el).backgroundColor), 'rgba(0, 0, 0, 0)');
+    const firstBox = (await parent.boundingBox())!;
+    const nextBox = (await spaces.last().boundingBox())!;
+    assert.equal(nextBox.y - firstBox.y - firstBox.height, 6);
+    const choice = linked.getByRole('button', { name: 'Claude Code', exact: true });
+    assert.ok((await choice.boundingBox())!.height >= 44);
+    await parent.getByRole('button', { name: '셸', exact: true }).focus();
+    await desktop.keyboard.press('Tab');
+    assert.equal(await choice.evaluate(el => el === document.activeElement && el.matches(':focus-visible')), true);
     await desktop.screenshot({ path: join(evidence, 'desktop-rail.png') });
     await openSettings(desktop);
     assert.equal(await panel.isVisible(), true);

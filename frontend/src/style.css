@@ -180,21 +180,22 @@ button:not(:disabled):hover { border-color: rgba(255, 255, 255, .24); }
 .inline-images label { display: flex; align-items: center; gap: 8px; min-height: var(--touch); }
 .inline-images p { margin-block: 6px; text-wrap: pretty; }
 .inline-images p:empty, #push-status:empty, .device-settings:has(#manage-devices[hidden]) { display: none; }
-/* Machine → workspace → tab → pane; only named tabs have a heading row. */
+/* Machine → workspace (including linked worktrees) → tab → pane. */
 .tree, .tree ul { list-style: none; padding-left: 0; }
 .host + .host { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--seam); }
 .host-row { display: flex; align-items: baseline; gap: 8px; padding: 8px 8px 2px; color: var(--glyph); font: 600 var(--text-meta)/1.4 var(--mono); }
 .host-name { min-width: 0; overflow-wrap: anywhere; }
 .host-state { margin-inline-start: auto; color: var(--faint); font: 400 var(--text-caption)/1.4 'Noto Sans KR', 'Noto Sans CJK KR', system-ui, sans-serif; text-align: end; }
-.space-row { display: flex; align-items: center; gap: 6px; min-width: 0; padding: 8px 8px 2px; color: var(--dim); font-size: var(--text-meta); font-weight: 600; }
+.space:not(.worktree) { margin-block-start: 6px; padding-block-end: 2px; border-radius: 8px; background: rgba(255, 255, 255, .028); }
+.space-row { display: flex; align-items: center; gap: 6px; min-width: 0; padding: 8px 8px 0; color: var(--dim); font-size: var(--text-meta); font-weight: 600; }
 .space-row .ws-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .space-row .state-glyph { display: none; }
-.space.worktree { margin-inline-start: 16px; border-inline-start: 1px solid var(--seam-strong); }
+.tree .worktrees { margin-block-start: 2px; margin-inline-start: 13px; padding-inline-start: 4px; border-inline-start: 1px solid var(--seam-strong); }
+.worktree + .worktree { margin-block-start: 2px; }
 .empty-workspace { display: block; padding-inline: 8px; color: var(--faint); font-size: var(--text-meta); }
-.tab > ul { padding-inline-start: 18px; }
 .tab + .tab { margin-top: 4px; }
-.tab-row { display: block; padding: 6px 8px 0 26px; color: var(--faint); font-size: var(--text-caption); overflow-wrap: anywhere; }
-.pane-choice { position: relative; display: grid; gap: 1px; width: 100%; min-height: 40px; padding: 6px 8px; text-align: left; border-color: transparent; background: transparent; color: var(--dim); }
+.tab-row { display: block; padding: 4px 8px 0 26px; color: var(--faint); font-size: var(--text-caption); overflow-wrap: anywhere; }
+.pane-choice { position: relative; display: grid; gap: 1px; width: 100%; min-height: var(--touch); padding: 6px 8px; text-align: left; border-color: transparent; background: transparent; color: var(--dim); }
 .pane-choice:not(:disabled):hover { border-color: transparent; background: var(--key); }
 .pane-choice:disabled { opacity: .6; cursor: default; }
 .pane-choice[aria-current='true'] { background: var(--key); box-shadow: inset 0 0 0 1px rgba(145, 221, 203, .3); }
@@ -202,6 +203,7 @@ button:not(:disabled):hover { border-color: rgba(255, 255, 255, .24); }
 .choice-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--glyph); }
 .pane-choice[aria-current='true'] .choice-name { font-weight: 650; }
 .choice-summary { padding-left: 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--faint); font-size: var(--text-meta); }
+.pane-choice:is([aria-current='true'], :not(:disabled):hover) .choice-summary { color: #809395; }
 /* herdr's agent colour, as a short tick at the row's edge. */
 .pane-choice[data-color]::before { content: ''; position: absolute; left: 0; top: 10px; bottom: 10px; width: 2px; border-radius: 1px; background: var(--tick); opacity: .85; }
 .pane-choice[data-color='red'] { --tick: #f7768e; }
@@ -341,7 +343,6 @@ input, select { min-height: 36px; padding: 6px 8px; width: 100%; min-width: 0; b
   /* Keeps iOS Safari from zooming into a focused field, including Ghostty's hidden input. */
   input, select { min-height: var(--touch); }
   input, select, #terminal textarea { font-size: 16px; }
-  .pane-choice { min-height: var(--touch); }
   .pane-heading { min-height: 0; }
 }
 @media (max-width: 599px) {
