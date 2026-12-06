@@ -41,17 +41,40 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
     }
     private var connection: TerminalConnection? = null
     private var cursor = intArrayOf(-1, -1, 0, 0)
+    private val selection = TerminalTouchSelection(this, surface)
     var cellSize = intArrayOf(1, 1)
+        set(value) {
+            if (!field.contentEquals(value)) selection.clear()
+            field = value
+            selection.cellWidth = value[0].coerceAtLeast(1)
+            selection.cellHeight = value[1].coerceAtLeast(1)
+        }
     private var startX = 0f
     private var startY = 0f
+    private var lastX = 0f
     private var lastY = 0f
+    private var scrollY = 0f
     private var dragging = false
+    private var dismissSelection = false
+    private var downTime = 0L
+    private val hold = Runnable { if (!dragging && pinch == null) selection.start(lastX, lastY) }
     private data class Pinch(val first: Int, val second: Int, val span: Float, val base: Int,
         val x: Float, val y: Float, var preview: Float = base.toFloat(), var lifted: Boolean = false,
         var cancelled: Boolean = false)
     private var pinch: Pinch? = null
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
-    init { addView(surface, LayoutParams(-1, -1)); addView(preedit, LayoutParams(-2, -2)) }
+    init {
+        addView(surface, LayoutParams(-1, -1))
+        addView(selection.highlight, LayoutParams(-1, -1))
+        addView(preedit, LayoutParams(-2, -2))
+        addView(selection.button, LayoutParams(-2, -2))
+    }
+    fun clearSelection() { removeCallbacks(hold); selection.clear() }
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        clearSelection()
+    }
+    override fun onDetachedFromWindow() { clearSelection(); super.onDetachedFromWindow() }
     fun cursor(rect: IntArray) { cursor = rect; updateCursor() }
     private fun updateCursor() {
         val composition = connection?.preedit().orEmpty()
@@ -67,6 +90,7 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
         imm.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
     }
     fun closeEditor() {
+        clearSelection()
         pinch?.let { cancelPreview(it) }
         connection?.discard(); connection = null
         imm.hideSoftInputFromWindow(windowToken, 0)
@@ -80,26 +104,52 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
         connection?.discard()
         return TerminalConnection().also { connection = it }
     }
-    override fun onInterceptTouchEvent(ev: MotionEvent) = true
+    private fun insideCursor(x: Float, y: Float) = cursor[0] >= 0 && x >= cursor[0] && x <= cursor[0] + cursor[2] &&
+        y >= cursor[1] && y <= cursor[1] + cursor[3]
+
+    override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked != MotionEvent.ACTION_DOWN) return false
+        val button = selection.button
+        return button.visibility != VISIBLE || ev.x < button.left || ev.x >= button.right || ev.y < button.top || ev.y >= button.bottom
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (event.actionMasked == MotionEvent.ACTION_DOWN) { cancelPinch(); onInteract() }
+        val action = event.actionMasked
+        if (action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_CANCEL) clearSelection()
+        if (action == MotionEvent.ACTION_DOWN) { cancelPinch(); onInteract() }
         if (handlePinch(event)) return true
-        when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> { startX = event.x; startY = event.y; lastY = event.y; dragging = false }
+        val moved = abs(event.y - startY) > slop || abs(event.x - startX) > slop
+        when (action) {
+            MotionEvent.ACTION_DOWN -> {
+                dismissSelection = selection.visible
+                clearSelection()
+                startX = event.x; startY = event.y; lastX = event.x; lastY = event.y; scrollY = event.y
+                downTime = event.eventTime
+                dragging = false
+                postDelayed(hold, 500)
+            }
             MotionEvent.ACTION_MOVE -> {
-                if (abs(event.y - startY) > slop || abs(event.x - startX) > slop) dragging = true
-                if (dragging) {
-                    val steps = ((lastY - event.y) / cellSize[1].coerceAtLeast(1)).toInt().coerceIn(-32, 32)
+                lastX = event.x; lastY = event.y
+                if (moved) { dragging = true; removeCallbacks(hold) }
+                if (selection.active) {
+                    if (dragging) selection.extend(event.x, event.y)
+                } else if (dragging) {
+                    val steps = ((scrollY - event.y) / cellSize[1].coerceAtLeast(1)).toInt().coerceIn(-32, 32)
                     if (steps != 0) {
-                        lastY -= steps * cellSize[1]
+                        scrollY -= steps * cellSize[1]
                         // Dragging the content down reveals older rows (wheel up).
                         onScroll(-steps, (event.x / cellSize[0]).toInt().coerceAtLeast(0), (event.y / cellSize[1]).toInt().coerceAtLeast(0))
                     }
                 }
             }
-            MotionEvent.ACTION_UP -> if (!dragging && abs(event.y - startY) <= slop && abs(event.x - startX) <= slop &&
-                event.x >= cursor[0] && event.x <= cursor[0] + cursor[2] &&
-                event.y >= cursor[1] && event.y <= cursor[1] + cursor[3]) performClick()
+            MotionEvent.ACTION_UP -> {
+                removeCallbacks(hold)
+                if (selection.active) {
+                    if (dragging || moved) selection.extend(event.x, event.y)
+                    selection.finish()
+                } else if (!dismissSelection && !dragging && !moved && event.eventTime - downTime <= 300 &&
+                    insideCursor(startX, startY) && insideCursor(event.x, event.y)) performClick()
+            }
         }
         return true
     }

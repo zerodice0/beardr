@@ -56,7 +56,10 @@ internal class TerminalScreen(private val activity: Activity, private val record
 
         override fun scrollOffset(offset: Long) {
             scrolledBack = offset > 0
-            if (::surface.isInitialized) surface.graphicsScroll = offset
+            if (::surface.isInitialized) {
+                if (surface.graphicsScroll != offset) input.clearSelection()
+                surface.graphicsScroll = offset
+            }
         }
         override fun clearGraphics(epoch: Long) { if (::surface.isInitialized) surface.clearGraphics(epoch) }
         override fun renderGraphics(epoch: Long, frame: GraphicsFrame, consumed: (GraphicsResult?) -> Unit) =

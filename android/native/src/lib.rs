@@ -5,7 +5,7 @@ mod procedural;
 mod renderer;
 mod terminal;
 
-use jni::{objects::{JByteArray, JClass, JIntArray}, sys::{jfloat, jint, jintArray}, JNIEnv};
+use jni::{objects::{JByteArray, JClass, JIntArray}, sys::{jbyteArray, jfloat, jint, jintArray}, JNIEnv};
 use std::{cell::RefCell, ffi::{c_char, c_void, CString}, ptr::null_mut};
 use crate::{paint::cell_metrics, renderer::Renderer, terminal::{Terminal, BACKGROUND}};
 
@@ -96,6 +96,12 @@ extern "system" fn Java_io_github_zerodice0_beardr_NativeBridge_graphics(mut env
         })
     })();
     report(&mut env, result);
+}
+#[no_mangle]
+extern "system" fn Java_io_github_zerodice0_beardr_NativeBridge_textGrid(env: JNIEnv, _: JClass) -> jbyteArray {
+    let mut bytes = Vec::new();
+    if surface(|s| { bytes = s.terminal.text_grid()?; Ok(()) }).is_err() { return null_mut(); }
+    env.byte_array_from_slice(&bytes).map_or(null_mut(), |array| array.into_raw())
 }
 #[no_mangle]
 extern "system" fn Java_io_github_zerodice0_beardr_NativeBridge_draw(mut env: JNIEnv, _: JClass,

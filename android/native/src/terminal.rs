@@ -72,6 +72,35 @@ impl Terminal {
             value: GhosttyTerminalScrollViewportValue { _padding: [delta as i64 as u64, 0] },
         }); }
     }
+    pub fn text_grid(&mut self) -> Result<Vec<u8>, String> {
+        self.snapshot()?;
+        let Frame { width, height, cells, .. } = &self.frame;
+        let mut data = Vec::with_capacity(4 + usize::from(*height) + cells.len() * 4);
+        data.extend(width.to_le_bytes());
+        data.extend(height.to_le_bytes());
+        for y in 0..usize::from(*height) {
+            let mut grid = GhosttyGridRef { size: size_of::<GhosttyGridRef>(), ..Default::default() };
+            let mut row = 0;
+            let mut wrapped = false;
+            let point = GhosttyPoint { tag: GHOSTTY_POINT_TAG_VIEWPORT,
+                value: GhosttyPointValue { coordinate: GhosttyPointCoordinate { x: 0, y: y as u32 } } };
+            unsafe {
+                check(ghostty_terminal_grid_ref(self.vt, point, &mut grid))?;
+                check(ghostty_grid_ref_row(&grid, &mut row))?;
+                check(ghostty_row_get(row, GHOSTTY_ROW_DATA_WRAP_CONTINUATION, val(&mut wrapped)))?;
+            }
+            data.push(u8::from(wrapped));
+            for cell in &cells[y * usize::from(*width)..][..usize::from(*width)] {
+                let text = cell.symbol.as_bytes();
+                let len = u16::try_from(text.len()).map_err(|_| "text grid cell too large")?;
+                if data.len() + text.len() > 4 * 1024 * 1024 { return Err("text grid too large".into()); }
+                data.push(cell.span);
+                data.extend(len.to_le_bytes());
+                data.extend(text);
+            }
+        }
+        Ok(data)
+    }
     pub fn snapshot(&mut self) -> Result<(), String> {
         unsafe {
             check(ghostty_render_state_update(self.state, self.vt))?;

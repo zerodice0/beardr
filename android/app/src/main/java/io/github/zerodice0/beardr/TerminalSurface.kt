@@ -15,6 +15,7 @@ internal object NativeBridge {
     external fun reset()
     external fun feed(bytes: ByteArray)
     external fun graphics(values: IntArray)
+    external fun textGrid(): ByteArray?
     external fun draw(scale: Float, pivotX: Float, pivotY: Float, scroll: Int): IntArray
 }
 
@@ -66,6 +67,19 @@ internal class TerminalSurface(context: Context, private val onSize: (IntArray, 
     private var lastReport = SystemClock.elapsedRealtime()
     @Volatile private var failed = false
     private var lastCursor = IntArray(4)
+    @Volatile var observeText = false
+    var onTextChanged: ((TerminalTextGrid?) -> Unit)? = null
+    private var checkTextAfterDraw = false
+
+    fun readTextGrid(result: (TerminalTextGrid?) -> Unit) {
+        val epoch = generation
+        queueEvent {
+            val grid = if (epoch != generation || failed) null else snapshotText()
+            post { result(grid.takeIf { epoch == generation }) }
+        }
+    }
+
+    private fun snapshotText() = runCatching { TerminalTextGrid.parse(NativeBridge.textGrid()) }.getOrNull()
 
     init {
         fun font(id: Int) = resources.openRawResource(id).use { it.readBytes() }
@@ -95,6 +109,14 @@ internal class TerminalSurface(context: Context, private val onSize: (IntArray, 
                 val zoom = preview
                 val rect = NativeBridge.draw(zoom.scale, zoom.x, zoom.y, graphicsScroll.coerceIn(0, Int.MAX_VALUE.toLong()).toInt())
                 if (!lastCursor.contentEquals(rect)) { lastCursor = rect; post { onCursor(rect) } }
+                if (checkTextAfterDraw) {
+                    checkTextAfterDraw = false
+                    if (observeText) {
+                        val epoch = generation
+                        val snapshot = snapshotText()
+                        post { if (epoch == generation && observeText) onTextChanged?.invoke(snapshot) }
+                    }
+                }
                 val took = SystemClock.elapsedRealtimeNanos() - start
                 count++; duration += took; longest = maxOf(longest, took)
                 val now = SystemClock.elapsedRealtime()
@@ -119,6 +141,7 @@ internal class TerminalSurface(context: Context, private val onSize: (IntArray, 
             if (epoch != generation) return@guard
             if (snapshot) NativeBridge.reset()
             NativeBridge.feed(bytes)
+            checkTextAfterDraw = true
             consume()
         } }
         requestRender()
