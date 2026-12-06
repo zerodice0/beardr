@@ -26,9 +26,9 @@ function comparisonHref(source: string, parsed: URL) {
   try {
     if (/[ßẞς\u200C\u200D]/u.test(decodeURIComponent(rawHost))) return;
   } catch { return; }
-  // Clients disagree on whether to encode these literal path/fragment characters.
+  // Clients disagree on how to encode malformed escapes and literal path/fragment characters.
   const path = suffix.split(/[?#]/, 1)[0];
-  if (/[|^]|%(?![\da-f]{2})/i.test(path)) return;
+  if (/[|^]/.test(path) || /%(?![\da-f]{2})/i.test(suffix)) return;
   const fragment = suffix.indexOf('#');
   if (fragment !== -1 && /[ "<>`]|[^\p{ASCII}]/u.test(suffix.slice(fragment + 1))) return;
   // Checking the serialized delimiters also preserves an empty query or fragment.

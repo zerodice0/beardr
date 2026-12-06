@@ -18,7 +18,7 @@ class TerminalLinksTest {
 
     private fun explicit(uri: String, label: String) = TerminalLinks.explicit(uri, label) { host ->
         val info = IDNA.Info()
-        idna.nameToASCII(host, StringBuilder(), info).toString().takeUnless { info.hasErrors() }
+        idna.nameToASCII(host, StringBuilder(), info).toString().takeIf { TerminalLinks.allowsIdnaErrors(info.errors) }
     }
 
     @Test fun onlyHttpDestinationsOpenAndExplicitLabelsDoNotFallThrough() {
@@ -81,6 +81,24 @@ class TerminalLinksTest {
         assertEquals("https://guest@[::ffff:7f00:1]:4433/guide", explicit("https://guest@[::ffff:7f00:1]:4433/guide", "Docs")?.url)
         assertEquals("test.test", explicit("https://test.test", "te\u200Cst.test")?.confirmationHost)
         assertNull(explicit("https://256.1", "Docs"))
+    }
+
+    @Test fun explicitLinksAllowIdnaHyphenAndDnsLengthErrorsButRejectOtherErrors() {
+        val longLabel = "ä" + "a".repeat(63)
+        val longDomainLabel = "ä" + "a".repeat(48)
+        val cases = mapOf(
+            "-bücher-.test" to "xn---bcher--o2a.test",
+            "ab--é.test" to "xn--ab---epa.test",
+            "$longLabel.test" to "xn--${"a".repeat(63)}-4hf.test",
+            List(5) { longDomainLabel }.joinToString(".") to
+                List(5) { "xn--${"a".repeat(48)}-98d" }.joinToString("."),
+        )
+        for ((idnHost, asciiHost) in cases) {
+            val link = checkNotNull(explicit("https://$idnHost/guide", "Read the guide")) { idnHost }
+            assertEquals(asciiHost, link.confirmationHost)
+            assertEquals("https://$asciiHost/guide", link.url)
+        }
+        assertNull(explicit("https://-te\u200Dst.test/guide", "Read the guide"))
     }
 
     @Test fun explicitGridPayloadIncludesLabelAndRunStart() {

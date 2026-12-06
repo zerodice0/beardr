@@ -38,6 +38,8 @@
   {"text": "https://[::ffff:127.0.0.1]/", "url": "https://[::ffff:127.0.0.1]/", "confirm": true, "host": "[::ffff:7f00:1]"},
   {"text": "https://[::ffff:7f00:1]/", "url": "https://[::ffff:7f00:1]/", "confirm": true, "host": "[::ffff:7f00:1]"},
   {"text": "https://docs.test/a%zz", "url": "https://docs.test/a%zz", "confirm": true, "host": "docs.test"},
+  {"text": "https://docs.test/?a=%zz", "url": "https://docs.test/?a=%zz", "confirm": true, "host": "docs.test"},
+  {"text": "https://docs.test/#a%zz", "url": "https://docs.test/#a%zz", "confirm": true, "host": "docs.test"},
   {"text": "https://docs.test/#a b", "url": "https://docs.test/#a%20b", "confirm": true, "host": "docs.test"},
   {"text": "https://docs.test/#a\"b", "url": "https://docs.test/#a%22b", "confirm": true, "host": "docs.test"},
   {"text": "https://docs.test/#a<b", "url": "https://docs.test/#a%3Cb", "confirm": true, "host": "docs.test"},

@@ -51,7 +51,7 @@ internal object TerminalLinks {
     private val port = Regex(":([0-9]*)$")
     private val idnaDeviation = Regex("[ßẞς\u200C\u200D]")
     private val ipv4Host = Regex("[0-9]+(?:\\.[0-9]+){3}")
-    private val invalidPathEscape = Regex("%(?![0-9a-f]{2})", RegexOption.IGNORE_CASE)
+    private val invalidUrlEscape = Regex("%(?![0-9a-f]{2})", RegexOption.IGNORE_CASE)
 
     fun explicit(uri: String, label: String, key: String = "osc", idnToAscii: (String) -> String? = ::uts46): TerminalLink? {
         val target = parseExplicit(uri, idnToAscii) ?: return null
@@ -64,7 +64,7 @@ internal object TerminalLinks {
         return TerminalLink(target.href, key, confirmationHost)
     }
 
-    private data class ExplicitUrl(val url: HttpUrl, val rawHost: String, val decodedHost: String) {
+    private data class ExplicitUrl(val url: HttpUrl, val rawHost: String, val decodedHost: String, val domainOverride: String? = null) {
         // OkHttp collapses mapped IPv6 into IPv4. Restore its bracketed browser host for both display and opening.
         private val mapped = rawHost.startsWith('[') && ipv4Host.matches(url.host)
         val host = when {
@@ -75,10 +75,10 @@ internal object TerminalLinks {
                 "[::ffff:$high:$low]"
             }
             ':' in url.host -> "[${url.host}]"
-            else -> url.host
+            else -> domainOverride ?: url.host
         }
         val href = url.toString().let { serialized ->
-            if (!mapped) serialized else {
+            if (!mapped && domainOverride == null) serialized else {
                 val field = checkNotNull(authority.find(serialized)?.groups?.get(1))
                 val hostStart = field.range.first + field.value.lastIndexOf('@') + 1
                 serialized.replaceRange(hostStart, hostStart + url.host.length, host)
@@ -92,9 +92,9 @@ internal object TerminalLinks {
             if (field.value.endsWith(':') || mapped || rawHost.startsWith('[') && '.' in rawHost ||
                 idnaDeviation.containsMatchIn(decodedHost) || ipv4Host.matches(host) && rawHost != host) return null
             val suffix = source.drop(field.range.last + 1)
-            // Clients disagree on how to serialize these literal path and fragment characters.
+            // Clients disagree on how to encode malformed escapes and literal path/fragment characters.
             val path = suffix.substringBefore('?').substringBefore('#')
-            if (path.any { it == '^' || it == '|' } || invalidPathEscape.containsMatchIn(path) ||
+            if (path.any { it == '^' || it == '|' } || invalidUrlEscape.containsMatchIn(suffix) ||
                 suffix.substringAfter('#', "").any { it in " \"<>`" || it > '\u007F' }) return null
             return if (url.encodedQuery == null && url.encodedFragment == null) href.removeSuffix("/") else href
         }
@@ -115,8 +115,11 @@ internal object TerminalLinks {
         if (!validDomain(ascii)) return null
         val host = canonicalIpv4(ascii) ?: return null
         val hostStart = authority.range.last + 1 - hostAndPort.length
-        val canonical = source.replaceRange(hostStart, hostStart + raw.length, host)
-        return canonical.toHttpUrlOrNull()?.let { ExplicitUrl(it, raw, decoded) }
+        // OkHttp's IDNA pass can still reject a validated ASCII domain for DNS length. Parse the
+        // other URL components with a placeholder, then restore the same domain for display and opening.
+        val domainOverride = host.takeIf { it.length > 253 || it.split('.').any { label -> label.length > 63 } }
+        val canonical = source.replaceRange(hostStart, hostStart + raw.length, if (domainOverride == null) host else "link.invalid")
+        return canonical.toHttpUrlOrNull()?.let { ExplicitUrl(it, raw, decoded, domainOverride) }
     }
 
     private fun validDomain(host: String) = host.isNotEmpty() && host.none { it <= ' ' || it in "#%/:<>?@[\\]^|\u007F" }
@@ -125,10 +128,19 @@ internal object TerminalLinks {
         IDNA.getUTS46Instance(IDNA.NONTRANSITIONAL_TO_ASCII or IDNA.CHECK_BIDI or IDNA.CHECK_CONTEXTJ)
     }
 
+    // WHATWG URL parsing does not check hyphen placement or verify DNS length. Android ICU and
+    // the host JVM's ICU4J expose these errors as distinct enum types with the same names.
+    private val ignoredIdnaErrors = setOf(
+        "LEADING_HYPHEN", "TRAILING_HYPHEN", "HYPHEN_3_4", "LABEL_TOO_LONG", "DOMAIN_NAME_TOO_LONG",
+    )
+
+    internal fun allowsIdnaErrors(errors: Set<Enum<*>>) = errors.all { it.name in ignoredIdnaErrors }
+
     private fun uts46(host: String): String? {
         val info = IDNA.Info()
         val ascii = browserIdna.nameToASCII(host, StringBuilder(), info).toString()
-        return ascii.takeUnless { info.hasErrors() }
+        // Android 8's older Unicode tables can still reject hosts that current browsers accept.
+        return ascii.takeIf { allowsIdnaErrors(info.errors) }
     }
 
     // WHATWG IPv4 accepts one to four numbers written in decimal, octal, or hexadecimal.
