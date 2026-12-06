@@ -30,8 +30,6 @@ use crate::{
 const SERVE_CONFIG_PATH: &str = "/localapi/v0/serve-config";
 const ADDRESS_LOOKUP_TIMEOUT: Duration = Duration::from_millis(1250);
 const STATUS_SETUP_HINT: &str = "Open Phone setup in herdr to see the address and QR code.";
-const BUILD_SETUP_HINT: &str =
-    "On this PC, open the Phone setup plugin action in herdr to see the address and QR code.";
 
 fn herdr_directory(home: &Path, xdg_var: &str, default: &str) -> PathBuf {
     env::var(xdg_var)
@@ -236,24 +234,10 @@ pub fn settings(path: Option<&Path>) -> Result<HashMap<String, String>> {
     Ok(values)
 }
 
-pub fn frontend_build() -> Result<()> {
-    for args in [&["ci"][..], &["run", "build"]] {
-        let status = Command::new("npm")
-            .args(args)
-            .current_dir("frontend")
-            .status()
-            .context("run npm")?;
-        ensure!(status.success(), "npm {} failed", args.join(" "));
-    }
-    Ok(())
-}
-
-fn build_address_config() -> Result<(ServeAddressConfig, PathBuf)> {
+fn startup_address_config() -> Result<(ServeAddressConfig, PathBuf)> {
     let home = absolute(env::var_os("HOME").context("missing HOME")?, "HOME")?;
     let values = settings(Some(&plugin_env_path(&home)))?;
     let get = |key: &str| env::var_os(key).or_else(|| values.get(key).cloned().map(Into::into));
-    // herdr strips runtime variables from managed builds. Use its stable plugin
-    // state path as the key unless building with an explicit runtime context.
     let key = env::var_os("HERDR_PLUGIN_STATE_DIR")
         .or_else(|| env::var_os("HERDR_PLUGIN_CONFIG_DIR"))
         .or_else(|| {
@@ -262,16 +246,6 @@ fn build_address_config() -> Result<(ServeAddressConfig, PathBuf)> {
         .unwrap_or_else(|| default_plugin_state_dir(&home).into());
     let state = state_path(&home, &key, state_override(&get)?.as_deref())?;
     Ok((ServeAddressConfig::load(&get)?, state.join("http.sock")))
-}
-
-pub async fn report_frontend_build() {
-    if let Ok((serve, backend)) = build_address_config() {
-        if let Some(address) = configured_address_line(&serve, &backend).await {
-            println!("{address}");
-        }
-    }
-    println!("{BUILD_SETUP_HINT}");
-    println!("{}", phone_command_hint());
 }
 
 pub async fn report_address(serve: &ServeAddressConfig, backend: &Path) {
@@ -284,7 +258,14 @@ pub async fn report_address(serve: &ServeAddressConfig, backend: &Path) {
 
 fn phone_command_hint() -> String {
     let command = match env::current_exe() {
-        Ok(path) => format!("'{}'", path.to_string_lossy().replace('\'', "'\\''")),
+        Ok(path) => {
+            let path = if let Some(installs) = bundle_dir(&path).and_then(Path::parent) {
+                installs.join("current/beardr-gateway")
+            } else {
+                path
+            };
+            format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+        }
         Err(_) => "beardr-gateway".to_string(),
     };
     format!("For Phone setup from a terminal, run: {command} phone")
@@ -377,11 +358,11 @@ fn in_startup_with_pane() -> bool {
     )
 }
 
-pub fn launch_auto_phone_setup() {
+pub fn launch_auto_phone_setup(config: &Config) {
     if !in_startup_with_pane() {
         return;
     }
-    if let Ok(binary) = env::current_exe() {
+    if let Some(binary) = config.executable.as_deref() {
         let _ = Command::new(binary)
             .arg("phone-auto-open")
             .stdin(Stdio::null())
@@ -405,7 +386,7 @@ pub async fn auto_phone_setup() -> Result<()> {
     if marker.try_exists()? {
         return Ok(());
     }
-    let (serve, backend) = build_address_config()?;
+    let (serve, backend) = startup_address_config()?;
     if !should_auto_open(&serve, &backend).await? {
         return Ok(());
     }
@@ -454,7 +435,11 @@ pub async fn start(config: &Config) -> Result<()> {
         .append(true)
         .create(true)
         .open(config.state.join("gateway.log"))?;
-    let mut command = Command::new(env::current_exe()?);
+    let executable = config
+        .executable
+        .as_deref()
+        .context("resolve the gateway executable")?;
+    let mut command = Command::new(executable);
     command
         .arg("run")
         .env("HERDR_SOCKET_PATH", &config.herdr.socket)

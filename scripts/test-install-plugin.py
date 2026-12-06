@@ -27,8 +27,13 @@ def main():
             sys.exit(f"Install {name} before running this test.")
     minisign = shutil.which("minisign")
     repo = Path(__file__).resolve().parents[1]
-    os_name = {"Linux": "linux", "Darwin": "macos"}[platform.system()]
-    cpu = platform.machine()
+    simulate_macos = sys.argv[1:] == ["--simulate-macos"] and platform.system() == "Linux"
+    if sys.argv[1:] and not simulate_macos:
+        sys.exit("--simulate-macos is only needed and supported on Linux.")
+    if simulate_macos and not shutil.which("bsdtar"):
+        sys.exit("Install bsdtar to simulate the macOS installer branch.")
+    os_name = "macos" if simulate_macos else {"Linux": "linux", "Darwin": "macos"}[platform.system()]
+    cpu = "arm64" if simulate_macos else platform.machine()
     if cpu in ("aarch64", "arm64"):
         cpu = "aarch64" if os_name == "linux" else "arm64"
     target = f"{os_name}-{cpu}"
@@ -42,6 +47,7 @@ def main():
         shutil.copy2(repo / "scripts/install-plugin.sh", source / "scripts/")
         (source / "frontend").mkdir()
         (source / "frontend/placeholder").touch()
+        (source / ".gitignore").write_text("/target/\n")
         (source / "herdr-plugin.toml").write_text(f'version = "{tag[1:]}"\n')
         key = source / "scripts/release-minisign.pub"
         secret = tmp / "test.key"
@@ -59,10 +65,19 @@ def main():
         assert run("git", "-C", checkout, "tag", "--list") == ""
         commit = run("git", "-C", checkout, "rev-parse", "HEAD")
 
-        for tool in ("awk", "chmod", "cmp", "cp", "dirname", "git", "grep", "ln", "mkdir", "mktemp", "mv", "readlink", "rm", "tar", "gzip", "uname"):
+        for tool in ("awk", "chmod", "cp", "dirname", "git", "grep", "ln", "mkdir", "mktemp", "readlink", "rm", "rmdir", "gzip", "wc"):
             (bin_dir / tool).symlink_to(shutil.which(tool))
-        hash_tool = "sha256sum" if shutil.which("sha256sum") else "shasum"
-        (bin_dir / hash_tool).symlink_to(shutil.which(hash_tool))
+        if simulate_macos:
+            (bin_dir / "tar").symlink_to(shutil.which("bsdtar"))
+            executable(bin_dir / "uname", '#!/bin/sh\ncase "$1" in -s) echo Darwin;; -m) echo arm64;; *) exit 1;; esac\n')
+            # Linux cannot run Apple mv, but exercise the arguments and emulate its rename semantics.
+            executable(bin_dir / "mv", f'#!{sys.executable}\nimport os, sys\nassert sys.argv[1] == "-fh"\nos.replace(*sys.argv[2:])\n')
+            executable(bin_dir / "shasum", f'#!{sys.executable}\nimport hashlib, sys\nassert sys.argv[1:] == ["-a", "256"]\nprint(hashlib.sha256(sys.stdin.buffer.read()).hexdigest(), "*-", sep=" ")\n')
+        else:
+            for tool in ("mv", "tar", "uname"):
+                (bin_dir / tool).symlink_to(shutil.which(tool))
+            hash_tool = "sha256sum" if shutil.which("sha256sum") else "shasum"
+            (bin_dir / hash_tool).symlink_to(shutil.which(hash_tool))
         verifier = bin_dir / "minisign"
         verifier.symlink_to(minisign)
         executable(bin_dir / "curl", f"#!{sys.executable}\n" + '''\
@@ -140,6 +155,7 @@ printf 'source frontend\\n' > "$5/index.html"
             if not ok:
                 assert (os.readlink(current) if current.is_symlink() else None) == old, label
             assert not list(current.parent.glob("download.*")), label
+            assert not (current.parent / ".install-lock").exists(), label
             print(f"PASS: {label}")
 
         package("release one")
@@ -153,6 +169,11 @@ printf 'source frontend\\n' > "$5/index.html"
         check("replace complete bundle", "verified release", ok=True)
         assert current.resolve() != previous and (previous / "frontend/dist/index.html").read_text() == "release one"
         assert (current / "frontend/dist/index.html").read_text() == "release two"
+        second = current.resolve()
+        package("release three")
+        sign()
+        check("retain only the active and previous bundles", "verified release", ok=True)
+        assert set(current.parent.glob("bundle.*")) == {current.resolve(), second}
         with archive.open("ab") as data:
             data.write(b"corrupted archive")
         check("checksum mismatch", "checksum does not match")
@@ -160,6 +181,14 @@ printf 'source frontend\\n' > "$5/index.html"
         sign()
         sums.write_text(sums.read_text().replace(name, "other.tar.gz"))
         check("invalid checksum signature", "signature verification failed")
+        package("format fixture")
+        valid_sum = sums.read_text()
+        for label, bad in (("wrong archive name", valid_sum.replace(name, "other.tar.gz")),
+                           ("multiple manifest lines", valid_sum * 2),
+                           ("missing final newline", valid_sum.rstrip("\n"))):
+            sums.write_text(bad)
+            sign()
+            check(label, "exactly one SHA-256 entry")
         package("identity fixture")
         for kwargs in (dict(version="v0.0.1"), dict(signed_target="other-platform"), dict(signed_commit="0" * 40)):
             sign(**kwargs)
@@ -172,20 +201,32 @@ printf 'source frontend\\n' > "$5/index.html"
         check("missing verifier", "Install minisign")
         verifier.symlink_to(minisign)
         pinned = checkout / "scripts/release-minisign.pub"
-        valid_key = pinned.read_text()
         pinned.write_text("BEARDR_RELEASE_PUBLIC_KEY_NOT_CONFIGURED\n")
+        run("git", "-C", checkout, "commit", "-qam", "placeholder key")
+        run("git", "-C", checkout, "tag", tag)
         check("placeholder key", "No release public key")
-        pinned.write_text(valid_key)
+        run("git", "-C", checkout, "tag", "-d", tag)
+        run("git", "-C", checkout, "reset", "--hard", commit)
         check("TLS failure is terminal", "Download failed", failure="000:60")
         check("HTTP server failure is terminal", "Download failed", failure="503:22")
-        check("network unavailable", "building from source", ok=True, built=True, failure="000:6")
+        check("interrupted transfer is terminal", "Download failed", failure="200:56")
+        check("post-response timeout is terminal", "Download failed", failure="200:28")
+        for code in (5, 6, 7, 28):
+            check(f"pre-response network failure {code}", "building from source", ok=True, built=True, failure=f"000:{code}")
+        check("gone archive", "building from source", ok=True, built=True, failure="410:22")
+        (checkout / "frontend/placeholder").write_text("local edit\n")
+        check("modified tagged checkout", "No applicable clean release checkout", ok=True, built=True, failure="000:60")
+        run("git", "-C", checkout, "restore", "frontend/placeholder")
+        (checkout / "untracked").touch()
+        check("untracked file in tagged checkout", "No applicable clean release checkout", ok=True, built=True, failure="000:60")
+        (checkout / "untracked").unlink()
         archive.unlink()
         check("missing archive", "building from source", ok=True, built=True)
         cargo.unlink()
         check("missing source tool", "Install Rust and Cargo")
         executable(cargo, cargo_script)
         run("git", "-C", checkout, "commit", "--allow-empty", "-qm", "development commit")
-        check("untagged development commit", "No applicable release tag", ok=True, built=True, failure="000:60")
+        check("untagged development commit", "No applicable clean release checkout", ok=True, built=True, failure="000:60")
 
 
 if __name__ == "__main__":

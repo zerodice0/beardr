@@ -1,6 +1,9 @@
 use std::{
     fs,
-    os::unix::{fs::PermissionsExt, net::UnixListener},
+    os::unix::{
+        fs::{symlink, PermissionsExt},
+        net::UnixListener,
+    },
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -133,93 +136,52 @@ async fn cli_status_and_stop_ignore_runtime_environment_and_show_version_warning
 }
 
 #[tokio::test]
-async fn frontend_build_reports_address_and_setup_only_after_success() {
-    use axum::{routing::get, Json, Router};
-    use serde_json::json;
-    use sha2::Digest;
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    };
-
+async fn installed_gateway_diagnoses_bundled_assets_and_hints_at_the_active_path() {
     let fixture = Fixture::new("0.9.5");
-    fs::create_dir(fixture.path("frontend")).unwrap();
-    let npm = fixture.path("npm");
-    fs::write(
-        &npm,
-        "#!/bin/sh\n[ \"$1\" != run ] || [ \"$FAIL_BUILD\" != 1 ]\n",
-    )
-    .unwrap();
-    fs::set_permissions(&npm, fs::Permissions::from_mode(0o700)).unwrap();
-    let plugin = "io.github.zerodice0.beardr";
-    let settings = fixture.path("config/herdr/plugins/config").join(plugin);
-    fs::create_dir_all(&settings).unwrap();
-    let config = settings.join("env");
-    let local_socket = fixture.path("local.sock");
-    fs::write(
-        &config,
-        format!(
-            "BEARDR_HTTPS_PORT=8443\nBEARDR_TAILSCALED_SOCKET={}\n",
-            local_socket.display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(config, fs::Permissions::from_mode(0o600)).unwrap();
-    let key = fixture.path("state/herdr/plugins").join(plugin);
-    let hash = sha2::Sha256::digest(key.as_os_str().as_encoded_bytes());
-    let backend = fixture.path(&format!(".beardr-{}/http.sock", hex::encode(&hash[..6])));
-    let listener = tokio::net::UnixListener::bind(&local_socket).unwrap();
-    let serve_config = json!({
-        "TCP":{"8443":{"HTTPS":true}},
-        "Web":{"pc.example.ts.net:8443":{"Handlers":{"/":{"Proxy":format!("unix:{}", backend.display())}}}},
-    });
-    let queries = Arc::new(AtomicUsize::new(0));
-    let status_queries = Arc::clone(&queries);
-    let routes = Router::new()
-        .route(
-            "/localapi/v0/status",
-            get(move || async move {
-                status_queries.fetch_add(1, Ordering::Relaxed);
-                Json(json!({"BackendState":"Running", "Self":{"DNSName":"pc.example.ts.net."}}))
-            }),
-        )
-        .route(
-            "/localapi/v0/serve-config",
-            get(move || async move { Json(serve_config) }),
-        );
-    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
-    // A managed herdr build has no plugin runtime environment or herdr socket.
-    let build = |fail: bool| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_beardr-gateway"));
-        cmd.env_clear()
-            .env("HOME", fixture.root.path())
-            .env("XDG_CONFIG_HOME", fixture.path("config"))
-            .env("XDG_STATE_HOME", fixture.path("state"))
-            .env("PATH", fixture.root.path())
-            .env("FAIL_BUILD", if fail { "1" } else { "0" })
-            .current_dir(fixture.root.path())
-            .kill_on_drop(true)
-            .arg("frontend-build");
-        cmd
-    };
-    let failed = build(true).output().await.unwrap();
-    let looked_up_on_failure = queries.load(Ordering::Relaxed);
-    let built = build(false).output().await.unwrap();
-    server.abort();
-    let _ = server.await;
-    let offline = build(false).output().await.unwrap();
+    let installs = fixture
+        .root
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("target/beardr-install");
+    let bundle = installs.join("bundle.example");
+    let dist = bundle.join("frontend/dist");
+    fs::create_dir_all(&dist).unwrap();
+    fs::write(dist.join("index.html"), "bundled frontend").unwrap();
+    fs::write(fixture.path("herdr-plugin.toml"), "").unwrap();
+    let gateway = bundle.join("beardr-gateway");
+    fs::copy(env!("CARGO_BIN_EXE_beardr-gateway"), &gateway).unwrap();
+    let output = Command::new(&gateway)
+        .arg("phone")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let active = installs.join("current/beardr-gateway");
+    assert!(String::from_utf8_lossy(&output.stdout).contains(&active.display().to_string()));
 
-    assert!(!failed.status.success() && failed.stdout.is_empty());
-    assert_eq!(looked_up_on_failure, 0);
-    assert!(built.status.success(), "{built:?}");
-    assert!(offline.status.success(), "{offline:?}");
-    let hint = format!("On this PC, open the Phone setup plugin action in herdr to see the address and QR code.\n{}\n", phone_hint());
-    assert_eq!(
-        String::from_utf8(built.stdout).unwrap(),
-        format!("Phone address: https://pc.example.ts.net:8443\n{hint}")
+    symlink("bundle.example", installs.join("current")).unwrap();
+    let report = Command::new(active)
+        .env_clear()
+        .env("HOME", fixture.root.path())
+        .env("BEARDR_HERDR_BIN", fixture.path("herdr"))
+        .env("BEARDR_HERDR_SOCKET", fixture.path("herdr.sock"))
+        .env(
+            "BEARDR_TAILSCALED_SOCKET",
+            fixture.path("no-tailscaled.sock"),
+        )
+        .current_dir(fixture.root.path())
+        .arg("doctor")
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(report.status.code(), Some(1), "{report:?}");
+    let report = String::from_utf8(report.stdout).unwrap();
+    assert!(
+        report.lines().any(|line| line == "frontend_build: ok"),
+        "{report}"
     );
-    assert_eq!(String::from_utf8(offline.stdout).unwrap(), hint);
-    assert!(!key.exists() && !backend.exists());
 }
 
 #[tokio::test]

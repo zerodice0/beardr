@@ -46,19 +46,22 @@ struct Config {
     serve: plugin::ServeAddressConfig,
     daemon_uid: u32,
     dist: PathBuf,
+    executable: Option<PathBuf>,
     pi_dir: PathBuf,
     home: PathBuf,
     herdr: Herdr,
     machines: machines::Policy,
 }
 
+fn resolved_executable() -> Option<PathBuf> {
+    env::current_exe().ok()?.canonicalize().ok()
+}
+
 impl Config {
     async fn load(command: &str) -> Result<Self> {
         let status_only = command == "status";
         let home = absolute(env::var_os("HOME").context("missing HOME")?, "HOME")?;
-        let executable = env::current_exe()
-            .ok()
-            .and_then(|path| path.canonicalize().ok());
+        let executable = resolved_executable();
         let installed_root = (command == "phone")
             .then(|| executable.as_deref().and_then(plugin::installed_root))
             .flatten();
@@ -150,6 +153,7 @@ impl Config {
             serve,
             daemon_uid,
             dist,
+            executable,
             pi_dir,
             home,
             herdr,
@@ -613,11 +617,6 @@ async fn main() -> Result<()> {
     } else {
         false
     };
-    if command == "frontend-build" {
-        plugin::frontend_build()?;
-        plugin::report_frontend_build().await;
-        return Ok(());
-    }
     if command == "phone-open" {
         return plugin::phone_open();
     }
@@ -648,7 +647,7 @@ async fn main() -> Result<()> {
         "run" => run(config).await,
         "start" => {
             plugin::start(&config).await?;
-            plugin::launch_auto_phone_setup();
+            plugin::launch_auto_phone_setup(&config);
             Ok(())
         }
         "stop" => {

@@ -34,6 +34,8 @@ is_release() {
     [ -e .git ] || return 1
     need git 'Install Git to identify the checked-out plugin revision.'
     head=$(git rev-parse --verify HEAD) || fail 'Cannot determine the checked-out Git commit.'
+    changes=$(git status --porcelain --untracked-files=normal) || fail 'Cannot inspect the Git working tree.'
+    [ -z "$changes" ] || return 1
     if [ "$(git rev-parse --verify --quiet 'FETCH_HEAD^{commit}')" = "$head" ]; then
         fetch_head=$(git rev-parse --git-path FETCH_HEAD) || fail 'Cannot locate FETCH_HEAD.'
         if awk -F '\t' -v tag="$tag" '$2 == "" && index($3, "tag \047" tag "\047 of ") == 1 {found=1} END {exit !found}' "$fetch_head"; then
@@ -45,6 +47,8 @@ is_release() {
 
 install_dir=$root/target/beardr-install
 mkdir -p "$install_dir"
+lock=$install_dir/.install-lock
+mkdir "$lock" || fail 'Another install is in progress. If it was interrupted, remove .install-lock only after confirming no installer is running.'
 stage=
 downloads=
 cleanup() {
@@ -53,6 +57,7 @@ cleanup() {
     if [ -n "$stage" ] && [ "$(readlink "$install_dir/current" 2>/dev/null || :)" != "${stage##*/}" ]; then
         rm -rf "$stage"
     fi
+    rmdir "$lock"
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -92,17 +97,24 @@ get_release() {
         -x "$downloads/$archive.sha256.minisig") || fail 'Release signature verification failed; refusing to install.'
     [ "$comment" = "beardr version=$tag target=$target commit=$head" ] ||
         fail 'Signed release version, platform, or commit does not match this checkout; refusing to install.'
+    lines=$(wc -l < "$downloads/$archive.sha256") || fail 'Cannot read the signed checksum.'
+    [ "$lines" -eq 1 ] || fail 'Signed checksum must contain exactly one SHA-256 entry for this archive.'
+    expected=$(awk -v file="$archive" '
+        NR == 1 && substr($0,65) == "  " file && substr($0,1,64) ~ /^[0-9a-f]+$/ {hash=substr($0,1,64)}
+        END {if (NR != 1 || length(hash) != 64) exit 1; print hash}
+    ' "$downloads/$archive.sha256") || fail 'Signed checksum must contain exactly one SHA-256 entry for this archive.'
     if command -v sha256sum >/dev/null 2>&1; then
-        (cd "$downloads" && sha256sum "$archive") > "$downloads/computed.sha256" || fail 'Cannot hash the release archive.'
+        actual=$(sha256sum < "$downloads/$archive") || fail 'Cannot hash the release archive.'
     elif command -v shasum >/dev/null 2>&1; then
-        (cd "$downloads" && shasum -a 256 "$archive") > "$downloads/computed.sha256" || fail 'Cannot hash the release archive.'
+        actual=$(shasum -a 256 < "$downloads/$archive") || fail 'Cannot hash the release archive.'
     else
         fail 'Install sha256sum (GNU coreutils) or shasum, then retry.'
     fi
-    cmp -s "$downloads/computed.sha256" "$downloads/$archive.sha256" ||
-        fail 'Release checksum does not match; refusing to install.'
+    actual=$(printf '%s\n' "$actual" | awk 'NR == 1 {print $1}')
+    [ "$actual" = "$expected" ] || fail 'Release checksum does not match; refusing to install.'
+    need tar 'Install tar with gzip support, then retry.'
     stage=$(mktemp -d "$install_dir/bundle.XXXXXXXX") || fail 'Cannot stage the verified bundle.'
-    tar -xzf "$downloads/$archive" -C "$stage" || fail 'Cannot unpack the verified release archive.'
+    tar --no-same-owner --no-same-permissions -xzf "$downloads/$archive" -C "$stage" || fail 'Cannot unpack the verified release archive.'
 }
 
 build_source() {
@@ -134,19 +146,31 @@ if is_release && [ "$cpu" != unsupported ]; then
         method='source build'
     fi
 else
-    printf '%s\n' 'beardr: No applicable release tag or target; building from source.' >&2
+    printf '%s\n' 'beardr: No applicable clean release checkout or target; building from source.' >&2
     build_source
     method='source build'
 fi
 
 [ -f "$stage/beardr-gateway" ] && [ -x "$stage/beardr-gateway" ] &&
     [ -f "$stage/frontend/dist/index.html" ] || fail 'Bundle is missing the executable or frontend index.'
-# The complete bundle and the pointer are on the same filesystem. Never replace
-# a previous bundle in place: its running gateway may still serve its frontend.
-ln -s "${stage##*/}" "$stage/.activate"
+# Both paths are on the same filesystem. Darwin mv -h and GNU mv -T
+# replace the symlink itself with rename, not the directory it points to.
+if [ -e "$install_dir/current" ] && [ ! -L "$install_dir/current" ]; then
+    fail 'The current bundle pointer is not a symlink; refusing to overwrite it.'
+fi
+previous=$(readlink "$install_dir/current" 2>/dev/null || :)
+active=${stage##*/}
+ln -s "$active" "$stage/.activate"
 case $os in
     linux) mv -fT "$stage/.activate" "$install_dir/current" ;;
     macos) mv -fh "$stage/.activate" "$install_dir/current" ;;
 esac
 stage=
+for bundle in "$install_dir"/bundle.????????; do
+    [ -d "$bundle" ] || continue
+    case ${bundle##*/} in
+        "$active"|"$previous") ;;
+        *) rm -rf "$bundle" || printf 'beardr: Could not remove retired bundle: %s\n' "$bundle" >&2 ;;
+    esac
+done
 printf 'beardr: Installed %s (%s, %s). Open Phone setup in herdr to continue.\n' "$tag" "$target" "$method"

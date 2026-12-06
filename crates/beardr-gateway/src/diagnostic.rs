@@ -201,9 +201,8 @@ pub(crate) async fn doctor_with(
             .map_or(Ok(()), |_| Err(HERDR.into())),
         HERDR,
     );
-    let installed = env::current_exe()
-        .ok()
-        .and_then(|path| plugin::installed_root(&path));
+    let executable = crate::resolved_executable();
+    let installed = executable.as_deref().and_then(plugin::installed_root);
     let root = var("HERDR_PLUGIN_ROOT")
         .map(PathBuf::from)
         .or_else(|| installed.clone())
@@ -262,6 +261,7 @@ pub(crate) async fn doctor_with(
     );
     let dist = get("BEARDR_DIST_DIR")
         .map(PathBuf::from)
+        .or_else(|| executable.as_deref().and_then(plugin::bundled_dist))
         .or_else(|| root.map(|root| root.join("frontend/dist")));
     checks.report(
         "frontend_build",
