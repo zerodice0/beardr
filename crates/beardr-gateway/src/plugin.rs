@@ -308,23 +308,104 @@ pub async fn report_running(status: &str, message: &str) {
     }
 }
 
-pub fn phone_open() -> Result<()> {
+fn phone_open_command() -> Result<Command> {
     let binary = phone_binary(env::var_os("HERDR_BIN_PATH"))?;
-    let err = Command::new(binary)
-        .args([
-            "plugin",
-            "pane",
-            "open",
-            "--plugin",
-            PLUGIN,
-            "--entrypoint",
-            "phone",
-            "--placement",
-            "zoomed",
-            "--focus",
-        ])
-        .exec();
+    let mut command = Command::new(binary);
+    command.args([
+        "plugin",
+        "pane",
+        "open",
+        "--plugin",
+        PLUGIN,
+        "--entrypoint",
+        "phone",
+        "--placement",
+        "zoomed",
+        "--focus",
+    ]);
+    Ok(command)
+}
+
+pub fn phone_open() -> Result<()> {
+    let err = phone_open_command()?.exec();
     Err(err).context("open Phone setup pane with herdr")
+}
+
+fn startup_with_pane(plugin_id: Option<&str>, context: Option<&str>) -> bool {
+    if plugin_id != Some(PLUGIN) {
+        return false;
+    }
+    let Some(context) = context.and_then(|value| serde_json::from_str::<Value>(value).ok()) else {
+        return false;
+    };
+    context["invocation_source"].as_str() == Some("startup")
+        && context["focused_pane_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+}
+
+fn in_startup_with_pane() -> bool {
+    startup_with_pane(
+        env::var("HERDR_PLUGIN_ID").ok().as_deref(),
+        env::var("HERDR_PLUGIN_CONTEXT_JSON").ok().as_deref(),
+    )
+}
+
+pub fn launch_auto_phone_setup() {
+    if !in_startup_with_pane() {
+        return;
+    }
+    if let Ok(binary) = env::current_exe() {
+        let _ = Command::new(binary)
+            .arg("phone-auto-open")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+}
+
+pub async fn auto_phone_setup() -> Result<()> {
+    if !in_startup_with_pane() {
+        return Ok(());
+    }
+    let dir = absolute(
+        env::var_os("HERDR_PLUGIN_STATE_DIR").context("missing herdr plugin state directory")?,
+        "HERDR_PLUGIN_STATE_DIR",
+    )?;
+    let dir = crate::secure_child(&dir.join("beardr-private"))?;
+    private_directory(&dir)?;
+    let marker = dir.join("phone-auto-opened");
+    if marker.try_exists()? {
+        return Ok(());
+    }
+    let (serve, backend) = build_address_config()?;
+    if lookup_listener(&serve, &backend).await?.is_some() {
+        return Ok(());
+    }
+    let mut command = tokio::process::Command::from(phone_open_command()?);
+    command.kill_on_drop(true);
+    open_phone_once(&marker, async move || {
+        matches!(tokio::time::timeout(Duration::from_secs(3), command.status()).await, Ok(Ok(status)) if status.success())
+    }).await
+}
+
+async fn open_phone_once(marker: &Path, open: impl AsyncFnOnce() -> bool) -> Result<()> {
+    // Reserve the one-time prompt atomically, in case two startup hooks race.
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(marker)
+    {
+        Ok(_) => (),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(err) => return Err(err).context("record Phone setup prompt"),
+    }
+    if !open().await {
+        fs::remove_file(marker).context("release the unused Phone setup prompt")?;
+    }
+    Ok(())
 }
 
 fn phone_binary(path: Option<std::ffi::OsString>) -> Result<PathBuf> {
@@ -628,6 +709,42 @@ mod tests {
             phone_binary(Some("/custom/herdr".into())).unwrap(),
             PathBuf::from("/custom/herdr")
         );
+    }
+
+    #[test]
+    fn auto_phone_prompt_requires_startup_with_a_target_pane() {
+        let context = r#"{"invocation_source":"startup","focused_pane_id":"pane-1"}"#;
+        assert!(startup_with_pane(Some(PLUGIN), Some(context)));
+        assert!(!startup_with_pane(None, Some(context)));
+        for context in [
+            None,
+            Some("not JSON"),
+            Some(r#"{"invocation_source":"startup"}"#),
+            Some(r#"{"invocation_source":"cli","focused_pane_id":"pane-1"}"#),
+        ] {
+            assert!(!startup_with_pane(Some(PLUGIN), context));
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_phone_prompt_is_reserved_once_and_retried_only_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("phone-auto-opened");
+        open_phone_once(&marker, async || false).await.unwrap();
+        assert!(!marker.exists());
+        open_phone_once(&marker, async || {
+            assert!(marker.exists());
+            open_phone_once(&marker, async || panic!("second open while reserved"))
+                .await
+                .unwrap();
+            true
+        })
+        .await
+        .unwrap();
+        assert!(marker.exists());
+        open_phone_once(&marker, async || panic!("second open after success"))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

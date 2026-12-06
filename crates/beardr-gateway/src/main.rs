@@ -557,6 +557,9 @@ async fn main() -> Result<()> {
     if command == "phone-open" {
         return plugin::phone_open();
     }
+    if command == "phone-auto-open" {
+        return plugin::auto_phone_setup().await;
+    }
     if command == "phone" && !plugin::phone_interactive() {
         plugin::report_noninteractive_phone();
         return Ok(());
@@ -564,7 +567,11 @@ async fn main() -> Result<()> {
     let config = Config::load(&command).await?;
     match command.as_str() {
         "run" => run(config).await,
-        "start" => plugin::start(&config).await,
+        "start" => {
+            plugin::start(&config).await?;
+            plugin::launch_auto_phone_setup();
+            Ok(())
+        }
         "stop" => {
             ensure!(
                 ask(&config, "stop").await? == "stopping",
