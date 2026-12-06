@@ -12,7 +12,8 @@ const errorText: Record<string, string> = {
   image_upload_busy: '다른 이미지를 올리는 중입니다. 잠시 뒤 다시 시도하세요.',
   image_upload_timeout: '이미지를 올리는 데 시간이 너무 오래 걸렸습니다.',
   image_upload_failed: '이미지 데이터를 받지 못했습니다.',
-  remote_image_unsupported: '저장 머신의 pane에는 이미지를 첨부할 수 없습니다.',
+  remote_image_storage_failed: '원격 pane의 작업 폴더에 이미지를 저장하지 못했습니다. 경로와 쓰기 권한을 확인하세요.',
+  remote_image_python_missing: '원격 머신에서 Python 3을 실행할 수 없어 이미지를 저장하지 못했습니다.',
   attach_busy: '다른 클라이언트가 이 pane에 연결되어 있습니다.',
   input_too_large: '입력이 너무 큽니다. 더 작은 단위로 나눠 보내세요.',
   identity_rate_limited: '게이트웨이에 요청이 몰렸습니다. 잠시 뒤 다시 시도하세요.',
@@ -248,7 +249,7 @@ export function webSocketStream(socket: WebSocket, attach: Attach): Stream {
     write: data => input({ type: 'input', data }).then(() => {}),
     sendKeys: keys => input({ type: 'send-keys', keys: [...keys] }).then(() => {}),
     scroll: scroll => input({ type: 'scroll', scroll }),
-    attachImage: attach.hostId !== 'local' ? undefined : file => enqueue(async () => {
+    attachImage: file => enqueue(async () => {
       if (!imageToken) throw new GatewayError('input_not_ready');
       if (file.size > MAX_IMAGE_BYTES) throw new GatewayError('image_too_large');
       const query = new URLSearchParams({ hostId: attach.hostId, terminalId: attach.terminalId });

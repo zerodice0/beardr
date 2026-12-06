@@ -620,7 +620,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     ready = false;
     current.scroll?.close();
     current.cancelPaste?.();
-    imageAttachment.setTarget(current.stream, current.pane.host.id !== 'local');
+    imageAttachment.setTarget(current.stream);
     held.clear();
     enableConnectionAction('다시 연결', current);
     switch (reason.kind) {
@@ -763,7 +763,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
         open: () => focusTerminalKeyboard(terminal, input),
       });
       syncGraphics();
-      imageAttachment.setTarget(stream, pane.host.id !== 'local');
+      imageAttachment.setTarget(stream);
       let pasting = false;
       current.cancelPaste = bindTerminalPaste(container, {
         hasBracketedPaste: () => terminal.hasBracketedPaste(),
@@ -827,7 +827,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
         current.connected = true;
         syncGraphics();
         void checkBuild();
-        imageAttachment.setTarget(stream, pane.host.id !== 'local', true);
+        imageAttachment.setTarget(stream, true);
         setStatus(options.demo ? '재생 중' : '연결됨', true);
         connectionAction.hidden = true;
         renderBar();

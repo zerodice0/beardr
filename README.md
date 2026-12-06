@@ -26,6 +26,8 @@ Tailscale이 실행 중이고 beardr의 Serve 리스너가 없으면, herdr 시�
 
 **beardr gateway status**는 이미 설정된 Tailscale 접속 주소를 표시합니다. PC의 일반 터미널에서 설정하려면 `beardr-gateway phone`을 실행하세요. `status`와 마지막 빌드 명령의 성공 출력에 복사해서 실행할 수 있는 전체 경로가 나옵니다. 이 명령은 주소와 QR, 6자리 페어링 코드를 표시합니다. Serve 리스너를 추가하려면 대화형 터미널에서 `yes`로 확인해야 합니다. herdr 0.9.5의 설치 명령은 성공한 빌드의 출력을 표시하지 않습니다.
 
+연결된 pane에 PNG, JPEG, GIF, WebP 이미지를 첨부하거나 붙여넣을 수 있습니다(최대 32 MiB). 허용된 SSH 머신에서는 원격 pane의 작업 폴더 아래 `.beardr/`에 저장하며, 그곳에 안전하게 저장할 수 없으면 경로를 입력하지 않습니다. 원격 머신의 비대화형 SSH 세션에서 `python3`를 실행할 수 있어야 합니다.
+
 포크를 직접 수정해 시험하려면 로컬에서 포크를 빌드한 뒤 `frontend/package.json`의 `@zerodice0/ghostty-web` 버전을 `file:<포크 경로>`로 잠시 바꾸고 `npm install --ignore-scripts`를 실행합니다.
 
 ## 키 바 사용

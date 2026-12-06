@@ -799,7 +799,7 @@ async fn input_rpc_order_pty_exceptions_and_pane_move() {
                 &token,
                 body(),
             ),
-            StatusCode::UNPROCESSABLE_ENTITY,
+            StatusCode::NOT_FOUND,
         ),
         (
             upload(

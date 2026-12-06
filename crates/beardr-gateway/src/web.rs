@@ -33,7 +33,7 @@ use crate::{
     host::{self, Herdr, LocalApi, NodeIdentity, SelfCache},
     image::{self, ImageError},
     machines::{MachineError, Machines},
-    terminal::{Chunk, End, Input, PaneNotFound, Scroll, Subscription, Terminals},
+    terminal::{Chunk, End, ImageTarget, Input, PaneNotFound, Scroll, Subscription, Terminals},
 };
 
 mod graphics_ws;
@@ -497,19 +497,24 @@ async fn pane_image(
     let Ok(Query(pane)) = query else {
         return error(StatusCode::BAD_REQUEST, "invalid_image_target");
     };
-    if pane.host_id != "local" {
-        return error(StatusCode::UNPROCESSABLE_ENTITY, "remote_image_unsupported");
-    }
     if pane.terminal_id.is_empty() || pane.terminal_id.len() > 128 {
         return error(StatusCode::BAD_REQUEST, "invalid_image_target");
     }
+    let herdr = if pane.host_id == "local" {
+        app.herdr.clone()
+    } else {
+        match app.machines.route(&pane.host_id) {
+            Ok(herdr) => herdr,
+            Err(err) => return image_error(ImageError::Machine(err)),
+        }
+    };
     let Some(token) = one(&headers, "x-beardr-image-token").filter(|token| token.len() == 32)
     else {
         return error(StatusCode::CONFLICT, "input_not_ready");
     };
     let Some(mut target) = app
         .terminals
-        .image_target(&pane.terminal_id, token, &access)
+        .image_target((&pane.host_id, &herdr), &pane.terminal_id, token, &access)
         .await
     else {
         return error(StatusCode::CONFLICT, "input_not_ready");
@@ -531,7 +536,7 @@ async fn pane_image(
     let body = tokio::select! {
         biased;
         _ = stop.wait_for(|stopped| *stopped) => return error(StatusCode::CONFLICT, "input_not_ready"),
-        _ = target.end.wait_for(Option::is_some) => return error(StatusCode::CONFLICT, "input_not_ready"),
+        end = target.end.wait_for(Option::is_some) => return image_error(ImageTarget::ended(end.ok().as_deref().and_then(Option::as_ref))),
         result = timeout(app.image_uploads.body_timeout, to_bytes(body, image::MAX_BYTES)) => result,
     };
     let bytes = match body {
@@ -554,18 +559,27 @@ async fn pane_image(
         Ok(stored) => {
             Json(json!({"path":stored.path, "usedFallback":stored.used_fallback})).into_response()
         }
-        Err(ImageError::NotReady) => error(StatusCode::CONFLICT, "input_not_ready"),
-        Err(ImageError::PrefixPending) => error(StatusCode::CONFLICT, "image_prefix_pending"),
-        Err(ImageError::InvalidFormat) => {
-            error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid_image_format")
-        }
-        Err(ImageError::TooLarge) => error(StatusCode::PAYLOAD_TOO_LARGE, "image_too_large"),
-        Err(ImageError::PaneGone) => error(StatusCode::NOT_FOUND, "image_pane_not_found"),
-        Err(ImageError::Storage) => {
-            error(StatusCode::INTERNAL_SERVER_ERROR, "image_storage_failed")
-        }
-        Err(ImageError::Input) => error(StatusCode::BAD_GATEWAY, "image_input_failed"),
+        Err(err) => image_error(err),
     }
+}
+
+fn image_error(err: ImageError) -> Response {
+    let (status, code) = match err {
+        ImageError::NotReady => (StatusCode::CONFLICT, "input_not_ready"),
+        ImageError::PrefixPending => (StatusCode::CONFLICT, "image_prefix_pending"),
+        ImageError::InvalidFormat => (StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid_image_format"),
+        ImageError::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "image_too_large"),
+        ImageError::PaneGone => (StatusCode::NOT_FOUND, "image_pane_not_found"),
+        ImageError::Storage => (StatusCode::INTERNAL_SERVER_ERROR, "image_storage_failed"),
+        ImageError::RemoteStorage => (StatusCode::BAD_GATEWAY, "remote_image_storage_failed"),
+        ImageError::RemoteHelper => (StatusCode::BAD_GATEWAY, "remote_image_python_missing"),
+        ImageError::Machine(MachineError::Unknown) => {
+            (StatusCode::NOT_FOUND, MachineError::Unknown.code())
+        }
+        ImageError::Machine(err) => (StatusCode::BAD_GATEWAY, err.code()),
+        ImageError::Input => (StatusCode::BAD_GATEWAY, "image_input_failed"),
+    };
+    error(status, code)
 }
 
 const BUILD_META: &str = r#"<meta name="beardr-build" content="">"#;

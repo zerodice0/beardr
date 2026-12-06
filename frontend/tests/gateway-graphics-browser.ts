@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { connect as connectTls } from 'node:tls';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as pause } from 'node:timers/promises';
@@ -482,20 +482,30 @@ async function testRemoteGraphics(visibilityOnly = false) {
         await checkbox.setChecked(enabled);
         await closeSettings(page);
       };
-      const assertRemoteInput = async (text: string) => {
+      const assertRemoteLine = async (text: string) => {
+        const recorded = join(remoteCwd, 'input-line');
         const input = page.locator('#terminal textarea');
-        await input.focus();
-        await page.keyboard.insertText(text);
+        await rm(recorded, { force: true });
         await input.press('Control+G');
-        await until(async () => await readFile(join(remoteCwd, 'input-line'), 'utf8').catch(() => '') === text,
-          'Remote terminal did not accept input without graphics');
+        await until(async () => await readFile(recorded, 'utf8').catch(() => undefined) === text,
+          'Remote shell did not record the expected unsubmitted input line');
         await input.press('Control+U');
       };
-      let graphicsClosed = 0, graphicsOpened = 0;
+      const assertRemoteInput = async (text: string) => {
+        await page.locator('#terminal textarea').focus();
+        await page.keyboard.insertText(text);
+        await assertRemoteLine(text);
+      };
+      let graphicsClosed = 0, graphicsOpened = 0, imageToken = '';
       page.on('websocket', ws => {
         if (new URL(ws.url()).pathname === '/api/graphics') {
           graphicsOpened++;
           ws.on('close', () => graphicsClosed++);
+        } else if (new URL(ws.url()).pathname === '/api/ws') {
+          ws.on('framereceived', ({ payload }) => {
+            const frame = JSON.parse(payload.toString());
+            if (frame.type === 'input-ready') imageToken = frame.imageToken;
+          });
         }
       });
       await page.goto(base);
@@ -572,22 +582,99 @@ async function testRemoteGraphics(visibilityOnly = false) {
       assert.equal(off.red + off.green, 0, 'An inline image rendered with the saved setting off');
       assert.equal(graphicsOpened, offSockets, 'Saved opt-out opened a graphics socket after reload');
       await page.screenshot({ path: join(proof, 'remote-saved-off.png') });
+      // Uploads use the terminal connection and remain available with graphics off.
+      const bytes = Buffer.from(green, 'base64');
+      const imageDir = join(remoteCwd, '.beardr');
+      const attached = page.locator('#attach-image');
+      const terminal = remotePane.terminalId;
+      const uploadResponse = () => page.waitForResponse(response => new URL(response.url()).pathname === '/api/pane/image');
+      const pasteImage = () => page.locator('#terminal textarea').evaluate((input, bytes) => {
+        const clipboard = new DataTransfer();
+        clipboard.items.add(new File([new Uint8Array(bytes)], 'clipboard.png', { type: 'image/png' }));
+        clipboard.setData('text/plain', 'IMAGE_TEXT_MUST_NOT_BE_PASTED');
+        input.dispatchEvent(new ClipboardEvent('paste', { clipboardData: clipboard, bubbles: true, cancelable: true }));
+      }, [...bytes]);
+      const verifyStored = async (select: () => Promise<void>) => {
+        const [response] = await Promise.all([uploadResponse(), select()]);
+        const result = await response.json();
+        assert.equal(response.status(), 200, JSON.stringify(result));
+        assert.equal(result.usedFallback, false);
+        assert.equal(dirname(result.path), imageDir);
+        assert.match(result.path, /\/paste-\d{8}-\d{6}-[a-f0-9]{12}\.png$/);
+        assert.deepEqual(await readFile(result.path), bytes);
+        assert.equal((await stat(result.path)).mode & 0o777, 0o600);
+        await assertRemoteLine(`@"${result.path}" `);
+      };
+      await verifyStored(async () => {
+        const [chooser] = await Promise.all([page.waitForEvent('filechooser'), attached.click()]);
+        await chooser.setFiles({ name: 'chosen.png', mimeType: 'image/png', buffer: bytes });
+      });
+      await verifyStored(pasteImage);
+      assert.equal((await stat(imageDir)).mode & 0o777, 0o700);
+      assert.equal(await readFile(join(imageDir, '.gitignore'), 'utf8'), '*\n');
+      const apiUpload = (target: string, token: string, size: number, png = true) => page.evaluate(async ({ target, terminal, token, size, signature }) => {
+        const body = new Uint8Array(size);
+        if (size >= signature.length) body.set(signature);
+        const query = new URLSearchParams({ hostId: target, terminalId: terminal });
+        const response = await fetch(`/api/pane/image?${query}`, { method: 'POST', body,
+          headers: { 'Content-Type': 'application/octet-stream', 'X-Beardr-Image-Token': token } });
+        return [response.status, (await response.json()).error];
+      }, { target, terminal, token, size, signature: png ? [...bytes] : [] });
+      assert.match(imageToken, /^[a-f0-9]{32}$/);
+      assert.deepEqual(await apiUpload(host, imageToken, 32 * 1024 * 1024 + 1), [413, { code: 'image_too_large' }]);
+      assert.deepEqual(await apiUpload(host, imageToken, bytes.length, false), [415, { code: 'invalid_image_format' }]);
+      await assertRemoteLine('');
+      await rm(imageDir, { recursive: true });
+      const rejectedCopy = async () => {
+        const [response] = await Promise.all([uploadResponse(), pasteImage()]);
+        assert.equal(response.status(), 502);
+        assert.deepEqual(await response.json(), { error: { code: 'remote_image_storage_failed' } });
+        await page.getByText('원격 pane의 작업 폴더에 이미지를 저장하지 못했습니다.', { exact: false }).waitFor();
+        await assertRemoteLine('');
+      };
+      const untouched = join(root, 'untouched');
+      await mkdir(untouched);
+      await symlink(untouched, imageDir);
+      await rejectedCopy();
+      assert.deepEqual(await readdir(untouched), []);
+      await rm(imageDir);
+      await mkdir(imageDir, { mode: 0o700 });
+      await chmod(imageDir, 0o755);
+      await rejectedCopy();
+      assert.deepEqual(await readdir(imageDir), []);
+      await rm(imageDir, { recursive: true });
+      console.log('remote attachment: picker and clipboard bytes, quoted input, size and format limits, symlink and mode rejection');
+
       await changeImages(true);
       await until(async () => (await colors(page)).green > 50, 'Remote image did not return after enabling graphics');
 
       const beforeDrop = graphicsClosed;
-      mux(dir, 'exit');
+      const expiredToken = imageToken;
+      // Hold the remote process in its fixture wrapper until the SSH master is lost.
+      const hold = join(root, 'hold-image-upload');
+      const started = join(root, 'image-upload-started');
+      await writeFile(hold, '');
+      const pendingUpload = apiUpload(host, expiredToken, bytes.length);
+      try {
+        await until(() => stat(started).then(() => true, () => false), 'Remote writer did not reach the fixture barrier');
+        mux(dir, 'exit');
+        assert.deepEqual(await pendingUpload, [502, { code: 'machine_unavailable' }]);
+      } finally { await rm(hold, { force: true }); }
       await ready.waitFor({ state: 'detached' });
       await until(async () => graphicsClosed > beforeDrop && (await colors(page)).green === 0,
         'Viewer or image stayed present after SSH disconnected');
       await choose(label); // Machine loss keeps the existing explicit reconnect behavior.
       await until(async () => (await colors(page)).green > 50, 'Remote image did not return after SSH reconnected');
+      assert.deepEqual(await apiUpload(host, expiredToken, bytes.length), [409, { code: 'input_not_ready' }]);
+      assert.equal(await stat(imageDir).then(() => true, () => false), false);
+      await assertRemoteLine('');
 
       const before = graphicsClosed;
       await writeFile(policy, '', { mode: 0o600 });
       await ready.waitFor({ state: 'detached', timeout: 12_000 });
       await until(async () => graphicsClosed > before && (await colors(page)).green === 0,
         'Remote viewer or image survived machine revocation');
+      assert.deepEqual(await apiUpload(host, imageToken, bytes.length), [404, { code: 'unknown_host' }]);
       await choose('Isolated test PC');
       await until(async () => { const c = await colors(page); return c.red > 50 && c.green === 0; }, 'Local image did not survive remote revocation');
       await page.screenshot({ path: join(proof, 'local-after-revocation.png') });
@@ -610,7 +697,15 @@ async function testRemoteGraphics(visibilityOnly = false) {
     const sshd = exe('sshd'), ssh = exe('ssh');
     const folder = join(root, 'config/herdr/sessions', session);
     graphicsSocket = join(folder, 'herdr-client.sock');
-    remoteCwd = join(root, 'remote-work');
+    remoteCwd = join(root, '원격 work');
+    const python = exe('python3');
+    await writeFile(join(root, 'python3'), `#!/bin/sh
+if [ "$1" = -I ] && [ -f '${root}/hold-image-upload' ]; then
+    touch '${root}/image-upload-started'
+    exec sleep 5
+fi
+exec '${python}' "$@"
+`, { mode: 0o700 });
     remote = (...args) => execFileSync('herdr', ['--session', session, ...args], { env, timeout: 3000, encoding: 'utf8' });
     await mkdir(remoteCwd);
     start('herdr-remote', 'herdr', ['--session', session, 'server']);
@@ -636,11 +731,15 @@ async function testRemoteGraphics(visibilityOnly = false) {
     await writeFile(config, `ListenAddress 127.0.0.1\nPort ${port}\nHostKey ${hostKey}\nPidFile ${root}/sshd.pid\nAuthorizedKeysFile ${authorizedKeys}\nStrictModes no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nAllowUsers ${username}\nPermitRootLogin prohibit-password\nAllowTcpForwarding local\nAllowStreamLocalForwarding local\nPermitUserRC no\nPrintMotd no\nSetEnv ${['HOME', 'PATH', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'XDG_RUNTIME_DIR', 'HERDR_CONFIG_PATH'].map(key => `${key}=${env[key]}`).join(' ')}\n`);
     await writeFile(clientConfig, `Host beardr-loopback\n HostName 127.0.0.1\n Port ${port}\n User ${username}\nHost *\n UserKnownHostsFile ${knownHosts}\n GlobalKnownHostsFile /dev/null\n StrictHostKeyChecking yes\n IdentityFile ${clientKey}\n IdentitiesOnly yes\n BatchMode yes\n ConnectTimeout 1\n`);
     await writeFile(join(root, 'ssh'), `#!/bin/sh\nexec '${ssh}' -F '${clientConfig}' "$@"\n`, { mode: 0o700 });
-    start('sshd', 'unshare', ['--map-auto', '--map-root-user', '--mount', '/bin/sh', '-c',
-      'mount --bind "$1" /usr/share/empty.sshd && mount --bind "$2" /etc/shadow && ' +
-      'mount -t devpts -o newinstance,ptmxmode=0666,mode=0620,gid=5 devpts /dev/pts && ' +
-      'mount --bind /dev/pts/ptmx /dev/ptmx && exec "$3" -D -e -f "$4"',
-      'fixture-sshd', privsep, shadow, sshd, config]);
+    start('sshd', 'unshare', ['--map-auto', '--map-root-user', '--mount', '/bin/sh', '-ec',
+      // Host root is unmapped inside this namespace. Give the fixture a sticky
+      // /tmp owned by namespace root while preserving its shared loopback path.
+      'exec 9< "$5"; mount -t tmpfs -o mode=1777 tmpfs /tmp; mkdir "$5"; ' +
+      'mount -c --bind "/proc/$$/fd/9" "$5"; exec 9<&-; ' +
+      'mount --bind "$1" /usr/share/empty.sshd; mount --bind "$2" /etc/shadow; ' +
+      'mount -t devpts -o newinstance,ptmxmode=0666,mode=0620,gid=5 devpts /dev/pts; ' +
+      'mount --bind /dev/pts/ptmx /dev/ptmx; exec "$3" -D -e -f "$4"',
+      'fixture-sshd', privsep, shadow, sshd, config, root]);
     await until(async () => {
       try { return execFileSync(ssh, ['-F', clientConfig, 'beardr-loopback', 'printf SSH_READY'], { timeout: 1200, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }) === 'SSH_READY'; }
       catch { return false; }
@@ -653,7 +752,7 @@ async function testRemoteGraphics(visibilityOnly = false) {
     policy = join(env.HERDR_PLUGIN_CONFIG_DIR, 'env');
     await mkdir(env.HERDR_PLUGIN_CONFIG_DIR, { mode: 0o700 });
     await writeFile(policy, `BEARDR_ALLOWED_MACHINES=${id}\n`, { mode: 0o600 });
-  });
+  }, '/tmp');
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

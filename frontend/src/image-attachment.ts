@@ -1,10 +1,9 @@
 import type { Stream } from './transport.ts';
 import { GatewayError } from './web-transport.ts';
 
-const remoteNotice = '저장 머신의 pane에는 이미지를 첨부할 수 없습니다.';
 const progressNotice = '이미지를 올리는 중입니다.';
 
-type Target = { stream: Stream; remote: boolean; ready: boolean };
+type Target = { stream: Stream; ready: boolean };
 
 export function bindImageAttachment(button: HTMLButtonElement, picker: HTMLInputElement, status: HTMLElement) {
   let target: Target | undefined;
@@ -21,20 +20,12 @@ export function bindImageAttachment(button: HTMLButtonElement, picker: HTMLInput
   }
 
   function render() {
-    const label = target?.remote ? '이미지 첨부 미지원 (저장 머신)' : '이미지 첨부';
-    button.setAttribute('aria-label', label);
-    button.title = target?.remote ? remoteNotice : label;
-    button.toggleAttribute('data-remote', target?.remote === true);
-    button.hidden = !target?.remote && !target?.stream.attachImage;
-    button.disabled = !target?.remote && (!target?.ready || uploadingFor === target.stream);
+    button.hidden = !target?.stream.attachImage;
+    button.disabled = !target?.ready || uploadingFor === target.stream;
   }
 
   async function upload(file: File, stream: Stream) {
     if (target?.stream !== stream) return;
-    if (target.remote) {
-      announce(remoteNotice, 5000);
-      return;
-    }
     if (!stream.attachImage) return;
     if (!target.ready) {
       announce('터미널에 연결된 뒤 이미지를 첨부할 수 있습니다.', 5000);
@@ -63,7 +54,6 @@ export function bindImageAttachment(button: HTMLButtonElement, picker: HTMLInput
   }
 
   button.addEventListener('click', () => {
-    if (target?.remote) { announce(remoteNotice, 5000); return; }
     if (!target?.ready || !target.stream.attachImage || button.disabled) return;
     pickingFor = target.stream;
     picker.value = '';
@@ -78,12 +68,12 @@ export function bindImageAttachment(button: HTMLButtonElement, picker: HTMLInput
   });
 
   return {
-    setTarget(stream?: Stream, remote = false, ready = false) {
+    setTarget(stream?: Stream, ready = false) {
       if (target?.stream !== stream) {
         pickingFor = undefined;
         announce('');
       }
-      target = stream && { stream, remote, ready };
+      target = stream && { stream, ready };
       render();
     },
     upload,

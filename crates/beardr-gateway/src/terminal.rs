@@ -568,6 +568,14 @@ fn attach_command(herdr: &Herdr, terminal: &str, takeover: bool) -> Result<Comma
 
 type SessionKey = (String, String, Option<PathBuf>);
 
+fn session_key(host: &str, terminal: &str, herdr: &Herdr) -> SessionKey {
+    (
+        host.into(),
+        terminal.into(),
+        herdr.remote.as_ref().map(|r| r.generation().into()),
+    )
+}
+
 pub struct Terminals {
     sessions: AsyncMutex<HashMap<SessionKey, Arc<Session>>>,
     slots: Arc<Semaphore>,
@@ -585,11 +593,12 @@ impl Terminals {
 
     pub async fn image_target(
         &self,
+        (host, herdr): (&str, &Herdr),
         terminal: &str,
         token: &str,
         access: &Access,
     ) -> Option<ImageTarget> {
-        let key = ("local".into(), terminal.into(), None);
+        let key = session_key(host, terminal, herdr);
         let session = self.sessions.lock().await.get(&key)?.clone();
         let (writer, end) = {
             let out = session.out.lock().unwrap();
@@ -635,14 +644,7 @@ impl Terminals {
         takeover: bool,
     ) -> Result<Subscription> {
         ensure!(!*self.stop.borrow(), "gateway shutting down");
-        let key = (
-            host_id.into(),
-            terminal.into(),
-            herdr
-                .remote
-                .as_ref()
-                .map(|remote| remote.generation().into()),
-        );
+        let key = session_key(host_id, terminal, herdr);
         loop {
             ensure!(!*self.stop.borrow(), "gateway shutting down");
             let mut sessions = self.sessions.lock().await;
@@ -788,12 +790,25 @@ pub struct ImageTarget {
 }
 
 impl ImageTarget {
-    fn ready(&self, authorized: &impl Fn() -> bool) -> bool {
-        authorized() && self.session.out.lock().unwrap().ready_for(self.writer)
+    pub fn ended(end: Option<&End>) -> ImageError {
+        match end {
+            Some(End::Machine(error)) => ImageError::Machine(*error),
+            _ => ImageError::NotReady,
+        }
+    }
+
+    fn check_ready(&self, authorized: &impl Fn() -> bool) -> Result<(), ImageError> {
+        if let Some(error) = self.session.remote_error() {
+            return Err(ImageError::Machine(error));
+        }
+        if !authorized() || !self.session.out.lock().unwrap().ready_for(self.writer) {
+            return Err(ImageError::NotReady);
+        }
+        Ok(())
     }
 
     pub async fn paste(
-        self,
+        mut self,
         state_dir: &Path,
         bytes: Bytes,
         permit: UploadPermit,
@@ -803,9 +818,7 @@ impl ImageTarget {
         // Use the same serial lock as WebSocket text and key input, including
         // across a takeover. Never retry a send whose outcome is unknown.
         let serial = self.session.serial_input.lock().await;
-        if !self.ready(&authorized) {
-            return Err(ImageError::NotReady);
-        }
+        self.check_ready(&authorized)?;
         if serial.prefix {
             // Do not bypass the attach CLI's pending prefix or feed it an image reference.
             return Err(ImageError::PrefixPending);
@@ -814,7 +827,13 @@ impl ImageTarget {
             herdr, terminal, ..
         } = &*self.session;
         let input_error = |error: anyhow::Error| {
-            if pane_not_found(&error) {
+            if let Some(error) = error
+                .downcast_ref::<MachineError>()
+                .copied()
+                .or_else(|| self.session.remote_error())
+            {
+                ImageError::Machine(error)
+            } else if pane_not_found(&error) {
                 ImageError::PaneGone
             } else {
                 ImageError::Input
@@ -833,17 +852,25 @@ impl ImageTarget {
             .ok_or(ImageError::PaneGone)?;
         // In herdr, `cwd` can be set by terminal output (OSC 7);
         // `foreground_cwd` is taken from the actual PTY process group.
-        let cwd = info["foreground_cwd"].as_str().map(PathBuf::from);
-        if !self.ready(&authorized) {
-            return Err(ImageError::NotReady);
-        }
-        let state_dir = state_dir.to_owned();
-        let (stored, _permit) = tokio::task::spawn_blocking(move || {
-            (image::store(cwd, &state_dir, format, &bytes), permit)
-        })
-        .await
-        .map_err(|_| ImageError::Storage)?;
-        let stored = stored.map_err(|_| ImageError::Storage)?;
+        let cwd = info["foreground_cwd"].as_str().map(Path::new);
+        self.check_ready(&authorized)?;
+        let (stored, _permit) = if let Some(remote) = &herdr.remote {
+            let stored = tokio::select! {
+                biased;
+                end = self.end.wait_for(Option::is_some) => return Err(Self::ended(end.ok().as_deref().and_then(Option::as_ref))),
+                result = image::store_remote(remote, cwd, format, &bytes) => result?,
+            };
+            (stored, permit)
+        } else {
+            let cwd = cwd.map(Path::to_owned);
+            let state_dir = state_dir.to_owned();
+            let (stored, permit) = tokio::task::spawn_blocking(move || {
+                (image::store(cwd, &state_dir, format, &bytes), permit)
+            })
+            .await
+            .map_err(|_| ImageError::Storage)?;
+            (stored.map_err(|_| ImageError::Storage)?, permit)
+        };
         if !herdr
             .prepare_input(&pane, terminal)
             .await
@@ -851,9 +878,7 @@ impl ImageTarget {
         {
             return Err(ImageError::PaneGone);
         }
-        if !self.ready(&authorized) {
-            return Err(ImageError::NotReady);
-        }
+        self.check_ready(&authorized)?;
         herdr
             .text(&pane, &stored.reference(), false)
             .await
@@ -1154,7 +1179,7 @@ impl Subscription {
     }
 
     pub fn image_token(&self, access: &Access) -> Option<String> {
-        if self.session.herdr.remote.is_some() {
+        if self.session.remote_error().is_some() {
             return None;
         }
         let mut out = self.session.out.lock().unwrap();

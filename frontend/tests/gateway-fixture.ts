@@ -27,11 +27,11 @@ export async function withGateway<T>(evidence: string, run: (fixture: {
   origin: string; root: string; paneCwd: string; issueCode(): Promise<string>; herdr(...args: string[]): string;
   rpc(method: string, params: object): Promise<unknown>;
   killGateway(): Promise<void>; stopGateway(): Promise<void>; startGateway(): Promise<void>;
-}) => Promise<T>, prepare?: PrepareGateway) {
+}) => Promise<T>, prepare?: PrepareGateway, temporaryDirectory = tmpdir()) {
   if (process.getuid === undefined) throw new Error('The gateway fixture requires Unix sockets');
   const repo = fileURLToPath(new URL('../../', import.meta.url));
   await mkdir(evidence, { recursive: true });
-  const root = await mkdtemp(join(tmpdir(), 'beardr-e2e-'));
+  const root = await mkdtemp(join(temporaryDirectory, 'beardr-e2e-'));
   const config = join(root, 'config/herdr');
   const paneCwd = join(root, '한글 work');
   const name = 'browser';

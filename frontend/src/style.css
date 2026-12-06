@@ -279,7 +279,6 @@ button:not(:disabled):hover { border-color: rgba(255, 255, 255, .24); }
 #keybar .keycap[aria-disabled='true'] { color: var(--faint); cursor: help; }
 #keybar .keycap[aria-disabled='true']::before { background: transparent; border: 1px dashed var(--seam-strong); }
 #attach-image:disabled, #open-keyboard:disabled { opacity: .45; }
-#attach-image[data-remote] { opacity: .65; }
 .key-controls:has(.key-strip[hidden]) :is(#open-keyboard, #attach-image) { display: none; }
 @media not (any-pointer: coarse) {
   #open-keyboard { display: none; }

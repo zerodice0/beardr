@@ -13,14 +13,14 @@ use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::{Child, Command},
     sync::{watch, Semaphore},
     task::JoinSet,
     time::{interval, sleep, timeout, MissedTickBehavior},
 };
 
-use crate::{host::Herdr, plugin};
+use crate::{host::Herdr, image::ImageError, plugin};
 
 pub const ALLOW: &str = "BEARDR_ALLOWED_MACHINES";
 const REFRESH: Duration = Duration::from_secs(5);
@@ -171,9 +171,22 @@ struct CommandResult {
     stderr: Vec<u8>,
 }
 
-async fn command(mut cmd: Command, limit: usize) -> MachineResult<CommandResult> {
+async fn command(cmd: Command, limit: usize) -> MachineResult<CommandResult> {
+    command_io(cmd, limit, COMMAND_LIMIT, None).await
+}
+
+async fn command_io(
+    mut cmd: Command,
+    limit: usize,
+    deadline: Duration,
+    input: Option<&[u8]>,
+) -> MachineResult<CommandResult> {
     let mut child = cmd
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -181,13 +194,26 @@ async fn command(mut cmd: Command, limit: usize) -> MachineResult<CommandResult>
         .map_err(|_| MachineError::Unavailable)?;
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
-    let (status, stdout, stderr) = timeout(COMMAND_LIMIT, async {
-        tokio::try_join!(child.wait(), collect(stdout, limit), collect(stderr, 8192))
+    let stdin = child.stdin.take();
+    let send = async move {
+        match (stdin, input) {
+            (Some(mut stdin), Some(input)) => stdin.write_all(input).await,
+            _ => Ok(()),
+        }
+    };
+    let (status, stdout, stderr, sent) = timeout(deadline, async {
+        // Keep an early BrokenPipe as data so it cannot hide a remote exit status.
+        tokio::try_join!(
+            child.wait(),
+            collect(stdout, limit),
+            collect(stderr, 8192),
+            async { Ok(send.await) }
+        )
     })
     .await
     .map_err(|_| MachineError::Unavailable)?
     .map_err(|_| MachineError::Unavailable)?;
-    if stdout.len() > limit {
+    if stdout.len() > limit || (status.success() && sent.is_err()) {
         return Err(MachineError::Unavailable);
     }
     Ok(CommandResult {
@@ -238,6 +264,32 @@ impl Remote {
                 .is_err()
                 .then_some(MachineError::Unavailable)
         })
+    }
+
+    pub async fn store_image(&self, cwd: &str, name: &str, data: &[u8]) -> Result<(), ImageError> {
+        let mut cmd = mux(&self.ssh, &self.control);
+        cmd.args(["-T", "--", "beardr.invalid"]).arg(format!(
+            "/bin/sh -c 'exec python3 -I -S -c \"$@\"' beardr {} {} {} {}",
+            shell_quote(include_str!("remote_image.py")),
+            shell_quote(cwd),
+            shell_quote(name),
+            data.len(),
+        ));
+        let result = tokio::select! {
+            biased;
+            error = self.closed() => return Err(ImageError::Machine(error)),
+            result = command_io(cmd, 128, Duration::from_secs(90), Some(data)) => result,
+        };
+        if let Some(error) = self.error() {
+            return Err(ImageError::Machine(error));
+        }
+        let output = result.map_err(|_| ImageError::RemoteStorage)?;
+        match output.status.code() {
+            Some(0) if output.stdout.strip_suffix(b"\n") == Some(name.as_bytes()) => Ok(()),
+            Some(126 | 127) => Err(ImageError::RemoteHelper),
+            Some(255) => Err(ImageError::Machine(classify_stderr(&output.stderr))),
+            _ => Err(ImageError::RemoteStorage),
+        }
     }
 
     pub fn attach(&self, terminal: &str, takeover: bool) -> Result<Command> {

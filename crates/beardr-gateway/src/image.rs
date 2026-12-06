@@ -23,7 +23,10 @@ const DIRECTORY: &str = ".beardr";
 const IGNORE: &str = ".gitignore";
 const MAX_UPLOADS: usize = 3;
 
-use crate::auth::Access;
+use crate::{
+    auth::Access,
+    machines::{MachineError, Remote},
+};
 
 pub struct Uploads {
     active: Arc<Mutex<HashSet<Access>>>,
@@ -65,6 +68,9 @@ pub enum ImageError {
     PrefixPending,
     PaneGone,
     Storage,
+    RemoteStorage,
+    RemoteHelper,
+    Machine(MachineError),
     Input,
 }
 
@@ -276,6 +282,21 @@ pub fn store(
         }
     }
     store_in(state, true, format, data).inspect_err(|err| log_storage_error("state directory", err))
+}
+
+pub async fn store_remote(
+    remote: &Remote,
+    cwd: Option<&Path>,
+    format: Format,
+    data: &[u8],
+) -> Result<StoredImage, ImageError> {
+    let cwd = cwd.and_then(path_text).ok_or(ImageError::RemoteStorage)?;
+    let name = name(format, SystemTime::now());
+    remote.store_image(cwd, &name, data).await?;
+    Ok(StoredImage {
+        path: format!("{}/{DIRECTORY}/{name}", cwd.trim_end_matches('/')),
+        used_fallback: false,
+    })
 }
 
 fn log_storage_error(location: &str, err: &anyhow::Error) {
