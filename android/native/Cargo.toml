@@ -1,0 +1,26 @@
+[package]
+name = "beardr-android"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+rustybuzz = "0.20"
+swash = "0.2"
+roxmltree = "0.20"
+self_cell = "1.2"
+memmap2 = "0.9"
+jni = "0.21.1"
+glow = "0.16"
+
+[build-dependencies]
+bindgen = "0.72"
+
+[profile.release]
+strip = "debuginfo"
+
+[workspace]

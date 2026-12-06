@@ -1,0 +1,160 @@
+use std::{ffi::c_void, mem::size_of, ptr::null_mut};
+
+#[allow(non_camel_case_types, non_snake_case, non_upper_case_globals, dead_code)]
+mod ffi { include!(concat!(env!("OUT_DIR"), "/ghostty.rs")); }
+use ffi::*;
+
+pub const BACKGROUND: u32 = 0x02101a21;
+const FOREGROUND: u32 = 0x02eff5ed;
+const CURSOR: u32 = 0x0291ddcb;
+const ANSI: [u32; 16] = [0x778693,0xe28082,0x9bbe8c,0xcba96f,0x82aad5,0xb79aca,0x81bdb8,0xc7d0ca,
+    0x9aa9ad,0xf7a1a1,0xb9dba2,0xe8cb8a,0xa2c7f1,0xd3b5e7,0x91ddcb,0xeff5ed];
+
+#[derive(Clone, Default)]
+pub struct CellData {
+    pub symbol: String, pub fg: u32, pub bg: u32, pub modifier: u16,
+    pub skip: bool, pub span: u8, pub hyperlink: Option<String>,
+}
+#[derive(PartialEq, Eq)]
+pub struct Cursor { pub x: u16, pub y: u16, pub shape: u8 }
+pub struct Frame {
+    pub width: u16, pub height: u16, pub cells: Vec<CellData>, pub cursor: Option<Cursor>,
+    pub background: u32, pub cursor_color: u32, pub revision: u64,
+}
+
+// All handles and their borrowed iterator data stay on the GLSurfaceView thread.
+pub struct Terminal {
+    vt: GhosttyTerminal, state: GhosttyRenderState, rows: GhosttyRenderStateRowIterator,
+    cells: GhosttyRenderStateRowCells, pub frame: Frame, scratch: Vec<u32>,
+}
+fn val<T>(p: &mut T) -> *mut c_void { (p as *mut T).cast() }
+fn check(result: GhosttyResult) -> Result<(), String> {
+    if result == GHOSTTY_SUCCESS { Ok(()) } else { Err(format!("libghostty-vt result {result}")) }
+}
+fn unpack(n: u32) -> GhosttyColorRgb { GhosttyColorRgb { r: (n >> 16) as u8, g: (n >> 8) as u8, b: n as u8 } }
+fn pack(c: GhosttyColorRgb) -> u32 { 0x02000000 | u32::from(c.r) << 16 | u32::from(c.g) << 8 | u32::from(c.b) }
+
+impl Terminal {
+    pub fn new(revision: u64) -> Result<Self, String> {
+        let mut this = Self { vt: null_mut(), state: null_mut(), rows: null_mut(), cells: null_mut(),
+            frame: Frame { width: 0, height: 0, cells: Vec::new(), cursor: None, background: BACKGROUND,
+                cursor_color: CURSOR, revision }, scratch: Vec::new() };
+        unsafe {
+            check(ghostty_terminal_new(null_mut(), &mut this.vt, 80, 24))?;
+            check(ghostty_render_state_new(null_mut(), &mut this.state))?;
+            check(ghostty_render_state_row_iterator_new(null_mut(), &mut this.rows))?;
+            check(ghostty_render_state_row_cells_new(null_mut(), &mut this.cells))?;
+            for (option, c) in [(GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND, FOREGROUND),
+                (GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND, BACKGROUND), (GHOSTTY_TERMINAL_OPT_COLOR_CURSOR, CURSOR)] {
+                check(ghostty_terminal_set(this.vt, option, val(&mut unpack(c))))?;
+            }
+            let mut palette = std::array::from_fn::<_, 256, _>(|i| {
+                if i < 16 { return unpack(ANSI[i]); }
+                if i >= 232 { let n = 8 + 10 * (i as u8 - 232); return GhosttyColorRgb { r: n, g: n, b: n }; }
+                let n = i - 16;
+                let level = |v: usize| if v == 0 { 0 } else { 55 + 40 * v as u8 };
+                GhosttyColorRgb { r: level(n / 36), g: level(n / 6 % 6), b: level(n % 6) }
+            });
+            check(ghostty_terminal_set(this.vt, GHOSTTY_TERMINAL_OPT_COLOR_PALETTE, val(&mut palette)))?;
+            check(ghostty_terminal_set(this.vt, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT, val(&mut 0u64)))?;
+        }
+        Ok(this)
+    }
+    pub fn resize(&mut self, cols: u16, rows: u16, cw: u32, ch: u32) -> Result<(), String> {
+        unsafe { check(ghostty_terminal_resize(self.vt, cols, rows, cw, ch)) }
+    }
+    pub fn consume(&mut self, bytes: &[u8]) {
+        unsafe { ghostty_terminal_vt_write(self.vt, bytes.as_ptr(), bytes.len()); }
+    }
+    pub fn scroll(&mut self, delta: i32) {
+        unsafe { ghostty_terminal_scroll_viewport(self.vt, GhosttyTerminalScrollViewport {
+            tag: GHOSTTY_SCROLL_VIEWPORT_DELTA,
+            value: GhosttyTerminalScrollViewportValue { _padding: [delta as i64 as u64, 0] },
+        }); }
+    }
+    pub fn snapshot(&mut self) -> Result<(), String> {
+        unsafe {
+            check(ghostty_render_state_update(self.state, self.vt))?;
+            let (mut width, mut height) = (0u16, 0u16);
+            check(ghostty_render_state_get(self.state, GHOSTTY_RENDER_STATE_DATA_COLS, val(&mut width)))?;
+            check(ghostty_render_state_get(self.state, GHOSTTY_RENDER_STATE_DATA_ROWS, val(&mut height)))?;
+            let mut colors = GhosttyRenderStateColors { size: size_of::<GhosttyRenderStateColors>(), ..Default::default() };
+            check(ghostty_render_state_get(self.state, GHOSTTY_RENDER_STATE_DATA_COLORS, val(&mut colors)))?;
+            let mut cursor = GhosttyRenderStateCursor { size: size_of::<GhosttyRenderStateCursor>(), ..Default::default() };
+            check(ghostty_render_state_get(self.state, GHOSTTY_RENDER_STATE_DATA_CURSOR, val(&mut cursor)))?;
+            let current = (cursor.visible && cursor.viewport_has_value).then(|| Cursor {
+                x: cursor.viewport_x.saturating_sub(u16::from(cursor.wide_tail)), y: cursor.viewport_y,
+                shape: match cursor.visual_style {
+                    GHOSTTY_RENDER_STATE_CURSOR_VISUAL_STYLE_BAR => 5,
+                    GHOSTTY_RENDER_STATE_CURSOR_VISUAL_STYLE_UNDERLINE => 3,
+                    GHOSTTY_RENDER_STATE_CURSOR_VISUAL_STYLE_BLOCK_HOLLOW => 7,
+                    _ => 1,
+                },
+            });
+            let reshape = (width, height) != (self.frame.width, self.frame.height);
+            let mut changed = reshape || self.frame.cursor != current || self.frame.background != pack(colors.background);
+            self.frame.width = width;
+            self.frame.height = height;
+            self.frame.cursor = current;
+            self.frame.background = pack(colors.background);
+            let cursor_color = if colors.cursor_has_value { pack(colors.cursor) } else { CURSOR };
+            changed |= self.frame.cursor_color != cursor_color;
+            self.frame.cursor_color = cursor_color;
+            if reshape {
+                self.frame.cells.resize_with(usize::from(width) * usize::from(height), CellData::default);
+            }
+            check(ghostty_render_state_get(self.state, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, val(&mut self.rows)))?;
+            let mut y = 0u16;
+            loop {
+                if reshape {
+                    if !ghostty_render_state_row_iterator_next(self.rows) { break; }
+                } else if !ghostty_render_state_row_iterator_next_dirty(self.rows, &mut y) { break; }
+                changed = true;
+                check(ghostty_render_state_row_get(self.rows, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, val(&mut self.cells)))?;
+                let row = &mut self.frame.cells[usize::from(y) * usize::from(width)..][..usize::from(width)];
+                for cell in row {
+                    if !ghostty_render_state_row_cells_next(self.cells) { return Err("short render row".into()); }
+                    let mut raw = 0u64;
+                    check(ghostty_render_state_row_cells_get(self.cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW, val(&mut raw)))?;
+                    let mut wide = GHOSTTY_CELL_WIDE_NARROW;
+                    check(ghostty_cell_get(raw, GHOSTTY_CELL_DATA_WIDE, val(&mut wide)))?;
+                    cell.skip = matches!(wide, GHOSTTY_CELL_WIDE_SPACER_TAIL | GHOSTTY_CELL_WIDE_SPACER_HEAD);
+                    cell.span = if wide == GHOSTTY_CELL_WIDE_WIDE { 2 } else { 1 };
+                    let mut len = 0u32;
+                    check(ghostty_render_state_row_cells_get(self.cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_LEN, val(&mut len)))?;
+                    cell.symbol.clear();
+                    if len != 0 {
+                        self.scratch.resize(len as usize, 0);
+                        check(ghostty_render_state_row_cells_get(self.cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF,
+                            self.scratch.as_mut_ptr().cast()))?;
+                        cell.symbol.extend(self.scratch.iter().copied().filter_map(char::from_u32));
+                    }
+                    let mut fg = colors.foreground;
+                    if ghostty_render_state_row_cells_get(self.cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR, val(&mut fg)) != GHOSTTY_SUCCESS { fg = colors.foreground; }
+                    cell.fg = pack(fg);
+                    let mut bg = colors.background;
+                    if ghostty_render_state_row_cells_get(self.cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR, val(&mut bg)) != GHOSTTY_SUCCESS { bg = colors.background; }
+                    cell.bg = if pack(bg) == self.frame.background { 0 } else { pack(bg) };
+                    let mut style = GhosttyStyle { size: size_of::<GhosttyStyle>(), ..Default::default() };
+                    check(ghostty_render_state_row_cells_get(self.cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE, val(&mut style)))?;
+                    cell.modifier = u16::from(style.bold) | u16::from(style.faint) << 1 | u16::from(style.italic) << 2
+                        | u16::from(style.inverse) << 6 | u16::from(style.invisible) << 7 | u16::from(style.strikethrough) << 8
+                        | ((style.underline as u16) & 15) << 12;
+                }
+                if reshape { y += 1; }
+            }
+            // The GLES consumer retains a full, coherent frame independent of these iterators.
+            check(ghostty_render_state_clean(self.state))?;
+            if changed { self.frame.revision = self.frame.revision.wrapping_add(1); }
+        }
+        Ok(())
+    }
+}
+impl Drop for Terminal {
+    fn drop(&mut self) { unsafe {
+        ghostty_render_state_row_cells_free(self.cells);
+        ghostty_render_state_row_iterator_free(self.rows);
+        ghostty_render_state_free(self.state);
+        if !self.vt.is_null() { ghostty_terminal_free(self.vt); }
+    } }
+}
