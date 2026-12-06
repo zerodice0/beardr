@@ -673,7 +673,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     try {
       for await (const chunk of stream.output) {
         if (session !== current) return;
-        // @zerodice0/ghostty-web 0.4.0-beardr.2 parses bytes in WASM synchronously in write().
+        // @zerodice0/ghostty-web 0.4.0-beardr.3 parses bytes in WASM synchronously in write().
         // Its optional callback waits for animation frames, which pause in hidden tabs.
         if (chunk.data.byteLength) {
           current.terminal.write(chunk.data);

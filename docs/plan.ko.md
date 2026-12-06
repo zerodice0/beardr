@@ -276,7 +276,7 @@ pi의 주요 단축키는 수식키가 붙은 Enter·Tab·화살표다(Shift+Ent
 - `THIRD_PARTY_NOTICES.md`: Ghostty(MIT), Wuffs(Apache-2.0), ghostty-web(MIT), Ovis(MIT), xterm PR #6090(MIT), herdr-terminal-android(MIT, `herdr-gen1`은 herdr에서 온 Apache-2.0).
 - 기기 검증 위치: Android 에뮬레이터는 개발 호스트(Linux), iOS 빌드는 Mac.
 - 이전 커밋에 남은 개발 호스트 이름은 커밋 기록을 다시 써서 지웠다.
-- `frontend/package.json`의 ghostty-web 의존성 `file:../../beardr-ghostty-web`을 npm에 게시한 `@zerodice0/ghostty-web`의 고정 버전으로 바꾼다(2026-12-05 사용자 결정). 패키지에는 dist, wasm, 라이선스 고지(ghostty-web, Ghostty, Wuffs)가 들어가고, 패키지 메타데이터의 저장소는 공개한 포크를 가리킨다. 게시 뒤 새로 클론한 beardr가 README대로 빌드되는지 확인한다. 현재 고정 버전은 `0.4.0-beardr.2`이고 소스는 포크의 `beardr-release` 브랜치다.
+- `frontend/package.json`의 ghostty-web 의존성 `file:../../beardr-ghostty-web`을 npm에 게시한 `@zerodice0/ghostty-web`의 고정 버전으로 바꾼다(2026-12-05 사용자 결정). 패키지에는 dist, wasm, 라이선스 고지(ghostty-web, Ghostty, Wuffs)가 들어가고, 패키지 메타데이터의 저장소는 공개한 포크를 가리킨다. 게시 뒤 새로 클론한 beardr가 README대로 빌드되는지 확인한다. 현재 고정 버전은 `0.4.0-beardr.3`이고 소스는 포크의 `beardr-release-3` 브랜치다. `.3`부터 캔버스 터치가 입력칸에 포커스를 주지 않으므로 beardr가 키보드 버튼·보이는 커서·pi 입력칸 탭에서만 직접 포커스한다.
 - 남은 일: coder/ghostty-web에 Ghostty v1.4.0 업그레이드와 Kitty 그래픽을 이슈로 제안하는 일은 사용자 승인 뒤에 한다.
 
 ## 남은 질문

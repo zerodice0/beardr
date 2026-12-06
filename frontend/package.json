@@ -14,7 +14,7 @@
     "test:gateway": "node --disable-warning=ExperimentalWarning --experimental-strip-types tests/gateway-browser.ts"
   },
   "dependencies": {
-    "@zerodice0/ghostty-web": "0.4.0-beardr.2"
+    "@zerodice0/ghostty-web": "0.4.0-beardr.3"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
