@@ -34,7 +34,7 @@ private val HEX = Regex("[a-f0-9]{64}")
 private fun json(vararg values: Pair<String, Any>) = JSONObject(mapOf(*values))
 
 class GatewayFailure(val code: String, val guidance: String, val httpStatus: Int? = null) : IOException()
-data class Pane(val host: String, val terminal: String, val label: String, val id: String)
+data class Pane(val host: String, val terminal: String, val label: String, val id: String, val selectable: Boolean = true)
 
 class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, transport: OkHttpClient = OkHttpClient()) : AutoCloseable {
     private val base = host.origin.toHttpUrl()
@@ -97,15 +97,21 @@ class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, tra
                         item.getString("paneId"))
                 }
             }
-            request("/api/hosts").use {
+            val hosts = request("/api/hosts").use {
                 expectResponse(it, Stage.HERDR)
-                val hosts = JSONArray(body(it, 256 * 1024))
-                if ((0 until hosts.length()).any { i -> hosts.getJSONObject(i).optString("status") == "local_unavailable" }) {
-                    throw GatewayFailure("herdr_unavailable", "호스트에서 herdr 세션이 실행 중인지 확인하세요.")
-                }
+                val entries = JSONArray(body(it, 256 * 1024))
+                List(entries.length(), entries::getJSONObject)
+            }
+            val selectableHosts = hosts.mapNotNull { host ->
+                val status = host.optString("status")
+                host.getString("id").takeIf { host.opt("stale") == false && (status == "local" || status == "connected") }
+            }.toSet()
+            val listed = panes.map { it.copy(selectable = it.host in selectableHosts) }
+            if (listed.none { it.selectable } && hosts.any { it.optString("status") == "local_unavailable" }) {
+                throw GatewayFailure("herdr_unavailable", "호스트에서 herdr 세션이 실행 중인지 확인하세요.")
             }
             notify(Diagnostic(Stage.HERDR))
-            panes
+            listed
         } catch (error: Exception) {
             val failure = when (error) {
                 is CancellationException -> throw error

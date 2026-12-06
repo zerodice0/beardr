@@ -50,7 +50,7 @@ class GatewayTest {
             next("""{"role":"device"}""")
             next("""{"id":"${"a".repeat(64)}"}""")
             next("""[{"host":{"id":"local"},"paneId":"w1:p1","terminalId":"t1","label":"test"}]""")
-            next("[]")
+            next("""[{"id":"local","status":"local","stale":false}]""")
             val input = if (field == "secret") Pairing.scan("${host.origin}/#pair=$value")!! else Pairing.manual(host.origin, value)!!
             val diagnostics = mutableListOf<Diagnostic>()
             assertEquals(listOf(Pane("local", "t1", "test", "w1:p1")), gateway.list(input, diagnostics::add))
@@ -63,6 +63,26 @@ class GatewayTest {
             assertFalse(body.has(if (field == "code") "secret" else "code"))
             assertTrue(server.takeRequest(2, SECONDS)!!.getHeader("Cookie")!!.startsWith("__Host-beardr_device="))
         }
+    }
+
+    @Test fun marksOnlyConfirmedHostsSelectableWithoutReorderingPanes() = Fixture.run {
+        server.enqueue(MockResponse().setHeader("Set-Cookie", "__Host-beardr_device=${"T".repeat(43)}; Secure"))
+        next("""{"role":"device"}""")
+        next("""{"id":"${"a".repeat(64)}"}""")
+        val order = listOf("local", "ssh:stale", "ssh:unknown", "ssh:offline", "ssh:second", "ssh:first")
+        next(order.joinToString(prefix = "[", postfix = "]") { hostId ->
+            """{"host":{"id":"$hostId"},"paneId":"w1:p1","terminalId":"t1","label":"test"}"""
+        })
+        next("""[
+            {"id":"local","status":"local_unavailable","stale":false},
+            {"id":"ssh:stale","status":"connected","stale":true},
+            {"id":"ssh:offline","status":"unavailable","stale":false},
+            {"id":"ssh:first","status":"connected","stale":false},
+            {"id":"ssh:second","status":"connected","stale":false}
+        ]""")
+        val panes = gateway.list(Pairing.manual(host.origin, "012345")!!) {}
+        assertEquals(order, panes.map { it.host })
+        assertEquals(listOf("ssh:second", "ssh:first"), panes.filter { it.selectable }.map { it.host })
     }
 
     @Test fun diagnosesUnknownStatusAndKnownCredentialErrorAtAuthentication() {

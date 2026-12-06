@@ -7,8 +7,8 @@ internal data class LastPane(val gatewayId: String, val hostId: String, val pane
     fun gateway(hosts: List<HostIdentity>) = hosts.firstOrNull { CredentialCipher.id(it) == gatewayId }
 
     fun select(panes: List<Pane>): Pane? =
-        panes.firstOrNull { it.host == hostId && it.id == paneId }
-            ?: panes.firstOrNull { it.host == hostId }
+        panes.firstOrNull { it.selectable && it.host == hostId && it.id == paneId }
+            ?: panes.firstOrNull { it.selectable }
 }
 
 internal fun launchPaneTarget(notification: LastPane?, remembered: LastPane?): LastPane? =

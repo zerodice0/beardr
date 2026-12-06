@@ -20,9 +20,16 @@ class LastPaneTest {
         assertEquals(exact, target.select(listOf(wrongHost, first, exact)))
     }
 
-    @Test fun missingPaneFallsBackOnlyWithinItsHost() {
-        assertEquals(first, target.select(listOf(wrongHost, first)))
-        assertNull(target.select(listOf(wrongHost)))
+    @Test fun missingPaneFallsBackToTheFirstSelectablePaneOnTheGateway() {
+        val unselectable = first.copy(selectable = false)
+        assertEquals(wrongHost, target.select(listOf(unselectable, wrongHost, first)))
+        assertEquals(first, target.select(listOf(first, wrongHost)))
+        assertNull(target.select(listOf(unselectable)))
+        assertNull(target.select(emptyList()))
+    }
+
+    @Test fun skipsAnExactMatchThatCannotBeOpened() {
+        assertEquals(first, target.select(listOf(exact.copy(selectable = false), first)))
     }
 
     @Test fun notificationTargetTakesPrecedence() {

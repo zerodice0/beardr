@@ -62,6 +62,7 @@ Android는 성공한 단계를 `dns_ok`, `tcp_ok`, `tls_ok`, `auth_ok`, `version
 | `pairing_cookie_missing` | 페어링 응답에 사용할 수 있는 기기 인증 쿠키가 없습니다. 호스트 설정을 확인하세요. |
 | `credential_store_failed` | 기기 저장소에서 자격을 읽거나 쓰거나 삭제할 수 없습니다. 호스트를 다시 페어링하세요. |
 | `herdr_unavailable` | 게이트웨이가 herdr 세션에 연결할 수 없습니다. 호스트에서 herdr가 실행 중인지 확인하세요. |
+| `ws_connecting` | 터미널에 연결 중입니다. |
 | `ws_ready`, `ws_observer` | 터미널 입력이 준비되었거나 다른 화면이 입력 권한을 사용 중입니다. |
 | `ws_protocol`, `ws_gateway_error` | 메시지 형식이 맞지 않거나 게이트웨이가 연결을 종료했습니다. 호환 버전을 확인하고 다시 연결하세요. |
 | `ws_ended`, `ws_closed` | 터미널 또는 WebSocket 연결이 끝났습니다. 필요하면 다시 연결하세요. |
