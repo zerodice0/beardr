@@ -19,6 +19,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import io.github.zerodice0.beardr.connection.Gateway
+import io.github.zerodice0.beardr.connection.GatewayFailure
 import io.github.zerodice0.beardr.connection.HostIdentity
 import io.github.zerodice0.beardr.connection.Pane
 import io.github.zerodice0.beardr.connection.Pairing
@@ -373,6 +374,34 @@ class MainActivity : ComponentActivity() {
     private fun Content() {
         BackHandler(route != Route.HOSTS || settings || dialog != null, ::back)
         val showNotice: @Composable () -> Unit = { notice?.let { Notice(it.first, it.second) } }
+        val client = gateway
+        val bindingHost = selected?.host
+        val bindingScope = currentHost?.let { host -> bindingHost?.let { "${host.origin}:$it" } }
+        val activePane = selected?.let { p -> panes.firstOrNull { it.host == p.host && it.terminal == p.terminal } ?: p }
+        val pi = KeyProfile.forPane(activePane) == KeyProfile.PI
+        var bindingPath by remember(bindingScope) { mutableStateOf(bindingScope?.let(keys::bindingPath).orEmpty()) }
+        var refresh by remember(bindingScope) { mutableIntStateOf(0) }
+        var bindings by remember(client, bindingScope, pi) { mutableStateOf(PiBindings(loading = pi)) }
+        LaunchedEffect(client, bindingScope, pi, refresh) {
+            if (client == null || bindingHost == null || (!pi && refresh == 0)) return@LaunchedEffect
+            bindings = PiBindings(loading = true, status = "호스트의 pi 키 설정을 읽는 중입니다.")
+            bindings = try {
+                val contents = client.readKeybindings(bindingHost, bindingPath.ifBlank { null })
+                PiBindings(parsePiBindings(contents), status = if (contents == null) "호스트에 키 설정 파일이 없어 pi 기본값을 씁니다."
+                    else "호스트의 pi 키 설정을 읽었습니다.")
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                val detail = (error as? GatewayFailure)?.guidance ?: "네트워크와 파일 형식(JSON 객체)을 확인하세요."
+                val message = "호스트의 pi 키 설정을 읽지 못했습니다. $detail"
+                PiBindings(error = message, status = message)
+            }
+        }
+        val reloadBindings: ((String) -> Unit)? = if (bindingScope == null) null else { path ->
+            keys.saveBindingPath(bindingScope, path)
+            bindingPath = path
+            refresh++
+        }
         val outerInsets = if (route == Route.TERMINAL) {
             WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
         } else WindowInsets.safeDrawing
@@ -393,7 +422,8 @@ class MainActivity : ComponentActivity() {
                         drawer = !drawer
                         if (drawer) refreshPanes()
                     }, closeDrawer = { drawer = false }, openAgents = { terminal.closeEditor(); agentPicker = true; refreshPanes() },
-                    closeAgents = { agentPicker = false }, choose = { showTerminal(it) }, settings = ::showSettings, notice = showNotice)
+                    closeAgents = { agentPicker = false }, choose = { showTerminal(it) }, settings = ::showSettings, notice = showNotice,
+                    bindings = bindings)
             }
             if (settings) Box(Modifier.fillMaxSize().background(Ink.bezel)) {
                 // Shield otherwise empty areas without consuming the page's own gestures.
@@ -405,7 +435,8 @@ class MainActivity : ComponentActivity() {
                 Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))) {
                     if (licenses) LicenseScreen { licenses = false }
                     else SettingsScreen(keys, selected, reporting.available, consent, ::changeCrashConsent,
-                        { licenses = true }, ::share, ::back, showNotice, inlineImages, terminal.graphicsMessage, ::changeInlineImages)
+                        { licenses = true }, ::share, ::back, showNotice, inlineImages, terminal.graphicsMessage, ::changeInlineImages,
+                        bindings, bindingPath, reloadBindings)
                 }
             }
             dialog?.invoke()

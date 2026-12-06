@@ -73,6 +73,26 @@ class GatewayTest {
         }
     }
 
+    @Test fun keybindingsReusePairedOriginAndPreserveRemoteError() = Fixture.run {
+        val path = "~/.pi/agent/team keys/keybindings.json"
+        saveCookie("T".repeat(43))
+        next("""{"text":"{}"}""")
+        assertEquals("{}", gateway.readKeybindings("local", path))
+        val request = server.takeRequest(2, SECONDS)!!
+        assertEquals("/api/keybindings", request.requestUrl!!.encodedPath)
+        assertEquals("local", request.requestUrl!!.queryParameter("hostId"))
+        assertEquals(path, request.requestUrl!!.queryParameter("path"))
+        assertEquals(host.origin, request.getHeader("Origin"))
+        assertEquals("__Host-beardr_device=${"T".repeat(43)}", request.getHeader("Cookie"))
+
+        next("""{"text":null}""")
+        assertNull(gateway.readKeybindings("ssh:test", null))
+        assertNull(server.takeRequest(2, SECONDS)!!.requestUrl!!.queryParameter("path"))
+        next("""{"error":{"code":"remote_keybindings_unsupported"}}""", 403)
+        val error = runCatching { gateway.readKeybindings("ssh:test", path) }.exceptionOrNull() as GatewayFailure
+        assertEquals("remote_keybindings_unsupported", error.code)
+    }
+
     @Test fun marksOnlyConfirmedHostsSelectableWithoutReorderingPanes() = Fixture.run {
         server.enqueue(MockResponse().setHeader("Set-Cookie", "__Host-beardr_device=${"T".repeat(43)}; Secure"))
         next("""{"role":"device"}""")

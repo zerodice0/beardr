@@ -42,7 +42,8 @@ data class Pane(val host: String, val terminal: String, val label: String, val i
     val selectable: Boolean = true, val machine: String = host, val workspace: String = "", val workspaceId: String = "",
     val tab: String = "", val tabId: String = "", val agent: String = "", val agentStatus: String = "",
     val summary: String = "", val color: String = "", val project: String = "", val linkedWorktree: Boolean = false,
-    val stateChange: Long = 0, val fullLabel: String = "", val cwdName: String = "", val hostStatus: String = "")
+    val stateChange: Long = 0, val fullLabel: String = "", val cwdName: String = "", val hostStatus: String = "",
+    val hostPlatform: String = "")
 
 class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, transport: OkHttpClient = OkHttpClient()) : AutoCloseable {
     private val base = host.origin.toHttpUrl()
@@ -125,8 +126,12 @@ class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, tra
                 val status = host.optString("status")
                 host.getString("id").takeIf { host.opt("stale") == false && (status == "local" || status == "connected") }
             }.toSet()
-            val statuses = hosts.associate { it.getString("id") to it.optString("status") }
-            val listed = panes.map { it.copy(selectable = it.host in selectableHosts, hostStatus = statuses[it.host].orEmpty()) }
+            val byId = hosts.associateBy { it.getString("id") }
+            val listed = panes.map { pane ->
+                val machine = byId[pane.host]
+                pane.copy(selectable = pane.host in selectableHosts, hostStatus = machine?.optString("status").orEmpty(),
+                    hostPlatform = machine?.optString("platform").orEmpty())
+            }
             if (listed.none { it.selectable } && hosts.any { it.optString("status") == "local_unavailable" }) {
                 throw GatewayFailure("herdr_unavailable", "호스트에서 herdr 세션이 실행 중인지 확인하세요.")
             }
@@ -159,6 +164,19 @@ class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, tra
     }
 
     private fun builder(path: String) = Request.Builder().url(base.resolve(path)!!)
+
+    internal suspend fun readKeybindings(hostId: String, path: String?): String? = withContext(Dispatchers.IO) {
+        val url = base.resolve("/api/keybindings")!!.newBuilder().addQueryParameter("hostId", hostId)
+        path?.let { url.addQueryParameter("path", it) }
+        val call = http.newCall(auth.authorize(Request.Builder().url(url.build())))
+        if (closed.get()) call.cancel()
+        call.execute().use { response ->
+            expectResponse(response, Stage.HERDR)
+            val text = JSONObject(body(response, 2 * 1024 * 1024)).get("text")
+            when (text) { JSONObject.NULL -> null; is String -> text; else -> throw versionFailure() }
+        }
+    }
+
     suspend fun attach(pane: Pane, cols: Int, rows: Int, callbacks: Session.Callbacks, takeOver: Boolean = false): Session =
         withContext(Dispatchers.IO) { auth.authorize(builder("/api/ws")) }.let { request ->
             check(!closed.get())
@@ -477,6 +495,9 @@ internal fun expectResponse(response: Response, stage: Stage) {
         "pairing_unavailable" -> failure(code, "호스트에서 게이트웨이의 상태 디렉터리와 권한을 확인하세요.")
         "herdr_unavailable" -> failure(code, "호스트에서 herdr 세션이 실행 중인지 확인하세요.")
         "build_unavailable" -> failure("frontend_build_missing", "호스트에서 게이트웨이 프런트엔드를 빌드하세요.")
+        "remote_keybindings_unsupported" -> failure(code, "저장 머신의 키 설정 파일은 읽을 수 없습니다.")
+        "path_outside_pi_directory" -> failure(code, "pi 설정 디렉터리 안의 keybindings.json 경로를 입력하세요.")
+        "keybindings_read_failed" -> failure(code, "호스트에서 파일의 형식과 권한을 확인하세요.")
         else -> when {
             response.code in 300..399 -> failure("gateway_http_error", "리디렉션을 따르지 않습니다. 최종 HTTPS 주소를 입력하세요.")
             response.code == 401 || response.code == 403 -> failure("unauthenticated", "게이트웨이 주소와 페어링을 확인하세요.")

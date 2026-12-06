@@ -131,7 +131,8 @@ private fun StateGlyph(state: String) {
 @Composable
 internal fun Workbench(terminal: TerminalScreen, keys: KeyPreferences, pane: Pane?, previous: Pane?, panes: List<Pane>,
     drawer: Boolean, picking: Boolean, toggleDrawer: () -> Unit, closeDrawer: () -> Unit, openAgents: () -> Unit,
-    closeAgents: () -> Unit, choose: (Pane) -> Unit, settings: () -> Unit, notice: @Composable () -> Unit) {
+    closeAgents: () -> Unit, choose: (Pane) -> Unit, settings: () -> Unit, notice: @Composable () -> Unit,
+    bindings: PiBindings) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val rail = maxWidth >= 840.dp
         val wide = maxWidth >= 600.dp
@@ -171,6 +172,10 @@ internal fun Workbench(terminal: TerminalScreen, keys: KeyPreferences, pane: Pan
                         if (pane == null) ConnectionBand(TerminalStatus("empty", "선택할 pane이 없습니다.", false), terminal::retry, terminal::takeOver)
                         else ConnectionBand(terminal.status, terminal::retry, terminal::takeOver)
                         Box(Modifier.padding(horizontal = 8.dp)) { notice() }
+                        if (KeyProfile.forPane(current) == KeyProfile.PI) bindings.error?.let {
+                            Copy(it, Modifier.fillMaxWidth().background(Ink.bezel).padding(horizontal = 8.dp, vertical = 6.dp)
+                                .semantics { liveRegion = LiveRegionMode.Polite }, color = Ink.amber, size = 12)
+                        }
                         images.message?.let { message ->
                             Box(Modifier.fillMaxWidth().background(Ink.bezel).padding(horizontal = 8.dp, vertical = 6.dp)) {
                                 Copy(message, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, size = 12, color = Ink.dim)
@@ -196,7 +201,7 @@ internal fun Workbench(terminal: TerminalScreen, keys: KeyPreferences, pane: Pan
                         }
                     }
                 }
-                if (!keys.collapsed) TerminalBar(terminal, keys, current, wide, images)
+                if (!keys.collapsed) TerminalBar(terminal, keys, current, wide, images, bindings)
             }
         }
         if (!rail && drawer) {
@@ -345,7 +350,8 @@ private fun ConnectionBand(status: TerminalStatus, retry: () -> Unit, takeOver: 
 }
 
 @Composable
-private fun TerminalBar(terminal: TerminalScreen, keys: KeyPreferences, pane: Pane?, wide: Boolean, images: ImageAttachment) {
+private fun TerminalBar(terminal: TerminalScreen, keys: KeyPreferences, pane: Pane?, wide: Boolean, images: ImageAttachment,
+    bindings: PiBindings) {
     val profile = KeyProfile.forPane(pane)
     val caps = keys.bars[profile].orEmpty()
     val enabled = pane != null && terminal.inputReady
@@ -370,20 +376,29 @@ private fun TerminalBar(terminal: TerminalScreen, keys: KeyPreferences, pane: Pa
                 if (caps.isEmpty()) Copy("표시할 키가 없습니다.", Modifier.padding(horizontal = 8.dp), color = Ink.faint, size = 12)
                 caps.forEach { cap ->
                     val latched = cap.value in held && cap.latch
-                    val repeatable = cap.value.substringAfterLast('+') in setOf("left", "right", "up", "down", "backspace",
+                    val chord = if (cap.action) bindings.chord(cap.value, pane?.hostPlatform.orEmpty()) else cap.value
+                    val keyEnabled = enabled && chord != null
+                    val repeatable = chord?.substringAfterLast('+') in setOf("left", "right", "up", "down", "backspace",
                         "delete", "home", "end", "pageup", "pagedown")
-                    var repeated by remember { mutableStateOf(false) }
+                    var repeated by remember(cap) { mutableStateOf(false) }
                     fun send() {
-                        val actual = if ('+' in cap.value) cap.value else (held.sorted() + cap.value).joinToString("+")
-                        terminal.input.sendKey(actual, rawNavigation(actual))
+                        val base = chord ?: return
+                        val actual = if (cap.action || '+' in base) base else (held.sorted() + base).joinToString("+")
+                        val raw = rawNavigation(actual) ?: if (cap.action) null else when (actual) {
+                            "space" -> " "
+                            "plus" -> "+"
+                            else -> actual.takeIf { it.length == 1 }
+                        }
+                        terminal.input.sendKey(actual, raw)
                         held = emptySet()
                     }
-                    Tap(enabled = enabled, takeFocus = false, onClick = {
+                    val unavailable = if (chord == null) "${cap.name}: ${bindings.unavailable(cap.value)}" else null
+                    Tap(enabled = keyEnabled, label = unavailable, takeFocus = false, onClick = {
                         if (cap.latch) held = if (latched) held - cap.value else held + cap.value
                         else if (!repeated) send()
                     }) { pressed ->
-                        LaunchedEffect(pressed, enabled) {
-                            if (pressed && enabled && repeatable) {
+                        LaunchedEffect(pressed, keyEnabled, chord) {
+                            if (pressed && keyEnabled && repeatable) {
                                 repeated = false
                                 delay(400)
                                 repeated = true
@@ -393,18 +408,18 @@ private fun TerminalBar(terminal: TerminalScreen, keys: KeyPreferences, pane: Pa
                                 repeated = false
                             }
                         }
-                        val fill = when { !enabled -> Color.Transparent; latched -> Ink.mint.copy(alpha = .16f);
+                        val fill = when { !keyEnabled -> Color.Transparent; latched -> Ink.mint.copy(alpha = .16f);
                             pressed -> Color.White.copy(alpha = .14f); else -> Color.White.copy(alpha = .045f) }
                         val shape = RoundedCornerShape(5.dp)
                         Box(Modifier.heightIn(min = 28.dp).widthIn(min = 36.dp).background(fill, shape)
                             .then(if (latched) Modifier.border(1.dp, Ink.mint.copy(alpha = .6f), shape) else Modifier)
-                            .then(if (!enabled) Modifier.drawBehind {
+                            .then(if (!keyEnabled) Modifier.drawBehind {
                                 val line = 1.dp.toPx()
                                 drawRoundRect(Ink.edge, Offset(line / 2, line / 2), size.copy(width = size.width - line, height = size.height - line),
                                     CornerRadius(5.dp.toPx()), style = Stroke(line, pathEffect = PathEffect.dashPathEffect(floatArrayOf(line * 2, line * 2))))
                             } else Modifier).padding(horizontal = if (wide) 10.dp else 8.dp), contentAlignment = Alignment.Center) {
                             Copy(cap.name, size = 13, mono = cap.name.all { it.code < 128 || it in "←↓↑→⇧⌫" },
-                                color = if (!enabled) Ink.faint else if (latched) Ink.mint else if (pressed) Ink.glyph else Ink.dim, lines = 1)
+                                color = if (!keyEnabled) Ink.faint else if (latched) Ink.mint else if (pressed) Ink.glyph else Ink.dim, lines = 1)
                         }
                     }
                 }

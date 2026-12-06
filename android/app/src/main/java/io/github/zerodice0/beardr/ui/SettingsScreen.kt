@@ -29,14 +29,15 @@ internal enum class KeyProfile(val title: String) {
     companion object { fun forPane(pane: Pane?) = entries.firstOrNull { it.name.equals(pane?.agent, true) } ?: SHELL }
 }
 
-internal data class KeyCap(val name: String, val value: String, val latch: Boolean = false)
+internal data class KeyCap(val name: String, val value: String, val latch: Boolean = false, val action: Boolean = false)
 private val modifiers = listOf("Ctrl", "Alt", "Shift", "Super")
 private val arrows = listOf(KeyCap("←", "left"), KeyCap("↓", "down"), KeyCap("↑", "up"), KeyCap("→", "right"))
 private val common = modifiers.take(3).map { KeyCap(it, it.lowercase(), latch = true) }
 internal fun defaultKeys(profile: KeyProfile): List<KeyCap> {
     val start = listOf(KeyCap("Esc", "esc"), KeyCap("Tab", "tab"), KeyCap("^C", "ctrl+c"))
     return when (profile) {
-        KeyProfile.PI -> listOf(start.first(), start.last(), KeyCap("줄바꿈", "shift+enter")) + common + arrows
+        KeyProfile.PI -> listOf(start.first(), KeyCap("^C", "app.clear", action = true),
+            KeyCap("줄바꿈", "tui.input.newLine", action = true)) + common + arrows
         KeyProfile.SHELL -> start + common + arrows + KeyCap("Enter", "enter")
         else -> start + KeyCap("⇧Tab", "shift+tab") + common + arrows + KeyCap("Enter", "enter")
     }
@@ -58,8 +59,14 @@ internal class KeyPreferences(context: Context) {
                 runCatching {
                     val array = JSONArray(value)
                     List(array.length()) { index -> array.getJSONObject(index).let { item ->
-                        KeyCap(item.getString("name"), item.getString("value"), item.optBoolean("latch"))
-                    } }.also { require(it.all { key -> key.name.isNotBlank() && (key.latch || validChord(key.value)) }) }
+                        KeyCap(item.getString("name"), item.getString("value"), item.optBoolean("latch"), item.optBoolean("action"))
+                    } }.also { require(it.all { key ->
+                        key.name.isNotBlank() && when {
+                            key.action -> profile == KeyProfile.PI && !key.latch && piActionName.matches(key.value)
+                            key.latch -> key.value in setOf("ctrl", "alt", "shift")
+                            else -> validChord(key.value)
+                        }
+                    }) }
                 }.getOrElse {
                     settings.edit().putString("backup_${profile.name}", value).apply()
                     damaged = true
@@ -72,9 +79,13 @@ internal class KeyPreferences(context: Context) {
     fun collapse(value: Boolean) { collapsed = value; settings.edit().putBoolean("collapsed", value).apply() }
     fun save(profile: KeyProfile, entries: List<KeyCap>) {
         bars[profile] = entries
-        val json = JSONArray().apply { entries.forEach { put(JSONObject().put("name", it.name).put("value", it.value).put("latch", it.latch)) } }
+        val json = JSONArray().apply { entries.forEach {
+            put(JSONObject().put("name", it.name).put("value", it.value).put("latch", it.latch).put("action", it.action))
+        } }
         settings.edit().putString("keys_${profile.name}", json.toString()).apply()
     }
+    fun bindingPath(scope: String): String = settings.getString("bindings:$scope", "").orEmpty()
+    fun saveBindingPath(scope: String, path: String) { settings.edit().putString("bindings:$scope", path).apply() }
 }
 
 private const val clearLabel = "Clear (전송 불가)"
@@ -133,7 +144,8 @@ private fun chordCaption(chord: String): String {
 @Composable
 internal fun SettingsScreen(keys: KeyPreferences, pane: Pane?, available: Boolean, consent: CrashConsent,
     changeConsent: (CrashConsent) -> Unit, licenses: () -> Unit, share: () -> Unit, back: () -> Unit,
-    notice: @Composable () -> Unit, inlineImages: Boolean, graphicsMessage: String, changeImages: (Boolean) -> Unit) {
+    notice: @Composable () -> Unit, inlineImages: Boolean, graphicsMessage: String, changeImages: (Boolean) -> Unit,
+    bindings: PiBindings, bindingPath: String, reloadBindings: ((String) -> Unit)?) {
     var imageDetails by remember { mutableStateOf(false) }
     var profile by remember(pane) { mutableStateOf(KeyProfile.forPane(pane)) }
     var editor by remember { mutableStateOf(false) }
@@ -185,7 +197,7 @@ internal fun SettingsScreen(keys: KeyPreferences, pane: Pane?, available: Boolea
         Seam()
         Action("오픈소스 라이선스", onClick = licenses)
     }
-    if (editor) EditKeys(keys, profile) { editor = false }
+    if (editor) EditKeys(keys, profile, bindingPath, bindings, reloadBindings) { editor = false }
 }
 
 @Composable
@@ -196,7 +208,8 @@ private fun Section(title: String, content: @Composable ColumnScope.() -> Unit) 
 }
 
 @Composable
-internal fun EditKeys(keys: KeyPreferences, profile: KeyProfile, close: () -> Unit) {
+internal fun EditKeys(keys: KeyPreferences, profile: KeyProfile, bindingPath: String = "", bindings: PiBindings = PiBindings(),
+    reloadBindings: ((String) -> Unit)? = null, close: () -> Unit) {
     val chordKind = "키 또는 조합"
     val latchKind = "수식키 고정"
     val actionKind = "pi 동작"
@@ -206,6 +219,8 @@ internal fun EditKeys(keys: KeyPreferences, profile: KeyProfile, close: () -> Un
     var selected by remember { mutableStateOf("") }
     var letter by remember { mutableStateOf("") }
     var name by remember { mutableStateOf("") }
+    var action by remember { mutableStateOf("") }
+    var path by remember(bindingPath) { mutableStateOf(bindingPath) }
     var mods by remember { mutableStateOf(emptySet<String>()) }
     val entries = keys.bars[profile].orEmpty()
     val chord = chordFromEditor(selected, letter, mods)
@@ -256,10 +271,14 @@ internal fun EditKeys(keys: KeyPreferences, profile: KeyProfile, close: () -> Un
                 } else if (kind == latchKind) {
                     Select("수식키", latch, modifiers.take(3)) { latch = it }
                 } else {
-                    Copy("Android 앱에서는 호스트의 pi 키 설정을 읽을 수 없습니다. 키 또는 조합을 직접 등록하세요.",
-                        size = 12, color = Ink.dim)
+                    Field("pi 동작 이름", action, { action = it; attempted = false }, fill = Ink.bezel,
+                        error = attempted && !piActionName.matches(action.trim()), placeholder = "예: app.thinking.cycle",
+                        keyboard = KeyboardOptions(autoCorrectEnabled = false))
+                    val matches = (piDefaults.keys + bindings.actions.keys).filter { it.startsWith(action.trim(), ignoreCase = true) }
+                    if (matches.isNotEmpty()) Select("pi 동작 목록", "pi 동작 선택", matches) { action = it; attempted = false }
+                    if (attempted && !piActionName.matches(action.trim())) Copy("pi 동작 이름을 입력하세요.", size = 12, color = Ink.amber)
                 }
-                if (kind != actionKind) Field("버튼 이름 (선택)", name, { name = it.take(40) }, fill = Ink.bezel)
+                Field("버튼 이름 (선택)", name, { name = it.take(40) }, fill = Ink.bezel)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                         if (kind == chordKind) {
@@ -275,13 +294,17 @@ internal fun EditKeys(keys: KeyPreferences, profile: KeyProfile, close: () -> Un
                             }
                         }
                     }
-                    if (kind != actionKind) Action("키 추가", primary = true) {
-                        if (kind == chordKind && !valid) attempted = true
+                    Action("키 추가", primary = true) {
+                        val custom = name.trim()
+                        val entry = when (kind) {
+                            latchKind -> KeyCap(custom.ifEmpty { latch }, latch.lowercase(), latch = true)
+                            actionKind -> action.trim().takeIf(piActionName::matches)?.let { KeyCap(custom.ifEmpty { it }, it, action = true) }
+                            else -> if (valid) KeyCap(custom.ifEmpty { caption }, chord) else null
+                        }
+                        if (entry == null) attempted = true
                         else {
-                            val entry = if (kind == latchKind) KeyCap(name.trim().ifEmpty { latch }, latch.lowercase(), latch = true)
-                                else KeyCap(name.trim().ifEmpty { caption }, chord)
                             keys.save(profile, entries + entry)
-                            selected = ""; letter = ""; name = ""; mods = emptySet(); attempted = false
+                            selected = ""; letter = ""; name = ""; action = ""; mods = emptySet(); attempted = false
                         }
                     }
                 }
@@ -304,6 +327,15 @@ internal fun EditKeys(keys: KeyPreferences, profile: KeyProfile, close: () -> Un
                     IconTap("↓", "${item.name} 아래로", enabled = i < entries.lastIndex) { move(i + 1) }
                     Action("삭제", label = "${item.name} 삭제") { keys.save(profile, entries.filterIndexed { index, _ -> index != i }) }
                 }
+                Seam()
+            }
+            if (profile == KeyProfile.PI && reloadBindings != null) {
+                Heading("호스트의 pi 키 설정", 14)
+                Field("keybindings.json 경로", path, { path = it }, fill = Ink.bezel,
+                    placeholder = "~/.pi/agent/keybindings.json", keyboard = KeyboardOptions(autoCorrectEnabled = false))
+                Action("키 설정 다시 읽기", enabled = !bindings.loading) { reloadBindings(path.trim()) }
+                if (bindings.status.isNotEmpty()) Copy(bindings.status, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    size = 12, color = if (bindings.error == null) Ink.dim else Ink.amber)
                 Seam()
             }
             Action("기본값으로 되돌리기") { keys.save(profile, defaultKeys(profile)) }
