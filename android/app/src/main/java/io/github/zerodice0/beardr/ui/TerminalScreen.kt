@@ -30,6 +30,8 @@ internal class TerminalScreen(private val activity: Activity, private val record
         private set
     var pinchFont by mutableStateOf<Int?>(null)
         private set
+    var scrolledBack by mutableStateOf(false)
+        private set
     private val connection = TerminalConnection(object : TerminalConnection.Listener {
         override fun output(generation: Int, bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) =
             surface.receive(generation, bytes, snapshot, consume)
@@ -45,7 +47,10 @@ internal class TerminalScreen(private val activity: Activity, private val record
             this@TerminalScreen.canAttachImage = canAttachImage
         }
 
+        override fun scrollOffset(offset: Long) { scrolledBack = offset > 0 }
+
         override fun invalidated(generation: Int) {
+            scrolledBack = false
             inputReady = false
             canAttachImage = false
             surface.generation = generation
@@ -81,6 +86,7 @@ internal class TerminalScreen(private val activity: Activity, private val record
     fun retry() = connection.retry()
     fun takeOver() = connection.retry(takeOver = true)
     fun imageTarget() = connection.imageTarget()
+    fun scrollBottom() = connection.scrollBottom()
     fun foreground() { connection.setForeground(true) }
     fun background() { connection.setForeground(false) }
 

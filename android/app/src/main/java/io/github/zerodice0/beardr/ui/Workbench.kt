@@ -171,7 +171,13 @@ internal fun Workbench(terminal: TerminalScreen, keys: KeyPreferences, pane: Pan
                     val preview = terminal.pinchFont
                     GridReadout(pane != null && (preview != null || readout && terminal.gridFont == keys.font), terminal.grid, preview ?: keys.font,
                         preview != null, Modifier.align(Alignment.Center))
-                    if (keys.collapsed) IconTap("⌃", "키 바 펼치기", Modifier.align(Alignment.BottomEnd), takeFocus = false) { keys.collapse(false) }
+                    Column(Modifier.align(Alignment.BottomEnd), horizontalAlignment = Alignment.End) {
+                        if (pane != null && terminal.inputReady && terminal.scrolledBack) {
+                            Action("맨 아래로 ↓", Modifier.padding(end = 6.dp, bottom = 6.dp), takeFocus = false,
+                                onClick = terminal::scrollBottom)
+                        }
+                        if (keys.collapsed) IconTap("⌃", "키 바 펼치기", takeFocus = false) { keys.collapse(false) }
+                    }
                 }
                 if (!keys.collapsed) TerminalBar(terminal, keys, current, wide, images)
             }

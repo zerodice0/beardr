@@ -192,6 +192,7 @@ class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, tra
             fun status(code: String, guidance: String)
             fun ended(code: String, guidance: String) = status(code, guidance)
             fun inputReady(canAttachImage: Boolean) = Unit
+            fun scrollOffset(offset: Long) = Unit
         }
         private var socket: WebSocket? = null
         private var stopped = false
@@ -202,6 +203,7 @@ class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, tra
         private var acked = 0L
         private var nextId = 0L
         private var pending: Long? = null
+        private var pendingScroll: String? = null
         private var pendingSince = 0L
         private sealed interface Input {
             data class Frame(val value: JSONObject) : Input
@@ -258,13 +260,25 @@ class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, tra
                             return
                         }
                         require(msg.getLong("id") == pending)
+                        val scroll = pendingScroll
                         pending = null
+                        pendingScroll = null
+                        if (type == "input-accepted" && scroll != null) {
+                            val raw = msg.opt("offsetFromBottom")
+                            val offset = when (raw) {
+                                is Int -> raw.toLong()
+                                is Long -> raw
+                                else -> throw IllegalArgumentException()
+                            }
+                            require(offset >= 0)
+                            callbacks.scrollOffset(offset)
+                        }
                         if (type == "error") {
                             if (msg.optString("code") == "pane_not_found") {
                                 finishStreamError("pane_not_found")
                                 return
                             }
-                            callbacks.status("WS_INPUT_REJECTED", "입력이 거부되었습니다. 다시 보내지 않았습니다.")
+                            if (scroll != "position") callbacks.status("WS_INPUT_REJECTED", "입력이 거부되었습니다. 다시 보내지 않았습니다.")
                         }
                         drain()
                     }
@@ -289,8 +303,16 @@ class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, tra
         fun keys(vararg keys: String) { input(json("type" to "send-keys", "keys" to JSONArray(keys.toList()))) }
         fun scroll(steps: Int, column: Int, row: Int) = input(json("type" to "scroll", "scroll" to
             json("action" to "wheel", "steps" to steps, "column" to column, "row" to row, "modifiers" to 0)))
+        fun scrollBottom() = input(json("type" to "scroll", "scroll" to json("action" to "bottom")))
+        fun scrollPosition() = input(json("type" to "scroll", "scroll" to json("action" to "position")))
         @Synchronized private fun input(frame: JSONObject) {
             if (stopped || !ready) return
+            val scroll = scrollWithOffset(frame)
+            // A wheel or another command can make a pending position stale. Only
+            // coalesce adjacent requests so a later query still observes that input.
+            val queued = queue.lastOrNull() as? Input.Frame
+            if (scroll != null && (queue.isEmpty() && pendingScroll == scroll ||
+                queued != null && scrollWithOffset(queued.value) == scroll)) return
             if (pending != null && (System.nanoTime() / 1_000_000) - pendingSince > 10_000) {
                 finish("WS_INPUT_TIMEOUT", "입력 응답이 없어 연결을 종료했습니다. 입력을 다시 보내지 않았습니다.")
                 return
@@ -302,12 +324,16 @@ class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, tra
             queue.add(Input.Frame(frame))
             drain()
         }
+        private fun scrollWithOffset(frame: JSONObject) = frame.optJSONObject("scroll")?.optString("action")
+            ?.takeIf { it == "position" || it == "bottom" }
+
         private fun drain() {
             if (stopped || !ready || pending != null || uploading != null || queue.isEmpty()) return
             when (val next = queue.removeFirst()) {
                 is Input.Frame -> {
                     nextId = (nextId + 1) and 0xffffffffL
                     pending = nextId
+                    pendingScroll = scrollWithOffset(next.value)
                     pendingSince = (System.nanoTime() / 1_000_000)
                     send(next.value.put("id", nextId))
                 }

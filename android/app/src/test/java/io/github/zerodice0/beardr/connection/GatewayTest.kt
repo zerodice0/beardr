@@ -147,6 +147,49 @@ class GatewayTest {
         }
     }
 
+    @Test fun scrollPositionAndBottomReportAuthoritativeOffsetsInOrder() = Fixture.run {
+        val frames = LinkedBlockingQueue<JSONObject>()
+        val sockets = LinkedBlockingQueue<WebSocket>()
+        val offsets = LinkedBlockingQueue<Long>()
+        server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) { sockets.add(webSocket) }
+            override fun onMessage(webSocket: WebSocket, text: String) { frames.add(JSONObject(text)) }
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
+        }))
+        gateway.attach(Pane("local", "terminal", "test", "pane"), 80, 24, object : Gateway.Session.Callbacks {
+            override fun output(bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) = consume()
+            override fun status(code: String, guidance: String) = Unit
+            override fun scrollOffset(offset: Long) { offsets.add(offset) }
+        }).use { session ->
+            fun frame() = frames.poll(2, SECONDS) ?: error("No client frame")
+            val socket = sockets.poll(2, SECONDS)!!
+            assertEquals("attach", frame().getString("type"))
+            socket.send("""{"type":"snapshot","data":"","offset":0}""")
+            assertEquals("pty-ack", frame().getString("type"))
+            socket.send("""{"type":"input-ready"}""")
+            assertEquals("resize", frame().getString("type"))
+            session.scrollPosition()
+            val initial = frame()
+            assertEquals("position", initial.getJSONObject("scroll").getString("action"))
+            session.scroll(2, 3, 4)
+            session.scrollPosition()
+            session.scrollPosition()
+            session.scrollBottom()
+            socket.send("""{"type":"input-accepted","id":${initial.getLong("id")},"offsetFromBottom":0}""")
+            assertEquals(0L, offsets.poll(2, SECONDS))
+            val wheel = frame()
+            assertEquals("wheel", wheel.getJSONObject("scroll").getString("action"))
+            socket.send("""{"type":"input-accepted","id":${wheel.getLong("id")}}""")
+            for ((action, offset) in listOf("position" to 12L, "bottom" to 0L)) {
+                val request = frame()
+                assertEquals(action, request.getJSONObject("scroll").getString("action"))
+                socket.send("""{"type":"input-accepted","id":${request.getLong("id")},"offsetFromBottom":$offset}""")
+                assertEquals(offset, offsets.poll(2, SECONDS))
+            }
+            assertNull(frames.poll(100, TimeUnit.MILLISECONDS))
+        }
+    }
+
     @Test fun disconnectReleasesPaneBeforeClosingWebSocket() = Fixture.run {
         val events = LinkedBlockingQueue<String>()
         server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {

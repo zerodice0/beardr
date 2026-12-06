@@ -16,6 +16,7 @@ internal class TerminalConnection(private val listener: Listener) {
         fun output(generation: Int, bytes: ByteArray, snapshot: Boolean, consume: () -> Unit)
         fun status(code: String, guidance: String, retry: Boolean)
         fun inputReady(canAttachImage: Boolean)
+        fun scrollOffset(offset: Long)
     }
 
     private data class Target(val gateway: Gateway, val pane: Pane, val viewed: () -> Unit,
@@ -26,6 +27,8 @@ internal class TerminalConnection(private val listener: Listener) {
     private var restorePending = false
     private var attaching: Job? = null
     private var resizing: Job? = null
+    private var readingScroll: Job? = null
+    private var atBottom = false
     private var session: Gateway.Session? = null
     private var size: Pair<Int, Int>? = null
     private var generation = 0
@@ -68,6 +71,20 @@ internal class TerminalConnection(private val listener: Listener) {
     fun scroll(steps: Int, col: Int, row: Int) {
         val (cols, rows) = size ?: return
         if (cols > 0 && rows > 0) session?.scroll(steps, col.coerceIn(0, cols - 1), row.coerceIn(0, rows - 1))
+        atBottom = false
+        refreshScroll()
+    }
+
+    fun scrollBottom() { session?.scrollBottom() }
+
+    private fun refreshScroll() {
+        if (readingScroll?.isActive == true) return
+        val attached = session ?: return
+        readingScroll = scope.launch {
+            // The wheel response acknowledges a write; herdr still has to render its viewport.
+            delay(110)
+            if (session === attached) attached.scrollPosition()
+        }
     }
 
     fun retry(takeOver: Boolean = false) { detach(); start(takeOver) }
@@ -90,16 +107,29 @@ internal class TerminalConnection(private val listener: Listener) {
                     override fun output(bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) {
                         listener.output(ticket, bytes, snapshot) {
                             consume()
-                            if (snapshot) scope.launch {
-                                if (ticket == generation) {
+                            scope.launch {
+                                if (ticket != generation) return@launch
+                                if (snapshot) {
                                     restorePending = false
                                     selection.viewed()
                                 }
+                                if (!atBottom) refreshScroll()
                             }
                         }
                     }
                     override fun inputReady(canAttachImage: Boolean) {
-                        scope.launch { if (ticket == generation) listener.inputReady(canAttachImage) }
+                        scope.launch {
+                            if (ticket != generation) return@launch
+                            listener.inputReady(canAttachImage)
+                            refreshScroll()
+                        }
+                    }
+                    override fun scrollOffset(offset: Long) {
+                        scope.launch {
+                            if (ticket != generation) return@launch
+                            atBottom = offset == 0L
+                            listener.scrollOffset(offset)
+                        }
                     }
                     override fun status(code: String, guidance: String) {
                         scope.launch { if (ticket == generation) listener.status(code, guidance, false) }
@@ -129,6 +159,8 @@ internal class TerminalConnection(private val listener: Listener) {
         generation++
         attaching?.cancel(); attaching = null
         resizing?.cancel(); resizing = null
+        readingScroll?.cancel(); readingScroll = null
+        atBottom = false
         session?.disconnect(); session = null
         listener.invalidated(generation)
     }
