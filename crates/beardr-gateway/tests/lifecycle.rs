@@ -113,7 +113,7 @@ async fn cli_status_and_stop_ignore_runtime_environment_and_show_version_warning
         assert!(text.contains("beardr gateway"));
         assert!(text.contains("Warning:") && text.contains("0.9.x") && text.contains("0.10.2"));
         assert_eq!(
-            text.contains("Open Phone setup in herdr to see the address and QR code."),
+            text.contains("Open beardr: Phone setup in herdr to see the address and QR code."),
             action == "status"
         );
         assert_eq!(

@@ -67,19 +67,19 @@ pub const TS_CONFIG: Issue = Issue::new(
 );
 pub const TS_CHANGED: Issue = Issue::new(
     "tailscale_serve_changed",
-    "Review the current Serve settings and rerun Phone setup.",
+    "Review the current Serve settings and reopen beardr: Phone setup in herdr.",
 );
 pub const TS_APPLY: Issue = Issue::new(
     "tailscale_serve_apply_failed",
-    "Review Tailscale Serve settings and rerun Phone setup.",
+    "Review Tailscale Serve settings and reopen beardr: Phone setup in herdr.",
 );
 pub const TS_ROUTE: Issue = Issue::new(
     "tailscale_serve_not_configured",
-    "Open Phone setup and configure a tailnet-only route to this gateway.",
+    "Open beardr: Phone setup in herdr and configure a tailnet-only route to this gateway.",
 );
 pub const TS_VERIFY: Issue = Issue::new(
     "tailscale_https_probe_failed",
-    "Check Tailscale reachability, HTTPS certificates and the Serve route, then rerun Phone setup.",
+    "Check Tailscale reachability, HTTPS certificates and the Serve route, then reopen beardr: Phone setup in herdr.",
 );
 pub const FRONTEND: Issue = Issue::new(
     "frontend_build_missing",

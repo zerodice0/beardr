@@ -47,7 +47,7 @@ Ovis에 있는 아래 기능은 넣지 않는다. 필요해지면 사용자 승�
 | 앱 페어링 | herdr-terminal-android의 `herdr-mobile pair`와 `herdrpair:v1` 형식을 재사용한다 |
 | 웹 | 호스트에 최소 WebSocket 게이트웨이를 새로 작성한다. 인증과 흐름 제어는 Ovis 설계를 따른다 |
 | 게이트웨이 런타임 | Rust. 앱과 SSH·페어링 코드를 공유하고 실행 파일 하나로 만든다 |
-| 호스트 배포 (2026-12-05) | Ovis처럼 herdr 플러그인으로 묶는다. 저장소에 `herdr-plugin.toml`을 두고, herdr가 켜질 때 게이트웨이를 띄우며, start·stop·status 동작과 "Phone setup" pane(페어링 코드·QR)을 둔다. 설치할 때 호스트에서 소스를 빌드한다(Rust cargo와 Node 필요) |
+| 호스트 배포 (2026-12-05) | Ovis처럼 herdr 플러그인으로 묶는다. 저장소에 `herdr-plugin.toml`을 두고, herdr가 켜질 때 게이트웨이를 띄우며, start·stop·status 동작과 "beardr: Phone setup" pane(페어링 코드·QR)을 둔다. 설치할 때 호스트에서 소스를 빌드한다(Rust cargo와 Node 필요) |
 | 단계 순서 (2026-12-05) | 4단계(웹 게이트웨이)를 2단계(Android 앱)보다 먼저 하고, 계획의 4단계 범위를 처음부터 모두 만든다 |
 | 호스트 도우미 | 이 저장소에 `herdr-mobile pair`와 같은 형식의 명령을 두고, 웹 페어링 코드·QR도 함께 맡긴다 |
 | 에이전트 | pi 우선. Claude Code와 Codex는 기본 동작을 보장한다 |
@@ -118,7 +118,7 @@ interface Stream {                                // 모든 동작은 이 attach
 - 렌더러: Ghostty의 OpenGL 렌더러는 데스크톱 GL 4.3(`#version 430 core`)이라 쓰지 않는다. 바뀐 행만 다시 올리는 GLES 3 렌더러를 만든다.
 - 입력: 자체 `InputConnection`으로 한글 조합을 처리하고, 키보드는 입력 영역을 누를 때만 연다.
 - 오류 추적: 연결 단계(주소, TLS, 인증, 게이트웨이 버전, herdr)마다 오류 코드와 해결 안내를 보이고, `ApplicationExitInfo`로 네이티브 크래시를 모으며, 앱 안 로그를 공유 시트로 내보낸다. 릴리스마다 심볼 파일을 보관한다.
-- 처음 쓰는 사람: herdr 플러그인 설치 → Phone setup의 QR → 앱 스캔 → 연결 진단 → pane 목록. Tailscale이 필요한 점을 앱과 README에서 안내한다.
+- 처음 쓰는 사람: herdr 플러그인 설치 → **beardr: Phone setup**의 QR → 앱 스캔 → 연결 진단 → pane 목록. Tailscale이 필요한 점을 앱과 README에서 안내한다.
 
 ### 예전 앱 경로 (Tauri 2, 2026-12-06 Android 네이티브로 대체)
 
@@ -251,7 +251,7 @@ pi의 주요 단축키는 수식키가 붙은 Enter·Tab·화살표다(Shift+Ent
 
 ### 4. 웹 게이트웨이 (2026-12-05 사용자 결정으로 2단계보다 먼저)
 
-- herdr 플러그인으로 설치하면 herdr와 함께 게이트웨이가 뜨고, "Phone setup" pane에 페어링 코드와 QR이 보인다.
+- herdr 플러그인으로 설치하면 herdr와 함께 게이트웨이가 뜨고, "beardr: Phone setup" pane에 페어링 코드와 QR이 보인다.
 - 프런트엔드에 WebSocket Transport를 넣고, '보안 후속 과제'의 붙여넣기 제어 문자 처리와 4단계 항목, 백그라운드 ACK 문제를 해결한다.
 - `tailscale serve` 뒤에서 본인 기기는 코드 없이, 다른 기기는 코드·QR 페어링으로 들어온다. 직접 `/api/session`을 열면 401이다.
 - 흐름 제어 기준(256/64 KiB, 4008, 128 KiB 재전송)을 시험으로 확인한다.

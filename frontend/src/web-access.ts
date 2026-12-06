@@ -100,11 +100,11 @@ export function waitForPairing(initialSecret?: string): Promise<Access> {
         if (error instanceof GatewayError && error.code === 'invalid_code') {
           invalid = true;
           const left = error.attemptsRemaining;
-          problem = left === 0 ? '코드를 더 이상 사용할 수 없습니다. PC에서 Phone setup을 열어 새 직접 입력 코드를 발급하세요.'
+          problem = left === 0 ? '코드를 더 이상 사용할 수 없습니다. PC의 herdr에서 beardr: Phone setup을 열어 새 직접 입력 코드를 발급하세요.'
             : left === undefined ? '코드가 틀렸거나 만료되었습니다. PC에서 코드를 확인하세요.'
               : `코드가 틀렸습니다. ${left}회 더 시도할 수 있습니다.`;
         } else if (error instanceof GatewayError && error.code === 'invalid_qr_secret') {
-          problem = 'QR을 더 이상 사용할 수 없습니다. PC에서 Phone setup을 열어 새 QR을 스캔하세요.';
+          problem = 'QR을 더 이상 사용할 수 없습니다. PC의 herdr에서 beardr: Phone setup을 열어 새 QR을 스캔하세요.';
         } else if (error instanceof GatewayError && error.status === 429 && secret) {
           problem = 'Tailscale 신원 조회가 제한되었습니다. 잠시 후 QR을 다시 스캔하세요.';
         } else if (error instanceof GatewayError && error.status === 429) {
@@ -194,7 +194,7 @@ export function manageDevices() {
       const { devices }: { devices: Device[] } = await (await apiRequest('devices')).json();
       if (ticket !== generation || !dialog.open) return;
       list.append(...devices.map(deviceRow));
-      status.textContent = devices.length ? '' : '아직 페어링한 기기가 없습니다. PC에서 Phone setup을 열어 기기를 연결하세요.';
+      status.textContent = devices.length ? '' : '아직 페어링한 기기가 없습니다. PC의 herdr에서 beardr: Phone setup을 열어 기기를 연결하세요.';
     } catch {
       if (ticket === generation && dialog.open) status.textContent = '기기 목록을 불러오지 못했습니다. 창을 닫고 다시 열어 보세요.';
     }

@@ -14,30 +14,30 @@ command = ["./target/beardr-install/current/beardr-gateway", "start"]
 
 [[actions]]
 id = "start"
-title = "Start beardr gateway"
+title = "beardr: Start gateway"
 contexts = ["workspace"]
 command = ["./target/beardr-install/current/beardr-gateway", "start"]
 
 [[actions]]
 id = "stop"
-title = "Stop beardr gateway"
+title = "beardr: Stop gateway"
 contexts = ["workspace"]
 command = ["./target/beardr-install/current/beardr-gateway", "stop"]
 
 [[actions]]
 id = "status"
-title = "beardr gateway status"
+title = "beardr: Gateway status"
 contexts = ["workspace"]
 command = ["./target/beardr-install/current/beardr-gateway", "status"]
 
 [[panes]]
 id = "phone"
-title = "Phone setup"
+title = "beardr: Phone setup"
 placement = "zoomed"
 command = ["./target/beardr-install/current/beardr-gateway", "phone-setup"]
 
 [[actions]]
 id = "phone"
-title = "Phone setup"
+title = "beardr: Phone setup"
 contexts = ["workspace"]
 command = ["./target/beardr-install/current/beardr-gateway", "phone-open"]

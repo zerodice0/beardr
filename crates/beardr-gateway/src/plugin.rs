@@ -29,7 +29,7 @@ use crate::{
 
 const SERVE_CONFIG_PATH: &str = "/localapi/v0/serve-config";
 const ADDRESS_LOOKUP_TIMEOUT: Duration = Duration::from_millis(1250);
-const STATUS_SETUP_HINT: &str = "Open Phone setup in herdr to see the address and QR code.";
+const STATUS_SETUP_HINT: &str = "Open beardr: Phone setup in herdr to see the address and QR code.";
 
 fn herdr_directory(home: &Path, xdg_var: &str, default: &str) -> PathBuf {
     env::var(xdg_var)

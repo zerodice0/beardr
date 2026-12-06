@@ -34,10 +34,27 @@ npm run dev
 ## 게이트웨이 연결
 
 1. [위 설치 절차](#게이트웨이-설치)에 따라 herdr 플러그인을 설치하고, PC에서 Tailscale에 로그인하세요. Tailscale 관리 콘솔에서 MagicDNS와 HTTPS 인증서를 사용하도록 설정해야 합니다.
-2. PC의 herdr에서 **Phone setup**을 열거나 PC 터미널에서 `beardr-gateway phone`을 실행하세요. herdr 시작 시 활성 pane이 있고 현재 게이트웨이의 연결 경로가 확인되지 않으면 **Phone setup**이 한 번 자동으로 열립니다. Tailscale에 연결되지 않았거나 Serve 설정을 읽을 수 없으면 마법사가 원인과 해결 방법을 안내합니다. 새 Serve 경로가 필요하면 마법사가 주소와 대상을 먼저 보여 줍니다. `yes`로 확인하기 전에는 설정을 바꾸지 않습니다.
-3. 휴대전화도 Tailscale에 연결한 뒤 QR을 스캔하세요. PC와 같은 소유자의 태그 없는 기기는 QR 없이 주소만 열어도 연결됩니다. QR을 스캔할 수 없다면 **Phone setup**에서 `code`를 입력하거나 `beardr-gateway phone --code`를 실행해 직접 입력 코드를 발급하세요. PC 소유자는 웹 화면의 **페어링된 기기**에서 연결을 해지할 수 있습니다.
+2. PC의 herdr에서 **beardr: Phone setup**을 열거나 PC 터미널에서 `beardr-gateway phone`을 실행하세요. herdr 시작 시 활성 pane이 있고 현재 게이트웨이의 연결 경로가 확인되지 않으면 **beardr: Phone setup**이 한 번 자동으로 열립니다. Tailscale에 연결되지 않았거나 Serve 설정을 읽을 수 없으면 마법사가 원인과 해결 방법을 안내합니다. 새 Serve 경로가 필요하면 마법사가 주소와 대상을 먼저 보여 줍니다. `yes`로 확인하기 전에는 설정을 바꾸지 않습니다.
+3. 휴대전화도 Tailscale에 연결한 뒤 QR을 스캔하세요. PC와 같은 소유자의 태그 없는 기기는 QR 없이 주소만 열어도 연결됩니다. QR을 스캔할 수 없다면 **beardr: Phone setup**에서 `code`를 입력하거나 `beardr-gateway phone --code`를 실행해 직접 입력 코드를 발급하세요. PC 소유자는 웹 화면의 **페어링된 기기**에서 연결을 해지할 수 있습니다.
 
-연결되지 않으면 PC 터미널에서 `beardr-gateway doctor`를 실행하세요. 실패한 점검마다 [오류 코드와 해결 방법](docs/error-codes.md)을 보여 줍니다. 이미 설정된 접속 주소와 `phone` 명령의 전체 경로는 herdr의 **beardr gateway status** 동작 또는 `beardr-gateway status`에서 확인할 수 있습니다. 실행 파일이 `PATH`에 없다면 `status`가 안내하는 전체 경로를 사용하세요. herdr 0.9.5의 설치 명령은 성공한 빌드의 출력을 표시하지 않습니다.
+### 연결 설정 다시 열기
+
+herdr의 명령 팔레트에서 **beardr: Phone setup**을 선택하거나 다음 명령을 실행하세요.
+
+```sh
+herdr plugin action invoke phone --plugin io.github.zerodice0.beardr
+```
+
+단축키로 열려면 `~/.config/herdr/config.toml`에 다음 항목을 추가하고 herdr의 설정을 다시 불러오세요. `prefix+ctrl+p`는 예시입니다. 이미 쓰고 있다면 다른 키를 지정하세요.
+
+```toml
+[[keys.command]]
+key = "prefix+ctrl+p"
+type = "plugin_action"
+command = "io.github.zerodice0.beardr.phone"
+```
+
+연결되지 않으면 PC 터미널에서 `beardr-gateway doctor`를 실행하세요. 실패한 점검마다 [오류 코드와 해결 방법](docs/error-codes.md)을 보여 줍니다. 이미 설정된 접속 주소와 `phone` 명령의 전체 경로는 herdr의 **beardr: Gateway status** 동작 또는 `beardr-gateway status`에서 확인할 수 있습니다. 실행 파일이 `PATH`에 없다면 `status`가 안내하는 전체 경로를 사용하세요. herdr 0.9.5의 설치 명령은 성공한 빌드의 출력을 표시하지 않습니다.
 
 연결된 pane에 PNG, JPEG, GIF, WebP 이미지를 첨부하거나 붙여넣을 수 있습니다(최대 32 MiB). 허용된 SSH 머신에서는 원격 pane의 작업 폴더 아래 `.beardr/`에 저장하며, 그곳에 안전하게 저장할 수 없으면 경로를 입력하지 않습니다. 원격 머신의 비대화형 SSH 세션에서 `python3`를 실행할 수 있어야 합니다.
 

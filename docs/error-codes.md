@@ -8,7 +8,7 @@
 | `plugin_config_invalid` | 플러그인 설정 또는 그 경로가 유효하지 않습니다. 설정 디렉터리의 소유권과 `env` 내용 및 파일 모드 `0600`을 확인하세요. |
 | `plugin_state_invalid` | 게이트웨이 상태 디렉터리가 없거나 권한이 올바르지 않습니다. 현재 사용자 소유인 보호된 경로를 사용하고, 전용 디렉터리의 모드가 `0700`인지 확인하세요. |
 | `gateway_not_running` | 게이트웨이가 실행 중인지 확인할 수 없습니다. herdr 플러그인 또는 `beardr-gateway start`로 실행하세요. |
-| `gateway_fingerprint_mismatch` | 실행 중인 게이트웨이에 다른 빌드가 쓰였거나 지문을 확인할 수 없습니다. herdr에서 게이트웨이를 중지한 뒤 다시 시작하세요. 소스 체크아웃에서 직접 실행했다면 현재 실행 파일로 `stop`을 실행한 뒤 `start`를 실행하세요. |
+| `gateway_fingerprint_mismatch` | 실행 중인 게이트웨이에 다른 빌드가 쓰였거나 지문을 확인할 수 없습니다. herdr에서 **beardr: Stop gateway**를 실행하고 중지된 뒤 **beardr: Start gateway**를 실행하세요. 소스 체크아웃에서 직접 실행했다면 현재 실행 파일로 `stop`을 실행한 뒤 `start`를 실행하세요. |
 | `frontend_build_missing` | 프런트엔드 빌드를 찾을 수 없습니다. 플러그인 디렉터리에서 `./scripts/install-plugin.sh`를 다시 실행하거나 플러그인을 재설치하세요. 소스 체크아웃에서 직접 게이트웨이를 실행한다면 `frontend/`에서 `npm ci`와 `npm run build`를 실행하세요. |
 | `machine_policy_invalid` | 원격 머신 허용 정책이 유효하지 않습니다. `BEARDR_ALLOWED_MACHINES`와 실행 중인 게이트웨이 상태를 확인하세요. |
 | `tailscale_not_installed` | LocalAPI 소켓이 없고 PATH에 `tailscale`이나 `tailscaled` 실행 파일도 없습니다. Tailscale을 설치하고 `tailscaled`를 시작하세요. |
@@ -19,9 +19,9 @@
 | `tailscale_serve_permission` | 현재 사용자로 Serve를 변경할 수 없습니다. 기존 경로가 HTTPS 확인에 통과하면 경고만 표시합니다. 새 경로가 필요하면 관리자에게 Unix 소켓을 대상으로 Serve를 설정할 권한을 요청하세요. |
 | `tailscale_serve_port_unavailable` | 지정 포트나 기본 후보가 이미 사용 중입니다. 기존 Serve 설정을 확인하거나 `BEARDR_HTTPS_PORT`에 빈 포트를 지정하세요. |
 | `tailscale_funnel_enabled` | 이 게이트웨이를 Funnel로 공개하는 설정이 있습니다. Funnel을 끄고 Tailscale 네트워크 내부에서만 접근할 수 있는 Serve를 사용하세요. |
-| `tailscale_serve_not_configured` | 이 게이트웨이 소켓을 가리키는 Serve 경로가 없습니다. Phone setup에서 경로를 설정하세요. |
-| `tailscale_serve_changed` | 확인하는 동안 Serve 설정이 바뀌었습니다. 현재 설정을 다시 검토한 뒤 Phone setup을 실행하세요. |
-| `tailscale_serve_apply_failed` | Tailscale이 Serve 변경을 적용하지 못했습니다. Serve 설정을 점검한 뒤 Phone setup을 다시 실행하세요. |
+| `tailscale_serve_not_configured` | 이 게이트웨이 소켓을 가리키는 Serve 경로가 없습니다. **beardr: Phone setup**에서 경로를 설정하세요. |
+| `tailscale_serve_changed` | 확인하는 동안 Serve 설정이 바뀌었습니다. 현재 설정을 다시 검토한 뒤 **beardr: Phone setup**을 실행하세요. |
+| `tailscale_serve_apply_failed` | Tailscale이 Serve 변경을 적용하지 못했습니다. Serve 설정을 점검한 뒤 **beardr: Phone setup**을 다시 실행하세요. |
 | `tailscale_https_probe_failed` | 이 노드의 IP로 보낸 HTTPS 요청이 실패했거나, 응답이 실행 중인 게이트웨이에서 왔는지 확인하지 못했습니다. 출력에 표시된 원인에 따라 Tailscale 연결·접근 규칙, 인증서 또는 Serve 대상을 확인하세요. 처음 설정할 때는 인증서 발급을 기다린 뒤 다시 시도하세요. |
 
-Serve 적용 뒤 HTTPS 확인만 실패했다면 QR이나 직접 입력 코드는 발급하지 않지만, Tailscale에 적용된 Serve 설정은 그대로 남습니다. 수정한 뒤 Phone setup을 다시 열면 기존 경로를 먼저 검사합니다. 추가한 리스너를 지우려면 `tailscale serve status`로 대상을 확인한 다음 해당 포트에만 `tailscale serve --https=<포트> off`를 실행하세요. 다른 리스너까지 지우는 `reset`은 실행하지 마세요.
+Serve 적용 뒤 HTTPS 확인만 실패했다면 QR이나 직접 입력 코드는 발급하지 않지만, Tailscale에 적용된 Serve 설정은 그대로 남습니다. 수정한 뒤 **beardr: Phone setup**을 다시 열면 기존 경로를 먼저 검사합니다. 추가한 리스너를 지우려면 `tailscale serve status`로 대상을 확인한 다음 해당 포트에만 `tailscale serve --https=<포트> off`를 실행하세요. 다른 리스너까지 지우는 `reset`은 실행하지 마세요.

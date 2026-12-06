@@ -173,4 +173,4 @@ for bundle in "$install_dir"/bundle.????????; do
         *) rm -rf "$bundle" || printf 'beardr: Could not remove retired bundle: %s\n' "$bundle" >&2 ;;
     esac
 done
-printf 'beardr: Installed %s (%s, %s). Open Phone setup in herdr to continue.\n' "$tag" "$target" "$method"
+printf 'beardr: Installed %s (%s, %s). Open beardr: Phone setup in herdr to continue.\n' "$tag" "$target" "$method"
