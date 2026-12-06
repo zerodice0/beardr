@@ -20,11 +20,11 @@ npm run dev
 
 ## 게이트웨이 연결
 
-게이트웨이가 제공하는 페이지는 기본적으로 WebSocket으로 연결합니다. 게이트웨이를 시작하는 방법은 [웹 게이트웨이 프로토콜](docs/gateway-protocol.md#시작과-인증)을 참고하세요. PC와 같은 소유자의 태그 없는 Tailscale 기기는 바로 연결됩니다. 그 외에는 PC의 herdr에서 **Phone setup**을 열고 QR을 스캔하거나 코드를 입력합니다. PC 소유자는 웹 화면의 **페어링된 기기**에서 연결을 해지할 수 있습니다.
+1. [웹 게이트웨이 프로토콜](docs/gateway-protocol.md#시작과-인증)을 참고해 herdr 플러그인을 설치하고, PC에서 Tailscale에 로그인하세요. Tailscale 관리 콘솔에서 MagicDNS와 HTTPS 인증서를 사용하도록 설정해야 합니다.
+2. PC의 herdr에서 **Phone setup**을 열거나 PC 터미널에서 `beardr-gateway phone`을 실행하세요. herdr 시작 시 활성 pane이 있고 아직 연결 경로가 없으면 **Phone setup**이 한 번 자동으로 열립니다. 새 Serve 경로가 필요하면 마법사가 주소와 대상을 먼저 보여 줍니다. `yes`로 확인하기 전에는 설정을 바꾸지 않습니다.
+3. 휴대전화도 Tailscale에 연결한 뒤 QR을 스캔하세요. PC와 같은 소유자의 태그 없는 기기는 QR 없이 주소만 열어도 연결됩니다. QR을 스캔할 수 없다면 **Phone setup**에서 `code`를 입력하거나 `beardr-gateway phone --code`를 실행해 직접 입력 코드를 발급하세요. PC 소유자는 웹 화면의 **페어링된 기기**에서 연결을 해지할 수 있습니다.
 
-Tailscale이 실행 중이고 beardr의 Serve 리스너가 없으면, herdr 시작 시 활성 pane이 있는 경우에 한해 **Phone setup**이 한 번 열립니다. 자동으로 열린 화면에서도 `yes`로 확인하기 전에는 Serve 설정을 바꾸지 않습니다.
-
-**beardr gateway status**는 이미 설정된 Tailscale 접속 주소를 표시합니다. PC의 일반 터미널에서 설정하려면 `beardr-gateway phone`을 실행하세요. `status`와 마지막 빌드 명령의 성공 출력에 복사해서 실행할 수 있는 전체 경로가 나옵니다. 이 명령은 주소와 QR, 6자리 페어링 코드를 표시합니다. Serve 리스너를 추가하려면 대화형 터미널에서 `yes`로 확인해야 합니다. herdr 0.9.5의 설치 명령은 성공한 빌드의 출력을 표시하지 않습니다.
+연결되지 않으면 PC 터미널에서 `beardr-gateway doctor`를 실행하세요. 실패한 점검마다 [오류 코드와 해결 방법](docs/error-codes.md)을 보여 줍니다. 이미 설정된 접속 주소 또는 `phone` 명령의 전체 경로는 `beardr-gateway status`에서 확인할 수 있습니다.
 
 연결된 pane에 PNG, JPEG, GIF, WebP 이미지를 첨부하거나 붙여넣을 수 있습니다(최대 32 MiB). 허용된 SSH 머신에서는 원격 pane의 작업 폴더 아래 `.beardr/`에 저장하며, 그곳에 안전하게 저장할 수 없으면 경로를 입력하지 않습니다. 원격 머신의 비대화형 SSH 세션에서 `python3`를 실행할 수 있어야 합니다.
 

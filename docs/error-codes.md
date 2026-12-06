@@ -1,0 +1,27 @@
+# 연결 오류 코드
+
+`beardr-gateway doctor`는 항목마다 `항목: ok` 또는 `항목: 코드: 해결 방법`을 출력합니다. 연결 마법사에서도 같은 문제에 같은 코드를 씁니다. 코드 이름은 사용자에게 보여 주는 안내 문구와 별개로 유지합니다.
+
+| 코드 | 뜻과 해결 방법 |
+| --- | --- |
+| `herdr_version_unsupported` | herdr 버전을 읽을 수 없거나 지원하는 버전이 아닙니다. herdr 0.9.x를 설치하고 실행 파일 경로를 확인하세요. |
+| `plugin_config_invalid` | 플러그인 설정 또는 그 경로가 유효하지 않습니다. 설정 디렉터리의 소유권과 `env` 내용 및 파일 모드 `0600`을 확인하세요. |
+| `plugin_state_invalid` | 게이트웨이 상태 디렉터리가 없거나 권한이 올바르지 않습니다. 현재 사용자 소유인 보호된 경로를 사용하고, 전용 디렉터리의 모드가 `0700`인지 확인하세요. |
+| `gateway_not_running` | 게이트웨이가 실행 중인지 확인할 수 없습니다. herdr 플러그인 또는 `beardr-gateway start`로 실행하세요. |
+| `gateway_fingerprint_mismatch` | 실행 중인 게이트웨이의 지문이 다르거나 비교할 수 없습니다. `beardr-gateway stop`을 실행하고 현재 바이너리로 다시 시작하세요. |
+| `frontend_build_missing` | 프런트엔드 빌드를 찾을 수 없습니다. `frontend/`에서 `npm ci`와 `npm run build`를 실행하세요. |
+| `machine_policy_invalid` | 원격 머신 허용 정책이 유효하지 않습니다. `BEARDR_ALLOWED_MACHINES`와 실행 중인 게이트웨이 상태를 확인하세요. |
+| `tailscale_not_installed` | LocalAPI 소켓이나 Tailscale 실행 파일을 찾을 수 없습니다. Tailscale을 설치하고 `tailscaled`를 시작하세요. |
+| `tailscale_localapi_unavailable` | Tailscale LocalAPI에 연결하거나 상태를 읽을 수 없습니다. 데몬을 시작하고 LocalAPI 소켓 경로와 권한을 확인하세요. |
+| `tailscale_logged_out` | Tailscale이 연결된 상태가 아닙니다. `tailscale up`을 실행하고 로그인을 마치세요. |
+| `tailscale_https_unavailable` | 이 노드에 쓸 수 있는 인증서 이름이 없습니다. Tailscale 관리 콘솔에서 MagicDNS와 HTTPS 인증서를 켜세요. |
+| `tailscale_serve_unreadable` | Serve 설정 또는 ETag를 읽을 수 없습니다. LocalAPI 접근 권한과 기존 Serve 설정을 확인하세요. |
+| `tailscale_serve_permission` | 현재 사용자로 Serve를 변경할 수 없습니다. 관리자에게 Unix 소켓을 대상으로 Serve를 설정할 수 있는 권한을 요청하세요. |
+| `tailscale_serve_port_unavailable` | 지정 포트나 기본 후보가 이미 사용 중입니다. 기존 Serve 설정을 확인하거나 `BEARDR_HTTPS_PORT`에 빈 포트를 지정하세요. |
+| `tailscale_funnel_enabled` | 이 게이트웨이를 Funnel로 공개하는 설정이 있습니다. Funnel을 끄고 Tailscale 네트워크 내부에서만 접근할 수 있는 Serve를 사용하세요. |
+| `tailscale_serve_not_configured` | 이 게이트웨이 소켓을 가리키는 Serve 경로가 없습니다. Phone setup에서 경로를 설정하세요. |
+| `tailscale_serve_changed` | 확인하는 동안 Serve 설정이 바뀌었습니다. 현재 설정을 다시 검토한 뒤 Phone setup을 실행하세요. |
+| `tailscale_serve_apply_failed` | Tailscale이 Serve 변경을 적용하지 못했습니다. Serve 설정을 점검한 뒤 Phone setup을 다시 실행하세요. |
+| `tailscale_https_probe_failed` | HTTPS 응답에서 예상한 게이트웨이 빌드를 확인하지 못했습니다. DNS, 인증서, Tailscale 접근 규칙, Serve 대상과 게이트웨이 로그를 확인한 뒤 Phone setup을 다시 실행하세요. |
+
+Serve 적용 뒤 HTTPS 확인만 실패했다면 QR이나 직접 입력 코드는 발급하지 않지만, Tailscale에 적용된 Serve 설정은 그대로 남습니다. 수정한 뒤 Phone setup을 다시 열면 기존 경로를 먼저 검사합니다.

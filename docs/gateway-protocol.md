@@ -5,18 +5,18 @@
 ## 시작과 인증
 
 1. herdr 플러그인 `io.github.zerodice0.beardr`를 빌드하면 `target/release/beardr-gateway` 및 `frontend/dist`가 생성된다. herdr가 시작할 때 `beardr-gateway start`를 실행한다. 이미 해당 게이트웨이가 동작한다면 그대로 둔다. `start`와 `status`는 실행 중인 바이너리의 SHA-256 지문이 현재 바이너리와 다르거나 실행 중인 버전의 지문을 알 수 없으면 `stop` 후 `start`하라고 안내한다. 현재 바이너리의 지문을 읽지 못하면 비교할 수 없다고 안내하되 실행 중인 게이트웨이는 그대로 둔다. `terminal attach`의 출력 형식은 herdr 0.9.x를 기준으로 하므로, 시작할 때 `herdr --version`에서 0.9.x를 확인할 수 없으면 로그와 `status`에 경고를 남긴다. `start`, `stop`, `status`는 플러그인 동작이나 같은 이름의 CLI 명령으로도 실행할 수 있다. `run`은 포그라운드에서 실행한다. `stop`은 attach 하위 프로세스의 종료 시간(최대 3초)을 고려해 제어 소켓이 사라지기를 최대 4초 기다린다.
-2. 플러그인의 **Phone setup** 동작은 herdr가 제공한 절대 경로 `HERDR_BIN_PATH`로 pane을 열고, 이 pane에서 HTTPS 주소를 표시한다. 설정이 없으면 해당 포트에 새 꼬리망 전용 Serve 설정을 추가할지 명시적으로 확인한다. 배포 호스트에 Tailscale HTTPS가 활성화되어 있고 현재 계정에 Serve 변경 권한이 있어야 한다. 변경 직전에 설정을 덮어쓰지 않도록 기존 설정에서 받은 ETag를 `If-Match`로 제시한다. 포트 충돌, Funnel, 동시 변경이 있으면 설정을 바꾸지 않는다. 이미 같은 주소와 소켓을 쓰면 다시 설정하지 않는다. 이전 버전에서 사용한 임시 소켓처럼 다른 Unix 소켓이 설정되어 있으면 Phone setup에 이전 대상과 현재 대상을 표시하고 설정은 보존한다. 이전 게이트웨이가 실행 중이면 그때 쓰던 CLI로 중지한다. 현재 CLI로 중지하려면 `BEARDR_STATE_DIR`을 이전 소켓의 디렉터리로 지정해 `stop`을 실행한다. 그런 다음 이전 Serve 항목을 직접 확인해 제거하고 Phone setup을 다시 실행하거나, 기존 항목을 유지하려면 비어 있는 포트를 `BEARDR_HTTPS_PORT`에 지정한다. 게이트웨이를 중지해도 Serve 설정은 남는다.
-3. 실행 중인 게이트웨이는 `unix:/…/http.sock`을 제공한다. Tailscale 1.104.7의 `tailscale serve --help`가 이 대상 형식을 지원한다. 게이트웨이는 네트워크 포트에서 수신하지 않는다. Unix 소켓 디렉터리는 `0700`, 소켓은 `0600`이고 게이트웨이는 커널이 보고한 접속자의 UID가 tailscaled UID와 일치하는지 확인한다. 기본값이며 권장하는 구성은 root 권한의 `tailscaled`다. Tailscale Serve가 설정한 HTTPS 및 전달 주소를 확인하고 Funnel은 거부한다. `Tailscale-User-*` 헤더는 신원 확인에 쓰지 않는다.
+2. herdr의 **Phone setup**과 대화형 터미널의 `beardr-gateway phone`은 Tailscale 설치와 LocalAPI 접근, 로그인, HTTPS 인증서 사용 여부, 빈 Serve 포트를 점검한다. 기존 경로가 없으면 추가할 주소와 대상을 보여 주고 `yes`를 받은 다음에만 설정을 바꾼다. 변경 권한은 설정을 쓰지 않는 LocalAPI 요청으로 먼저 확인하며, Unix 소켓을 연결할 최종 권한은 실제 적용 때 Tailscale이 검사한다. 적용에는 이전 설정의 ETag를 `If-Match`로 보낸다. 충돌한 설정, 다른 대상을 가리키는 리스너 및 다른 서비스의 설정은 덮어쓰지 않는다. 현재 게이트웨이를 Funnel로 공개하는 설정은 거부한다. 기존 경로는 그대로 사용하고, 새 경로를 추가했거나 기존 경로를 다시 사용하는 경우 모두 HTTPS로 `/api/build`를 요청해 로컬 프런트엔드 빌드와 일치할 때만 QR이나 코드를 보여 준다. 게이트웨이를 중지해도 Serve 설정은 남는다.
+3. 실행 중인 게이트웨이는 `unix:/…/http.sock`을 제공한다. Tailscale 1.104.7의 `tailscale serve --help`가 이 대상 형식을 지원한다. 게이트웨이는 네트워크 포트에서 수신하지 않는다. Unix 소켓 디렉터리는 `0700`, 소켓은 `0600`이고 게이트웨이는 커널이 보고한 접속자의 UID가 tailscaled UID와 일치하는지 확인한다. 기본값이며 권장하는 구성은 root 권한의 `tailscaled`다. 리스너는 UID 검사를 통과한 연결의 요청에 `Tailscale` 출처를 붙인다. 이 출처에서만 `X-Forwarded-*`와 `Tailscale-*`를 확인하거나 LocalAPI `whois`에 전달 주소를 넘길 수 있다. 출처가 없거나 LAN·Proxy로 표시된 요청은 전달 헤더의 값과 무관하게 401로 거부한다. 이번 단계에서는 LAN·Proxy 리스너를 열지 않는다. Tailscale 경로에서도 Funnel은 거부하고 `Tailscale-User-*` 헤더는 신원 확인에 쓰지 않는다.
 4. 게이트웨이는 LocalAPI `whois`로 원격 노드와 사용자 ID를 확인하고 로컬 노드 소유자와 비교한다. 양쪽 노드에 태그가 없고, 원격 피어의 `PrimaryRoutes`가 비어 있으며, 같은 사용자가 소유한 별도의 노드일 때만 코드 없이 주인으로 인증한다. `Self`와 StableID 또는 IP가 같은 피어(로컬 브라우저 포함)는 자동 인증하지 않는다. 그 밖의 식별 가능한 꼬리망 노드는 코드와 쿠키가 필요하다. 신원을 확인하지 못하면 거부한다. 신원 조회 한 번에 LocalAPI `whois`와 `status`를 각각 최대 한 번 호출한다. 주인으로 자동 인증할 수 없는 피어를 판정할 때만 `Self`를 2초간 재사용한다. 자동 인증 가능성이 있으면 항상 `status`를 다시 조회하므로 `Self`의 ID나 IP가 바뀌어도 캐시만으로는 자동 인증하지 않는다. Serve가 전달한 IP 하나당 최대 4건을 동시에 처리하고, 토큰 버킷은 최대 16건을 담으며 초당 8건을 보충한다. 여러 IP가 몰릴 때를 대비해 전체 상한도 둔다(동시 64건, 최대 256건, 초당 128건 보충).
-5. **Phone setup**은 10분간 유효한 6자리 코드를 발급한다. QR은 `https://<host>/#pair=012345` 형식이다. 코드가 HTTP 요청이나 Referer에 실리지 않도록 URL 조각에 넣는다. 프런트엔드는 조각을 읽은 뒤 주소 표시줄에서 제거하고, `/api/session`이 401인 경우에만 코드를 제시한다. 코드를 다시 발급하면 이전 코드가 폐기되고, 한 번 사용하거나 5회 틀리면 코드가 폐기된다.
-6. 코드가 틀릴 때마다 해당 IP의 재시도 대기 시간이 1초부터 지수적으로 늘고 60초에서 멈춘다. 모든 IP에서 최근 10분 동안 50회 실패하면 잠시 모든 페어링 시도를 제한한다. Ovis의 6자리 코드 표기(선행 0, 표시용 구분자 허용) 및 쿠키 속성(`HttpOnly`, `SameSite=Strict`, 수명 31,536,000초)을 따른다. 여기서는 HTTPS가 필수이므로 `Secure`, `Path=/`, `__Host-` 접두어를 항상 쓴다. 쿠키 토큰 원문은 디스크에 저장하지 않는다. 쿠키는 페어링 당시의 노드 StableID와 사용자 ID에 묶인다. 두 값이 같으면 IP가 바뀌어도 유효하다. 이 정보가 없는 이전 버전의 기기 기록으로는 인증할 수 없으므로 다시 페어링해야 한다. 기기를 해지하면 이후의 인증이 거부되며 열린 WebSocket도 종료된다.
+5. QR은 `https://<host>/#pair=<secret>` 형식이며, 비밀은 난수 192비트를 패딩 없이 base64url로 인코딩한 32자 문자열이다. 비밀은 URL 조각에 있으므로 최초 탐색 요청이나 Referer에 실리지 않는다. 프런트엔드는 조각을 주소 표시줄에서 지우고, `/api/session`이 401일 때만 페어링 요청의 본문으로 보낸다. QR 비밀은 발급 후 10분이 지나거나 새 QR을 발급하거나 페어링에 한 번 성공하면 무효가 된다. 6자리 숫자가 든 이전 QR은 더 이상 사용할 수 없다.
+6. 숫자 6자리인 직접 입력 코드는 **Phone setup**에서 `code`를 입력하거나 `beardr-gateway phone --code`를 실행할 때만 발급한다. 발급 후 10분이 지나거나 새 직접 입력 코드를 발급하거나 한 번 사용하거나 5회 틀리면 코드가 폐기된다. 코드가 틀릴 때마다 해당 IP의 대기 시간이 1초부터 지수적으로 늘고 60초에서 멈춘다. 모든 IP에서 최근 10분 동안 50회 실패하면 직접 입력 시도를 잠시 제한한다. 이 제한과 코드의 폐기는 QR 페어링에 영향을 주지 않는다. 두 방법 모두 Tailscale 신원 조회 한도는 적용받는다. 기존에 등록한 기기의 쿠키는 이 변경으로 무효가 되지 않는다. Ovis의 6자리 코드 표기(선행 0, 표시용 구분자 허용) 및 쿠키 속성(`HttpOnly`, `SameSite=Strict`, 수명 31,536,000초)을 따른다. 여기서는 HTTPS가 필수이므로 `Secure`, `Path=/`, `__Host-` 접두어를 항상 쓴다. 쿠키 토큰 원문은 디스크에 저장하지 않는다. 쿠키는 페어링 당시의 노드 StableID와 사용자 ID에 묶인다. 두 값이 같으면 IP가 바뀌어도 유효하다. 이 정보가 없는 이전 버전의 기기 기록으로는 인증할 수 없으므로 다시 페어링해야 한다. 기기를 해지하면 이후의 인증이 거부되며 열린 WebSocket도 종료된다.
 7. 변경 요청과 WebSocket 업그레이드는 Serve가 전달한 HTTPS 주소와 정확히 일치하는 `Origin`이 필요하다. 보안 헤더에는 `script-src 'self' 'wasm-unsafe-eval'`, `object-src 'none'`, `frame-ancestors 'none'`이 포함된다.
 
 설정은 `$(herdr plugin config-dir io.github.zerodice0.beardr)/env`에 `KEY=value`로 작성한다. 셸 문법이나 변수 치환은 실행하지 않는다. 환경 변수가 파일보다 우선한다.
 
 | 설정 | 기본값 및 용도 |
 | --- | --- |
-| `BEARDR_HTTPS_PORT` | `443`. 기존 Serve 설정이 있다면 다른 비어 있는 HTTPS 포트를 쓴다. |
+| `BEARDR_HTTPS_PORT` | 지정하면 해당 포트만 사용한다. 지정하지 않으면 기존 beardr 경로를 재사용하거나, 기존 Serve 설정과 겹치지 않는 포트를 `443`, `8443`, `10000` 순으로 고른다. |
 | `BEARDR_TAILSCALED_SOCKET` | Linux/WSL: `/run/tailscale/tailscaled.sock`, macOS: `/var/run/tailscaled.socket`. Unix LocalAPI를 제공하는 독립 `tailscaled`가 필요하다. |
 | `BEARDR_TAILSCALED_UID` | `0`. 요청을 보낼 수 있는 Unix 소켓 피어의 UID. root 또는 게이트웨이 실행 계정이 아닌 데몬은 기본 소켓 권한으로 접속할 수 없다. 동일 UID 구성은 동일 사용자 프로세스를 신뢰한다. |
 | `BEARDR_HERDR_SOCKET` | 현재 herdr 플러그인이 넘긴 `HERDR_SOCKET_PATH`. 둘 중 하나는 대상 서버 소켓의 절대 경로를 제공해야 한다. `/tmp/herdr.sock`으로 대체하지 않는다. 심볼릭 링크를 거부하고 실제 Unix 소켓의 소유자와 RPC 연결 상대의 UID가 현재 계정인지 확인한다. |
@@ -26,6 +26,10 @@
 | `BEARDR_STATE_DIR` | 설정하면 소켓과 기기 목록을 지정한 절대 경로에 모두 둔다. 디렉터리와 부모 경로는 아래의 소유권·권한 조건을 충족해야 한다. |
 | `BEARDR_DIST_DIR` | 플러그인 루트의 `frontend/dist`. |
 | `PI_CODING_AGENT_DIR` | `$HOME/.pi/agent`. |
+
+### 연결 진단
+
+호스트에서 `beardr-gateway doctor`를 실행하면 설정이나 Serve를 변경하지 않고 각 항목의 `ok` 또는 오류 코드와 해결 방법을 출력한다. 모든 점검에 성공하면 종료 코드는 `0`, 하나라도 실패하면 `1`이다. 마법사와 `doctor`가 쓰는 코드는 [연결 오류 코드](error-codes.md)에 정리한다.
 
 ### 저장 머신 공유
 
@@ -50,7 +54,7 @@
 | 메서드·경로 | 요청과 성공 응답 |
 | --- | --- |
 | `GET /api/session` | `{"role":"owner"}` 또는 `{"role":"device","deviceId":"…"}`. 미인증은 401. |
-| `POST /api/devices/pair` | `{"code":"012345","label":"Phone"}`. `label`은 선택. 성공은 204 및 `Set-Cookie`. 틀렸거나 만료된 코드는 401 `invalid_code`와 `error.attemptsRemaining`(남은 시도 횟수, 0이면 새 코드 필요), 제한은 429 `rate_limited`와 `Retry-After`(초). |
+| `POST /api/devices/pair` | `{"secret":"<secret>","label":"Phone"}`(QR) 또는 `{"code":"012345","label":"Phone"}`(직접 입력). `label`은 선택이다. `secret`과 `code`를 모두 보내거나 둘 다 보내지 않으면 400 `invalid_pairing_credential`이다. 성공하면 204와 `Set-Cookie`를 반환한다. 무효인 QR 비밀은 401 `invalid_qr_secret`, 틀렸거나 만료된 직접 입력 코드는 401 `invalid_code`와 `error.attemptsRemaining`(0이면 새 코드 필요), 직접 입력 제한은 429 `rate_limited`와 `Retry-After`(초)로 응답한다. |
 | `GET /api/devices` | 주인 전용. `{"devices":[{"id":"…","label":"Phone","createdAt":1750000000}]}`. `createdAt`은 Unix 초. |
 | `DELETE /api/devices/{id}` | 주인 전용. 성공 204, 없는 기기 404. |
 | `GET /api/hosts` | 로컬과 허용된 저장 머신의 `[{"id":"…","label":"…","platform":"linux","status":"connected","updatedAt":1750000000,"stale":false}]`. `status`는 로컬의 `local`(로컬 herdr 목록 조회가 실패하면 `local_unavailable`) 또는 원격의 `connecting`, `connected`, `unavailable`, `auth_required`, `host_key_error`, `ssh_unsupported`, `herdr_missing`, `target_changed`, `incompatible`이다. `platform`은 확인 전, `updatedAt`은 원격 목록을 읽기 전 `null`이다. `updatedAt`은 마지막 조회 성공 시각(Unix 초)이다. |
