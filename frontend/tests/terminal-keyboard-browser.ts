@@ -12,7 +12,7 @@ declare global {
     keyboardFixtureAgent?: 'pi';
     openedTerminalLinks: unknown[][];
     allowTerminalPopup: boolean;
-    terminalKeyboardViewport: EventTarget & { height: number; offsetTop: number; scale: number };
+    terminalKeyboardViewport: EventTarget & { height: number; width: number; offsetTop: number; scale: number };
   }
 }
 
@@ -66,13 +66,15 @@ async function setupFixture(page: Page, agent?: 'pi') {
 
 async function mockKeyboardViewport(page: Page) {
   await page.addInitScript(() => {
-    window.terminalKeyboardViewport = Object.assign(new EventTarget(), { height: 844, offsetTop: 0, scale: 1 });
+    window.terminalKeyboardViewport = Object.assign(new EventTarget(), { height: 844, width: 390, offsetTop: 0, scale: 1 });
     Object.defineProperty(window, 'visualViewport', { value: window.terminalKeyboardViewport });
   });
-  return (height: number) => page.evaluate(value => {
-    window.terminalKeyboardViewport.height = value;
-    window.terminalKeyboardViewport.dispatchEvent(new Event('resize'));
-  }, height);
+  return (height: number, width?: number) => page.evaluate(({ height, width }) => {
+    const viewport = window.terminalKeyboardViewport;
+    viewport.height = height;
+    if (width !== undefined) viewport.width = width;
+    viewport.dispatchEvent(new Event('resize'));
+  }, { height, width });
 }
 
 const oscUrl = 'https://osc.test/destination';
@@ -93,7 +95,7 @@ export async function checkKeyboardOpen(browser: Browser, origin: string) {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   const cdp = await page.context().newCDPSession(page);
   try {
-    const setKeyboardHeight = await mockKeyboardViewport(page);
+    const setKeyboardViewport = await mockKeyboardViewport(page);
     await setupFixture(page);
     const canvas = page.locator('#terminal canvas');
     const editor = page.locator('#terminal textarea');
@@ -112,8 +114,8 @@ export async function checkKeyboardOpen(browser: Browser, origin: string) {
       return active instanceof HTMLElement && (active.isContentEditable || active.matches('textarea, input'));
     }), false, reason);
     const mode = () => editor.getAttribute('inputmode');
-    const keyboardEnabled = async () => assert.deepEqual(
-      await editor.evaluate(el => [el.getAttribute('inputmode'), document.activeElement === el]), ['text', true]);
+    const keyboardEnabled = async (reason = 'The keyboard must be enabled and focused') => assert.deepEqual(
+      await editor.evaluate(el => [el.getAttribute('inputmode'), document.activeElement === el]), ['text', true], reason);
     const keyboardSuppressed = async (reason: string) => assert.equal(await mode(), 'none', reason);
     const inputs = () => page.evaluate(() => window.keyboardFixture.inputs);
 
@@ -247,16 +249,19 @@ export async function checkKeyboardOpen(browser: Browser, origin: string) {
     await tap(10, 5);
     await keyboardEnabled();
     const focusEvents = () => editor.getAttribute('data-focus-events');
-    // Android Back restores the viewport while the editor can remain focused.
     await editor.evaluate(el => {
       el.dataset.focusEvents = '';
       for (const type of ['blur', 'focus']) {
         el.addEventListener(type, () => { el.dataset.focusEvents += ` ${type}`; });
       }
     });
-    await setKeyboardHeight(540);
-    await setKeyboardHeight(844);
-    await keyboardSuppressed('Back clears text mode without blurring');
+    await setKeyboardViewport(540);
+    await setKeyboardViewport(924, 580);
+    await keyboardEnabled('Growing a wider viewport must not be mistaken for closing the keyboard');
+    // Android Back restores the viewport while the editor can remain focused.
+    await setKeyboardViewport(600);
+    await setKeyboardViewport(924);
+    await keyboardSuppressed('Back clears text mode without blurring after a width change');
     assert.equal(await focusEvents(), '');
     await tap(10, 5);
     await keyboardEnabled();
@@ -269,8 +274,8 @@ export async function checkKeyboardOpen(browser: Browser, origin: string) {
     const preedit = page.locator('.ghostty-composition-view');
     await preedit.waitFor();
     assert.equal(await preedit.textContent(), '한');
-    await setKeyboardHeight(540);
-    await setKeyboardHeight(844);
+    await setKeyboardViewport(600);
+    await setKeyboardViewport(924);
     assert.equal(await mode(), 'text', 'Viewport restoration must not change the mode during IME');
     const beforeTap = await inputs();
     await tap(10, 5);
@@ -298,15 +303,28 @@ export async function checkKeyboardOpen(browser: Browser, origin: string) {
     await cdp.send('Input.insertText', { text: '버튼' });
     await page.waitForFunction(() => window.keyboardFixture.inputs.some(input => input.kind === 'raw' && input.data === '버튼'));
 
+    await cdp.send('Input.imeSetComposition', { text: '가', selectionStart: 1, selectionEnd: 1 });
+    await preedit.waitFor();
+    assert.equal(await preedit.textContent(), '가');
     await editor.blur();
-    await keyboardSuppressed('A native blur clears text mode');
+    await keyboardSuppressed('Blurring an editor with visible preedit clears text mode');
     await page.evaluate(() => window.keyboardFixture.write('\x1b[?25h'));
     await settle();
     await tap(10, 5);
     await noEditor('Moving the cursor must remove the old hit target');
     await tap(12, 8);
     await keyboardEnabled();
+    await setKeyboardViewport(600);
+    const scrollCount = await page.evaluate(() => window.keyboardFixture.scrolls.length);
+    const scrollStart = await position(12, 8);
+    await touch('touchStart', [scrollStart]);
+    await touch('touchMove', [{ ...scrollStart, y: scrollStart.y + 120 }]);
+    await touch('touchEnd', []);
+    await page.waitForFunction(count => window.keyboardFixture.scrolls.slice(count).some(request => request.action === 'wheel'),
+      scrollCount);
+    await keyboardEnabled('Scrolling with the keyboard open must preserve text mode and focus');
     await editor.blur();
+    await setKeyboardViewport(924);
     await page.evaluate(() => window.keyboardFixture.end());
     await open.locator('xpath=self::*[@disabled]').waitFor();
     await tap(12, 8);
@@ -319,6 +337,32 @@ export async function checkKeyboardOpen(browser: Browser, origin: string) {
       assert.equal(popup.url(), autoUrl);
       assert.equal(await popup.evaluate(() => window.opener === null), true);
     } finally { await popup.close(); }
+    const [beforeBlur, focusedAfterBlur, modeAfterBlur] = await page.evaluate(async () => {
+      const modulePath = '/src/terminal-keyboard.ts';
+      const { bindTerminalKeyboard } = await import(modulePath) as typeof import('../src/terminal-keyboard.ts');
+      const host = document.createElement('div');
+      const input = host.appendChild(document.createElement('textarea'));
+      document.body.appendChild(host);
+      const controller = new AbortController();
+      let composing = false;
+      // Keep the renderer's composition flag set even after the native blur.
+      const terminal = {
+        get isComposing() { return composing; },
+        focus() { input.focus(); },
+      } as Parameters<typeof bindTerminalKeyboard>[0];
+      try {
+        bindTerminalKeyboard(terminal, host, input, controller.signal)();
+        const before = input.inputMode;
+        composing = true;
+        input.blur();
+        return [before, document.activeElement === input, input.inputMode];
+      } finally {
+        controller.abort();
+        host.remove();
+      }
+    });
+    assert.deepEqual([beforeBlur, focusedAfterBlur, modeAfterBlur], ['text', false, 'none'],
+      'Native blur must clear text mode even when the renderer still reports composition');
     console.log('Mobile terminal taps: HTTP(S), OSC 8, real popup, gestures, keyboard focus and native-editor IME');
   } finally {
     await cdp.detach();
@@ -329,7 +373,7 @@ export async function checkKeyboardOpen(browser: Browser, origin: string) {
 export async function checkPiKeyboardOpen(browser: Browser, origin: string) {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   try {
-    const setKeyboardHeight = await mockKeyboardViewport(page);
+    const setKeyboardViewport = await mockKeyboardViewport(page);
     await setupFixture(page, 'pi');
     await page.goto(origin);
     await page.locator('#terminal canvas').waitFor();
@@ -368,8 +412,8 @@ export async function checkPiKeyboardOpen(browser: Browser, origin: string) {
       for (const type of ['blur', 'focus']) el.addEventListener(type, () => { el.dataset.focusEvents += ` ${type}`; });
     });
     assert.equal(await tap(20, 5), true, 'The entire hidden-caret row is input');
-    await setKeyboardHeight(540);
-    await setKeyboardHeight(844);
+    await setKeyboardViewport(540);
+    await setKeyboardViewport(844);
     assert.equal(await input.getAttribute('inputmode'), 'none');
     assert.equal(await tap(22, 6), true, 'A second tap can renew focus after Android Back');
     assert.equal(await input.getAttribute('inputmode'), 'text');

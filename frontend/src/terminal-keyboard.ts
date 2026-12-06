@@ -9,17 +9,20 @@ export function bindTerminalKeyboard(terminal: Terminal, host: HTMLElement, inpu
   const mobile = window.matchMedia('(pointer: coarse)').matches;
   const viewport = window.visualViewport;
   let closedHeight: number | undefined;
+  let baselineWidth: number | undefined;
   let occluded = false;
   let renewing = false;
   let resetPending = false;
   let resetTimer: number | undefined;
   const height = () => !viewport || viewport.scale === 1 ? viewport?.height ?? window.innerHeight : undefined;
+  const width = () => viewport?.width ?? window.innerWidth;
 
   function resetMode() {
-    if (!input || terminal.isComposing) return;
+    if (!input || (terminal.isComposing && document.activeElement === input)) return;
     input.inputMode = 'none';
     resetPending = false;
     closedHeight = undefined;
+    baselineWidth = undefined;
     occluded = false;
   }
 
@@ -46,6 +49,14 @@ export function bindTerminalKeyboard(terminal: Terminal, host: HTMLElement, inpu
     const resized = () => {
       const visibleHeight = height();
       if (closedHeight === undefined || visibleHeight === undefined) return;
+      const visibleWidth = width();
+      if (visibleWidth !== baselineWidth) {
+        // Rotating or resizing the window is not a keyboard dismissal.
+        baselineWidth = visibleWidth;
+        closedHeight = visibleHeight;
+        occluded = false;
+        return;
+      }
       const inset = closedHeight - visibleHeight;
       if (inset >= KEYBOARD_INSET) occluded = true;
       // Back restores the viewport without necessarily blurring the textarea.
@@ -68,7 +79,10 @@ export function bindTerminalKeyboard(terminal: Terminal, host: HTMLElement, inpu
     try {
       if (input && document.activeElement === input) terminal.blur();
       if (mobile && input) {
-        closedHeight ??= height();
+        if (closedHeight === undefined) {
+          closedHeight = height();
+          baselineWidth = width();
+        }
         resetPending = false;
         window.clearTimeout(resetTimer);
         input.inputMode = 'text';
