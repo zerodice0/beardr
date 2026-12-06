@@ -809,6 +809,35 @@ await withGateway(evidence, async ({ origin, issueCode, issueQr, revokeQr, issue
     assert.equal(frames.sockets, ownerSockets);
     console.log('reconnect: CLI stop/start recovers without an online event or button; retry count reset');
 
+    let shared = false;
+    const calls: string[] = [];
+    await owner.route('**/api/machines**', async route => {
+      const request = route.request();
+      const path = new URL(request.url()).pathname;
+      calls.push(`${request.method()} ${path}`);
+      if (path === '/api/machines') {
+        return route.fulfill({ json: { canManage: true, machines: [{ id: '1'.repeat(32), label: 'Remote fixture', enabled: true, shared, legacy: false, saved: shared }] } });
+      }
+      if (request.method() === 'POST' && path.endsWith('/check')) {
+        return route.fulfill({ status: 409, json: { error: { code: 'machine_auth_required', help: 'fixture' } } });
+      }
+      shared = request.method() === 'POST';
+      return route.fulfill({ status: 204 });
+    });
+    await openSettings(owner);
+    const machines = owner.locator('#machine-settings');
+    await machines.getByText('Remote fixture').waitFor();
+    await machines.getByRole('button', { name: '준비 조건 점검' }).click();
+    await machines.getByText(/machine_auth_required/).waitFor();
+    let warning = '';
+    owner.once('dialog', dialog => { warning = dialog.message(); void dialog.accept(); });
+    await machines.getByRole('button', { name: '공유 켜기' }).click();
+    await machines.getByText('공유 중').waitFor();
+    assert.match(warning, /모든 기기가 이 머신의 셸에 접근/);
+    assert.ok(calls.includes('POST /api/machines/' + '1'.repeat(32) + '/share'));
+    await owner.screenshot({ path: `${evidence}machines-settings-1060x720.png` });
+    await owner.unroute('**/api/machines**');
+    await closeSettings(owner);
     await openSettings(owner);
     await owner.getByRole('button', { name: '페어링된 기기' }).click();
     const devices = owner.getByRole('dialog', { name: '페어링된 기기' });

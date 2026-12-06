@@ -4,6 +4,7 @@ import { createAgentPicker } from './agent-picker.ts';
 import { byId, createEditor } from './editor.ts';
 import { bindImageAttachment } from './image-attachment.ts';
 import { bindKeyGesture } from './key-gesture.ts';
+import { bindMachineSettings } from './machine-settings.ts';
 import { keyFace, loadEntries, paneProfile, parseKeybindings, profileNames, resolveEntry, saveEntries,
   type Keybindings, type KeyEntry, type Profile } from './keybar-model.ts';
 import { chordFromData, physicalChord, physicalOptionText, resolveChord, type Latch, type ResolvedKey } from './keys.ts';
@@ -1133,11 +1134,15 @@ export async function start(transport: Transport, options: { demo?: boolean; che
   if (firstPane) selectPane(firstPane);
   else setStatus('선택할 pane이 없습니다.');
   if (hidden) hideTab();
+  const openMachines = options.demo ? undefined : bindMachineSettings();
   const sidebar = bindSidebar({
     onTriggerPointerDown: keepCompositionFocused,
     beforeViewOpen: discardComposition,
     onDrawerOpen: () => { void refreshPanes(); },
-    onSettingsOpen: () => { settingsProfile.value = paneProfile(session?.pane.agent); },
+    onSettingsOpen: () => {
+      settingsProfile.value = paneProfile(session?.pane.agent);
+      openMachines?.();
+    },
   });
   selectFromPush = () => {
     if (!pendingPush || hidden) return;

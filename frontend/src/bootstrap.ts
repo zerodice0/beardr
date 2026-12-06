@@ -20,7 +20,8 @@ async function boot() {
     await start(new FakeTransport(), { demo: true }).catch(showStartupError);
     return;
   }
-  const access = await currentAccess() ?? await waitForPairing(qrSecret);
+  // An explicit QR setup also pairs an automatically authenticated owner.
+  const access = qrSecret ? await waitForPairing(qrSecret) : await currentAccess() ?? await waitForPairing();
   showWorkbench();
   if (access.role === 'owner') manageDevices();
   await start(new WebSocketTransport(), {

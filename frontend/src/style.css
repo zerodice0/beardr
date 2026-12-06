@@ -167,7 +167,13 @@ button:not(:disabled):hover { border-color: rgba(255, 255, 255, .24); }
 .shortcut-settings, .terminal-font { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .shortcut-settings label, .terminal-font > span { color: var(--dim); }
 .shortcut-settings select { min-height: var(--touch); padding-inline: 8px; }
-.shortcut-settings button, #manage-devices { min-height: var(--touch); }
+.shortcut-settings button, #manage-devices, #machine-settings-list button { min-height: var(--touch); }
+#machine-settings-list { display: grid; gap: 12px; padding: 0; list-style: none; }
+#machine-settings-list li { display: grid; gap: 4px; overflow-wrap: anywhere; }
+#machine-settings-list li + li { border-top: 1px solid var(--seam); padding-top: 12px; }
+#machine-settings-list li div { display: flex; flex-wrap: wrap; gap: 8px; }
+#machine-settings p { color: var(--dim); }
+#machine-settings p:empty, #machine-settings-list:empty { display: none; }
 .terminal-font { justify-content: space-between; }
 .font-stepper { display: flex; align-items: center; gap: 4px; }
 .font-stepper button { font: 18px var(--mono); }
