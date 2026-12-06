@@ -15,7 +15,11 @@
   ],
   "vars": {
     "FCM_PROJECT_ID": "replace-with-firebase-project-id",
-    "FCM_REGISTRATION_KEY_VERSION": "v1"
+    "FCM_REGISTRATION_KEY_VERSION": "v1",
+    // UTC daily limits; each must be a JSON integer in [1, 2000].
+    "REGISTRATION_LIMIT_PREFIX": 10,
+    "REGISTRATION_LIMIT_ASN": 50,
+    "REGISTRATION_LIMIT_GLOBAL": 1000
   },
   "secrets": {
     "required": ["FCM_CLIENT_EMAIL", "FCM_PRIVATE_KEY", "FCM_REGISTRATION_KEYS"]

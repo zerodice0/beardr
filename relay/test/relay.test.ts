@@ -53,6 +53,9 @@ beforeEach(async () => {
     FCM_PROJECT_ID: "test-project",
     FCM_REGISTRATION_KEYS: JSON.stringify({ v1: key1 }),
     FCM_REGISTRATION_KEY_VERSION: "v1",
+    REGISTRATION_LIMIT_PREFIX: env.REGISTRATION_LIMIT_PREFIX,
+    REGISTRATION_LIMIT_ASN: env.REGISTRATION_LIMIT_ASN,
+    REGISTRATION_LIMIT_GLOBAL: env.REGISTRATION_LIMIT_GLOBAL,
   };
   stubFcm();
 });
@@ -298,6 +301,35 @@ describe("push relay", () => {
       .bind(day).first("count")).toBe(1000);
     vi.spyOn(Date, "now").mockReturnValue((day + 1) * dayMs);
     await register();
+  });
+
+  it("uses configured limits and logs only the blocking scope, broadest first", async () => {
+    testEnv.REGISTRATION_LIMIT_PREFIX = 1;
+    testEnv.REGISTRATION_LIMIT_ASN = 2;
+    testEnv.REGISTRATION_LIMIT_GLOBAL = 3;
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    expect((await postRegistration("192.0.2.1", 64496)).status).toBe(201);
+    await status(await postRegistration("192.0.2.1", 64496), 429, "registration_limited");
+    expect((await postRegistration("192.0.2.2", 64496)).status).toBe(201);
+    await status(await postRegistration("192.0.2.2", 64496), 429, "registration_limited");
+    expect((await postRegistration("192.0.2.3", 64497)).status).toBe(201);
+    await status(await postRegistration("192.0.2.3", 64496), 429, "registration_limited");
+    expect(log.mock.calls).toEqual(["prefix", "asn", "global"].map((scope) =>
+      [JSON.stringify({ event: "registration_limited", scope })]));
+  });
+
+  it("uses safe defaults and warns once on first invocation for invalid or missing limits", async () => {
+    Reflect.set(testEnv, "REGISTRATION_LIMIT_PREFIX", "10");
+    Reflect.deleteProperty(testEnv, "REGISTRATION_LIMIT_ASN");
+    testEnv.REGISTRATION_LIMIT_GLOBAL = 2001;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    await status(await handle("GET", "/missing"), 404, "not_found");
+    const day = Math.floor(Date.now() / dayMs);
+    await env.DB.prepare("INSERT INTO registration_budgets (day, bucket, count) VALUES (?, '', 999)").bind(day).run();
+    expect((await postRegistration()).status).toBe(201);
+    await status(await postRegistration(), 429, "registration_limited");
+    expect(warn.mock.calls).toEqual(Object.entries({ prefix: 10, asn: 50, global: 1000 }).map(([scope, fallback]) =>
+      [JSON.stringify({ event: "invalid_registration_limit", scope, fallback })]));
   });
 
   it("limits all IPv6 spellings and interface IDs in one /64 together", async () => {
