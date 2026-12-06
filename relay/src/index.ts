@@ -1,6 +1,7 @@
 import { hashCapability, hex, isBase64url, protectToken, recoverToken, registrationBucket } from "./encoding";
 import { deliverFcm, fcmConfigured } from "./fcm";
 import { BodyError, boundedJson, error, json } from "./http";
+import { ipPrefix } from "./ip";
 
 const bodyLimit = 8192;
 const ciphertextLimit = 4000;
@@ -8,7 +9,8 @@ const perMinute = 10;
 const windowMs = 60_000;
 const dayMs = 86_400_000;
 const newPerDay = 1000;
-const newPerIp = 10;
+const newPerPrefix = 10;
+const newPerAsn = 50;
 const cleanupBatch = 250;
 const utcDay = (now: number) => Math.floor(now / dayMs);
 const untilNextDay = (now: number) => String(Math.ceil((dayMs - now % dayMs) / 1000));
@@ -50,11 +52,11 @@ async function body(request: Request): Promise<Record<string, unknown> | Respons
   return boundedJson(request, bodyLimit);
 }
 
-function registrationIp(request: Request): string {
-  const ip = request.headers.get("CF-Connecting-IP") ?? "";
-  // Missing addresses share one bucket. Never fall back to client-controlled forwarding headers.
-  if (!/^[a-fA-F0-9:.]{1,45}$/.test(ip)) return "unknown";
-  return ip.toLowerCase();
+function registrationAsnBucket(request: Request): string {
+  const asn = request.cf?.asn;
+  // Metadata may be missing. Do not let these requests bypass the ASN limit.
+  return typeof asn === "number" && Number.isInteger(asn) && asn > 0 && asn <= 0xffff_ffff
+    ? `asn:${asn}` : "asn:unknown";
 }
 
 async function saveRegistration(request: Request, env: Env, manageToken?: string): Promise<Response> {
@@ -86,12 +88,15 @@ async function saveRegistration(request: Request, env: Env, manageToken?: string
   const sendToken = hex(crypto.getRandomValues(new Uint8Array(32)));
   const newManageToken = hex(crypto.getRandomValues(new Uint8Array(32)));
   const registrationId = hex(crypto.getRandomValues(new Uint8Array(16)));
+  // Only Cloudflare's address header is used; invalid or missing addresses share one prefix bucket.
+  const prefix = ipPrefix(request.headers.get("CF-Connecting-IP") ?? "");
+  const asnBucket = registrationAsnBucket(request);
   const [sendHash, manageHash, ipBucket] = await Promise.all([
     hashCapability("send", sendToken), hashCapability("manage", newManageToken),
-    registrationBucket(registrationIp(request), day, keyring, keyVersion),
+    registrationBucket(prefix, day, keyring, keyVersion),
   ]);
   const protectedToken = await protectToken(fcmToken, keyring, keyVersion, sendHash);
-  // A D1 batch is transactional: denied registrations touch neither counter nor registration storage.
+  // A D1 batch is transactional: denied registrations write no counters or registration rows.
   const increment = (bucket: string) => env.DB.prepare(`
     INSERT INTO registration_budgets (day, bucket, count)
     SELECT ?1, ?2, 1 WHERE EXISTS(SELECT 1 FROM registrations WHERE send_hash = ?3 AND revision = ?4)
@@ -103,9 +108,10 @@ async function saveRegistration(request: Request, env: Env, manageToken?: string
       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?6
       WHERE coalesce((SELECT count FROM registration_budgets WHERE day = ?6 AND bucket = ''), 0) < ?7
         AND coalesce((SELECT count FROM registration_budgets WHERE day = ?6 AND bucket = ?8), 0) < ?9
+        AND coalesce((SELECT count FROM registration_budgets WHERE day = ?6 AND bucket = ?10), 0) < ?11
       RETURNING registration_id
-    `).bind(sendHash, manageHash, registrationId, protectedToken, revision, day, newPerDay, ipBucket, newPerIp),
-    increment(""), increment(ipBucket),
+    `).bind(sendHash, manageHash, registrationId, protectedToken, revision, day, newPerDay, ipBucket, newPerPrefix, asnBucket, newPerAsn),
+    increment(""), increment(ipBucket), increment(asnBucket),
   ]));
   if (!inserted.results.length) return error(429, "registration_limited", { "Retry-After": untilNextDay(now) });
   return json({ send_token: sendToken, manage_token: newManageToken, registration_id: registrationId }, 201);

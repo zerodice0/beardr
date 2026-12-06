@@ -43,12 +43,12 @@ async function registrationKey(keyring: string, version: string): Promise<Crypto
   return crypto.subtle.importKey("raw", bytes, "AES-GCM", false, ["encrypt", "decrypt"]);
 }
 
-export async function registrationBucket(ip: string, day: number, keyring: string, version: string): Promise<string> {
+export async function registrationBucket(prefix: string, day: number, keyring: string, version: string): Promise<string> {
   const secret = registrationSecret(keyring, version);
   // Derive domain-separated HMAC key material so raw IPs are not stored in D1.
   const material = await crypto.subtle.digest("SHA-256", utf8.encode(`beardr/ip-budget/v1:${secret}`));
   const key = await crypto.subtle.importKey("raw", material, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  return hex(new Uint8Array(await crypto.subtle.sign("HMAC", key, utf8.encode(`${day}:${ip}`))));
+  return hex(new Uint8Array(await crypto.subtle.sign("HMAC", key, utf8.encode(`${day}:${prefix}`))));
 }
 
 function tokenAAD(version: string, sendHash: string): Uint8Array {

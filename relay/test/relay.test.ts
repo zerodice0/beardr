@@ -75,17 +75,21 @@ function stubFcm(reply = (_init: RequestInit) => Response.json({ name: "fake-mes
   return fetch;
 }
 
-function handle(method: string, path: string, data?: unknown, token?: string, ip = "192.0.2.1"): Promise<Response> {
+function handle(method: string, path: string, data?: unknown, token?: string, ip = "192.0.2.1", asn?: number): Promise<Response> {
   const headers = new Headers({ "CF-Connecting-IP": ip });
   if (data !== undefined) headers.set("Content-Type", "application/json");
   if (token !== undefined) headers.set("Authorization", `Bearer ${token}`);
   return worker.fetch(new Request(`https://relay.example.invalid${path}`, {
-    method, headers, body: data === undefined ? null : JSON.stringify(data),
+    method, headers, body: data === undefined ? null : JSON.stringify(data), cf: asn === undefined ? {} : { asn },
   }), testEnv);
 }
 
+function postRegistration(ip?: string, asn?: number, token = fcmToken) {
+  return handle("POST", "/v1/registrations", { fcm_token: token }, undefined, ip, asn);
+}
+
 async function register(token = fcmToken): Promise<{ send_token: string; manage_token: string; registration_id: string }> {
-  const response = await handle("POST", "/v1/registrations", { fcm_token: token });
+  const response = await postRegistration(undefined, undefined, token);
   expect(response.status).toBe(201);
   expect(response.headers.get("Cache-Control")).toBe("no-store");
   return response.json();
@@ -274,8 +278,7 @@ describe("push relay", () => {
   it("enforces atomic IP and global registration budgets without blocking existing sends", async () => {
     const batches = vi.spyOn(env.DB, "batch");
     const existing = await register();
-    const attempts = await Promise.all(Array.from({ length: 13 }, () =>
-      handle("POST", "/v1/registrations", { fcm_token: fcmToken })));
+    const attempts = await Promise.all(Array.from({ length: 13 }, () => postRegistration()));
     expect(attempts.filter((response) => response.status === 201)).toHaveLength(9);
     const denied = attempts.filter((response) => response.status === 429);
     expect(denied).toHaveLength(4);
@@ -284,20 +287,65 @@ describe("push relay", () => {
     const writes = await Promise.all(batches.mock.results.map(async ({ value }) =>
       (await value as D1Result[]).reduce((sum, row) => sum + row.meta.rows_written, 0)));
     expect(writes.filter((count) => count === 0)).toHaveLength(4);
-    expect(writes.filter((count) => count > 0 && count <= 5)).toHaveLength(10);
+    expect(writes.filter((count) => count > 0 && count <= 6)).toHaveLength(10);
     const day = Math.floor(Date.now() / dayMs);
     await env.DB.prepare("UPDATE registration_budgets SET count=999 WHERE day=? AND bucket=''").bind(day).run();
-    const lastSlots = await Promise.all([2, 3].map((ip) =>
-      handle("POST", "/v1/registrations", { fcm_token: fcmToken }, undefined, `192.0.2.${ip}`)));
+    const lastSlots = await Promise.all([2, 3].map((ip) => postRegistration(`192.0.2.${ip}`)));
     expect(lastSlots.map((response) => response.status).sort()).toEqual([201, 429]);
     expect((await send(existing.send_token)).status).toBe(202);
+    expect((await handle("PATCH", "/v1/registrations", { fcm_token: "update" }, existing.manage_token)).status).toBe(204);
     expect(await env.DB.prepare("SELECT count FROM registration_budgets WHERE day=? AND bucket='' ")
       .bind(day).first("count")).toBe(1000);
     vi.spyOn(Date, "now").mockReturnValue((day + 1) * dayMs);
     await register();
   });
 
-  it("expires unseen and idle registrations, preserves used grants and purges old IP counters", async () => {
+  it("limits all IPv6 spellings and interface IDs in one /64 together", async () => {
+    const attempts = Array.from({ length: 8 }, (_, i) => `2001:DB8::${i + 1}`);
+    attempts.push("2001:0db8:0000:0000:0000:ABCD:12:3456", "2001:db8:0:0:0:1:0:1");
+    for (const address of attempts) expect((await postRegistration(address)).status).toBe(201);
+    await status(await postRegistration("2001:db8:0:0:beef::"), 429, "registration_limited");
+    expect((await postRegistration("2001:db8:0:1::1")).status).toBe(201);
+  });
+
+  it("keeps IPv4 /32 buckets and groups the two mapped IPv6 spellings into IPv4", async () => {
+    for (let i = 0; i < 9; i++) expect((await postRegistration("192.0.2.1")).status).toBe(201);
+    expect((await postRegistration("::FFFF:192.0.2.1")).status).toBe(201);
+    await status(await postRegistration("0:0:0:0:0:ffff:c000:0201"), 429, "registration_limited");
+    expect((await postRegistration("192.0.2.2")).status).toBe(201);
+  });
+
+  it("uses one fallback prefix bucket for missing or invalid IP addresses", async () => {
+    for (let i = 0; i < 9; i++) expect((await postRegistration("")).status).toBe(201);
+    expect((await postRegistration("2001:db8:::2")).status).toBe(201);
+    await status(await postRegistration("192.0.2.256"), 429, "registration_limited");
+  });
+
+  it("enforces an atomic daily ASN budget across prefixes and bounds unknown ASNs", async () => {
+    const now = Date.UTC(2026, 0, 1, 23, 59, 55);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    const day = Math.floor(now / dayMs);
+    await env.DB.batch(["asn:64496", "asn:unknown"].map((bucket) =>
+      env.DB.prepare("INSERT INTO registration_budgets (day, bucket, count) VALUES (?, ?, 49)").bind(day, bucket)));
+    const batches = vi.spyOn(env.DB, "batch");
+    for (const asns of [[64496, 64496], [undefined, 0]]) {
+      const attempts = await Promise.all(asns.map((asn, i) => postRegistration(`198.51.100.${i + 1}`, asn)));
+      expect(attempts.map(({ status }) => status).sort()).toEqual([201, 429]);
+      const limited = attempts.find(({ status }) => status === 429)!;
+      expect(limited.headers.get("Retry-After")).toBe("5");
+      await status(limited, 429, "registration_limited");
+    }
+    const writes = await Promise.all(batches.mock.results.map(async ({ value }) =>
+      (await value as D1Result[]).reduce((sum, row) => sum + row.meta.rows_written, 0)));
+    expect(writes.filter((count) => count === 0)).toHaveLength(2);
+    expect(writes.filter((count) => count > 0 && count <= 6)).toHaveLength(2);
+    expect((await postRegistration("192.0.2.1", 64497)).status).toBe(201);
+    clock.mockReturnValue((day + 1) * dayMs);
+    expect((await postRegistration("192.0.2.1", 64496)).status).toBe(201);
+    expect((await postRegistration("192.0.2.1")).status).toBe(201);
+  });
+
+  it("expires unseen and idle registrations, preserves used grants and purges old admission counters", async () => {
     const base = Date.UTC(2026, 0, 1);
     const clock = vi.spyOn(Date, "now").mockReturnValue(base);
     const never = await register();
