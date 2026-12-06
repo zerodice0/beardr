@@ -8,11 +8,11 @@ import { dirname, join } from 'node:path';
 import { connect as connectTls } from 'node:tls';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as pause } from 'node:timers/promises';
-import { chromium, type Page } from 'playwright';
+import { chromium, type Browser, type Page } from 'playwright';
 import { withGateway } from './gateway-fixture.ts';
-import { paneSizeProbe, startShellClient, trackConnections, visibilityLifecycle } from './gateway-visibility-browser.ts';
+import { paneSizeProbe, show, startShellClient, trackConnections, visibilityLifecycle } from './gateway-visibility-browser.ts';
 import { closeSettings, openSettings } from './sidebar-browser.ts';
-import { graphicsPreference } from '../src/terminal-graphics.ts';
+import { graphicsPreference, graphicsReplaced } from '../src/terminal-graphics.ts';
 import type { PaneInfo } from '../src/transport.ts';
 
 const evidence = fileURLToPath(new URL('../../spike/output/images/', import.meta.url));
@@ -106,6 +106,95 @@ function colors(page: Page) {
     }
     return result;
   }, textBlue);
+}
+
+async function testGraphicsReclaim(browser: Browser, origin: string, terminalId: string, draw: () => void) {
+  async function viewer() {
+    // browser.newPage creates a separate context with its own inline-image preference.
+    const page = await browser.newPage({ ignoreHTTPSErrors: true, viewport: { width: 1080, height: 720 }, hasTouch: true });
+    page.setDefaultTimeout(8000);
+    const sockets = trackConnections(page);
+    await page.addInitScript(() => {
+      window.WebSocket = new Proxy(window.WebSocket, {
+        construct(target, args: ConstructorParameters<typeof WebSocket>) {
+          const socket = new target(...args);
+          if (new URL(socket.url).pathname === '/api/graphics') socket.addEventListener('close', event => {
+            if (event.code !== 4001) return;
+            const { dataset } = document.documentElement;
+            dataset.testReplacements = String(Number(dataset.testReplacements ?? 0) + 1);
+          });
+          return socket;
+        },
+      });
+    });
+    await page.goto(`https://owner.${origin}/`);
+    await until(async () => sockets.sent.some(frame => frame.type === 'attach' && frame.terminalId === terminalId), 'Viewer did not open the expected pane');
+    return { page, sockets, replacements: () => page.locator('html').evaluate(el => Number(el.dataset.testReplacements ?? 0)) };
+  }
+  type Viewer = Awaited<ReturnType<typeof viewer>>;
+  const expectImage = (v: Viewer) => until(async () => (await colors(v.page)).green > 50, 'Viewer did not draw the green PNG');
+  const expectReplaced = (v: Viewer, count: number) => until(async () =>
+    await v.replacements() === count && await v.page.locator('#inline-images-status').textContent() === graphicsReplaced &&
+      (await colors(v.page)).green === 0, `Viewer did not clear its image after replacement ${count}`);
+  const pointer = (v: Viewer) => v.page.locator('#terminal canvas').first().tap({ position: { x: 100, y: 100 } });
+  const key = (v: Viewer) => v.page.locator('#terminal textarea').press('ArrowLeft');
+  const a = await viewer();
+  await a.page.locator('#connection-indicator[data-ready="true"]').waitFor();
+  draw();
+  await expectImage(a);
+  const b = await viewer();
+  await expectReplaced(a, 1);
+  await expectImage(b);
+  assert.deepEqual(await Promise.all([a, b].map(v => v.page.evaluate(() => document.hidden))), [false, false]);
+  await pause(1000);
+  assert.deepEqual(await Promise.all([a.replacements(), b.replacements()]), [1, 0], 'Visible windows reclaimed without a transition or input');
+  assert.deepEqual([a.sockets.graphics.opened, b.sockets.graphics.opened], [1, 1], 'Visible windows retried after 4001');
+
+  await show(a.page, true);
+  await show(a.page, false);
+  await expectImage(a);
+  await expectReplaced(b, 1);
+  assert.equal(a.sockets.terminal.opened, 1, 'Short hide/reclaim also reopened the terminal');
+  await pointer(b);
+  await expectImage(b);
+  await expectReplaced(a, 2);
+  await key(a);
+  await expectImage(a);
+  await expectReplaced(b, 2);
+  await show(b.page, false, true);
+  await expectImage(b);
+  await expectReplaced(a, 3);
+
+  const opened = a.sockets.graphics.opened;
+  const hiddenAt = Date.now();
+  await show(a.page, true);
+  await a.page.locator('#terminal canvas').first().waitFor({ state: 'detached' });
+  assert.ok(Date.now() - hiddenAt >= 4900, 'Replaced viewer released its terminal before the five-second grace period');
+  await until(async () => a.sockets.terminal.closed === 1, 'Replaced viewer did not close its terminal socket');
+  assert.equal(a.sockets.graphics.opened, opened, 'A hidden, replaced viewer retried its graphics');
+  await show(a.page, false);
+  await expectImage(a);
+  await expectReplaced(b, 3);
+  assert.equal(a.sockets.terminal.opened, 2);
+  assert.equal(a.sockets.graphics.opened, opened + 1);
+
+  await openSettings(b.page);
+  const toggle = b.page.locator('#inline-images-enabled');
+  if (!await toggle.isVisible()) await b.page.locator('#inline-images summary').click();
+  await toggle.uncheck();
+  await closeSettings(b.page);
+  const off = b.sockets.graphics.opened;
+  await show(b.page, true);
+  await show(b.page, false);
+  await show(b.page, false, true);
+  await pointer(b);
+  await key(b);
+  await pause(500);
+  assert.equal(b.sockets.graphics.opened, off, 'A viewer with images disabled opened a graphics socket');
+  assert.equal((await colors(b.page)).green, 0);
+  assert.deepEqual(await Promise.all([a.replacements(), b.replacements()]), [3, 3]);
+  await expectImage(a);
+  console.log('graphics reclaim: two contexts, 4001 without ping-pong, visibility, tap, key, pageshow, five-second detach and opt-out');
 }
 
 export async function testGatewayGraphics() {
@@ -422,6 +511,10 @@ while not os.path.exists(path + '.stop'):
       await noPong(origin, target.terminalId);
       assert.deepEqual(errors, []);
       console.log('images: toggle, PNG layering, scroll, font/viewport resize, pinch, pane switch, opt-out', JSON.stringify({ before, during, after }));
+      await page.close();
+      await testGraphicsReclaim(browser, origin, target.terminalId, () => {
+        herdr('pane', 'run', target.paneId, `printf '\\033[2J\\033[4;2H${kitty(4, 0, green)}\\033[8;1H'`);
+      });
     } finally { await browser.close(); }
   });
 }

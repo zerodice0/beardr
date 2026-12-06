@@ -18,7 +18,7 @@ const limit = 4096;
 const maxCacheAssets = 256;
 
 export const graphicsPreference = 'beardr.inline-images.v1';
-export const graphicsReplaced = '다른 창이나 기기에서 인라인 이미지를 사용 중입니다. 여기서 다시 보려면 설정을 껐다 켜세요.';
+export const graphicsReplaced = '다른 창이나 기기에서 인라인 이미지를 사용 중입니다. 이 창을 다시 보거나 터미널을 조작하면 자동으로 가져옵니다.';
 export type GraphicsViewer = { id: string; replaced?: boolean };
 
 function int(n: unknown, min: number, max: number): n is number {

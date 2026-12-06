@@ -59,7 +59,7 @@ while True:
   return { initial, read };
 }
 
-function show(page: Page, hidden: boolean, pageTransition = false) {
+export function show(page: Page, hidden: boolean, pageTransition = false) {
   // Headless Chromium does not reliably hide real tabs. The sockets and 5s timer are real.
   return page.evaluate(({ hidden, pageTransition }) => {
     if (pageTransition) {

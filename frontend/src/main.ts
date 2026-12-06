@@ -212,6 +212,16 @@ export async function start(transport: Transport, options: { demo?: boolean; che
   let hideDeadline: number | undefined;
   let hideTimer: ReturnType<typeof setTimeout> | undefined;
   let suspended: { pane: PaneInfo; graphicsViewer?: GraphicsViewer } | undefined;
+  function reclaimGraphics() {
+    const current = session;
+    const viewer = current?.graphicsViewer;
+    if (options.demo || hidden || document.hidden || !graphicsCheckbox.checked || !current || !viewer?.replaced) return;
+    // A 4001 leaves a stopped socket but retains the graphics source on the terminal.
+    current.graphics?.stop();
+    current.graphics = undefined;
+    viewer.replaced = false;
+    syncGraphics();
+  }
   const loadedBuild = document.querySelector<HTMLMetaElement>('meta[name="beardr-build"]')?.content;
   const updateStatus = byId('update-status');
   const reload = byId<HTMLButtonElement>('update-reload');
@@ -318,6 +328,8 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     } else {
       reconnectNow();
     }
+    // Also clear a suspended viewer's replacement state before its new terminal is ready.
+    reclaimGraphics();
     selectFromPush?.();
   }
   document.addEventListener('visibilitychange', () => { if (document.hidden) hideTab(); else showTab(); });
@@ -734,6 +746,12 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     try {
       terminal.loadAddon(fit);
       terminal.open(container);
+      // Soft keyboards can edit the terminal textarea without producing a keydown.
+      for (const type of ['pointerdown', 'keydown', 'beforeinput']) {
+        container.addEventListener(type, event => {
+          if (event.isTrusted) reclaimGraphics();
+        }, { capture: true, signal: current.events.signal });
+      }
       const input = container.querySelector('textarea');
       input?.setAttribute('aria-label', `${displayText(pane.label, 80) || pane.paneId} 터미널 입력`);
       const focusKeyboard = current.focusKeyboard = bindTerminalKeyboard(terminal, container, input, current.events.signal);
