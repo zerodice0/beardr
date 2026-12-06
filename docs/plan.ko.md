@@ -47,7 +47,8 @@ Ovis에 있는 아래 기능은 넣지 않는다. 필요해지면 사용자 승�
 | 앱 페어링 | herdr-terminal-android의 `herdr-mobile pair`와 `herdrpair:v1` 형식을 재사용한다 |
 | 웹 | 호스트에 최소 WebSocket 게이트웨이를 새로 작성한다. 인증과 흐름 제어는 Ovis 설계를 따른다 |
 | 게이트웨이 런타임 | Rust. 앱과 SSH·페어링 코드를 공유하고 실행 파일 하나로 만든다 |
-| 호스트 배포 (2026-12-05) | Ovis처럼 herdr 플러그인으로 묶는다. 저장소에 `herdr-plugin.toml`을 두고, herdr가 켜질 때 게이트웨이를 띄우며, start·stop·status 동작과 "beardr: Phone setup" pane(페어링 코드·QR)을 둔다. 설치할 때 호스트에서 소스를 빌드한다(Rust cargo와 Node 필요) |
+| 호스트 배포 (2026-12-05) | Ovis처럼 herdr 플러그인으로 묶는다. 저장소에 `herdr-plugin.toml`을 두고, herdr가 켜질 때 게이트웨이를 띄우며, start·stop·status 동작과 "Phone setup" pane(페어링 코드·QR)을 둔다. 설치할 때 호스트에서 소스를 빌드한다(Rust cargo와 Node 필요) |
+| herdr 플러그인 제목 (2026-12-06) | 같은 PC에서 Ovis의 「Phone setup」과 구분할 수 있도록 beardr의 동작과 pane 제목 앞에 `beardr: `를 붙인다. 연결 설정은 「beardr: Phone setup」으로 표시한다 |
 | 단계 순서 (2026-12-05) | 4단계(웹 게이트웨이)를 2단계(Android 앱)보다 먼저 하고, 계획의 4단계 범위를 처음부터 모두 만든다 |
 | 호스트 도우미 | 이 저장소에 `herdr-mobile pair`와 같은 형식의 명령을 두고, 웹 페어링 코드·QR도 함께 맡긴다 |
 | 에이전트 | pi 우선. Claude Code와 Codex는 기본 동작을 보장한다 |

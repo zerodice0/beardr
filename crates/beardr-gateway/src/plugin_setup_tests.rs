@@ -418,6 +418,8 @@ async fn doctor_verifies_https_and_warns_about_write_permission_only_on_a_health
     ));
     let registered = auth.clone();
     let fingerprint = fingerprint().await.unwrap();
+    let unknown_build = Arc::new(AtomicBool::new(false));
+    let report_unknown_build = unknown_build.clone();
     let ctl = tokio::spawn(async move {
         loop {
             let (mut stream, _) = control.accept().await.unwrap();
@@ -427,6 +429,7 @@ async fn doctor_verifies_https_and_warns_about_write_permission_only_on_a_health
                 .await
                 .unwrap();
             let response = match cmd.as_str() {
+                "status\n" if report_unknown_build.load(Ordering::Relaxed) => "running -".into(),
                 "status\n" => format!("running {fingerprint}"),
                 "probe\n" => registered
                     .lock()
@@ -551,8 +554,22 @@ async fn doctor_verifies_https_and_warns_about_write_permission_only_on_a_health
         .contains("tailscale_serve_permission: warning: tailscale_serve_permission:"));
 
     absent.store(true, Ordering::Relaxed);
+    unknown_build.store(true, Ordering::Relaxed);
     let report = run().await;
     assert_eq!(report.exit_code(), 1, "{}", report.output);
+    let build = report
+        .output
+        .lines()
+        .find(|line| line.starts_with("gateway_fingerprint: gateway_fingerprint_mismatch:"))
+        .unwrap_or_else(|| panic!("{}", report.output));
+    for hint in [
+        "`beardr: Stop gateway`",
+        "`beardr: Start gateway`",
+        "`herdr plugin action invoke stop --plugin io.github.zerodice0.beardr`",
+        "`herdr plugin action invoke start --plugin io.github.zerodice0.beardr`",
+    ] {
+        assert!(build.contains(hint), "{build}");
+    }
     assert!(report
         .output
         .contains("tailscale_serve: tailscale_serve_not_configured:"));

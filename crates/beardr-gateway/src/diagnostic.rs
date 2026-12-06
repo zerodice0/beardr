@@ -103,7 +103,9 @@ pub const HERDR: Issue = Issue::new(
 );
 pub const BUILD: Issue = Issue::new(
     "gateway_fingerprint_mismatch",
-    "The running gateway uses a different or unknown build. Stop it and start the current build.",
+    "The running gateway uses a different or unknown build. In herdr, run `beardr: Stop gateway`, wait for it to stop, then run `beardr: Start gateway`. \
+     From the CLI, run `herdr plugin action invoke stop --plugin io.github.zerodice0.beardr`, wait for it to stop, then run `herdr plugin action invoke start --plugin io.github.zerodice0.beardr`. \
+     If you run the gateway directly, run `stop` and then `start` with the current gateway executable.",
 );
 pub const MACHINES: Issue = Issue::new(
     "machine_policy_invalid",

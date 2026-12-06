@@ -857,9 +857,9 @@ fn check_phone_gateway_build(config: &Config, running: &str, current: &str) -> R
         );
         (format!("{binary} stop"), format!("{binary} start"))
     };
-    Err(BUILD).with_context(|| {
-        format!("Restart the gateway: run `{stop}`, wait for it to stop, then run `{start}`.")
-    })
+    Err(BUILD.with_fix("The running gateway uses a different or unknown build.")).with_context(
+        || format!("Restart the gateway: run `{stop}`, wait for it to stop, then run `{start}`."),
+    )
 }
 
 async fn start_phone_gateway(config: &Config) -> Result<()> {
