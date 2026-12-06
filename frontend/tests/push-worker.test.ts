@@ -48,7 +48,7 @@ test('service worker displays the push and focuses a beardr tab before selecting
   await sw.emit('notificationclick', { notification: { data, close() { closed = true; } } });
   assert.equal(closed, true);
   assert.deepEqual(sw.actions(), [
-    ['show', '편집기', { body: '작업이 끝났습니다', tag: 'ssh:remote/w1:p1', icon: '/beardr.svg', data }],
+    ['show', '편집기', { body: '작업이 끝났습니다', tag: 'ssh:remote/w1:p1', icon: '/icons/icon-192.png', data }],
     ['focus'], ['message', { type: 'select-pane', ...data }],
   ]);
 });

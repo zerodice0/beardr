@@ -10,7 +10,7 @@ self.addEventListener('push', event => {
   event.waitUntil(self.registration.showNotification(payload.title, {
     body: payload.body,
     tag: payload.tag,
-    icon: '/beardr.svg',
+    icon: '/icons/icon-192.png',
     data: { machineId: payload.machine_id, paneId: payload.pane_id },
   }));
 });
