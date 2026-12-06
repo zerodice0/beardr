@@ -41,6 +41,7 @@ Ovis에 있는 아래 기능은 넣지 않는다. 필요해지면 사용자 승�
 | 터미널 | ghostty-web을 포크해서 Ghostty v1.4.0 / libghostty-vt 1.0.x로 다시 빌드한다 |
 | 대상 | Android 먼저, 같은 코드로 iOS와 웹 (2026-12-06: Android는 아래 네이티브 앱으로 바꾼다) |
 | Android 앱 (2026-12-06) | Tauri 2(WebView) 대신 Kotlin + NDK 네이티브 앱을 이 저장소에 만든다. 터미널 코어는 libghostty-vt(Ghostty 1.4.0, Android 빌드 확인)를 `.so`로 넣고, 화면은 GLES 3 렌더러로 직접 그린다. 연결은 웹과 같은 beardr 게이트웨이를 쓴다. herdr-terminal-android의 렌더러·글꼴·한글 IME·키바·Keystore 코드는 옮겨 와 고친다. iOS와 데스크톱 앱은 이후에 정한다 |
+| 기본 연동 (2026-12-06) | 다른 사람이 설치해 쓰는 것을 전제로 설치·접속 경로·페어링·원격 머신 공유·기본값을 다시 설계한다. 개인 설정을 기본값으로 넣지 않고, 접속 경로는 Tailscale·LAN(앱 전용)·사용자 도메인을 모두 지원하며, 릴리스 실행 파일로 설치하고, Android 앱은 Google Play에 배포한다. 자세한 내용은 [`onboarding.ko.md`](onboarding.ko.md) |
 | 앱 푸시 (2026-12-06) | 네이티브 앱은 Web Push를 받지 못하므로 FCM을 쓴다. 게이트웨이는 개발자가 운영하는 푸시 중계 서버로 보내고, 중계 서버가 FCM으로 전달한다. 중계 서버의 위치와 내용 암호화는 3단계(앱 푸시) 전에 정한다 |
 | 화면 | pane 목록 + `herdr terminal attach` (herdr TUI 전체를 띄우지 않는다) |
 | 앱 페어링 | herdr-terminal-android의 `herdr-mobile pair`와 `herdrpair:v1` 형식을 재사용한다 |
