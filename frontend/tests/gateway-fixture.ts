@@ -19,7 +19,7 @@ async function waitForSocket(path: string, process: ChildProcess) {
   throw new Error(`Fixture socket unavailable: ${path}`);
 }
 
-type PrepareGateway = (fixture: {
+export type PrepareGateway = (fixture: {
   root: string; env: NodeJS.ProcessEnv; start(label: string, command: string, args: string[]): ChildProcess;
 }) => Promise<void>;
 

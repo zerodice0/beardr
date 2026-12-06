@@ -11,7 +11,8 @@
     "lint": "oxlint --deny-warnings src tests",
     "test": "node --disable-warning=ExperimentalWarning --experimental-strip-types --test tests/*.test.ts",
     "test:browser": "node --disable-warning=ExperimentalWarning --experimental-strip-types tests/browser.ts",
-    "test:gateway": "node --disable-warning=ExperimentalWarning --experimental-strip-types tests/gateway-browser.ts"
+    "test:gateway": "node --disable-warning=ExperimentalWarning --experimental-strip-types tests/gateway-browser.ts",
+    "test:machines:ssh": "node --disable-warning=ExperimentalWarning --experimental-strip-types tests/gateway-machines.ts"
   },
   "dependencies": {
     "@zerodice0/ghostty-web": "0.4.0-beardr.3"

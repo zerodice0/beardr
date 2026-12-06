@@ -106,6 +106,8 @@ npm run test:browser
 
 실제 연결 시험은 herdr 0.9.5, OpenSSL, Python 3, Chromium을 사용합니다. 저장소 루트에서 `cargo build --locked`, `npm --prefix frontend run build`, `npm --prefix frontend run test:gateway`를 차례로 실행합니다. 시험은 격리한 herdr 세션과 가짜 Tailscale LocalAPI로 주인 인증 및 기기 페어링을 확인합니다. 스크린샷과 서버 로그는 `spike/output/web-gateway/`에 저장하며 커밋하지 않습니다.
 
+원격 머신 공유는 위 빌드 후 `npm --prefix frontend run test:machines:ssh`로 따로 시험합니다. 호스트의 일반 사용자로 실행하며, 사용자·PID·마운트 네임스페이스와 `/usr/share/empty.sshd`를 제공하는 Linux OpenSSH, `ssh-keygen`, util-linux의 `unshare`와 `script`가 필요합니다. 이 시험은 127.0.0.1에 임시 sshd만 띄우고, 임시 키와 격리된 이름 있는 herdr 세션을 사용합니다. 성공·실패한 준비 점검과 공유를 끈 뒤의 연결 종료를 확인합니다. 일반 `cargo test`에서는 실행하지 않습니다. 로그는 `spike/output/machines-ssh/`에 저장합니다.
+
 `frontend/fixtures/herdr-0.9.5.json`에는 격리된 herdr 세션의 `terminal attach` 출력과 `pane read` 참조값이 들어 있습니다. 브라우저 시험은 재생한 화면의 텍스트, 박스 문자, 트루컬러 및 한글·이모지의 셀 폭을 이 참조값과 비교합니다. 녹화를 갱신하려면 Linux에서 herdr 0.9.5를 PATH에 둔 뒤 저장소 루트에서 다음 명령을 실행합니다. 사용자 기본 세션에는 붙지 않습니다.
 
 ```sh
