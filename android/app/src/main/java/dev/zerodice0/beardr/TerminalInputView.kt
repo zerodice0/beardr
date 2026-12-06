@@ -7,6 +7,7 @@ import android.os.Looper
 import android.text.Editable
 import android.text.InputType
 import android.text.Selection
+import android.os.Build
 import android.text.SpannableStringBuilder
 import android.util.TypedValue
 import android.view.KeyEvent
@@ -312,7 +313,7 @@ internal class TerminalInputView(context: Context, surface: TerminalSurface, pri
         }
 
         override fun getSurroundingText(beforeLength: Int, afterLength: Int, flags: Int): SurroundingText? {
-            if (!live() || beforeLength < 0 || afterLength < 0) return null
+            if (Build.VERSION.SDK_INT < 31 || !live() || beforeLength < 0 || afterLength < 0) return null
             val selectionStart = Selection.getSelectionStart(buffer)
             val selectionEnd = Selection.getSelectionEnd(buffer)
             val left = minOf(selectionStart, selectionEnd)
