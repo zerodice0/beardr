@@ -110,8 +110,11 @@ async fn cli_status_and_stop_ignore_runtime_environment_and_show_version_warning
         assert!(text.contains("beardr gateway"));
         assert!(text.contains("Warning:") && text.contains("0.9.x") && text.contains("0.10.2"));
         assert_eq!(
-            text.lines().last()
-                == Some("Open Phone setup in herdr to see the address and QR code."),
+            text.contains("Open Phone setup in herdr to see the address and QR code."),
+            action == "status"
+        );
+        assert_eq!(
+            text.lines().last() == Some(phone_hint().as_str()),
             action == "status"
         );
     }
@@ -210,13 +213,38 @@ async fn frontend_build_reports_address_and_setup_only_after_success() {
     assert_eq!(looked_up_on_failure, 0);
     assert!(built.status.success(), "{built:?}");
     assert!(offline.status.success(), "{offline:?}");
-    let hint = "On this PC, open the Phone setup plugin action in herdr to see the address, QR code, and pairing code.\n";
+    let hint = format!("On this PC, open the Phone setup plugin action in herdr to see the address, QR code, and pairing code.\n{}\n", phone_hint());
     assert_eq!(
         String::from_utf8(built.stdout).unwrap(),
         format!("Phone address: https://pc.example.ts.net:8443\n{hint}")
     );
     assert_eq!(String::from_utf8(offline.stdout).unwrap(), hint);
     assert!(!key.exists() && !backend.exists());
+}
+
+fn phone_hint() -> String {
+    let binary = env!("CARGO_BIN_EXE_beardr-gateway").replace('\'', "'\\''");
+    format!("For Phone setup from a terminal, run: '{binary}' phone")
+}
+
+#[tokio::test]
+async fn phone_noninteractive_shows_guidance_without_loading_config() {
+    let output = Command::new(env!("CARGO_BIN_EXE_beardr-gateway"))
+        .arg("phone")
+        .env_clear()
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!(
+            "Phone setup requires an interactive terminal. No Serve settings changed.\n{}\n",
+            phone_hint()
+        )
+    );
 }
 
 #[tokio::test]

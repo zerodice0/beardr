@@ -22,7 +22,7 @@ npm run dev
 
 게이트웨이가 제공하는 페이지는 기본적으로 WebSocket으로 연결합니다. 게이트웨이를 시작하는 방법은 [웹 게이트웨이 프로토콜](docs/gateway-protocol.md#시작과-인증)을 참고하세요. PC와 같은 소유자의 태그 없는 Tailscale 기기는 바로 연결됩니다. 그 외에는 PC의 herdr에서 **Phone setup**을 열고 QR을 스캔하거나 코드를 입력합니다. PC 소유자는 웹 화면의 **페어링된 기기**에서 연결을 해지할 수 있습니다.
 
-**beardr gateway status**는 이미 설정된 Tailscale 접속 주소를 표시하고, 주소를 확인할 수 없으면 **Phone setup**을 열도록 안내합니다. 마지막 빌드 명령을 직접 실행하면 빌드에 성공한 뒤에도 이 안내를 볼 수 있지만, herdr 0.9.5의 설치 명령은 성공한 빌드의 출력을 표시하지 않습니다.
+**beardr gateway status**는 이미 설정된 Tailscale 접속 주소를 표시합니다. PC의 일반 터미널에서 설정하려면 `beardr-gateway phone`을 실행하세요. `status`와 마지막 빌드 명령의 성공 출력에 복사해서 실행할 수 있는 전체 경로가 나옵니다. 이 명령은 주소와 QR, 6자리 페어링 코드를 표시합니다. Serve 리스너를 추가하려면 대화형 터미널에서 `yes`로 확인해야 합니다. herdr 0.9.5의 설치 명령은 성공한 빌드의 출력을 표시하지 않습니다.
 
 포크를 직접 수정해 시험하려면 로컬에서 포크를 빌드한 뒤 `frontend/package.json`의 `@zerodice0/ghostty-web` 버전을 `file:<포크 경로>`로 잠시 바꾸고 `npm install --ignore-scripts`를 실행합니다.
 

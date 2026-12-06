@@ -39,6 +39,7 @@ const STOP_WAIT: Duration = TERMINAL_SHUTDOWN.saturating_add(Duration::from_secs
 
 struct Config {
     state: PathBuf,
+    plugin_state_dir: Option<PathBuf>,
     devices: PathBuf,
     serve: plugin::ServeAddressConfig,
     daemon_uid: u32,
@@ -50,10 +51,21 @@ struct Config {
 }
 
 impl Config {
-    fn load(status_only: bool) -> Result<Self> {
+    async fn load(command: &str) -> Result<Self> {
+        let status_only = command == "status";
         let home = absolute(env::var_os("HOME").context("missing HOME")?, "HOME")?;
-        let root = match env::var_os("HERDR_PLUGIN_ROOT") {
-            Some(value) => PathBuf::from(value),
+        let installed_root = (command == "phone")
+            .then(|| {
+                env::current_exe()
+                    .ok()
+                    .and_then(|path| plugin::installed_root(&path))
+            })
+            .flatten();
+        let root = match env::var_os("HERDR_PLUGIN_ROOT")
+            .map(PathBuf::from)
+            .or_else(|| installed_root.clone())
+        {
+            Some(value) => value,
             None => env::current_dir()?,
         };
         let settings_file = if status_only {
@@ -73,24 +85,35 @@ impl Config {
         let path =
             |key, fallback: PathBuf| absolute(get(key).unwrap_or_else(|| fallback.into()), key);
         let plugin_dir = env::var_os("HERDR_PLUGIN_STATE_DIR")
-            .or_else(|| env::var_os("HERDR_PLUGIN_CONFIG_DIR"));
-        let herdr_path = get("BEARDR_HERDR_SOCKET").or_else(|| env::var_os("HERDR_SOCKET_PATH"));
+            .or_else(|| env::var_os("HERDR_PLUGIN_CONFIG_DIR"))
+            .or_else(|| installed_root.map(|_| plugin::default_plugin_state_dir(&home).into()));
+        let herdr_binary = get("BEARDR_HERDR_BIN")
+            .or_else(|| env::var_os("HERDR_BIN_PATH"))
+            .unwrap_or_else(|| "herdr".into());
+        let herdr_path = match get("BEARDR_HERDR_SOCKET")
+            .or_else(|| env::var_os("HERDR_SOCKET_PATH"))
+        {
+            None if command == "phone" => Some(plugin::herdr_server_socket(&herdr_binary).await?),
+            path => path,
+        };
         let key = plugin_dir
             .clone()
             .or_else(|| herdr_path.clone())
             .unwrap_or_else(|| root.clone().into());
         let override_path = plugin::state_override(&get)?;
         let state = state_path(&home, &key, override_path.as_deref())?;
-        let devices_dir =
-            if let Some(path) = plugin_dir.filter(|_| !status_only && override_path.is_none()) {
-                let dir = absolute(path, "herdr plugin state directory")?;
-                // herdr's state directory may not yet exist on first start.
-                protected_ancestor(&dir)?;
-                fs::create_dir_all(&dir)?;
-                secure_child(&dir.join("beardr-private"))?
-            } else {
-                state.clone()
-            };
+        let devices_dir = if let Some(path) = plugin_dir
+            .as_ref()
+            .filter(|_| !status_only && override_path.is_none())
+        {
+            let dir = absolute(path.clone(), "herdr plugin state directory")?;
+            // herdr's state directory may not yet exist on first start.
+            protected_ancestor(&dir)?;
+            fs::create_dir_all(&dir)?;
+            secure_child(&dir.join("beardr-private"))?
+        } else {
+            state.clone()
+        };
         let devices = devices_dir.join("devices.json");
         let serve = plugin::ServeAddressConfig::load(&get)?;
         // A missing daemon socket does not prevent plugin startup; whois still fails closed.
@@ -105,9 +128,7 @@ impl Config {
             herdr_path.context("set BEARDR_HERDR_SOCKET or run from a herdr plugin")?;
         let herdr = Herdr {
             socket: absolute(herdr_path, "herdr socket")?,
-            binary: get("BEARDR_HERDR_BIN")
-                .or_else(|| env::var_os("HERDR_BIN_PATH"))
-                .unwrap_or_else(|| "herdr".into()),
+            binary: herdr_binary,
             label: host_label(get("BEARDR_HOST_LABEL")),
             remote: None,
         };
@@ -119,6 +140,7 @@ impl Config {
         let pi_dir = path("PI_CODING_AGENT_DIR", home.join(".pi/agent"))?;
         Ok(Self {
             state,
+            plugin_state_dir: plugin_dir.map(PathBuf::from),
             devices,
             serve,
             daemon_uid,
@@ -535,7 +557,11 @@ async fn main() -> Result<()> {
     if command == "phone-open" {
         return plugin::phone_open();
     }
-    let config = Config::load(command == "status")?;
+    if command == "phone" && !plugin::phone_interactive() {
+        plugin::report_noninteractive_phone();
+        return Ok(());
+    }
+    let config = Config::load(&command).await?;
     match command.as_str() {
         "run" => run(config).await,
         "start" => plugin::start(&config).await,
@@ -558,8 +584,9 @@ async fn main() -> Result<()> {
             plugin::report_address(&config.serve, &config.backend()).await;
             Ok(())
         }
+        "phone" => plugin::phone(&config).await,
         "phone-setup" => plugin::phone_setup(&config).await,
-        _ => bail!("usage: beardr-gateway [run|start|stop|status|phone-setup]"),
+        _ => bail!("usage: beardr-gateway [run|start|stop|status|phone]"),
     }
 }
 

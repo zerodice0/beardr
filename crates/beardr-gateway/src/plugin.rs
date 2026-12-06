@@ -34,6 +34,47 @@ fn herdr_directory(home: &Path, xdg_var: &str, default: &str) -> PathBuf {
         .join("herdr")
 }
 
+pub fn default_plugin_state_dir(home: &Path) -> PathBuf {
+    herdr_directory(home, "XDG_STATE_HOME", ".local/state")
+        .join("plugins")
+        .join(PLUGIN)
+}
+
+pub fn installed_root(executable: &Path) -> Option<PathBuf> {
+    let profile = executable.parent()?;
+    let target = profile.parent().filter(|path| path.ends_with("target"))?;
+    let root = target.parent()?;
+    root.join("herdr-plugin.toml")
+        .is_file()
+        .then(|| root.into())
+}
+
+pub async fn herdr_server_socket(binary: &std::ffi::OsStr) -> Result<OsString> {
+    let output = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::process::Command::new(binary)
+            .args(["status", "server", "--json"])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .context("herdr server status timed out")?
+    .context("run herdr server status")?;
+    ensure!(
+        output.status.success(),
+        "could not read herdr server status"
+    );
+    let status: Value = serde_json::from_slice(&output.stdout)?;
+    ensure!(
+        status["running"].as_bool() == Some(true),
+        "start herdr before running Phone setup"
+    );
+    Ok(status["socket"]
+        .as_str()
+        .context("missing herdr socket path")?
+        .into())
+}
+
 pub fn plugin_env_path(home: &Path) -> PathBuf {
     // Unlike `herdr plugin config-dir`, computing the release path creates no directories.
     env::var_os("HERDR_PLUGIN_CONFIG_DIR")
@@ -192,12 +233,7 @@ fn build_address_config() -> Result<(ServeAddressConfig, PathBuf)> {
         .or_else(|| {
             env::var_os("HERDR_SOCKET_PATH").map(|path| get("BEARDR_HERDR_SOCKET").unwrap_or(path))
         })
-        .unwrap_or_else(|| {
-            herdr_directory(&home, "XDG_STATE_HOME", ".local/state")
-                .join("plugins")
-                .join(PLUGIN)
-                .into()
-        });
+        .unwrap_or_else(|| default_plugin_state_dir(&home).into());
     let state = state_path(&home, &key, state_override(&get)?.as_deref())?;
     Ok((ServeAddressConfig::load(&get)?, state.join("http.sock")))
 }
@@ -209,6 +245,7 @@ pub async fn report_frontend_build() {
         }
     }
     println!("{BUILD_SETUP_HINT}");
+    println!("{}", phone_command_hint());
 }
 
 pub async fn report_address(serve: &ServeAddressConfig, backend: &Path) {
@@ -216,6 +253,24 @@ pub async fn report_address(serve: &ServeAddressConfig, backend: &Path) {
         Some(address) => println!("{address}"),
         None => println!("{STATUS_SETUP_HINT}"),
     }
+    println!("{}", phone_command_hint());
+}
+
+fn phone_command_hint() -> String {
+    let command = match env::current_exe() {
+        Ok(path) => format!("'{}'", path.to_string_lossy().replace('\'', "'\\''")),
+        Err(_) => "beardr-gateway".to_string(),
+    };
+    format!("For Phone setup from a terminal, run: {command} phone")
+}
+
+pub fn phone_interactive() -> bool {
+    io::stdin().is_terminal() && io::stdout().is_terminal()
+}
+
+pub fn report_noninteractive_phone() {
+    println!("Phone setup requires an interactive terminal. No Serve settings changed.");
+    println!("{}", phone_command_hint());
 }
 
 fn running_status(status: &str) -> Option<(&str, Option<&str>)> {
@@ -295,9 +350,14 @@ pub async fn start(config: &Config) -> Result<()> {
     let mut command = Command::new(env::current_exe()?);
     command
         .arg("run")
+        .env("HERDR_SOCKET_PATH", &config.herdr.socket)
+        .env("BEARDR_DIST_DIR", &config.dist)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log.try_clone()?))
         .stderr(Stdio::from(log));
+    if let Some(dir) = &config.plugin_state_dir {
+        command.env("HERDR_PLUGIN_STATE_DIR", dir);
+    }
     // Detach only the long-lived service, not its short-lived herdr startup action.
     unsafe {
         command.pre_exec(|| {
@@ -408,7 +468,7 @@ fn configure(mut value: Value, host_port: &str, port: u16, target: &str) -> Resu
 }
 
 pub async fn phone_setup(config: &Config) -> Result<()> {
-    let result = setup(config).await;
+    let result = phone(config).await;
     if io::stdin().is_terminal() {
         if let Err(err) = &result {
             eprintln!("Phone setup did not complete: {err:#}");
@@ -496,11 +556,11 @@ async fn configured_address_line(serve: &ServeAddressConfig, backend: &Path) -> 
     ))
 }
 
-async fn setup(config: &Config) -> Result<()> {
-    ensure!(
-        io::stdin().is_terminal(),
-        "Phone setup requires an interactive terminal"
-    );
+pub async fn phone(config: &Config) -> Result<()> {
+    if !phone_interactive() {
+        report_noninteractive_phone();
+        return Ok(());
+    }
     let serve = &config.serve;
     let PhoneEndpoint {
         host_port,
