@@ -48,6 +48,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -132,10 +133,14 @@ internal fun Workbench(terminal: TerminalScreen, keys: KeyPreferences, pane: Pan
         val siblings = if (current == null) emptyList() else panes.filter { it.group == current.group }
         var readout by remember { mutableStateOf(false) }
         val images = rememberImageAttachment(terminal, pane)
-        val startFont = remember { keys.font }
-        LaunchedEffect(keys.font) {
-            if (keys.font != startFont || readout) {
-                readout = true; delay(1000); readout = false
+        var lastFont by remember { mutableIntStateOf(keys.font) }
+        LaunchedEffect(keys.font, terminal.gridFont) {
+            readout = false
+            if (keys.font != lastFont && terminal.gridFont == keys.font) {
+                lastFont = keys.font
+                readout = true
+                delay(1000)
+                readout = false
             }
         }
         Row(Modifier.fillMaxSize()) {
@@ -163,7 +168,9 @@ internal fun Workbench(terminal: TerminalScreen, keys: KeyPreferences, pane: Pan
                             }
                         }
                     }
-                    GridReadout(readout && pane != null, terminal.grid, keys.font, Modifier.align(Alignment.Center))
+                    val preview = terminal.pinchFont
+                    GridReadout(pane != null && (preview != null || readout && terminal.gridFont == keys.font), terminal.grid, preview ?: keys.font,
+                        preview != null, Modifier.align(Alignment.Center))
                     if (keys.collapsed) IconTap("⌃", "키 바 펼치기", Modifier.align(Alignment.BottomEnd), takeFocus = false) { keys.collapse(false) }
                 }
                 if (!keys.collapsed) TerminalBar(terminal, keys, current, wide, images)
@@ -182,15 +189,19 @@ internal fun Workbench(terminal: TerminalScreen, keys: KeyPreferences, pane: Pan
 }
 
 @Composable
-private fun GridReadout(visible: Boolean, grid: Pair<Int, Int>, font: Int, modifier: Modifier) {
-    AnimatedVisibility(visible, modifier, enter = fadeIn(tween(160, easing = LinearOutSlowInEasing)), exit = fadeOut(tween(0))) {
+private fun GridReadout(visible: Boolean, grid: Pair<Int, Int>, font: Int, preview: Boolean, modifier: Modifier) {
+    AnimatedVisibility(visible, modifier.clearAndSetSemantics {},
+        enter = fadeIn(tween(160, easing = LinearOutSlowInEasing)), exit = fadeOut(tween(0))) {
         val (cols, rows) = grid
         val shape = RoundedCornerShape(10.dp)
         Column(Modifier.background(Ink.bezel.copy(alpha = .88f), shape)
             .border(1.dp, Ink.edge, shape).padding(horizontal = 16.dp, vertical = 10.dp),
             horizontalAlignment = Alignment.CenterHorizontally) {
-            Copy("$cols×$rows", size = 20, mono = true, weight = FontWeight.SemiBold)
-            Copy("$font px", size = 11, mono = true, color = Ink.faint)
+            if (preview) Copy("$font px", size = 20, mono = true, weight = FontWeight.SemiBold)
+            else {
+                Copy("$cols×$rows", size = 20, mono = true, weight = FontWeight.SemiBold)
+                Copy("$font px", size = 11, mono = true, color = Ink.faint)
+            }
         }
     }
 }

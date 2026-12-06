@@ -2,7 +2,7 @@ use crate::{fonts::{Fonts, D2CODING_BASELINE_FACTOR, SYMBOLS_FACE}, paint::{cell
 use glow::HasContext;
 use crate::terminal::{CellData, Frame};
 
-const VERTEX: &str = "#version 300 es\nprecision highp float;\nlayout(location=0) in vec2 position;\nlayout(location=1) in vec2 uv;\nlayout(location=2) in vec4 color;\nuniform vec2 viewport;\nout vec2 v_uv;\nout vec4 v_color;\nvoid main(){gl_Position=vec4(position.x/viewport.x*2.0-1.0,1.0-position.y/viewport.y*2.0,0.0,1.0);v_uv=uv;v_color=color;}";
+const VERTEX: &str = "#version 300 es\nprecision highp float;\nlayout(location=0) in vec2 position;\nlayout(location=1) in vec2 uv;\nlayout(location=2) in vec4 color;\nuniform vec2 viewport;\nuniform vec3 zoom;\nout vec2 v_uv;\nout vec4 v_color;\nvoid main(){vec2 p=position*zoom.x+zoom.yz;gl_Position=vec4(p.x/viewport.x*2.0-1.0,1.0-p.y/viewport.y*2.0,0.0,1.0);v_uv=uv;v_color=color;}";
 const FRAGMENT: &str = "#version 300 es\nprecision mediump float;\nuniform sampler2D atlas;\nin vec2 v_uv;\nin vec4 v_color;\nout vec4 result;\nvoid main(){result=texture(atlas,v_uv)*v_color;}";
 
 /// Owned by the GLSurfaceView thread. Unchanged revisions only draw the retained VBO.
@@ -14,6 +14,9 @@ pub struct Renderer {
     texture: glow::Texture,
     texture_size: usize,
     viewport_uniform: Option<glow::UniformLocation>,
+    zoom_uniform: Option<glow::UniformLocation>,
+    // [scale, pivot_x, pivot_y] in surface pixels, independent of the PTY grid.
+    pub preview_zoom: [f32; 3],
     atlas: Atlas,
     fonts: Fonts,
     vertices: Vec<f32>,
@@ -60,9 +63,10 @@ impl Renderer {
         gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
         gl.use_program(Some(program)); gl.uniform_1_i32(gl.get_uniform_location(program, "atlas").as_ref(), 0);
         let viewport_uniform = gl.get_uniform_location(program, "viewport");
+        let zoom_uniform = gl.get_uniform_location(program, "zoom");
         gl.enable(glow::BLEND); gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
-        Ok(Self { gl, program, vao, buffer, texture, texture_size: 0, viewport_uniform,
-            vertices: Vec::new(), run: String::new(), clusters: Vec::new(),
+        Ok(Self { gl, program, vao, buffer, texture, texture_size: 0, viewport_uniform, zoom_uniform,
+            preview_zoom: [1.0, 0.0, 0.0], vertices: Vec::new(), run: String::new(), clusters: Vec::new(),
             shape_buffer: Some(rustybuzz::UnicodeBuffer::new()), uploaded_vertex_count: 0, background_vertex_count: 0, atlas, fonts,
             width: 1, height: 1, font_size: 32.0, ligatures: true, focused: true, cached: None })
     }
@@ -107,6 +111,8 @@ impl Renderer {
         gl.viewport(0, 0, self.width, self.height);
         let bg = color(bg, false); gl.clear_color(bg[0], bg[1], bg[2], 1.0); gl.clear(glow::COLOR_BUFFER_BIT);
         gl.use_program(Some(self.program)); gl.uniform_2_f32(self.viewport_uniform.as_ref(), self.width as f32, self.height as f32);
+        let [scale, x, y] = self.preview_zoom;
+        gl.uniform_3_f32(self.zoom_uniform.as_ref(), scale, x * (1.0 - scale), y * (1.0 - scale));
         gl.bind_vertex_array(Some(self.vao)); gl.active_texture(glow::TEXTURE0); gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
         if let Some([left, top, right, bottom]) = self.atlas.dirty_rect.take() {
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);

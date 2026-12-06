@@ -11,7 +11,8 @@ import io.github.zerodice0.beardr.connection.TerminalConnection
 internal data class TerminalStatus(val code: String, val guidance: String, val retry: Boolean)
 
 /** Owns the native renderer and editor independently of Compose's layout and hierarchy. */
-internal class TerminalScreen(private val activity: Activity, private val record: (String) -> Unit) {
+internal class TerminalScreen(private val activity: Activity, private val record: (String) -> Unit,
+    private val setFont: (Int) -> Unit) {
     private lateinit var surface: TerminalSurface
     lateinit var input: TerminalInputView
         private set
@@ -24,6 +25,10 @@ internal class TerminalScreen(private val activity: Activity, private val record
     var canAttachImage by mutableStateOf(false)
         private set
     var grid by mutableStateOf(0 to 0)
+        private set
+    var gridFont by mutableStateOf<Int?>(null)
+        private set
+    var pinchFont by mutableStateOf<Int?>(null)
         private set
     private val connection = TerminalConnection(object : TerminalConnection.Listener {
         override fun output(generation: Int, bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) =
@@ -50,9 +55,10 @@ internal class TerminalScreen(private val activity: Activity, private val record
 
     fun open(gateway: Gateway, pane: Pane, viewed: () -> Unit, initialFailure: ((String, String) -> Unit)?) {
         if (!::input.isInitialized) {
-            surface = TerminalSurface(activity, { result ->
+            surface = TerminalSurface(activity, { result, font ->
                 input.cellSize = result.copyOfRange(2, 4)
                 grid = result[0] to result[1]
+                gridFont = font
                 connection.resize(result[0], result[1])
             }, { input.cursor(it) }, { event ->
                 record(event)
@@ -60,7 +66,8 @@ internal class TerminalScreen(private val activity: Activity, private val record
                     status = TerminalStatus(event.lowercase(), "네이티브 렌더러가 화면을 그리지 못했습니다.", true)
                 }
             })
-            input = TerminalInputView(activity, surface, connection::text, connection::keys, connection::scroll)
+            input = TerminalInputView(activity, surface, connection::text, connection::keys, connection::scroll,
+                { pinchFont = it }, setFont)
         }
         open = true
         status = TerminalStatus("ws_connecting", "연결 중", false)

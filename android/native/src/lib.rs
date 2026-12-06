@@ -83,9 +83,11 @@ extern "system" fn Java_io_github_zerodice0_beardr_NativeBridge_scroll(mut env: 
     report(&mut env, result);
 }
 #[no_mangle]
-extern "system" fn Java_io_github_zerodice0_beardr_NativeBridge_draw(mut env: JNIEnv, _: JClass) -> jintArray {
+extern "system" fn Java_io_github_zerodice0_beardr_NativeBridge_draw(mut env: JNIEnv, _: JClass,
+    scale: jfloat, pivot_x: jfloat, pivot_y: jfloat) -> jintArray {
     let mut rect = [-1; 4];
     let result = surface(|s| {
+        s.renderer.preview_zoom = [scale, pivot_x, pivot_y];
         s.terminal.snapshot()?;
         if s.terminal.frame.width == 0 { s.renderer.redraw(BACKGROUND); return Ok(()); }
         s.renderer.render(&s.terminal.frame)?;

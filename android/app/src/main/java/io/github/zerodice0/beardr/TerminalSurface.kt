@@ -13,19 +13,31 @@ internal object NativeBridge {
     external fun resize(width: Int, height: Int, font: Float): IntArray
     external fun reset()
     external fun feed(bytes: ByteArray)
-    external fun draw(): IntArray
+    external fun draw(scale: Float, pivotX: Float, pivotY: Float): IntArray
 }
 
-internal class TerminalSurface(context: Context, private val onSize: (IntArray) -> Unit,
+internal class TerminalSurface(context: Context, private val onSize: (IntArray, Int) -> Unit,
     private val onCursor: (IntArray) -> Unit, private val onDiagnostic: (String) -> Unit) : GLSurfaceView(context) {
     @Volatile var generation = 0
-    @Volatile private var fontDp = 15
-    private fun fontPx() = (fontDp * resources.displayMetrics.density).coerceIn(10f, 100f)
+    @Volatile var fontDp = 15
+        private set
+    private fun resizeNative(width: Int, height: Int) {
+        val font = fontDp
+        val pixels = (font * resources.displayMetrics.density).coerceIn(10f, 100f)
+        val size = NativeBridge.resize(width, height, pixels)
+        post { onSize(size, font) }
+    }
 
     fun setTerminalFontSize(size: Int) {
         if (fontDp == size) return
         fontDp = size.coerceIn(10, 26)
         configurationChanged()
+    }
+    private data class Preview(val scale: Float = 1f, val x: Float = 0f, val y: Float = 0f)
+    @Volatile private var preview = Preview()
+    fun previewZoom(scale: Float, x: Float = 0f, y: Float = 0f) {
+        preview = Preview(scale, x, y)
+        requestRender()
     }
     private var count = 0
     private var duration = 0L
@@ -42,12 +54,12 @@ internal class TerminalSurface(context: Context, private val onSize: (IntArray) 
         setRenderer(object : Renderer {
             override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) { guard { NativeBridge.create() } }
             override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) = guard {
-                val size = NativeBridge.resize(width, height, fontPx())
-                post { onSize(size) }
+                resizeNative(width, height)
             }
             override fun onDrawFrame(gl: GL10?) = guard {
                 val start = SystemClock.elapsedRealtimeNanos()
-                val rect = NativeBridge.draw()
+                val zoom = preview
+                val rect = NativeBridge.draw(zoom.scale, zoom.x, zoom.y)
                 if (!lastCursor.contentEquals(rect)) { lastCursor = rect; post { onCursor(rect) } }
                 val took = SystemClock.elapsedRealtimeNanos() - start
                 count++; duration += took; longest = maxOf(longest, took)
@@ -65,7 +77,7 @@ internal class TerminalSurface(context: Context, private val onSize: (IntArray) 
     fun configurationChanged() {
         val w = width; val h = height
         if (w <= 0 || h <= 0) return
-        queueEvent { guard { val size = NativeBridge.resize(w, h, fontPx()); post { onSize(size) } } }
+        queueEvent { guard { resizeNative(w, h) } }
         requestRender()
     }
     fun receive(epoch: Int, bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) {

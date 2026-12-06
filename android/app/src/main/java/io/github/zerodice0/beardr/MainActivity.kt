@@ -81,7 +81,7 @@ class MainActivity : ComponentActivity() {
         reporting = CrashReporting(applicationContext)
         runCatching { reporting.restore() }
         consent = reporting.consent
-        terminal = TerminalScreen(this, { diagnostics.record(it) })
+        terminal = TerminalScreen(this, diagnostics::record, keys::size)
         val preferences = getSharedPreferences("local_settings", MODE_PRIVATE)
         if (preferences.contains("crash_consent") || preferences.getBoolean("crash_prompt_seen", false)) boot(intent)
         else {

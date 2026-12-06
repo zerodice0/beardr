@@ -24,10 +24,13 @@ import android.view.inputmethod.TextAttribute
 import android.widget.FrameLayout
 import android.widget.TextView
 import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 /** Mirrors only the editable input suffix. Preedit stays on the phone until committed. */
-internal class TerminalInputView(context: Context, surface: TerminalSurface, private val onText: (String) -> Unit,
-    private val onKeys: (String) -> Unit, private val onScroll: (Int, Int, Int) -> Unit) : FrameLayout(context) {
+internal class TerminalInputView(context: Context, private val surface: TerminalSurface, private val onText: (String) -> Unit,
+    private val onKeys: (String) -> Unit, private val onScroll: (Int, Int, Int) -> Unit,
+    private val onPinch: (Int?) -> Unit, private val onFont: (Int) -> Unit) : FrameLayout(context) {
     private val imm = context.getSystemService(InputMethodManager::class.java)
     private val preedit = TextView(context).apply {
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
@@ -43,6 +46,10 @@ internal class TerminalInputView(context: Context, surface: TerminalSurface, pri
     private var startY = 0f
     private var lastY = 0f
     private var dragging = false
+    private data class Pinch(val first: Int, val second: Int, val span: Float, val base: Int,
+        val x: Float, val y: Float, var preview: Float = base.toFloat(), var lifted: Boolean = false,
+        var cancelled: Boolean = false)
+    private var pinch: Pinch? = null
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
     init { addView(surface, LayoutParams(-1, -1)); addView(preedit, LayoutParams(-2, -2)) }
     fun cursor(rect: IntArray) { cursor = rect; updateCursor() }
@@ -60,6 +67,7 @@ internal class TerminalInputView(context: Context, surface: TerminalSurface, pri
         imm.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
     }
     fun closeEditor() {
+        pinch?.let { cancelPreview(it) }
         connection?.discard(); connection = null
         imm.hideSoftInputFromWindow(windowToken, 0)
         clearFocus()
@@ -74,6 +82,8 @@ internal class TerminalInputView(context: Context, surface: TerminalSurface, pri
     }
     override fun onInterceptTouchEvent(ev: MotionEvent) = true
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) cancelPinch()
+        if (handlePinch(event)) return true
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> { startX = event.x; startY = event.y; lastY = event.y; dragging = false }
             MotionEvent.ACTION_MOVE -> {
@@ -93,6 +103,53 @@ internal class TerminalInputView(context: Context, surface: TerminalSurface, pri
         }
         return true
     }
+    private fun handlePinch(event: MotionEvent): Boolean {
+        val action = event.actionMasked
+        val gesture = pinch ?: run {
+            if (action != MotionEvent.ACTION_POINTER_DOWN || event.pointerCount != 2) return false
+            val base = surface.fontDp
+            val x = (event.getX(0) + event.getX(1)) / 2f
+            val y = (event.getY(0) + event.getY(1)) / 2f
+            val span = hypot(event.getX(0) - event.getX(1), event.getY(0) - event.getY(1)).coerceAtLeast(1f)
+            val start = Pinch(event.getPointerId(0), event.getPointerId(1), span, base, x, y)
+            pinch = start
+            onPinch(base)
+            return true
+        }
+        if (action == MotionEvent.ACTION_CANCEL || event.pointerCount > 2) cancelPreview(gesture)
+        if (action == MotionEvent.ACTION_POINTER_UP) gesture.lifted = true
+        if (action == MotionEvent.ACTION_MOVE && !gesture.lifted && !gesture.cancelled) {
+            val a = event.findPointerIndex(gesture.first)
+            val b = event.findPointerIndex(gesture.second)
+            if (a >= 0 && b >= 0) {
+                val span = hypot(event.getX(a) - event.getX(b), event.getY(a) - event.getY(b))
+                gesture.preview = (gesture.base * span / gesture.span).coerceIn(10f, 26f)
+                surface.previewZoom(gesture.preview / gesture.base, gesture.x, gesture.y)
+                onPinch(gesture.preview.roundToInt())
+            }
+        }
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            cancelPinch()
+            if (!gesture.cancelled) onFont(gesture.preview.roundToInt())
+        }
+        return true
+    }
+
+    private fun cancelPreview(gesture: Pinch) {
+        gesture.cancelled = true
+        surface.previewZoom(1f)
+        onPinch(null)
+    }
+
+    private fun cancelPinch() {
+        if (pinch == null) return
+        // Do not let a surviving finger turn into a drag or an IME tap.
+        dragging = true
+        pinch = null
+        surface.previewZoom(1f)
+        onPinch(null)
+    }
+
     override fun performClick(): Boolean { super.performClick(); showKeyboard(); return true }
     fun sendKey(key: String) { connection?.externalInput { emitKey(key) } ?: emitKey(key) }
     private fun emitKey(key: String) = onKeys(key)
