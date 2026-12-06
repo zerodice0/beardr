@@ -1,6 +1,6 @@
 import { byId } from './editor.ts';
 import { showStartupError, start } from './main.ts';
-import { currentAccess, manageDevices, takePairSecret, waitForPairing } from './web-access.ts';
+import { currentAccess, manageDevices, showDeviceAccess, takePairSecret, waitForPairing } from './web-access.ts';
 import { WebSocketTransport } from './web-transport.ts';
 
 function showWorkbench() {
@@ -23,8 +23,17 @@ async function boot() {
   // An explicit QR setup also pairs an automatically authenticated owner.
   const access = qrSecret ? await waitForPairing(qrSecret) : await currentAccess() ?? await waitForPairing();
   showWorkbench();
-  if (access.role === 'owner') manageDevices();
+  manageDevices();
+  showDeviceAccess(access);
+  let settingsRefresh: AbortController | undefined;
   await start(new WebSocketTransport(), {
+    onSettingsOpen() {
+      settingsRefresh?.abort();
+      const refresh = new AbortController();
+      settingsRefresh = refresh;
+      void currentAccess(AbortSignal.any([refresh.signal, AbortSignal.timeout(3000)])).catch(() => null)
+        .then(next => { if (!refresh.signal.aborted) showDeviceAccess(next); });
+    },
     async checkAccess() {
       if (await currentAccess(AbortSignal.timeout(3000))) return true;
       location.reload();

@@ -484,14 +484,14 @@ mod tests {
             Access::Device("b".into()),
             Access::Device("c".into()),
         ];
-        let owner = uploads.admit(&Access::Owner).unwrap();
-        assert!(uploads.admit(&Access::Owner).is_none());
+        let owner = uploads.admit(&Access::Owner(0)).unwrap();
+        assert!(uploads.admit(&Access::Owner(0)).is_none());
         let first = uploads.admit(&devices[0]).unwrap();
         let _second = uploads.admit(&devices[1]).unwrap();
         assert!(uploads.admit(&devices[2]).is_none());
         drop(first);
         let _third = uploads.admit(&devices[2]).unwrap();
         drop(owner);
-        assert!(uploads.admit(&Access::Owner).is_some());
+        assert!(uploads.admit(&Access::Owner(0)).is_some());
     }
 }

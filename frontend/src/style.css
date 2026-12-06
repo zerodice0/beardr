@@ -187,7 +187,8 @@ button:not(:disabled):hover { border-color: rgba(255, 255, 255, .24); }
 .inline-images summary, .inline-images label { cursor: pointer; }
 .inline-images label { display: flex; align-items: center; gap: 8px; min-height: var(--touch); }
 .inline-images p { margin-block: 6px; text-wrap: pretty; }
-.inline-images p:empty, #push-status:empty, .device-settings:has(#manage-devices[hidden]) { display: none; }
+.inline-images p:empty, #push-status:empty,
+.device-settings:has(#manage-devices[hidden]):has(#owner-auth-status[hidden]) { display: none; }
 /* Machine → workspace (including linked worktrees) → tab → pane. */
 .tree, .tree ul { list-style: none; padding-left: 0; }
 .host + .host { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--seam); }

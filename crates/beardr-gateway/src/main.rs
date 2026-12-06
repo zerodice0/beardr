@@ -5,6 +5,7 @@ mod host;
 mod image;
 mod machine_cli;
 mod machines;
+mod owner_auth;
 mod plugin;
 mod pty;
 mod push;
@@ -63,7 +64,7 @@ impl Config {
         let status_only = command == "status";
         let home = absolute(env::var_os("HOME").context("missing HOME")?, "HOME")?;
         let executable = resolved_executable();
-        let maintenance = matches!(command, "machines" | "devices");
+        let maintenance = matches!(command, "machines" | "devices" | "owner-auth");
         let installed_root = (command == "phone" || maintenance)
             .then(|| executable.as_deref().and_then(plugin::installed_root))
             .flatten();
@@ -437,12 +438,15 @@ async fn control(listener: UnixListener, app: Arc<App>, status: String) {
             } else {
                 match command.as_str() {
                     "status\n" => {
+                        let owner = format!(
+                            "{}{state}",
+                            owner_auth::STATUS_PREFIX,
+                            state = app.owner_auth.status()
+                        );
                         let machines = app.machines.status();
-                        if machines.is_empty() {
-                            status
-                        } else {
-                            format!("{status}\n{}", machines.trim_end())
-                        }
+                        format!("{status}\n{owner}\n{}", machines.trim_end())
+                            .trim_end()
+                            .to_owned()
                     }
                     "stop\n" => "stopping".into(),
                     "code\n" => app.auth.lock().unwrap().issue(Instant::now()),
@@ -508,7 +512,11 @@ async fn run(config: Config) -> Result<()> {
     };
     let (stop, mut shutdown) = watch::channel(false);
     let (revocations, _) = watch::channel(0);
+    let owner_auth = owner_auth::OwnerAuth::load(&config.state);
     let push = push::Push::load(&config.state).context("load Web Push state")?;
+    if !owner_auth.enabled() && push.discard_owner_subscriptions().is_err() {
+        eprintln!("Could not persist removal of automatic owner push subscriptions");
+    }
     let machines = Arc::new(machines::Machines::new(push.notifications.clone()));
     let sharing = Arc::new(machines::Sharing::new(
         config.machines,
@@ -524,6 +532,7 @@ async fn run(config: Config) -> Result<()> {
     };
     let app = Arc::new(App {
         auth: Mutex::new(auth),
+        owner_auth,
         local: config.serve.local,
         identity_limit: Default::default(),
         self_cache: Default::default(),
@@ -549,8 +558,7 @@ async fn run(config: Config) -> Result<()> {
         tokio::spawn(async move {
             tokio::join!(
                 push::watch_local(&app.herdr, &app.push.notifications),
-                app.push
-                    .run(|id| web::push_device_active(&app.auth.lock().unwrap(), id)),
+                app.push.run(|id| app.push_device_active(id)),
             );
         })
     };
@@ -689,8 +697,8 @@ async fn main() -> Result<()> {
             let status = ask(&config, "status").await?;
             ensure!(plugin::is_running(&status), "gateway not running");
             plugin::report_running(&status, "beardr gateway running").await;
-            if let Some((_, machines)) = status.split_once('\n') {
-                println!("{machines}");
+            if let Some((_, details)) = status.split_once('\n') {
+                println!("{details}");
             }
             plugin::report_address(&config.serve, &config.backend()).await;
             Ok(())
@@ -699,8 +707,9 @@ async fn main() -> Result<()> {
         "phone-setup" => plugin::phone_setup(&config).await,
         "machines" => machine_cli::machines(&config, env::args().skip(2)).await,
         "devices" => machine_cli::devices(&config, env::args().skip(2)).await,
+        "owner-auth" => machine_cli::owner_auth(&config, env::args().skip(2)).await,
         _ => bail!(
-            "usage: beardr-gateway [run|start|stop|status|phone [--code]|doctor|machines|devices]"
+            "usage: beardr-gateway [run|start|stop|status|phone [--code]|doctor|machines|devices|owner-auth]"
         ),
     }
 }

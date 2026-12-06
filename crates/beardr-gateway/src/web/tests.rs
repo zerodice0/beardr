@@ -53,9 +53,16 @@ fn fake_local_with_status(
 }
 
 fn app(dir: &Path, socket: PathBuf) -> Arc<App> {
+    let app = default_app(dir, socket);
+    app.set_owner_auth(true).unwrap();
+    app
+}
+
+fn default_app(dir: &Path, socket: PathBuf) -> Arc<App> {
     let (stop, rx) = watch::channel(false);
     Arc::new(App {
         auth: Mutex::new(Auth::load(dir.join("devices.json")).unwrap()),
+        owner_auth: OwnerAuth::load(dir),
         local: LocalApi(dir.join("local.sock")),
         identity_limit: Default::default(),
         self_cache: Default::default(),
@@ -539,7 +546,11 @@ async fn owner_whois_pair_cookie_revoke_and_origin() {
 }
 
 fn ws_request(addr: std::net::SocketAddr, origin: &str) -> Request<()> {
-    let mut request = format!("ws://{addr}/api/ws").into_client_request().unwrap();
+    ws_request_path(addr, origin, "/api/ws")
+}
+
+fn ws_request_path(addr: std::net::SocketAddr, origin: &str, path: &str) -> Request<()> {
+    let mut request = format!("ws://{addr}{path}").into_client_request().unwrap();
     for (k, v) in [
         ("x-forwarded-host", HOST),
         ("x-forwarded-proto", "https"),
@@ -2436,5 +2447,158 @@ async fn machine_changes_need_an_admin_mark_and_an_origin() {
         router.clone().oneshot(cross_site).await.unwrap().status(),
         StatusCode::FORBIDDEN
     );
+    local.abort();
+}
+
+#[tokio::test]
+async fn owner_policy_gates_http_and_closes_only_automatic_upgrades() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio_tungstenite::tungstenite::Error::Http;
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = default_app(dir.path(), dir.path().join("no-herdr.sock"));
+    let router = tailscale_test_router(app.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let web = tokio::spawn(axum::serve(listener, router.clone()).into_future());
+    let http = |method, endpoint, cookie| {
+        router.clone().oneshot(
+            req(method, endpoint, OWNER)
+                .header("origin", ORIGIN)
+                .header("cookie", cookie)
+                .header("tailscale-user-login", "owner@example.invalid")
+                .body(body())
+                .unwrap(),
+        )
+    };
+    let ws = |path, cookie| {
+        let mut request = ws_request_path(addr, ORIGIN, path);
+        request
+            .headers_mut()
+            .insert("cookie", HeaderValue::from_str(cookie).unwrap());
+        tokio_tungstenite::connect_async(request)
+    };
+    let paths = [
+        ("GET", "/api/session", StatusCode::OK),
+        ("GET", "/api/keybindings?hostId=local", StatusCode::OK),
+        (
+            "POST",
+            "/api/pane/image?hostId=local&terminalId=test",
+            StatusCode::CONFLICT,
+        ),
+    ];
+    // The LocalAPI socket does not exist yet: an unpaired request needs no lookup.
+    for (method, path, _) in paths {
+        assert_eq!(
+            http(method, path, "").await.unwrap().status(),
+            StatusCode::UNAUTHORIZED,
+            "{path}"
+        );
+    }
+    for path in ["/api/ws", "/api/graphics"] {
+        assert!(
+            matches!(ws(path, "").await, Err(Http(response)) if response.status() == StatusCode::UNAUTHORIZED)
+        );
+    }
+    let status_reads = Arc::new(AtomicUsize::new(0));
+    let reads = status_reads.clone();
+    let local = fake_local_with_status(&app.local.0, move || {
+        reads.fetch_add(1, Ordering::Relaxed);
+        Json(
+            json!({"BackendState":"Running", "Self":{"ID":"self","TailscaleIPs":["100.64.0.6"],"UserID":1,"DNSName":"pc.tail.ts.net."}}),
+        )
+    });
+    let code = app.auth.lock().unwrap().issue(Instant::now());
+    let pair = router
+        .clone()
+        .oneshot(
+            req("POST", "/api/devices/pair", OWNER)
+                .header("origin", ORIGIN)
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"code":code}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pair.status(), StatusCode::NO_CONTENT);
+    let cookie = pair.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    for (method, path, expected) in paths {
+        assert_eq!(
+            http(method, path, cookie).await.unwrap().status(),
+            expected,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        http("GET", "/api/devices", cookie).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let id = app.auth.lock().unwrap().devices()[0].id.clone();
+    let control = async |action: &str| {
+        let response = crate::machine_cli::control(&app, &format!("{action}\n"))
+            .await
+            .unwrap();
+        serde_json::from_str::<Value>(&response).unwrap()
+    };
+    assert_eq!(control("owner-auth-status").await["result"], false);
+    assert_eq!(
+        control(&format!("devices-promote {id}")).await["result"],
+        true
+    );
+    assert_eq!(
+        http("GET", "/api/devices", cookie).await.unwrap().status(),
+        StatusCode::OK
+    );
+    let (mut paired, _) = ws("/api/ws", cookie).await.unwrap();
+    let (mut paired_graphics, _) = ws("/api/graphics", cookie).await.unwrap();
+    assert_eq!(status_reads.load(Ordering::Relaxed), 0);
+
+    assert_eq!(control("owner-auth-enable").await["result"], true);
+    for (method, path, expected) in paths {
+        assert_eq!(
+            http(method, path, "").await.unwrap().status(),
+            expected,
+            "{path}"
+        );
+    }
+    assert!(status_reads.load(Ordering::Relaxed) > 0);
+    let (mut auto, _) = ws("/api/ws", "").await.unwrap();
+    let (mut auto_graphics, _) = ws("/api/graphics", "").await.unwrap();
+    assert_eq!(control("owner-auth-disable").await["result"], false);
+    // A rapid re-enable must not make an already-issued automatic grant active again.
+    assert_eq!(control("owner-auth-enable").await["result"], true);
+    for socket in [&mut auto, &mut auto_graphics] {
+        assert_eq!(
+            read(socket).await,
+            json!({"type":"error","code":"unauthenticated"})
+        );
+        let message = timeout(Duration::from_secs(1), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(message, WsMessage::Close(Some(frame)) if u16::from(frame.code) == 1008 && frame.reason == "unauthenticated")
+        );
+    }
+    assert_eq!(control("owner-auth-disable").await["result"], false);
+    for socket in [&mut paired, &mut paired_graphics] {
+        assert!(timeout(Duration::from_millis(100), socket.next())
+            .await
+            .is_err());
+    }
+    let revoke_path = format!("/api/devices/{id}");
+    let revoke = http("DELETE", &revoke_path, cookie).await.unwrap();
+    assert_eq!(revoke.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        http("GET", "/api/devices", cookie).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    web.abort();
     local.abort();
 }

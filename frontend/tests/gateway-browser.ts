@@ -969,6 +969,33 @@ await withGateway(evidence, async ({ origin, issueCode, issueQr, revokeQr, issue
     console.log('revocation: owner dialog revokes the live mobile client and returns it to pairing');
   } finally { await browser.close(); }
 });
+await withGateway(join(evidence, 'owner-auth-off'), async ({ origin, issueCode, gatewayCli }) => {
+  assert.match(gatewayCli('owner-auth', 'status'), /disabled/);
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH || undefined,
+    args: ['--no-proxy-server', '--host-resolver-rules=MAP *.beardr.test.ts.net 127.0.0.1', ...(process.platform === 'linux'
+      ? ['--use-gl=angle', '--use-angle=gl-egl', '--ignore-gpu-blocklist', '--enable-gpu-rasterization'] : [])] });
+  try {
+    const page = await browser.newPage({ ignoreHTTPSErrors: true, viewport: { width: 1060, height: 720 } });
+    await page.goto(`https://owner.${origin}/`);
+    await page.getByRole('heading', { name: '기기 페어링' }).waitFor();
+    await page.locator('#pair-code').fill(await issueCode());
+    await page.getByRole('button', { name: '기기 연결', exact: true }).click();
+    await ready(page);
+    await openSettings(page);
+    await page.getByText('Tailscale 소유자 자동 인증: 꺼짐.', { exact: false }).waitFor();
+    assert.ok(await page.locator('#manage-devices').isHidden());
+    const [device] = JSON.parse(gatewayCli('devices', 'list')) as { id: string }[];
+    assert.ok(device);
+    gatewayCli('devices', 'promote', device.id);
+    await closeSettings(page);
+    await openSettings(page);
+    await page.getByRole('button', { name: '페어링된 기기' }).click();
+    await page.getByRole('dialog', { name: '페어링된 기기' }).getByRole('button', { name: /기기 해지/ }).waitFor();
+    gatewayCli('devices', 'revoke', device.id);
+    await page.getByRole('heading', { name: '기기 페어링' }).waitFor();
+  } finally { await browser.close(); }
+}, undefined, undefined, false);
+
 const shellLinks = [
   { label: 'see', prefix: 'see ', url: `https://wrap.test/${'x'.repeat(90)}/complete` },
   { label: 'remote:', prefix: 'remote:      ', url: `https://remote.test/${'y'.repeat(75)}/complete` },

@@ -141,7 +141,11 @@ function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-export async function start(transport: Transport, options: { demo?: boolean; checkAccess?: () => Promise<boolean> } = {}) {
+export async function start(transport: Transport, options: {
+  demo?: boolean;
+  checkAccess?: () => Promise<boolean>;
+  onSettingsOpen?: () => void;
+} = {}) {
   const startedAt = performance.now();
   let pendingPush: PushSelection | undefined;
   let selectFromPush: (() => void) | undefined;
@@ -1186,6 +1190,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     onSettingsOpen: () => {
       settingsProfile.value = paneProfile(session?.pane.agent);
       openMachines?.();
+      options.onSettingsOpen?.();
     },
   });
   selectFromPush = () => {

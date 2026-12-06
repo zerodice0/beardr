@@ -248,6 +248,16 @@ pub(crate) async fn doctor_with(
         .await,
         GATEWAY,
     );
+    let owner_auth = running
+        .as_deref()
+        .and_then(|status| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix(crate::owner_auth::STATUS_PREFIX))
+        })
+        .filter(|state| matches!(*state, "enabled" | "disabled"))
+        .unwrap_or("unknown (check the running gateway version)");
+    writeln!(checks.output, "owner_auto_auth: {owner_auth}").unwrap();
     checks.report(
         "gateway_fingerprint",
         async {

@@ -32,7 +32,7 @@ const errorText: Record<string, string> = {
   machine_incompatible: '저장 머신의 herdr 버전 또는 설정이 호환되지 않습니다.',
   remote_keybindings_unsupported: '저장 머신의 키 설정 파일은 읽을 수 없습니다.',
   unauthenticated: '이 기기를 다시 페어링하세요.',
-  owner_required: 'PC 주인만 페어링된 기기를 관리할 수 있습니다.',
+  owner_required: '이 기기에서 관리하려면 호스트에서 관리자 표시를 붙이세요.',
 };
 
 export class GatewayError extends Error {

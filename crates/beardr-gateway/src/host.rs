@@ -202,7 +202,11 @@ impl LocalApi {
     }
 
     /// The address must have been overwritten by Serve on a separately authenticated Unix peer.
-    pub async fn identify(&self, ip: IpAddr, cache: &SelfCache) -> Result<(NodeIdentity, bool)> {
+    pub async fn identify(
+        &self,
+        ip: IpAddr,
+        owner_cache: Option<&SelfCache>,
+    ) -> Result<(NodeIdentity, bool)> {
         let addr = std::net::SocketAddr::new(ip, 0);
         let (status, _, body) = self
             .call(&format!("/localapi/v0/whois?addr={addr}"), None)
@@ -215,10 +219,11 @@ impl LocalApi {
         );
         // Stale Self data can deny automatic authentication, but never grant it.
         // In particular, a newly assigned Self IP or ID must not become an owner.
-        let owner = if cache.get().is_some_and(|local| !local.is_owner(&peer, ip)) {
-            false
-        } else {
-            self.refresh_self(cache).await?.is_owner(&peer, ip)
+        let owner = match owner_cache {
+            Some(cache) if !cache.get().is_some_and(|local| !local.is_owner(&peer, ip)) => {
+                self.refresh_self(cache).await?.is_owner(&peer, ip)
+            }
+            _ => false,
         };
         Ok((
             NodeIdentity {

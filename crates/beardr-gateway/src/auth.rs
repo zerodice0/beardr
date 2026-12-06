@@ -100,7 +100,7 @@ pub enum PairError {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Access {
-    Owner,
+    Owner(u64),
     Device(String),
 }
 

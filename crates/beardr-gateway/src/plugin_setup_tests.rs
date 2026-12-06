@@ -427,7 +427,7 @@ async fn doctor_verifies_https_and_warns_about_write_permission_only_on_a_health
                 .unwrap();
             let response = match cmd.as_str() {
                 "status\n" if report_unknown_build.load(Ordering::Relaxed) => "running -".into(),
-                "status\n" => format!("running {fingerprint}"),
+                "status\n" => format!("running {fingerprint}\nTailscale owner auto-auth: disabled"),
                 "probe\n" => registered
                     .lock()
                     .unwrap()
@@ -534,9 +534,13 @@ async fn doctor_verifies_https_and_warns_about_write_permission_only_on_a_health
 
     let report = run().await;
     assert_eq!(report.exit_code(), 0, "{}", report.output);
-    assert_eq!(report.output.lines().count(), 15, "{}", report.output);
+    assert_eq!(report.output.lines().count(), 16, "{}", report.output);
+    assert!(report.output.contains("owner_auto_auth: disabled"));
     assert!(
-        report.output.lines().all(|line| line.ends_with(": ok")),
+        report
+            .output
+            .lines()
+            .all(|line| line.ends_with(": ok") || line == "owner_auto_auth: disabled"),
         "{}",
         report.output
     );

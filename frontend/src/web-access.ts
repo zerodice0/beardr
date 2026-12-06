@@ -1,7 +1,10 @@
 import { byId } from './editor.ts';
 import { apiRequest, GatewayError } from './web-transport.ts';
 
-export type Access = { role: 'owner' } | { role: 'device'; deviceId: string };
+export type Access = ({ role: 'owner' } | { role: 'device'; deviceId: string }) & {
+  ownerAutoAuth?: boolean;
+  canManageDevices?: boolean;
+};
 interface Device { id: string; label: string; createdAt: number }
 
 export function normalizeCode(text: string): string | undefined {
@@ -146,6 +149,15 @@ export function waitForPairing(initialSecret?: string): Promise<Access> {
   });
 }
 
+export function showDeviceAccess(access: Access | null) {
+  const status = byId('owner-auth-status');
+  status.hidden = false;
+  const enabled = access?.ownerAutoAuth;
+  const state = enabled === true ? '켜짐' : enabled === false ? '꺼짐' : '확인할 수 없음';
+  status.textContent = `Tailscale 소유자 자동 인증: ${state}. 호스트에서만 바꿀 수 있습니다.`;
+  byId('manage-devices').hidden = !(access?.canManageDevices ?? access?.role === 'owner');
+}
+
 export function manageDevices() {
   const trigger = byId<HTMLButtonElement>('manage-devices');
   const dialog = byId<HTMLDialogElement>('devices-dialog');
@@ -229,5 +241,4 @@ export function manageDevices() {
     status.textContent = list.children.length ? result : `${result} 페어링된 기기가 없습니다.`;
     confirm.close();
   });
-  trigger.hidden = false;
 }

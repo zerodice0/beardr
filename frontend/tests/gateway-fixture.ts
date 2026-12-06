@@ -27,8 +27,9 @@ export async function withGateway<T>(evidence: string, run: (fixture: {
   origin: string; root: string; paneCwd: string; issueCode(): Promise<string>; issueQr(): Promise<string>;
   revokeQr(secret: string): Promise<string>; issueProbe(): Promise<string>; herdr(...args: string[]): string;
   rpc(method: string, params: object): Promise<unknown>;
+  gatewayCli(...args: string[]): string;
   killGateway(): Promise<void>; stopGateway(): Promise<void>; startGateway(): Promise<void>;
-}) => Promise<T>, prepare?: PrepareGateway, temporaryDirectory = tmpdir()) {
+}) => Promise<T>, prepare?: PrepareGateway, temporaryDirectory = tmpdir(), ownerAutoAuth = true) {
   if (process.getuid === undefined) throw new Error('The gateway fixture requires Unix sockets');
   const repo = fileURLToPath(new URL('../../', import.meta.url));
   await mkdir(evidence, { recursive: true });
@@ -142,6 +143,11 @@ print('\\r\\n19048375')
     await waitForSocket(herdrSocket, herdr);
     execFileSync('herdr', ['--session', name, 'workspace', 'create', '--cwd', paneCwd, '--label', 'Gateway test'], { env, timeout: 3000 });
     await prepare?.({ root, env, start });
+    // Most suites exercise the optional owner path; opt out to test a fresh installation.
+    if (ownerAutoAuth) {
+      await mkdir(state, { mode: 0o700 });
+      await writeFile(join(state, 'owner-auth.json'), '{"enabled":true}', { mode: 0o600 });
+    }
     const gatewayBin = join(repo, 'target/debug/beardr-gateway');
     const backend = join(state, 'http.sock');
     const control = join(state, 'ctl.sock');
@@ -243,6 +249,7 @@ print('\\r\\n19048375')
       issueCode: () => controlRequest('code'), issueQr: () => controlRequest('qr'),
       revokeQr: secret => controlRequest(`qr-revoke ${secret}`), issueProbe: () => controlRequest('probe'),
       rpc, killGateway, stopGateway, startGateway,
+      gatewayCli: (...args) => execFileSync(gatewayBin, args, { env, cwd: repo, timeout: 6000, encoding: 'utf8' }),
       herdr: (...args) => execFileSync('herdr', ['--session', name, ...args], { env, timeout: 3000, encoding: 'utf8' }) });
     // Verify the control command stops the gateway and removes its sockets.
     await stopGateway();

@@ -1,4 +1,4 @@
-use super::{Access, Shared, TailscaleRequest};
+use super::{Shared, TailscaleRequest};
 use crate::graphics::{self, Geometry};
 use anyhow::{bail, Context, Result};
 use axum::{
@@ -14,7 +14,7 @@ use serde_json::json;
 use std::{path::PathBuf, time::Duration};
 use tokio::{
     sync::{watch, Mutex},
-    time::{interval, interval_at, timeout, Instant},
+    time::{interval_at, timeout, Instant},
 };
 
 // Only one surface is active, even when an older socket is blocked on its peer.
@@ -153,13 +153,16 @@ pub(super) async fn upgrade(
             let mut stop = app.stop.subscribe();
             let ended = tokio::select! {
                 biased;
-                _ = stop.wait_for(|stopped| *stopped) => None,
-                _ = unauthorized(&app, &access) => Some(Ok(None)),
-                result = run(&mut ws, &app) => Some(result),
+                _ = stop.wait_for(|stopped| *stopped) => Err(super::End::GatewayStopping),
+                _ = app.unauthorized(&access) => Err(super::End::Unauthenticated),
+                result = run(&mut ws, &app) => Ok(result),
             };
-            let Some(ended) = ended else {
-                super::close(&mut ws, super::End::GatewayStopping).await;
-                return;
+            let ended = match ended {
+                Ok(result) => result,
+                Err(reason) => {
+                    super::close(&mut ws, reason).await;
+                    return;
+                }
             };
             if ended.is_err() {
                 let _ = timeout(
@@ -176,17 +179,6 @@ pub(super) async fn upgrade(
             });
             let _ = timeout(Duration::from_millis(250), ws.send(Message::Close(close))).await;
         })
-}
-
-async fn unauthorized(app: &super::App, access: &Access) {
-    let mut revoke = app.revocations.subscribe();
-    let mut expiry = interval(Duration::from_secs(1));
-    while app.active(access) {
-        tokio::select! {
-            _ = revoke.changed() => {},
-            _ = expiry.tick() => {},
-        }
-    }
 }
 
 #[derive(Deserialize)]

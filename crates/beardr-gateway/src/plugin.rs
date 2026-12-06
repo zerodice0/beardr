@@ -1129,7 +1129,7 @@ async fn phone_with_io(
         }
         return Err(err);
     }
-    writeln!(output, "\nOpen {url} on a device connected to Tailscale.")?;
+    writeln!(output, "\nOpen {url} on a device connected to Tailscale. New devices need to pair unless you explicitly enabled Tailscale owner auto-auth.")?;
     if manual_code {
         return print_manual_code(config, output).await;
     }

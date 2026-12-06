@@ -11,7 +11,9 @@ use crate::{
 };
 
 pub fn is_management(command: &str) -> bool {
-    command.starts_with("machines-") || command.starts_with("devices-")
+    command.starts_with("machines-")
+        || command.starts_with("devices-")
+        || command.starts_with("owner-auth-")
 }
 
 pub async fn control(app: &App, command: &str) -> Option<String> {
@@ -60,12 +62,28 @@ pub async fn control(app: &App, command: &str) -> Option<String> {
             .await
             .map(|()| json!(true)),
         "devices-list" if id.is_empty() => Ok(json!(app.auth.lock().unwrap().devices())),
-        "devices-promote" | "devices-demote" => {
+        "devices-promote" | "devices-demote" | "devices-revoke" => {
             let mut auth = app.auth.lock().unwrap();
-            return Some(match auth.set_admin(id, action == "devices-promote") {
+            let result = if action == "devices-revoke" {
+                app.revoke_device(&mut auth, id)
+            } else {
+                auth.set_admin(id, action == "devices-promote")
+            };
+            return Some(match result {
                 Ok(true) => json!({"result": true}),
                 Ok(false) => json!({"error": {"code":"device_not_found", "help":"Use a paired device ID from beardr-gateway devices list."}}),
                 Err(_) => json!({"error": {"code":"pairing_unavailable", "help":"Check gateway device storage."}}),
+            }.to_string());
+        }
+        "owner-auth-status" if id.is_empty() => Ok(json!(app.owner_auth.enabled())),
+        "owner-auth-enable" | "owner-auth-disable" if id.is_empty() => {
+            let enabled = action == "owner-auth-enable";
+            return Some(match app.set_owner_auth(enabled) {
+                Ok(()) => json!({"result":enabled}),
+                Err(err) => {
+                    eprintln!("Could not save owner-auth.json: {err:#}");
+                    json!({"error":{"code":"owner_auth_storage_unavailable", "help":"Check gateway state storage; owner auto-auth was not changed."}})
+                }
             }.to_string());
         }
         _ => return None,
@@ -213,22 +231,56 @@ pub async fn devices(config: &Config, mut args: impl Iterator<Item = String>) ->
             "{}",
             terminal_json(&request(config, "devices-list").await?)?
         ),
-        (Some(action @ ("promote" | "demote")), Some(id), None) => {
+        (Some(action @ ("promote" | "demote" | "revoke")), Some(id), None) => {
             ensure!(
                 id.len() == 16 && id.bytes().all(|byte| byte.is_ascii_hexdigit()),
                 "Use a paired device ID from beardr-gateway devices list."
             );
             request(config, &format!("devices-{action} {id}")).await?;
+            match action {
+                "revoke" => println!("Revoked device {id}."),
+                "promote" => println!("Device administrator mark enabled."),
+                _ => println!("Device administrator mark removed."),
+            }
+        }
+        _ => bail!("usage: beardr-gateway devices [list|promote <device ID>|demote <device ID>|revoke <device ID>]"),
+    }
+    Ok(())
+}
+
+pub async fn owner_auth(config: &Config, mut args: impl Iterator<Item = String>) -> Result<()> {
+    let action = match (args.next().as_deref(), args.next()) {
+        (Some("status"), None) => "status",
+        (Some("disable"), None) => "disable",
+        (Some("enable"), None) => {
+            ensure!(
+                io::stdin().is_terminal(),
+                "Enabling owner auto-auth requires an interactive terminal."
+            );
+            println!("Warning: any app on a same-account Tailscale device eligible for owner auto-auth may gain shell access without pairing. Only enable this if you trust those devices and their apps.");
+            print!("Enable Tailscale owner auto-auth? Type yes to confirm: ");
+            io::stdout().flush()?;
+            let mut answer = String::new();
+            io::stdin().read_line(&mut answer)?;
+            if answer.trim() != "yes" {
+                println!("Owner auto-auth was not changed.");
+                return Ok(());
+            }
+            "enable"
+        }
+        _ => bail!("usage: beardr-gateway owner-auth [status|enable|disable]"),
+    };
+    let enabled: bool =
+        serde_json::from_value(request(config, &format!("owner-auth-{action}")).await?)?;
+    let state = if enabled { "enabled" } else { "disabled" };
+    println!("{}{state}.", crate::owner_auth::STATUS_PREFIX);
+    if action != "status" {
+        println!("Applied to the running gateway; no restart needed.");
+        if action == "disable" {
             println!(
-                "Device administrator mark {}.",
-                if action == "promote" {
-                    "enabled"
-                } else {
-                    "removed"
-                }
+                "Automatically authenticated connections are closed. Paired connections stay open."
             );
         }
-        _ => bail!("usage: beardr-gateway devices [list|promote <device ID>|demote <device ID>]"),
     }
     Ok(())
 }

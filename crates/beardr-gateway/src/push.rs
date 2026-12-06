@@ -246,6 +246,13 @@ impl Push {
         })
     }
 
+    pub fn discard_owner_subscriptions(&self) -> Result<(), RegisterError> {
+        self.update(|rows| {
+            rows.retain(|row| !row.device_id.starts_with("owner:"));
+            Ok(())
+        })
+    }
+
     pub async fn test(
         &self,
         device: &str,
