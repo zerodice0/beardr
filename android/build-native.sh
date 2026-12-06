@@ -38,7 +38,12 @@ for abi in arm64-v8a x86_64; do
     fi
 done
 if [[ $# -eq 0 ]]; then
-    export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS='-C link-arg=-Wl,-z,max-page-size=16384'
-    export CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS="$CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS"
+    # Cargo's unit separator preserves spaces in checkout and toolchain paths.
+    rustflags=(-C link-arg=-Wl,-z,max-page-size=16384)
+    for prefix in "${HOME:?}" "${CARGO_HOME:-$HOME/.cargo}" "$PWD"; do
+        rustflags+=("--remap-path-prefix=$prefix=/beardr-src")
+    done
+    export CARGO_ENCODED_RUSTFLAGS
+    CARGO_ENCODED_RUSTFLAGS=$(IFS=$'\x1f'; printf '%s' "${rustflags[*]}")
     cargo ndk -t arm64-v8a -t x86_64 -P 26 -o "$root/jniLibs" build --release --locked --manifest-path native/Cargo.toml
 fi
