@@ -25,3 +25,10 @@ beardr 자체 코드는 [MIT 라이선스](LICENSE)를 따른다. 아래 표는 
 - 원본 경로: `crates/herdr-ssh`, `crates/herdr-pairing`. beardr에서도 같은 경로를 쓴다.
 - 라이선스: MIT. 원본의 `Copyright (c) 2026 zerodice0` 고지를 포함한 전문을 루트 [LICENSE](LICENSE)에 그대로 보존했다.
 - 각 crate의 외부 의존성과 해석한 버전은 crate의 `Cargo.toml` 및 루트 `Cargo.lock`에 기록했다. 게이트웨이 바이너리에 포함된 의존성의 라이선스는 위 배포 고지에 싣는다.
+
+## Android 네이티브 스파이크
+
+- 같은 `herdr-terminal-android` 커밋의 `crates/herdr-android/src/`에서 GLES 3 렌더러, swash 글꼴 처리와 기호, 셀 그리기를 이식했다. 원본 터미널 모델 대신 Ghostty의 C 렌더 상태와 셀 너비를 사용한다. `android/app/src/main/java/`에서 시스템 글꼴 래스터화, IME 편집 버퍼, 키 바와 Keystore 구현을 가져와 이 앱에 맞췄다. 원본의 MIT 고지는 루트 [LICENSE](LICENSE)에 보존했다.
+- Android `libghostty-vt.so`는 [Ghostty `83fb956`](https://github.com/ghostty-org/ghostty/blob/83fb95624b0439ee660c2679b43b38c8b63769cd/LICENSE)의 MIT 소스에서 빌드한다. 빌드 시 Android용 SONAME의 버전 접미사만 제거한다. Ghostty의 LICENSE를 APK에 포함한다.
+- Android 글꼴은 웹 글꼴과 다르다. Android는 수정하지 않은 공식 [D2Coding 1.4.0](https://github.com/naver/d2-coding-font/releases/tag/VER1.4.0) Regular/Bold와 같은 원본 앱의 `Herdr Symbols` TTF를 사용한다. D2Coding은 NAVER Corporation 저작, FONTRIX Inc. 디자인이며 원래 이름을 유지한다. `Herdr Symbols`는 [Nerd Fonts 3.4.0](https://github.com/ryanoasis/nerd-fonts/releases/tag/v3.4.0)의 허용 기호와 [공식 Font Awesome Free 6.5.1](https://github.com/FortAwesome/Font-Awesome/releases/tag/6.5.1) 글꼴에서 가져온 기호를 담는다. Font Awesome의 SVG·JS는 포함하지 않는다. OFL과 구성 요소별 고지는 `android/licenses/`에 있으며 APK에 포함한다. Android 시스템 글꼴은 런타임에 참조하며 재배포하지 않는다.
+- Gradle Wrapper와 Android Gradle Plugin, Kotlin 표준 라이브러리와 OkHttp는 Apache-2.0 라이선스다. Rust 의존성과 버전은 `android/native/Cargo.lock`에 기록했다.
