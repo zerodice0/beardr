@@ -279,58 +279,106 @@ async fn watches_local_events_and_reconnects_after_events_lost_and_eof() {
         let notifications = Arc::clone(&notifications);
         async move { watch_local(&herdr, &notifications).await }
     });
-    let (subscribed, mut streams) = mpsc::unbounded_channel();
-    let mock = tokio::spawn(async move {
-        loop {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut stream = BufReader::new(stream);
-            let mut line = String::new();
-            stream.read_line(&mut line).await.unwrap();
-            let request: Value = serde_json::from_str(&line).unwrap();
-            let mut stream = stream.into_inner();
-            match request["method"].as_str() {
-                Some("pane.list") => {
-                    write_event(&mut stream, json!({"id":"beardr","result":{"panes":[{
-                        "pane_id":"w1:p1","terminal_id":"t1","workspace_id":"w1", "tab_id":"w1:t1",
-                        "label":"편집기","agent_status":"idle"
-                    }]}})).await;
-                }
-                Some("events.subscribe") => {
-                    assert!(request["params"]["subscriptions"]
-                        .as_array()
-                        .unwrap()
-                        .contains(&json!({"type":"pane.agent_status_changed","pane_id":"w1:p1"})));
-                    write_event(
-                        &mut stream,
-                        json!({"id":"beardr-push","result":{"type":"subscription_started"}}),
-                    )
-                    .await;
-                    subscribed.send(stream).unwrap();
-                }
-                _ => panic!("Unexpected request: {request}"),
-            }
-        }
-    });
     timeout(Duration::from_secs(8), async {
-        let mut first = streams.recv().await.unwrap();
-        write_event(&mut first, json!({"event":"pane.agent_status_changed", "data":{"pane_id":"w1:p1","agent_status":"done"}})).await;
-        let payload = loop {
-            if let Some(payload) = notifications.take_due(Instant::now() + Duration::from_secs(60), 1).pop() {
-                break payload;
-            }
-            sleep(Duration::from_millis(10)).await;
-        };
-        assert_eq!(payload.title, "편집기");
-        assert_eq!(payload.body, "작업이 끝났습니다");
-        write_event(&mut first, json!({"id":"beardr-push","error":{"code":"events_lost"}})).await;
-        let second = streams.recv().await.unwrap();
+        let working = ["working"; 3];
+        reply_with_panes(watch_rpc(&listener, "pane.list").await.0, working).await;
+        let mut first = accept_subscription(&listener).await;
+        reply_with_panes(watch_rpc(&listener, "pane.list").await.0, working).await;
+        write_event(
+            &mut first,
+            json!({"event":"pane.agent_status_changed", "data":{"pane_id":"w1:p2","agent_status":"blocked"}}),
+        )
+        .await;
+        let blocked = waiting_deadline(&notifications, "w1:p2", State::Blocked).await;
+        write_event(
+            &mut first,
+            json!({"id":"beardr-push","error":{"code":"events_lost"}}),
+        )
+        .await;
+        let (before_retry, _) = watch_rpc(&listener, "pane.list").await;
+        assert_eq!(waiting_deadline(&notifications, "w1:p2", State::Blocked).await, blocked);
+        reply_with_panes(before_retry, ["working", "blocked", "working"]).await;
+        let second = accept_subscription(&listener).await;
+        reply_with_panes(watch_rpc(&listener, "pane.list").await.0, ["done", "blocked", "working"]).await;
+        waiting_deadline(&notifications, "w1:p1", State::Done).await;
+        assert_eq!(waiting_deadline(&notifications, "w1:p2", State::Blocked).await, blocked);
+
         drop(second);
-        let _third = streams.recv().await.unwrap();
-    }).await.unwrap();
+        let (before_retry, _) = watch_rpc(&listener, "pane.list").await;
+        assert_eq!(waiting_deadline(&notifications, "w1:p2", State::Blocked).await, blocked);
+        reply_with_panes(before_retry, ["done", "blocked", "working"]).await;
+        let _third = accept_subscription(&listener).await;
+        reply_with_panes(watch_rpc(&listener, "pane.list").await.0, ["working", "working", "blocked"]).await;
+        waiting_deadline(&notifications, "w1:p3", State::Blocked).await;
+        let due = notifications.take_due(Instant::now() + Duration::from_secs(60), 10);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].tag, "local/w1:p3");
+        assert_eq!(due[0].body, "입력을 기다립니다");
+    })
+    .await
+    .unwrap();
     watcher.abort();
-    mock.abort();
     assert!(watcher.await.unwrap_err().is_cancelled());
-    assert!(mock.await.unwrap_err().is_cancelled());
+}
+
+async fn watch_rpc(listener: &UnixListener, method: &str) -> (UnixStream, Value) {
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut stream = BufReader::new(stream);
+    let mut line = String::new();
+    stream.read_line(&mut line).await.unwrap();
+    let request: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(request["method"], method);
+    (stream.into_inner(), request)
+}
+
+async fn reply_with_panes(mut stream: UnixStream, statuses: [&str; 3]) {
+    let panes: Vec<_> = statuses
+        .iter()
+        .enumerate()
+        .map(|(index, status)| {
+            json!({
+                "pane_id":format!("w1:p{}", index + 1), "terminal_id":format!("t{}", index + 1),
+                "workspace_id":"w1", "tab_id":"w1:t1", "label":"편집기", "agent_status":status,
+            })
+        })
+        .collect();
+    write_event(&mut stream, json!({"id":"beardr","result":{"panes":panes}})).await;
+}
+
+async fn accept_subscription(listener: &UnixListener) -> UnixStream {
+    let (mut stream, request) = watch_rpc(listener, "events.subscribe").await;
+    for index in 1..=3 {
+        assert!(request["params"]["subscriptions"]
+            .as_array()
+            .unwrap()
+            .contains(
+                &json!({"type":"pane.agent_status_changed","pane_id":format!("w1:p{index}")})
+            ));
+    }
+    write_event(
+        &mut stream,
+        json!({"id":"beardr-push","result":{"type":"subscription_started"}}),
+    )
+    .await;
+    stream
+}
+
+async fn waiting_deadline(notifications: &Notifications, pane: &str, state: State) -> Instant {
+    loop {
+        let deadline = notifications
+            .0
+            .lock()
+            .unwrap()
+            .waiting
+            .iter()
+            .find_map(|item| {
+                (item.pane.pane == pane && item.state == state).then_some(item.deadline)
+            });
+        if let Some(deadline) = deadline {
+            return deadline;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
 }
 
 #[test]

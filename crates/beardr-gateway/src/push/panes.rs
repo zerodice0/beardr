@@ -109,13 +109,10 @@ async fn read_event(stream: &mut BufReader<UnixStream>, line: &mut Vec<u8>) -> R
     Ok(value)
 }
 
-async fn subscribe(
-    herdr: &Herdr,
-    panes: &HashMap<String, PaneState>,
-) -> Result<BufReader<UnixStream>> {
+async fn subscribe(herdr: &Herdr, panes: &[Pane]) -> Result<BufReader<UnixStream>> {
     let mut subscriptions: Vec<_> = panes
-        .keys()
-        .map(|id| json!({"type":"pane.agent_status_changed", "pane_id":id}))
+        .iter()
+        .map(|pane| json!({"type":"pane.agent_status_changed", "pane_id":pane.pane_id}))
         .collect();
     subscriptions.extend([
         json!({"type":"pane.created"}),
@@ -143,70 +140,85 @@ async fn subscribe(
 }
 
 pub async fn watch_local(herdr: &Herdr, notifications: &Notifications) {
-    let mut panes = HashMap::new();
+    let mut last_known = HashMap::new();
+    let mut recovering = false;
     loop {
-        // On an expected topology change, keep status for panes that did not
-        // move. On socket loss, discard stale state and start with a fresh list.
-        if watch_generation(herdr, notifications, &mut panes)
+        if watch_generation(herdr, notifications, &mut last_known, &mut recovering)
             .await
             .is_err()
         {
-            panes.clear();
-            notifications.clear_blocked(LOCAL, None);
+            recovering = true;
             sleep(RECONNECT).await;
         }
     }
+}
+
+fn reconcile_local(
+    notifications: &Notifications,
+    last_known: &mut HashMap<String, PaneState>,
+    list: Vec<Pane>,
+    recovering: bool,
+) {
+    let mut fresh = HashMap::new();
+    for pane in list {
+        let title = pane.notification_title();
+        let status = State::parse(pane.status());
+        let prior = last_known.remove(&pane.pane_id);
+        let state = match prior {
+            Some(mut prior) if recovering && prior.terminal == pane.terminal_id => {
+                prior.title = title;
+                prior.transition(notifications, LOCAL, &pane.pane_id, status);
+                prior
+            }
+            old => {
+                if old.is_some_and(|old| {
+                    old.terminal != pane.terminal_id
+                        || (old.status == State::Blocked && status != State::Blocked)
+                }) {
+                    notifications.clear_blocked(LOCAL, Some(&pane.pane_id));
+                }
+                PaneState {
+                    terminal: pane.terminal_id,
+                    title,
+                    status,
+                }
+            }
+        };
+        fresh.insert(pane.pane_id, state);
+    }
+    for id in last_known.keys() {
+        notifications.clear_blocked(LOCAL, Some(id));
+    }
+    *last_known = fresh;
 }
 
 async fn watch_generation(
     herdr: &Herdr,
     notifications: &Notifications,
     panes: &mut HashMap<String, PaneState>,
+    recovering: &mut bool,
 ) -> Result<()> {
     let list = herdr.panes().await?;
-    let mut fresh = HashMap::new();
-    for pane in list {
-        let title = pane.notification_title();
-        let status = State::parse(pane.status());
-        let old = panes.remove(&pane.pane_id);
-        if old
-            .as_ref()
-            .is_some_and(|old| old.terminal != pane.terminal_id)
-        {
-            notifications.clear_blocked(LOCAL, Some(&pane.pane_id));
-        }
-        // A list is a baseline, not an event: never announce a state because the
-        // gateway started, just reconnected, or discovered an already busy pane.
-        if status != State::Blocked && old.as_ref().is_some_and(|old| old.status == State::Blocked)
-        {
-            notifications.clear_blocked(LOCAL, Some(&pane.pane_id));
-        }
-        fresh.insert(
-            pane.pane_id,
-            PaneState {
-                terminal: pane.terminal_id,
-                title,
-                status,
-            },
-        );
-    }
-    for id in panes.keys() {
-        notifications.clear_blocked(LOCAL, Some(id));
-    }
-    *panes = fresh;
-    let mut stream = subscribe(herdr, panes).await?;
+    let mut stream = subscribe(herdr, &list).await?;
     // A creation can fall between the first list and subscription acceptance.
-    // Only reconcile membership here; snapshot and stream have no shared order.
+    // Keep the previous baseline until the new subscription covers this list.
     let latest = herdr.panes().await?;
-    if latest.len() != panes.len()
+    let subscriptions: HashMap<_, _> = list
+        .iter()
+        .map(|pane| (pane.pane_id.as_str(), pane.terminal_id.as_str()))
+        .collect();
+    if latest.len() != subscriptions.len()
         || latest.iter().any(|pane| {
-            panes
-                .get(&pane.pane_id)
-                .is_none_or(|known| known.terminal != pane.terminal_id)
+            subscriptions.get(pane.pane_id.as_str()).copied() != Some(pane.terminal_id.as_str())
         })
     {
         return Ok(());
     }
+    // Use the post-subscription snapshot to catch net changes during an outage.
+    // Otherwise keep the pre-subscription baseline so buffered events stay new.
+    let baseline = if *recovering { latest } else { list };
+    reconcile_local(notifications, panes, baseline, *recovering);
+    *recovering = false;
     let mut line = Vec::new();
     loop {
         let event = read_event(&mut stream, &mut line).await?;
