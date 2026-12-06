@@ -8,7 +8,7 @@ const moved = (a: TerminalPoint, b: TerminalPoint) => Math.hypot(a.clientX - b.c
 
 export function bindTerminalTouch(container: HTMLElement, canvas: HTMLCanvasElement, signal: AbortSignal,
   linkAt: ReturnType<typeof terminalLinkHit>, openLink: (hit: LinkHit) => void, selection: ReturnType<typeof createTerminalSelection>,
-  keyboard: { hit: (point: TerminalPoint) => boolean; open: () => void }) {
+  keyboard: { hit: (point: TerminalPoint) => boolean; open: () => void }, onTap?: () => void) {
   type Stroke = { start: Touch; point: Touch; time: number; target: ReturnType<typeof linkAt> | 'cursor';
     cancelled: boolean; held: boolean; dragged: boolean; dismiss: boolean };
   const targetAt = (point: TerminalPoint) => linkAt(point) ?? (keyboard.hit(point) ? 'cursor' : undefined);
@@ -84,6 +84,9 @@ export function bindTerminalTouch(container: HTMLElement, canvas: HTMLCanvasElem
     window.clearTimeout(holdTimer);
     if (!candidate || event.touches.length) return;
     const end = Array.from(event.changedTouches).find(touch => touch.identifier === candidate.start.identifier);
+    const tapped = !candidate.held && !candidate.dragged && !candidate.cancelled && !!end &&
+      event.timeStamp - candidate.time <= TAP_TIME && !moved(candidate.start, end);
+    if (tapped) onTap?.();
     // A hold on a blank cell is not a keyboard tap, but a drag can still scroll.
     const stationaryHold = !candidate.dragged && event.timeStamp - candidate.time >= HOLD_TIME;
     if (candidate.held || stationaryHold || (candidate.dismiss && !candidate.dragged)) {
@@ -103,7 +106,7 @@ export function bindTerminalTouch(container: HTMLElement, canvas: HTMLCanvasElem
     claim(event);
     if (alreadyClaimed) return;
     const start = candidate.target;
-    if (!start || candidate.cancelled || event.timeStamp - candidate.time > TAP_TIME || !end || moved(candidate.start, end)) return;
+    if (!start || !tapped) return;
     const target = targetAt(end);
     if (start === 'cursor' && target === 'cursor') keyboard.open();
     else if (typeof start === 'object' && typeof target === 'object' && target.key === start.key && target.link === start.link) {

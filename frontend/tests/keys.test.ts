@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { FakeTransport } from '../src/fake-transport.ts';
-import { defaultEntries, keyFace, loadEntries, parseKeybindings, resolveEntry, saveEntries, type KeyEntry } from '../src/keybar-model.ts';
+import { defaultEntries, dpadEntry, keyFace, loadEntries, parseKeybindings, resolveEntry, saveEntries, type KeyEntry } from '../src/keybar-model.ts';
 import { chordCaption, chordFromData, chordName, parseChord, physicalChord, physicalOptionText, resolveChord, type Latch } from '../src/keys.ts';
 
 const thinking = { type: 'action', value: 'app.thinking.cycle', id: 'thinking', label: '생각 수준' } as const;
@@ -74,7 +74,7 @@ test('modifier aliases are case-insensitive and use canonical names and captions
 test('ordinary buttons use held modifiers; saved chords and pi actions do not alter the held set', () => {
   const latch = new Set<Latch>(['alt', 'shift']);
   function logical(chord: KeyEntry) {
-    if (chord.type === 'latch') throw new Error('expected a key');
+    if (chord.type === 'latch' || chord.type === 'dpad') throw new Error('expected a key');
     const key = resolveEntry(chord, new Map(), latch, 'linux');
     return key.kind === 'logical' && key.value;
   }
@@ -199,18 +199,36 @@ test('soft keyboard data uses only held modifiers and never treats a text run as
   assert.equal(chordFromData('c', held), null);
 });
 
-test('the pi preset contains Esc, two pi actions, modifier latches, and arrows', () => {
+test('the pi and shell presets use a single directional pad instead of arrows', () => {
   const defaults = defaultEntries('pi');
   assert.deepEqual(defaults.map(({ type, value, label }) => [type, value, label]), [
     ['key', 'esc', 'Esc'], ['action', 'app.clear', '^C'], ['action', 'tui.input.newLine', '줄바꿈'],
     ['latch', 'ctrl', 'Ctrl'], ['latch', 'alt', 'Alt'], ['latch', 'shift', 'Shift'],
-    ['key', 'left', '←'], ['key', 'down', '↓'], ['key', 'up', '↑'], ['key', 'right', '→'],
+    ['dpad', 'dpad', '✥'],
   ]);
   assert.deepEqual(defaults.flatMap(item => {
-    if (item.type === 'latch') return [];
+    if (item.type === 'latch' || item.type === 'dpad') return [];
     const key = resolveEntry(item, new Map([['app.interrupt', 'ctrl+g']]), held, 'linux');
     return [key.kind === 'logical' && key.value];
-  }), ['esc', 'ctrl+c', 'shift+enter', 'left', 'down', 'up', 'right']);
+  }), ['esc', 'ctrl+c', 'shift+enter']);
+  assert.deepEqual(defaultEntries('shell').map(({ value }) => value), ['esc', 'tab', 'ctrl+c', 'ctrl', 'alt', 'shift', 'dpad', 'enter']);
+  for (const profile of ['claude', 'codex'] as const) {
+    assert.deepEqual(defaultEntries(profile).map(({ value }) => value),
+      ['esc', 'tab', 'ctrl+c', 'shift+tab', 'ctrl', 'alt', 'shift', 'left', 'down', 'up', 'right', 'enter']);
+  }
+});
+
+test('existing stored arrows remain intact, and a stored pad is unique even across different IDs', () => {
+  const entries = ([['left', '←'], ['down', '↓'], ['up', '↑'], ['right', '→']] as const)
+    .map(([value, label]) => ({ id: value, type: 'key', value, label }));
+  for (const profile of ['pi', 'shell'] as const) {
+    const raw = JSON.stringify(entries);
+    const storage = { getItem: () => raw, setItem: () => assert.fail('loading must never rewrite the original') };
+    assert.deepEqual(loadEntries(storage, profile), { entries, damaged: false });
+  }
+  const mixed = [entries[0], dpadEntry, { ...dpadEntry, id: 'another-pad' }];
+  assert.deepEqual(loadEntries({ getItem: () => JSON.stringify(mixed), setItem: () => {} }, 'pi'),
+    { entries: mixed.slice(0, 2), damaged: true });
 });
 
 test('pi actions still resolve when added to the key bar and respect host bindings', () => {

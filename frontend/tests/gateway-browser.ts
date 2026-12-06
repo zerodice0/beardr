@@ -351,7 +351,10 @@ await withGateway(evidence, async ({ origin, issueCode, issueQr, revokeQr, issue
         await latch.click();
         assert.equal(await latch.getAttribute('aria-pressed'), 'true');
         await checkCompositionOrder('한', async () => {
-          await owner.locator('#keybar').getByRole('button', { name: '왼쪽', exact: true }).click();
+          const pad = owner.locator('#keybar').getByRole('button', { name: '방향키', exact: true });
+          await pad.click();
+          await owner.locator('#direction-pad').getByRole('button', { name: '왼쪽', exact: true }).click();
+          await pad.click();
           assert.equal(await latch.getAttribute('aria-pressed'), 'true');
           await latch.click();
         }, '한', ['send-keys', ['ctrl+left']]);
@@ -666,6 +669,23 @@ await withGateway(evidence, async ({ origin, issueCode, issueQr, revokeQr, issue
       await scrollInput.press('Enter');
       await until(() => deviceFrames.output(outputAt).includes(marker), `Fixture output missing: ${marker}`);
     }
+    await runScrollFixture('beardr-dpad', 'DPAD_CAPTURE_READY');
+    const pad = mobile.locator('#keybar').getByRole('button', { name: '방향키', exact: true });
+    await pad.scrollIntoViewIfNeeded();
+    const padBox = await pad.boundingBox();
+    assert.ok(padBox);
+    const padX = padBox.x + padBox.width / 2, padY = padBox.y + padBox.height / 2;
+    const directionAt = deviceFrames.sent.length;
+    await touch('touchStart', { x: padX, y: padY, id: 1 });
+    try { await touch('touchMove', { x: padX - 45, y: padY, id: 1 }); }
+    finally { await touch('touchEnd'); }
+    assert.equal(await pad.getAttribute('aria-expanded'), 'false');
+    await until(() => deviceFrames.sent.slice(directionAt).some(frame => frame.type === 'send-keys' && frame.keys?.[0] === 'left'),
+      'Dragging the pad did not send a logical Left to the gateway');
+    const padInput = join(paneCwd, 'dpad-input');
+    await until(() => stat(padInput).then(() => true, () => false), 'The isolated pane did not capture the drag');
+    assert.deepEqual(await readFile(padInput), Buffer.from('\x1b[D'));
+    console.log('Directional pad: dragging left reached the isolated pane as ESC [ D');
     await runScrollFixture('beardr-history', 'SCROLLBACK_FIXTURE_READY');
     const screen = mobile.locator('#terminal canvas');
     const livePixels = await screen.screenshot();

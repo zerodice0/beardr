@@ -1,25 +1,31 @@
+import { directions, type Direction } from './dpad-gesture.ts';
 import { type Latch, type ResolvedKey, chordCaption, modifiers, parseChord, resolveChord } from './keys.ts';
 import type { HostPlatform } from './transport.ts';
 
 export const profileNames = { pi: 'pi', claude: 'Claude Code', codex: 'Codex', shell: '셸과 기타' } as const;
 export type Profile = keyof typeof profileNames;
 export type KeyEntry = { id: string; label: string } & (
-  { type: 'key'; value: string } | { type: 'action'; value: string } | { type: 'latch'; value: Latch });
+  { type: 'key'; value: string } | { type: 'action'; value: string } | { type: 'latch'; value: Latch } |
+  { type: 'dpad'; value: 'dpad' });
+export type SendableEntry = Extract<KeyEntry, { type: 'key' | 'action' }>;
 export type Keybindings = ReadonlyMap<string, string | readonly string[]>;
 
-const entry = (type: 'key' | 'action', value: string, label: string): KeyEntry => ({ id: value, type, value, label });
+const entry = (type: 'key' | 'action', value: string, label: string): SendableEntry => ({ id: value, type, value, label });
 const key = (value: string, label: string) => entry('key', value, label);
 const action = (value: string, label: string) => entry('action', value, label);
-const arrows = [key('left', '←'), key('down', '↓'), key('up', '↑'), key('right', '→')];
+export const directionKey = (direction: Direction) => key(direction, directions[direction].glyph);
+const arrows = (['left', 'down', 'up', 'right'] as const).map(directionKey);
 const latches = (['ctrl', 'alt', 'shift'] as const).map((value): KeyEntry =>
   ({ id: `latch-${value}`, label: value[0].toUpperCase() + value.slice(1), type: 'latch', value }));
-const shell = [key('esc', 'Esc'), key('tab', 'Tab'), key('ctrl+c', '^C'), ...latches, ...arrows, key('enter', 'Enter')];
-const agentShell = [...shell.slice(0, 3), key('shift+tab', 'Shift+Tab'), ...shell.slice(3)];
+export const dpadEntry = { id: 'dpad', type: 'dpad', value: 'dpad', label: '✥' } as const;
+const shellStart = [key('esc', 'Esc'), key('tab', 'Tab'), key('ctrl+c', '^C')];
+const shell = [...shellStart, ...latches, dpadEntry, key('enter', 'Enter')];
+const agentShell = [...shellStart, key('shift+tab', 'Shift+Tab'), ...latches, ...arrows, key('enter', 'Enter')];
 const defaults: Record<Profile, readonly KeyEntry[]> = {
   shell,
   claude: agentShell,
   codex: agentShell,
-  pi: [key('esc', 'Esc'), action('app.clear', '^C'), action('tui.input.newLine', '줄바꿈'), ...latches, ...arrows],
+  pi: [key('esc', 'Esc'), action('app.clear', '^C'), action('tui.input.newLine', '줄바꿈'), ...latches, dpadEntry],
 };
 
 // First documented pi 1.8.0 key for each action, on Linux/macOS hosts.
@@ -95,7 +101,7 @@ export function parseKeybindings(contents: string | null): Keybindings {
   return pairs;
 }
 
-export function resolveEntry(item: Exclude<KeyEntry, { type: 'latch' }>, bindings: Keybindings,
+export function resolveEntry(item: SendableEntry, bindings: Keybindings,
   held: ReadonlySet<Latch>, platform: HostPlatform): ResolvedKey {
   let input: string | undefined;
   if (item.type === 'action') {
@@ -145,7 +151,8 @@ function validEntry(value: unknown, profile: Profile): value is KeyEntry {
   return typeof obj.id === 'string' && obj.id.trim().length > 0 && typeof obj.label === 'string' && obj.label.trim().length > 0 &&
     typeof obj.value === 'string' && (obj.type === 'key' && parseChord(obj.value) !== null ||
       obj.type === 'latch' && ['ctrl', 'alt', 'shift'].includes(obj.value) ||
-      obj.type === 'action' && profile === 'pi' && /^[\w.-]+$/.test(obj.value));
+      obj.type === 'action' && profile === 'pi' && /^[\w.-]+$/.test(obj.value) ||
+      obj.type === 'dpad' && obj.value === 'dpad');
 }
 
 function recoverEntries(raw: string, profile: Profile): { entries: KeyEntry[]; damaged: boolean } {
@@ -153,7 +160,13 @@ function recoverEntries(raw: string, profile: Profile): { entries: KeyEntry[]; d
     const parsed: unknown = JSON.parse(raw);
     if (Array.isArray(parsed)) {
       const ids = new Set<string>();
-      const entries = parsed.filter(item => validEntry(item, profile) && !ids.has(item.id) && ids.add(item.id)) as KeyEntry[];
+      let hasDpad = false;
+      const entries = parsed.filter((item): item is KeyEntry => {
+        if (!validEntry(item, profile) || ids.has(item.id) || (item.type === 'dpad' && hasDpad)) return false;
+        ids.add(item.id);
+        hasDpad ||= item.type === 'dpad';
+        return true;
+      });
       const damaged = entries.length !== parsed.length;
       return { entries: damaged && !entries.length ? defaultEntries(profile) : entries, damaged };
     }

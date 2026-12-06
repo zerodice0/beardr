@@ -287,9 +287,12 @@ button:not(:disabled):hover { border-color: rgba(255, 255, 255, .24); }
 #keybar .keycap:focus-visible::before { outline: 2px solid var(--mint); outline-offset: 1px; }
 #keybar .keycap:active::before { background: rgba(255, 255, 255, .14); }
 #keybar .keycap:not([aria-disabled='true']):active { color: var(--glyph); }
-/* A fixed modifier stays lit until released: mint text, tinted cap and an outline. */
-#keybar .keycap[aria-pressed='true'] { color: var(--mint); }
-#keybar .keycap[aria-pressed='true']::before { background: rgba(145, 221, 203, .16); border-color: rgba(145, 221, 203, .6); }
+/* A fixed modifier or open directional pad stays lit. */
+#keybar .keycap:is([aria-pressed='true'], [aria-expanded='true']) { color: var(--mint); }
+#keybar .keycap:is([aria-pressed='true'], [aria-expanded='true'])::before { background: rgba(145, 221, 203, .16); border-color: rgba(145, 221, 203, .6); }
+#keybar .dpad-trigger { touch-action: none; }
+#keybar .dpad-trigger.dpad-dragging > :first-child { visibility: hidden; }
+#keybar .dpad-trigger .dpad-hint { position: absolute; inset: 0; display: grid; place-items: center; color: var(--mint); pointer-events: none; }
 #keybar .keycap[aria-disabled='true'] { color: var(--faint); cursor: help; }
 #keybar .keycap[aria-disabled='true']::before { background: transparent; border: 1px dashed var(--seam-strong); }
 #attach-image:disabled, #open-keyboard:disabled { opacity: .45; }

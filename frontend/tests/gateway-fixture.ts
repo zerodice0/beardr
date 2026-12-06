@@ -127,6 +127,23 @@ with open('wheel-app-input.tmp', 'wb') as log:
 os.replace('wheel-app-input.tmp', 'wheel-app-input')
 print('SCROLL_APP_CAPTURED' if success else 'SCROLL_APP_MISSING')
 `, { mode: 0o700 });
+    await writeFile(join(root, 'beardr-dpad'), `#!/usr/bin/env python3
+import os, select, sys, termios, time, tty
+fd = sys.stdin.fileno()
+state = termios.tcgetattr(fd)
+try:
+    tty.setraw(fd)
+    os.write(1, b'\\x1b[?1lDPAD_CAPTURE_READY\\r\\n')
+    data = b''
+    deadline = time.monotonic() + 5
+    while len(data) < 3 and time.monotonic() < deadline:
+        if select.select([fd], [], [], 0.25)[0]: data += os.read(fd, 4096)
+finally:
+    termios.tcsetattr(fd, termios.TCSADRAIN, state)
+with open('dpad-input.tmp', 'wb') as log:
+    log.write(data)
+os.replace('dpad-input.tmp', 'dpad-input')
+`, { mode: 0o700 });
     await writeFile(join(root, 'beardr-flood'), `#!/usr/bin/env python3
 import os, sys, time
 cols, rows = os.get_terminal_size()

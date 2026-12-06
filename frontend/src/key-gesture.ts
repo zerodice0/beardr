@@ -1,3 +1,6 @@
+export const KEY_REPEAT_DELAY = 400;
+export const KEY_REPEAT_INTERVAL = 50;
+
 export function bindKeyGesture(button: HTMLButtonElement, press: () => void | Promise<void>, canRepeat: () => boolean): () => void {
   let gesture: { pointer: number; x: number; y: number; repeated: boolean } | undefined;
   let timeout: number | undefined;
@@ -22,9 +25,9 @@ export function bindKeyGesture(button: HTMLButtonElement, press: () => void | Pr
         current.repeated = true;
         lastPress = Promise.resolve(press());
         await lastPress;
-        if (gesture === current) timeout = window.setTimeout(repeat, 50);
+        if (gesture === current) timeout = window.setTimeout(repeat, KEY_REPEAT_INTERVAL);
       };
-      timeout = window.setTimeout(repeat, 400);
+      timeout = window.setTimeout(repeat, KEY_REPEAT_DELAY);
     }
   });
   button.addEventListener('pointermove', event => {

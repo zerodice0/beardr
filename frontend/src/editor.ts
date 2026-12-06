@@ -1,14 +1,14 @@
-import { defaultEntries, piDefaults, profileNames, type KeyEntry, type Profile } from './keybar-model.ts';
+import { defaultEntries, dpadEntry, piDefaults, profileNames, type KeyEntry, type Profile } from './keybar-model.ts';
 import { chordCaption, chordName, parseChord, resolveChord, type Latch } from './keys.ts';
 
 const specialKeys = [
   ['기본 및 편집', ['esc', 'tab', 'enter', 'backspace', 'delete', 'insert', 'space', 'plus', 'clear']],
-  ['이동', ['up', 'down', 'left', 'right', 'home', 'end', 'pageup', 'pagedown']],
+  ['이동', ['dpad', 'up', 'down', 'left', 'right', 'home', 'end', 'pageup', 'pagedown']],
   ['기능 키', Array.from({ length: 12 }, (_, i) => `f${i + 1}`)],
 ] as const;
 const specialLabels = new Map([
   ['up', '↑ 위'], ['down', '↓ 아래'], ['left', '← 왼쪽'], ['right', '→ 오른쪽'],
-  ['backspace', 'Backspace'], ['clear', 'Clear (전송 불가)'],
+  ['dpad', '십자키'], ['backspace', 'Backspace'], ['clear', 'Clear (전송 불가)'],
 ]);
 
 export function byId<T extends HTMLElement>(id: string): T {
@@ -81,7 +81,7 @@ export function createEditor() {
       const row = document.createElement('div');
       row.className = 'editor-row';
       const detail = document.createElement('code');
-      detail.textContent = item.value;
+      detail.textContent = item.type === 'dpad' ? '십자키' : item.value;
       const itemSummary = document.createElement('div');
       itemSummary.className = 'editor-item';
       const name = document.createElement('input');
@@ -145,13 +145,15 @@ export function createEditor() {
   }
 
   function updatePreview() {
-    const chord = selectedChord();
+    const isDpad = special.value === 'dpad';
+    for (const button of modifierButtons) button.disabled = isDpad;
+    const chord = isDpad ? null : selectedChord();
     const resolved = chord && resolveChord(chord);
-    const caption = chord ? chordCaption(chord) : '';
+    const caption = isDpad ? dpadEntry.label : chord ? chordCaption(chord) : '';
     const name = label.value.trim() || caption;
-    previewName.textContent = chord ? name : '키를 선택하세요';
+    previewName.textContent = caption ? name : '키를 선택하세요';
     previewCaption.textContent = resolved?.kind === 'disabled' ? '보낼 수 없음' : caption;
-    previewCaption.hidden = !chord || (name === caption && resolved?.kind !== 'disabled');
+    previewCaption.hidden = !caption || (name === caption && resolved?.kind !== 'disabled');
     preview.classList.toggle('unavailable', resolved?.kind === 'disabled');
   }
 
@@ -193,6 +195,12 @@ export function createEditor() {
         return;
       }
       item = { id, type: 'action', value: action, label: name || action };
+    } else if (special.value === 'dpad') {
+      if (items.some(existing => existing.type === 'dpad')) {
+        badValue(special, '십자키는 키 바에 하나만 추가할 수 있습니다.');
+        return;
+      }
+      item = { ...dpadEntry, id, label: name || dpadEntry.label };
     } else {
       const chord = selectedChord();
       if (!chord) {

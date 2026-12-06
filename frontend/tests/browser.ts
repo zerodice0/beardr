@@ -6,6 +6,7 @@ import { createServer } from 'vite';
 import type { DemoInput } from '../src/fake-transport.ts';
 import { defaultEntries } from '../src/keybar-model.ts';
 import { checkAgentPicker } from './agent-picker-browser.ts';
+import { checkDpad } from './dpad-browser.ts';
 import { checkKeyboardViewport } from './keyboard-viewport-browser.ts';
 import { checkPaneShortcuts } from './pane-shortcuts-browser.ts';
 import { checkSidebar, checkTerminalRows, closeSettings, openSettings } from './sidebar-browser.ts';
@@ -25,7 +26,7 @@ async function ready(page: Page) {
   await page.waitForFunction(() => document.querySelector('#dimensions')?.textContent?.includes('×'));
 }
 function key(page: Page, name: string) { return page.locator('#keybar').getByRole('button', { name, exact: true }); }
-const piPresetLabels = ['Esc', '^C', '줄바꿈', 'Ctrl', 'Alt', 'Shift', '←', '↓', '↑', '→'];
+const piPresetLabels = ['Esc', '^C', '줄바꿈', 'Ctrl', 'Alt', 'Shift', '✥'];
 const piStorage = 'beardr.keybar.v1:pi';
 const customizedPiBar = JSON.stringify([
   ...defaultEntries('pi'),
@@ -159,9 +160,11 @@ async function checkMobileIme(page: Page) {
   const bar = page.locator('#keybar');
   const logical = () => page.evaluate(() => window.demoInputs.flatMap(input => input.kind === 'logical' ? input.keys : []));
   const tapState = () => bar.getAttribute('data-test-touchend');
-  await bar.evaluate(el => el.addEventListener('touchend', event => {
-    el.setAttribute('data-test-touchend', String(event.defaultPrevented));
-  }));
+  await bar.evaluate(el => {
+    for (const surface of [el, document.getElementById('direction-pad')!]) {
+      surface.addEventListener('touchend', event => el.setAttribute('data-test-touchend', String(event.defaultPrevented)));
+    }
+  });
   const beforeTap = (await logical()).length;
   await button.tap({ timeout: 5_000 });
   assert.equal(await tapState(), 'true', 'Key bar touchend must not reactivate the focused editor');
@@ -187,8 +190,9 @@ async function checkMobileIme(page: Page) {
     await page.waitForFunction(() => document.getElementById('keybar')!.scrollLeft > 20);
     assert.deepEqual(await logical(), beforeSwipe, 'A horizontal swipe over a key must scroll without sending it');
 
-    const arrow = key(page, '위');
-    await arrow.scrollIntoViewIfNeeded();
+    const pad = key(page, '방향키');
+    await pad.tap();
+    const arrow = page.locator('#direction-pad').getByRole('button', { name: '위', exact: true });
     const box = await arrow.boundingBox();
     assert.ok(box);
     const beforeHold = (await logical()).length;
@@ -203,6 +207,7 @@ async function checkMobileIme(page: Page) {
     // Check that release stops the timer across multiple repeat periods.
     await page.waitForTimeout(150);
     assert.deepEqual((await logical()).slice(beforeHold), held, 'Release must stop touch repeat');
+    await pad.tap();
 
     const composition = page.locator('.ghostty-composition-view');
     const setComposition = async (text: string) => {
@@ -431,8 +436,14 @@ try {
     // A plain shell has no agent state; without a summary its name is what line 2 says.
     assert.deepEqual(await heading(), ['', 'beardr›개발', '', '셸']);
     await key(desktop, 'Ctrl').click();
-    assert.deepEqual(await keyDescription(desktop, '위'), { visible: '↑', title: 'Ctrl+↑', description: 'Ctrl+↑' });
-    await key(desktop, '위').click();
+    const pad = key(desktop, '방향키');
+    await pad.focus();
+    await desktop.keyboard.press('Space');
+    const up = desktop.locator('#direction-pad').getByRole('button', { name: '위', exact: true });
+    assert.equal(await up.evaluate(button => button === document.activeElement), true);
+    await desktop.keyboard.press('Enter');
+    await desktop.keyboard.press('Escape');
+    assert.equal(await pad.evaluate(button => button === document.activeElement), true);
     await key(desktop, '^C').click();
     assert.deepEqual((await logical()).slice(-2), ['ctrl+up', 'ctrl+c']);
     assert.equal(await key(desktop, 'Ctrl').getAttribute('aria-pressed'), 'true');
@@ -454,7 +465,8 @@ try {
     await key(desktop, 'Ctrl').click();
     await key(desktop, 'Alt').click();
     await key(desktop, 'Shift').click();
-    const arrow = await key(desktop, '위').boundingBox();
+    await pad.click();
+    const arrow = await up.boundingBox();
     assert.ok(arrow);
     const priorLength = (await logical()).length;
     await desktop.mouse.move(arrow.x + arrow.width / 2, arrow.y + arrow.height / 2);
@@ -482,6 +494,7 @@ try {
       await desktop.mouse.up();
       await desktop.evaluate(() => (window as Window & { releaseDemoSend?: () => void }).releaseDemoSend?.());
     }
+    await pad.click();
     await key(desktop, 'Tab').click();
     assert.deepEqual((await logical()).slice(afterHold), ['up', 'tab']);
 
@@ -663,7 +676,7 @@ try {
     assert.ok(modifierSizes.every(([width, height]) => width >= 44 && height >= 44));
     const specialKeys = phoneEditor.getByRole('combobox', { name: '특수키' });
     assert.deepEqual(await specialKeys.locator('option').evaluateAll(options => options.map(option => (option as HTMLOptionElement).value)),
-      ['', 'esc', 'tab', 'enter', 'backspace', 'delete', 'insert', 'space', 'plus', 'clear', 'up', 'down', 'left', 'right',
+      ['', 'esc', 'tab', 'enter', 'backspace', 'delete', 'insert', 'space', 'plus', 'clear', 'dpad', 'up', 'down', 'left', 'right',
         'home', 'end', 'pageup', 'pagedown', ...Array.from({ length: 12 }, (_, i) => `f${i + 1}`)]);
     await specialKeys.selectOption('pageup');
     await phoneEditor.getByRole('button', { name: 'Alt', exact: true }).tap();
@@ -687,6 +700,13 @@ try {
       await ready(imePhone);
       await checkMobileIme(imePhone);
     } finally { await imePhone.close(); }
+    const dpadPhone = await browser.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 1, isMobile: true, hasTouch: true });
+    try {
+      await recordDemoInput(dpadPhone);
+      await dpadPhone.goto(origin);
+      await ready(dpadPhone);
+      await checkDpad(dpadPhone);
+    } finally { await dpadPhone.close(); }
     await checkKeyboardOpen(browser, origin);
     await checkPiKeyboardOpen(browser, origin);
     await checkKeyboardBranchDesktopLinks(browser, origin);

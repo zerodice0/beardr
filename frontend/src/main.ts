@@ -1,13 +1,14 @@
 import { FitAddon, Ghostty, Terminal } from '@zerodice0/ghostty-web';
 import wasmUrl from '@zerodice0/ghostty-web/ghostty-vt.wasm?url';
 import { createAgentPicker } from './agent-picker.ts';
+import { bindDpad } from './dpad.ts';
 import { byId, createEditor } from './editor.ts';
 import { bindImageAttachment } from './image-attachment.ts';
 import { bindKeyGesture } from './key-gesture.ts';
 import { findSelectablePane, initialPane, rememberPane } from './last-pane.ts';
 import { bindMachineSettings } from './machine-settings.ts';
-import { keyFace, loadEntries, paneProfile, parseKeybindings, profileNames, resolveEntry, saveEntries,
-  type Keybindings, type KeyEntry, type Profile } from './keybar-model.ts';
+import { directionKey, dpadEntry, keyFace, loadEntries, paneProfile, parseKeybindings, profileNames, resolveEntry, saveEntries,
+  type Keybindings, type KeyEntry, type Profile, type SendableEntry } from './keybar-model.ts';
 import { chordFromData, physicalChord, physicalOptionText, resolveChord, type Latch, type ResolvedKey } from './keys.ts';
 import { connectTerminalGraphics, graphicsPreference, graphicsReplaced, type GraphicsViewer } from './terminal-graphics.ts';
 import { agentStatus, displayText, headingStateNames, paneColor, paneHeading, statusNames, tabName, terminalRowName, workspaceName } from './pane-display.ts';
@@ -304,6 +305,8 @@ export async function start(transport: Transport, options: {
   }
   function hideTab(immediate = false) {
     hidden = true;
+    dpad.close();
+    cancelGestures.forEach(cancel => cancel());
     clearTimeout(reconnectTimer);
     if (options.demo || (!immediate && hideDeadline !== undefined)) return;
     const terminal = session?.terminal;
@@ -366,6 +369,13 @@ export async function start(transport: Transport, options: {
   let ready = false;
   let cancelGestures: (() => void)[] = [];
   let refreshButtons: (() => void)[] = [];
+  const dpad = bindDpad(byId('direction-pad'), {
+    enabled: () => ready && !preferences.keybarCollapsed,
+    press: direction => pressKey(resolve(directionKey(direction))),
+  });
+  const closeDpad = () => dpad.close();
+  container.addEventListener('click', closeDpad, true);
+  terminalBottom.addEventListener('click', closeDpad);
   const paneButtons = new Map<string, HTMLButtonElement>();
   const keepCompositionFocused = (event: PointerEvent) => {
     // Do not let a pointer move focus before navigation can discard the preedit.
@@ -464,6 +474,7 @@ export async function start(transport: Transport, options: {
   keybarToggle.addEventListener('click', () => {
     preferences.keybarCollapsed = !preferences.keybarCollapsed;
     if (preferences.keybarCollapsed) {
+      dpad.close();
       cancelGestures.forEach(cancel => cancel());
       held.clear();
       refreshButtons.forEach(refresh => refresh());
@@ -508,7 +519,13 @@ export async function start(transport: Transport, options: {
       '저장한 키 바에 읽을 수 없는 항목이 있습니다. 다음에 저장할 때 원본을 따로 보관합니다.';
   }
 
-  function resolve(item: Exclude<KeyEntry, { type: 'latch' }>): ResolvedKey {
+  function pressKey(resolved: ResolvedKey) {
+    const current = session;
+    if (current && ready && resolved.kind !== 'disabled') current.terminal.commitComposition();
+    return send(resolved, current);
+  }
+
+  function resolve(item: SendableEntry): ResolvedKey {
     if (!ready) return { kind: 'disabled', reason: '터미널에 연결된 뒤 키를 보낼 수 있습니다.' };
     if (item.type === 'action') {
       if (bindingPending) return { kind: 'disabled', reason: '호스트의 pi 키 설정을 읽는 중입니다.' };
@@ -524,6 +541,7 @@ export async function start(transport: Transport, options: {
     const pendingFocus = bar.contains(document.activeElement) && document.activeElement instanceof HTMLElement
       ? document.activeElement.dataset.entryId : undefined;
     cancelGestures.forEach(cancel => cancel());
+    dpad.close();
     cancelGestures = [];
     refreshButtons = [];
     bar.replaceChildren();
@@ -538,7 +556,8 @@ export async function start(transport: Transport, options: {
       button.type = 'button';
       button.className = 'keycap';
       button.dataset.entryId = item.id;
-      const name = arrowNames.get(item.label) ?? item.label;
+      const name = item.type === 'dpad' ? (item.label === dpadEntry.label ? '방향키' : `${item.label} (방향키)`) :
+        arrowNames.get(item.label) ?? item.label;
       const face = keyFace(item);
       const label = document.createElement('span');
       label.textContent = face.text;
@@ -569,6 +588,11 @@ export async function start(transport: Transport, options: {
         }, () => false));
         describe('고정 키. 다음에 누르는 키와 함께 보냅니다.');
         button.title = `${item.label} 고정`;
+      } else if (item.type === 'dpad') {
+        label.setAttribute('aria-hidden', 'true');
+        button.setAttribute('aria-disabled', String(!ready));
+        button.title = name;
+        cancelGestures.push(dpad.install(button));
       } else {
         let resolved = resolve(item);
         const update = () => {
@@ -583,11 +607,7 @@ export async function start(transport: Transport, options: {
         button.addEventListener('focus', () => {
           if (resolved.kind === 'disabled') showNotice(resolved.reason);
         });
-        cancelGestures.push(bindKeyGesture(button, () => {
-          const current = session;
-          if (current && ready && resolved.kind !== 'disabled') current.terminal.commitComposition();
-          return send(resolved, current);
-        }, () => resolved.kind !== 'disabled' && resolved.repeats));
+        cancelGestures.push(bindKeyGesture(button, () => pressKey(resolved), () => resolved.kind !== 'disabled' && resolved.repeats));
       }
       li.append(button, description);
       bar.append(li);
@@ -605,6 +625,7 @@ export async function start(transport: Transport, options: {
     session = undefined;
     ready = false;
     openKeyboard.disabled = true;
+    dpad.close();
     cancelGestures.forEach(cancel => cancel());
     held.clear();
     current?.observer?.disconnect();
@@ -838,7 +859,7 @@ export async function start(transport: Transport, options: {
           hit: point => session === current && ready && !pinching() && (current.scroll?.atBottom() ?? true) &&
             keyboardTargetHit(terminal, canvas, point, paneProfile(current.pane.agent) === 'pi'),
           open: focusKeyboard,
-        });
+        }, closeDpad);
       }
       syncGraphics();
       imageAttachment.setTarget(stream);
@@ -1102,6 +1123,7 @@ export async function start(transport: Transport, options: {
   });
   function editProfile(profile: Profile) {
     const hostId = session?.pane.host.id;
+    dpad.close();
     cancelGestures.forEach(cancel => cancel());
     openEditor({ profile, trigger: settingsEdit, items: profileEntries(profile), bindingPath: hostId ? readPath(hostId) : '', save(items) {
       memory.set(profile, items);
@@ -1138,7 +1160,10 @@ export async function start(transport: Transport, options: {
     } : undefined });
   }
   settingsEdit.addEventListener('click', () => editProfile(settingsProfile.value as Profile));
-  window.addEventListener('blur', () => cancelGestures.forEach(cancel => cancel()));
+  window.addEventListener('blur', () => {
+    dpad.cancel();
+    cancelGestures.forEach(cancel => cancel());
+  });
   function choosePane(pane: PaneInfo) {
     if (!hostAllowsPane(pane.host.id, hosts)) return;
     const selected = panes.find(candidate => paneKey(candidate) === paneKey(pane));
@@ -1185,7 +1210,11 @@ export async function start(transport: Transport, options: {
   const openMachines = options.demo ? undefined : bindMachineSettings();
   const sidebar = bindSidebar({
     onTriggerPointerDown: keepCompositionFocused,
-    beforeViewOpen: discardComposition,
+    beforeViewOpen: () => {
+      dpad.close();
+      cancelGestures.forEach(cancel => cancel());
+      discardComposition();
+    },
     onDrawerOpen: () => { void refreshPanes(); },
     onSettingsOpen: () => {
       settingsProfile.value = paneProfile(session?.pane.agent);
