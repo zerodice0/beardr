@@ -20,7 +20,12 @@ use tokio::{
     time::{interval, sleep, timeout, MissedTickBehavior},
 };
 
-use crate::{host::Herdr, image::ImageError, plugin};
+use crate::{
+    host::Herdr,
+    image::ImageError,
+    plugin,
+    push::{Notifications, RemoteStatuses},
+};
 
 pub const ALLOW: &str = "BEARDR_ALLOWED_MACHINES";
 const REFRESH: Duration = Duration::from_secs(5);
@@ -643,16 +648,28 @@ struct Entry {
     label: Mutex<String>,
     cache: Mutex<Cache>,
     stop: watch::Sender<bool>,
+    notifications: Arc<Notifications>,
 }
 
 impl Entry {
     fn stop(&self) {
         self.stop.send_replace(true);
-        self.disconnected(MachineError::Unknown);
+        let mut cache = self.cache.lock().unwrap();
+        self.notifications
+            .forget(&format!("{HOST_PREFIX}{}", self.profile.id));
+        self.disconnect(&mut cache, MachineError::Unknown);
     }
 
     fn disconnected(&self, error: MachineError) {
         let mut cache = self.cache.lock().unwrap();
+        if !*self.stop.borrow() {
+            self.disconnect(&mut cache, error);
+        }
+    }
+
+    fn disconnect(&self, cache: &mut Cache, error: MachineError) {
+        self.notifications
+            .clear_blocked(&format!("{HOST_PREFIX}{}", self.profile.id), None);
         if let Some(retire) = cache.retire.take() {
             retire.send_replace(Some(error));
         }
@@ -673,7 +690,7 @@ struct Registry {
 }
 
 #[derive(Default)]
-pub struct Machines(Mutex<Registry>);
+pub struct Machines(Mutex<Registry>, Arc<Notifications>);
 
 impl Cache {
     fn status(&self) -> &'static str {
@@ -692,6 +709,10 @@ impl Cache {
 }
 
 impl Machines {
+    pub fn new(notifications: Arc<Notifications>) -> Self {
+        Self(Mutex::default(), notifications)
+    }
+
     pub fn route(&self, host: &str) -> MachineResult<Herdr> {
         let id = host
             .strip_prefix(HOST_PREFIX)
@@ -813,6 +834,7 @@ impl Machines {
                     profile,
                     cache: Mutex::default(),
                     stop,
+                    notifications: self.1.clone(),
                 });
                 registry
                     .entries
@@ -1011,6 +1033,7 @@ async fn generation(
         let mut current_permit = Some(permit);
         let host = format!("{HOST_PREFIX}{}", entry.profile.id);
         let mut failures = 0u8;
+        let mut statuses = RemoteStatuses::default();
         loop {
             let panes = tokio::select! {
                 biased;
@@ -1034,6 +1057,7 @@ async fn generation(
                                 .unwrap_or_default()
                                 .as_secs(),
                         );
+                        statuses.update(&entry.notifications, &host, &panes);
                         cache.panes = panes;
                         cache.platform = Some(platform);
                         cache.herdr = Some(herdr.clone());

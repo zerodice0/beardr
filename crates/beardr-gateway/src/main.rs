@@ -5,6 +5,7 @@ mod image;
 mod machines;
 mod plugin;
 mod pty;
+mod push;
 mod terminal;
 mod web;
 
@@ -448,7 +449,8 @@ async fn run(config: Config) -> Result<()> {
     };
     let (stop, mut shutdown) = watch::channel(false);
     let (revocations, _) = watch::channel(0);
-    let machines = Arc::new(machines::Machines::default());
+    let push = push::Push::load(&config.state).context("load Web Push state")?;
+    let machines = Arc::new(machines::Machines::new(push.notifications.clone()));
     let machine_task = {
         let machines = machines.clone();
         let policy = config.machines;
@@ -475,12 +477,23 @@ async fn run(config: Config) -> Result<()> {
         state_dir: config.state,
         image_uploads: Default::default(),
         terminals: Terminals::new(shutdown.clone()),
+        push,
         stop,
         sockets: watch::channel(()).0,
         revocations,
         graphics: Default::default(),
     });
     let ctl_task = tokio::spawn(control(ctl, app.clone(), status));
+    let push_task = {
+        let app = app.clone();
+        tokio::spawn(async move {
+            tokio::join!(
+                push::watch_local(&app.herdr, &app.push.notifications),
+                app.push
+                    .run(|id| web::push_device_active(&app.auth.lock().unwrap(), id)),
+            );
+        })
+    };
     let mut sigterm = signal(SignalKind::terminate())?;
     let request_stop = app.stop.clone();
     let router = web::router(app.clone());
@@ -496,6 +509,8 @@ async fn run(config: Config) -> Result<()> {
     request_stop.send_replace(true);
     server.abort();
     ctl_task.abort();
+    push_task.abort();
+    let _ = push_task.await;
     // The terminal workers observe stop, close their PTYs and reap all attach children.
     // Give upgraded sockets time to tell the browser that we are going away.
     let _ = tokio::join!(

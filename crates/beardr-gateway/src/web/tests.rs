@@ -73,6 +73,7 @@ fn app(dir: &Path, socket: PathBuf) -> Arc<App> {
         state_dir: dir.into(),
         image_uploads: Default::default(),
         terminals: Terminals::new(rx),
+        push: Push::load(dir).unwrap(),
         stop,
         sockets: watch::channel(()).0,
         revocations: watch::channel(0).0,
@@ -246,6 +247,89 @@ async fn owner_whois_pair_cookie_revoke_and_origin() {
     }
     let id = app.auth.lock().unwrap().devices()[0].id.clone();
     let path = format!("/api/devices/{id}");
+    let (recipient, auth_key) = ece::generate_keypair_and_auth_secret().unwrap();
+    let encoding = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let endpoint = "https://fcm.googleapis.com/fcm/send/beardr-test";
+    let subscription = json!({ "subscription": { "endpoint": endpoint, "keys": {
+        "p256dh": encoding.encode(recipient.pub_as_raw().unwrap()), "auth": encoding.encode(auth_key),
+    } }});
+    for (method, url, ip, origin, expected, json_body) in [
+        (
+            "GET",
+            "/api/push/vapid-public-key",
+            GUEST,
+            ORIGIN,
+            StatusCode::OK,
+            Value::Null,
+        ),
+        (
+            "POST",
+            "/api/push/subscribe",
+            GUEST,
+            "https://untrusted.ts.net",
+            StatusCode::FORBIDDEN,
+            subscription.clone(),
+        ),
+        (
+            "POST",
+            "/api/push/subscribe",
+            GUEST,
+            ORIGIN,
+            StatusCode::NO_CONTENT,
+            subscription.clone(),
+        ),
+        (
+            "DELETE",
+            "/api/push/subscribe",
+            OWNER,
+            ORIGIN,
+            StatusCode::NO_CONTENT,
+            json!({"endpoint": endpoint}),
+        ),
+        (
+            "POST",
+            "/api/push/subscribe",
+            OWNER,
+            ORIGIN,
+            StatusCode::CONFLICT,
+            subscription.clone(),
+        ),
+        (
+            "DELETE",
+            "/api/push/subscribe",
+            GUEST,
+            ORIGIN,
+            StatusCode::NO_CONTENT,
+            json!({"endpoint": endpoint}),
+        ),
+        (
+            "POST",
+            "/api/push/subscribe",
+            GUEST,
+            ORIGIN,
+            StatusCode::NO_CONTENT,
+            subscription,
+        ),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                req(method, url, ip)
+                    .header("origin", origin)
+                    .header("cookie", cookie)
+                    .header("content-type", "application/json")
+                    .body(Body::from(json_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+    let stored = dir.path().join("push-subscriptions.json");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(&stored).unwrap()).unwrap()[0]["device_id"],
+        id
+    );
     for (ip, origin, expected) in [
         (OWNER, "https://untrusted.ts.net", StatusCode::FORBIDDEN),
         (GUEST, ORIGIN, StatusCode::FORBIDDEN),
@@ -264,6 +348,7 @@ async fn owner_whois_pair_cookie_revoke_and_origin() {
             .unwrap();
         assert_eq!(response.status(), expected);
     }
+    assert_eq!(std::fs::read_to_string(stored).unwrap(), "[]\n");
     let response = router
         .clone()
         .oneshot(

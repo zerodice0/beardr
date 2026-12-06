@@ -33,6 +33,7 @@ use crate::{
     host::{self, Herdr, LocalApi, NodeIdentity, SelfCache},
     image::{self, ImageError},
     machines::{MachineError, Machines},
+    push::{self, Push},
     terminal::{Chunk, End, ImageTarget, Input, PaneNotFound, Scroll, Subscription, Terminals},
 };
 
@@ -52,6 +53,7 @@ pub struct App {
     pub state_dir: PathBuf,
     pub image_uploads: image::Uploads,
     pub terminals: Terminals,
+    pub push: Push,
     pub stop: watch::Sender<bool>,
     pub sockets: watch::Sender<()>,
     pub revocations: watch::Sender<u64>,
@@ -302,6 +304,11 @@ pub fn router(app: Shared) -> Router {
         .route("/api/hosts", get(hosts))
         .route("/api/keybindings", get(bindings))
         .route("/api/pane/image", post(pane_image))
+        .route("/api/push/vapid-public-key", get(push_key))
+        .route(
+            "/api/push/subscribe",
+            post(push_subscribe).delete(push_unsubscribe),
+        )
         .route("/api/ws", get(upgrade))
         .route("/api/graphics", get(graphics_ws::upgrade))
         .fallback(static_file)
@@ -314,7 +321,7 @@ async fn headers(req: axum::extract::Request, next: Next) -> Response {
     let api = req.uri().path().starts_with("/api");
     let mut response = next.run(req).await;
     let headers = response.headers_mut();
-    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"));
+    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https://fcm.googleapis.com https://updates.push.services.mozilla.com https://web.push.apple.com https://*.notify.windows.com; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"));
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -389,6 +396,9 @@ async fn revoke(State(app): State<Shared>, headers: HeaderMap, Path(id): Path<St
     match app.access(&headers).await {
         Ok(Access::Owner) => match app.auth.lock().unwrap().revoke(&id) {
             Ok(true) => {
+                if app.push.remove_device(&id).is_err() {
+                    eprintln!("Could not persist removal of a revoked device's push subscriptions");
+                }
                 app.revocations
                     .send_modify(|version| *version = version.wrapping_add(1));
                 StatusCode::NO_CONTENT.into_response()
@@ -398,6 +408,109 @@ async fn revoke(State(app): State<Shared>, headers: HeaderMap, Path(id): Path<St
         },
         Ok(Access::Device(_)) => error(StatusCode::FORBIDDEN, "owner_required"),
         Err(err) => err.response(),
+    }
+}
+
+async fn push_key(State(app): State<Shared>, headers: HeaderMap) -> Response {
+    if let Err(err) = app.access(&headers).await {
+        return err.response();
+    }
+    match app.push.public_key() {
+        Ok(key) => Json(json!({"publicKey":key})).into_response(),
+        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "push_unavailable"),
+    }
+}
+
+async fn push_device(app: &App, headers: &HeaderMap) -> Result<String, Response> {
+    if !same_origin(headers) {
+        return Err(forbidden());
+    }
+    let (_, node, access) = app
+        .identify(headers)
+        .await
+        .map_err(IdentityError::response)?;
+    match access {
+        Some(Access::Owner) => Ok(format!("owner:{}:{}", node.user, node.stable_id)),
+        Some(Access::Device(id)) => Ok(id),
+        None => Err(unauth()),
+    }
+}
+
+pub fn push_device_active(auth: &Auth, device: &str) -> bool {
+    device.starts_with("owner:") || auth.active(device)
+}
+
+#[derive(Deserialize)]
+struct PushSubscribe {
+    subscription: push::Subscription,
+    #[serde(default)]
+    test: bool,
+}
+
+async fn push_subscribe(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Json(input): Json<PushSubscribe>,
+) -> Response {
+    let device = match push_device(&app, &headers).await {
+        Ok(device) => device,
+        Err(err) => return err,
+    };
+    if !input.subscription.valid() {
+        return error(StatusCode::BAD_REQUEST, "invalid_push_subscription");
+    }
+    let endpoint = input.subscription.endpoint.clone();
+    {
+        let auth = app.auth.lock().unwrap();
+        if !push_device_active(&auth, &device) {
+            return unauth();
+        }
+        match app.push.register(&device, input.subscription) {
+            Ok(()) => {}
+            Err(push::RegisterError::Conflict) => {
+                return error(StatusCode::CONFLICT, "push_subscription_conflict")
+            }
+            Err(push::RegisterError::Unavailable) => {
+                return error(StatusCode::SERVICE_UNAVAILABLE, "push_unavailable")
+            }
+        }
+    }
+    if input.test {
+        match app
+            .push
+            .test(&device, &endpoint, |id| {
+                push_device_active(&app.auth.lock().unwrap(), id)
+            })
+            .await
+        {
+            push::Delivery::Sent => {}
+            push::Delivery::Gone => return error(StatusCode::GONE, "push_subscription_gone"),
+            push::Delivery::Missing => {
+                return error(StatusCode::NOT_FOUND, "push_subscription_missing")
+            }
+            push::Delivery::Failed => return error(StatusCode::BAD_GATEWAY, "push_test_failed"),
+        }
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+#[derive(Deserialize)]
+struct PushUnsubscribe {
+    endpoint: String,
+}
+
+async fn push_unsubscribe(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Json(input): Json<PushUnsubscribe>,
+) -> Response {
+    let device = match push_device(&app, &headers).await {
+        Ok(device) => device,
+        Err(err) => return err,
+    };
+    match app.push.remove(&device, &input.endpoint) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "push_unavailable"),
     }
 }
 
@@ -651,6 +764,7 @@ async fn static_file(
         Some("ico") => "image/x-icon",
         Some("woff2") => "font/woff2",
         Some("json") => "application/json",
+        Some("webmanifest") => "application/manifest+json",
         _ => "application/octet-stream",
     };
     let Ok(mut bytes) = tokio::fs::read(app.dist.join(path)).await else {
@@ -930,6 +1044,7 @@ async fn socket(ws: &mut WebSocket, app: &App, access: &Access) -> Result<End, E
     if let Some(end) = sub.stopped() {
         return Err(end);
     }
+    let _viewing = app.push.notifications.viewing(&host_id, &terminal_id);
     send(ws, json!({"type":"snapshot", "offset":sub.replay.offset, "data":STANDARD.encode(&sub.replay.bytes),
         "role":if sub.writer_on_join { "writer" } else { "observer" }})).await?;
     let mut updates = sub.updates.clone();

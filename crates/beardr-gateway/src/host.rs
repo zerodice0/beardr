@@ -254,6 +254,27 @@ pub struct Pane {
     tokens: HashMap<String, Value>,
 }
 
+impl Pane {
+    pub fn notification_title(&self) -> String {
+        [
+            &self.label,
+            &self.title,
+            &self.terminal_title_stripped,
+            &self.display_agent,
+        ]
+        .into_iter()
+        .find_map(|text| {
+            text.as_deref()
+                .and_then(|text| display_text(text, LABEL_MAX))
+        })
+        .unwrap_or_else(|| self.pane_id.clone())
+    }
+
+    pub fn status(&self) -> Option<&str> {
+        self.agent_status.as_deref()
+    }
+}
+
 const LABEL_MAX: usize = 80;
 const SUMMARY_MAX: usize = 160;
 const PANE_COLORS: [&str; 8] = [
@@ -643,10 +664,7 @@ fn project_list(
         .into_iter()
         .map(|pane| {
             // An explicit rename wins, then the reported or terminal title, then the agent display name.
-            let label = [&pane.label, &pane.title, &pane.terminal_title_stripped, &pane.display_agent]
-                .into_iter()
-                .find_map(|text| text.as_deref().and_then(|text| display_text(text, LABEL_MAX)))
-                .unwrap_or_else(|| pane.pane_id.clone());
+            let label = pane.notification_title();
             let mut item = json!({"paneId":pane.pane_id, "terminalId":pane.terminal_id, "label":label,
                 "host":{"id":host, "label":host_label, "platform":platform},
                 "workspace":workspace_info.get(pane.workspace_id.as_str()).cloned()
