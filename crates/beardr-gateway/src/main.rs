@@ -404,7 +404,7 @@ async fn control(listener: UnixListener, app: Arc<App>, status: String) {
             let _ = timeout(Duration::from_secs(2), async {
                 let mut command = String::new();
                 BufReader::new(&mut socket)
-                    .take(32)
+                    .take(64)
                     .read_line(&mut command)
                     .await?;
                 let response = match command.as_str() {
@@ -419,7 +419,22 @@ async fn control(listener: UnixListener, app: Arc<App>, status: String) {
                     "stop\n" => "stopping".into(),
                     "code\n" => app.auth.lock().unwrap().issue(Instant::now()),
                     "qr\n" => app.auth.lock().unwrap().issue_qr(Instant::now()),
-                    _ => "invalid".into(),
+                    "probe\n" => app
+                        .auth
+                        .lock()
+                        .unwrap()
+                        .issue_probe(Instant::now())
+                        .unwrap_or_else(|| "busy".into()),
+                    _ => match command
+                        .strip_prefix("qr-revoke ")
+                        .and_then(|s| s.strip_suffix('\n'))
+                    {
+                        Some(secret) if auth::qr_secret_well_formed(secret) => {
+                            app.auth.lock().unwrap().revoke_qr(secret);
+                            "ok".into()
+                        }
+                        _ => "invalid".into(),
+                    },
                 };
                 let write = socket.write_all(format!("{response}\n").as_bytes()).await;
                 if command == "stop\n" {
@@ -561,7 +576,10 @@ async fn ask_at(socket: &Path, command: &str) -> Result<String> {
                 "gateway status too large"
             );
         } else {
-            BufReader::new(stream).read_line(&mut response).await?;
+            BufReader::new(stream)
+                .take(128)
+                .read_line(&mut response)
+                .await?;
         }
         Ok(response.trim_end().to_owned())
     })

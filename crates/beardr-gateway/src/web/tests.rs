@@ -199,6 +199,107 @@ async fn frontend_build_identifies_the_served_html_and_controls_static_caching()
 }
 
 #[tokio::test]
+async fn build_probe_is_bound_to_the_instance_one_use_and_expires() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(dir.path(), dir.path().join("no-herdr.sock"));
+    std::fs::write(dir.path().join("index.html"), "file").unwrap();
+    let router = tailscale_test_router(app.clone());
+    let get = |probe| {
+        router.clone().oneshot(
+            req("GET", &format!("/api/build?probe={probe}"), OWNER)
+                .body(body())
+                .unwrap(),
+        )
+    };
+    let now = Instant::now();
+    let issued = app.auth.lock().unwrap().issue_probe(now).unwrap();
+    let (key, nonce) = issued.split_once(' ').unwrap();
+    assert_ne!(key, nonce);
+    assert_eq!(get(nonce).await.unwrap().status(), StatusCode::NOT_FOUND);
+    let response = get(key).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let body = to_bytes(response.into_body(), 1024).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["nonce"],
+        nonce
+    );
+    assert_eq!(get(key).await.unwrap().status(), StatusCode::NOT_FOUND);
+    let expired = app
+        .auth
+        .lock()
+        .unwrap()
+        .issue_probe(now - Duration::from_secs(60))
+        .unwrap();
+    assert_eq!(
+        get(expired.split_once(' ').unwrap().0)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn pair_requires_exactly_one_credential_and_rejects_a_revoked_qr() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(dir.path(), dir.path().join("no-herdr.sock"));
+    let local = fake_local(&app.local.0).await;
+    let router = tailscale_test_router(app.clone());
+    let post = |payload: Value| {
+        router.clone().oneshot(
+            req("POST", "/api/devices/pair", GUEST)
+                .header("origin", ORIGIN)
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+    };
+    let first = app.auth.lock().unwrap().issue_qr(Instant::now());
+    let second = app.auth.lock().unwrap().issue_qr(Instant::now());
+    app.auth.lock().unwrap().revoke_qr(&first);
+    for (payload, status, code) in [
+        (
+            json!({}),
+            StatusCode::BAD_REQUEST,
+            "invalid_pairing_credential",
+        ),
+        (
+            json!({"code":"000000", "secret":first}),
+            StatusCode::BAD_REQUEST,
+            "invalid_pairing_credential",
+        ),
+        (
+            json!({"secret":first}),
+            StatusCode::UNAUTHORIZED,
+            "invalid_qr_secret",
+        ),
+    ] {
+        let response = post(payload).await.unwrap();
+        assert_eq!(response.status(), status);
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["error"]["code"],
+            code
+        );
+    }
+    assert_eq!(
+        post(json!({"secret":second})).await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    let third = app.auth.lock().unwrap().issue_qr(Instant::now());
+    app.auth.lock().unwrap().revoke_qr(&third);
+    let response = post(json!({"secret":third})).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let body = to_bytes(response.into_body(), 1024).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["error"]["code"],
+        "invalid_qr_secret"
+    );
+    local.abort();
+}
+
+#[tokio::test]
 async fn owner_whois_pair_cookie_revoke_and_origin() {
     let dir = tempfile::tempdir().unwrap();
     let app = app(dir.path(), dir.path().join("no-herdr.sock"));

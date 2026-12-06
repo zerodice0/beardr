@@ -14,6 +14,10 @@ pub struct Issue {
 }
 
 impl Issue {
+    pub const fn with_fix(&self, fix: &'static str) -> Self {
+        Self::new(self.code, fix)
+    }
+
     pub const fn new(code: &'static str, fix: &'static str) -> Self {
         Self { code, fix }
     }
@@ -71,7 +75,10 @@ pub const TS_ROUTE: Issue = Issue::new(
     "tailscale_serve_not_configured",
     "Open Phone setup and configure a tailnet-only route to this gateway.",
 );
-pub const TS_VERIFY: Issue = Issue::new("tailscale_https_probe_failed", "Check DNS, HTTPS certificates, tailnet access rules and the Serve route, then rerun Phone setup.");
+pub const TS_VERIFY: Issue = Issue::new(
+    "tailscale_https_probe_failed",
+    "Check Tailscale reachability, HTTPS certificates and the Serve route, then rerun Phone setup.",
+);
 pub const FRONTEND: Issue = Issue::new(
     "frontend_build_missing",
     "Build the frontend with npm ci and npm run build in frontend/.",
@@ -294,18 +301,52 @@ pub async fn doctor() -> bool {
         TS_HTTPS,
     );
     checks.report(
-        "tailscale_serve",
+        "tailscale_serve_permission",
+        async { plugin::check_serve_write(&serve.as_ref().context(TS_LOCAL)?.local).await }.await,
+        TS_WRITE,
+    );
+    let plan = checks.report(
+        "tailscale_serve_port",
         async {
-            let serve = serve.as_ref().context(TS_CONFIG)?;
-            let state = state.as_ref().context(STATE)?;
-            let host = host.as_deref().context(TS_HTTPS)?;
-            plugin::configured_url(serve, &state.join("http.sock"), host)
-                .await?
-                .context(TS_ROUTE)?;
-            Ok(())
+            plugin::serve_plan(
+                serve.as_ref().context(TS_CONFIG)?,
+                &state.as_ref().context(STATE)?.join("http.sock"),
+                status.as_ref().context(TS_LOCAL)?,
+                host.context(TS_HTTPS)?,
+            )
+            .await
         }
         .await,
-        TS_CONFIG,
+        TS_PORT,
     );
+    if let Some(plan) = plan {
+        if checks
+            .report(
+                "tailscale_serve",
+                if plan.update.is_none() {
+                    Ok(())
+                } else {
+                    Err(TS_ROUTE.into())
+                },
+                TS_ROUTE,
+            )
+            .is_some()
+        {
+            checks.report(
+                "tailscale_https_probe",
+                async {
+                    ensure!(running.is_some(), GATEWAY);
+                    plugin::verify_phone_url(
+                        &plan.endpoint,
+                        dist.as_deref().context(FRONTEND)?,
+                        &state.as_ref().context(STATE)?.join("ctl.sock"),
+                    )
+                    .await
+                }
+                .await,
+                TS_VERIFY,
+            );
+        }
+    }
     !checks.failed
 }

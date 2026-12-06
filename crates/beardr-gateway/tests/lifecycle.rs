@@ -223,7 +223,7 @@ async fn frontend_build_reports_address_and_setup_only_after_success() {
 }
 
 #[tokio::test]
-async fn doctor_reports_passes_and_stable_codes_without_changing_serve() {
+async fn doctor_checks_permission_port_and_https_without_changing_serve() {
     use axum::{routing::get, Json, Router};
     use serde_json::json;
     use std::sync::{
@@ -242,7 +242,11 @@ async fn doctor_reports_passes_and_stable_codes_without_changing_serve() {
     let target = format!("unix:{}", state.join("http.sock").display());
     let funnel = Arc::new(AtomicBool::new(false));
     let allow_funnel = Arc::clone(&funnel);
+    let denied = Arc::clone(&funnel);
     let app = Router::new()
+        .route("/localapi/v0/check-prefs", axum::routing::post(move || async move {
+            (if denied.load(Ordering::Relaxed) { axum::http::StatusCode::FORBIDDEN } else { axum::http::StatusCode::OK }, Json(json!({})))
+        }))
         .route("/localapi/v0/status", get(|| async {
             Json(json!({"BackendState":"Running","Self":{"DNSName":"pc.example.ts.net."},"CertDomains":["pc.example.ts.net"]}))
         }))
@@ -271,7 +275,7 @@ async fn doctor_reports_passes_and_stable_codes_without_changing_serve() {
         .success());
     assert!(finish(child).await.status.success());
 
-    assert!(passed.status.success(), "{passed:?}");
+    assert_eq!(passed.status.code(), Some(1), "{passed:?}");
     let output = String::from_utf8(passed.stdout).unwrap();
     for item in [
         "herdr_version",
@@ -285,12 +289,15 @@ async fn doctor_reports_passes_and_stable_codes_without_changing_serve() {
         "tailscale_login",
         "tailscale_https",
         "tailscale_serve",
+        "tailscale_serve_permission",
+        "tailscale_serve_port",
     ] {
         assert!(
             output.lines().any(|line| line == format!("{item}: ok")),
             "{output}"
         );
     }
+    assert!(output.contains("tailscale_https_probe: tailscale_https_probe_failed: LocalAPI did not report any address"), "{output}");
     assert_eq!(bad.status.code(), Some(1));
     let output = String::from_utf8(bad.stdout).unwrap();
     assert!(
@@ -298,7 +305,11 @@ async fn doctor_reports_passes_and_stable_codes_without_changing_serve() {
         "{output}"
     );
     assert!(
-        output.contains("tailscale_serve: tailscale_funnel_enabled:"),
+        output.contains("tailscale_serve_port: tailscale_funnel_enabled:"),
+        "{output}"
+    );
+    assert!(
+        output.contains("tailscale_serve_permission: tailscale_serve_permission:"),
         "{output}"
     );
 }

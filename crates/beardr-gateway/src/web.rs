@@ -785,11 +785,24 @@ fn build_id(index: &[u8]) -> String {
     hex::encode(<sha2::Sha256 as sha2::Digest>::digest(index))
 }
 
-async fn build(State(app): State<Shared>) -> Response {
-    match tokio::fs::read(app.dist.join("index.html")).await {
-        Ok(index) => Json(json!({"id": build_id(&index)})).into_response(),
-        Err(_) => error(StatusCode::NOT_FOUND, "build_unavailable"),
+#[derive(Deserialize)]
+struct BuildQuery {
+    probe: Option<String>,
+}
+
+async fn build(State(app): State<Shared>, Query(query): Query<BuildQuery>) -> Response {
+    let Ok(index) = tokio::fs::read(app.dist.join("index.html")).await else {
+        return error(StatusCode::NOT_FOUND, "build_unavailable");
+    };
+    let id = build_id(&index);
+    if let Some(key) = query.probe {
+        let nonce = app.auth.lock().unwrap().take_probe(&key, Instant::now());
+        return match nonce {
+            Some(nonce) => Json(json!({"id": id, "nonce": nonce})).into_response(),
+            None => error(StatusCode::NOT_FOUND, "invalid_build_probe"),
+        };
     }
+    Json(json!({"id": id})).into_response()
 }
 
 fn static_cache(path: &std::path::Path) -> &'static str {

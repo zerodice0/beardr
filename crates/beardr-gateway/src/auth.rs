@@ -16,6 +16,7 @@ use subtle::ConstantTimeEq;
 use crate::host::NodeIdentity;
 
 pub const TTL: Duration = Duration::from_secs(600);
+const PROBE_TTL: Duration = Duration::from_secs(30);
 pub const COOKIE_AGE: u64 = 31_536_000;
 pub const COOKIE_NAME: &str = "__Host-beardr_device";
 
@@ -104,6 +105,7 @@ pub struct Auth {
     devices: Vec<Stored>,
     pending: Option<Code>,
     qr: Option<QrSecret>,
+    probes: HashMap<String, (Instant, String)>,
     rates: HashMap<IpAddr, (u32, Instant)>,
     shared: VecDeque<Instant>,
 }
@@ -120,6 +122,7 @@ impl Auth {
             devices,
             pending: None,
             qr: None,
+            probes: HashMap::new(),
             rates: HashMap::new(),
             shared: VecDeque::new(),
         })
@@ -144,6 +147,36 @@ impl Auth {
             expires: now + TTL,
         });
         secret
+    }
+
+    pub fn revoke_qr(&mut self, secret: &str) {
+        if qr_secret_well_formed(secret)
+            && self
+                .qr
+                .as_ref()
+                .is_some_and(|qr| bool::from(qr.hash.ct_eq(&digest(secret))))
+        {
+            self.qr = None;
+        }
+    }
+
+    pub fn issue_probe(&mut self, now: Instant) -> Option<String> {
+        self.probes.retain(|_, (expires, _)| now < *expires);
+        if self.probes.len() >= 16 {
+            return None;
+        }
+        // The URL carries only a lookup key. Echoing that key would not prove
+        // that the HTTPS server shares state with the control socket.
+        let key = random_hex::<16>();
+        let nonce = random_hex::<16>();
+        let result = format!("{key} {nonce}");
+        self.probes.insert(key, (now + PROBE_TTL, nonce));
+        Some(result)
+    }
+
+    pub fn take_probe(&mut self, key: &str, now: Instant) -> Option<String> {
+        let (expires, nonce) = self.probes.remove(key)?;
+        (now < expires).then_some(nonce)
     }
 
     pub fn pair_qr(

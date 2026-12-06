@@ -89,7 +89,7 @@ pub struct SelfNode {
     #[serde(rename = "ID", default)]
     stable_id: String,
     #[serde(rename = "TailscaleIPs", default)]
-    ips: Option<Vec<IpAddr>>,
+    pub ips: Option<Vec<IpAddr>>,
     #[serde(rename = "DNSName")]
     pub dns_name: String,
 }

@@ -3,7 +3,8 @@ use std::{
     env,
     ffi::OsString,
     fs,
-    io::{self, IsTerminal, Read, Write},
+    io::{self, BufRead, IsTerminal, Read, Write},
+    net::{IpAddr, SocketAddr},
     os::unix::{
         fs::{MetadataExt, OpenOptionsExt},
         process::CommandExt,
@@ -387,19 +388,8 @@ pub async fn auto_phone_setup() -> Result<()> {
         return Ok(());
     }
     let (serve, backend) = build_address_config()?;
-    match lookup_listener(&serve, &backend).await {
-        Ok(Some(_)) => return Ok(()),
-        Ok(None) => {}
-        Err(err)
-            if err
-                .downcast_ref::<crate::diagnostic::Issue>()
-                .is_some_and(|issue| {
-                    matches!(
-                        issue.code,
-                        "tailscale_not_installed" | "tailscale_logged_out"
-                    )
-                }) => {}
-        Err(err) => return Err(err),
+    if !should_auto_open(&serve, &backend).await? {
+        return Ok(());
     }
     let mut command = tokio::process::Command::from(phone_open_command()?);
     command.kill_on_drop(true);
@@ -493,60 +483,73 @@ pub async fn start(config: &Config) -> Result<()> {
     );
 }
 
-fn has_serve_listener(value: &Value, host_port: &str, port: u16, target: &str) -> Result<bool> {
-    fn free_or_ours(
-        cfg: &Value,
-        host_port: &str,
-        port: &str,
-        target: &str,
-        allow_exact: bool,
-    ) -> Result<bool> {
-        ensure!(cfg.is_object(), "unexpected Serve config");
-        let tcp = cfg.pointer(&format!("/TCP/{port}"));
-        let matching = cfg.pointer(&format!("/Web/{host_port}"));
-        let proxy = matching
-            .and_then(|web| web.pointer("/Handlers/~1/Proxy"))
-            .and_then(Value::as_str);
-        let exact = allow_exact && tcp == Some(&json!({"HTTPS":true})) && proxy == Some(target);
-        if let Some(previous) =
-            proxy.filter(|path| allow_exact && path.starts_with("unix:") && *path != target)
-        {
-            bail!("Serve port {port} points to {previous:?}, not the current gateway socket {target:?}. No settings changed. If this is an older beardr setup, stop that gateway and review or remove its old Serve handler manually before rerunning Phone setup. To keep the existing handler, set BEARDR_HTTPS_PORT to an unused port instead");
-        }
-        if let Some(web) = cfg.get("Web").filter(|v| !v.is_null()) {
-            let web = web.as_object().context("unexpected Serve Web map")?;
-            ensure!(
-                !web.keys()
-                    .any(|key| key.rsplit_once(':').is_some_and(|(_, p)| p == port)
-                        && (!exact || key != host_port)),
-                "a Serve web handler already uses this port"
-            );
-        }
-        if let Some(funnel) = cfg.get("AllowFunnel").filter(|v| !v.is_null()) {
-            let funnel = funnel.as_object().context("unexpected Serve Funnel map")?;
-            ensure!(
-                !funnel.iter().any(|(key, enabled)| enabled != &json!(false)
-                    && key.rsplit_once(':').is_some_and(|(_, p)| p == port)),
-                "Funnel is configured on this port"
-            );
-        }
-        if !exact {
-            ensure!(tcp.is_none(), "a Serve listener already uses this port");
-        }
-        Ok(exact)
+#[derive(Debug)]
+struct PortOccupied(&'static str);
+
+impl std::fmt::Display for PortOccupied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
     }
-    if value.is_null() {
-        return Ok(false);
+}
+
+impl std::error::Error for PortOccupied {}
+
+fn serve_map<'a>(cfg: &'a Value, key: &str) -> Result<Option<&'a serde_json::Map<String, Value>>> {
+    cfg.get(key)
+        .filter(|value| !value.is_null())
+        .map(|value| {
+            value
+                .as_object()
+                .with_context(|| format!("unexpected Serve {key} map"))
+                .context(TS_CONFIG)
+        })
+        .transpose()
+}
+
+fn listener_port(key: &str) -> Option<u16> {
+    key.rsplit_once(':')?.1.parse().ok()
+}
+
+fn root_proxy(web: &Value) -> Option<&str> {
+    web.pointer("/Handlers/~1/Proxy")?.as_str()
+}
+
+fn has_serve_listener(
+    cfg: &Value,
+    host_port: &str,
+    port: u16,
+    target: &str,
+    allow_exact: bool,
+) -> Result<bool> {
+    ensure!(cfg.is_null() || cfg.is_object(), TS_CONFIG);
+    let tcp = serve_map(cfg, "TCP")?.and_then(|map| map.get(&port.to_string()));
+    let web = serve_map(cfg, "Web")?;
+    let proxy = web.and_then(|map| map.get(host_port)).and_then(root_proxy);
+    let exact = allow_exact && tcp == Some(&json!({"HTTPS":true})) && proxy == Some(target);
+    if let Some(previous) =
+        proxy.filter(|path| allow_exact && path.starts_with("unix:") && *path != target)
+    {
+        return Err(anyhow::anyhow!("Serve port {port} points to {previous:?}, not the current gateway socket {target:?}. No settings changed. If this is an older beardr setup, stop that gateway and review or remove its old Serve handler manually before rerunning Phone setup. To keep the existing handler, set BEARDR_HTTPS_PORT to an unused port instead").context(TS_PORT));
     }
-    let port = port.to_string();
-    let exact = free_or_ours(value, host_port, &port, target, true)?;
-    if let Some(foreground) = value.get("Foreground").filter(|v| !v.is_null()) {
-        for config in foreground
-            .as_object()
-            .context("unexpected Serve Foreground map")?
-            .values()
-        {
-            free_or_ours(config, host_port, &port, target, false)?;
+    ensure!(
+        !serve_map(cfg, "AllowFunnel")?.is_some_and(|map| map
+            .iter()
+            .any(|(key, enabled)| enabled != &json!(false) && listener_port(key) == Some(port))),
+        PortOccupied("Funnel is configured on this port")
+    );
+    ensure!(
+        !web.is_some_and(|map| map
+            .keys()
+            .any(|key| listener_port(key) == Some(port) && (!exact || key != host_port))),
+        PortOccupied("a Serve web handler already uses this port")
+    );
+    ensure!(
+        exact || tcp.is_none(),
+        PortOccupied("a Serve listener already uses this port")
+    );
+    if let Some(foreground) = serve_map(cfg, "Foreground")? {
+        for config in foreground.values() {
+            has_serve_listener(config, host_port, port, target, false)?;
         }
     }
     Ok(exact)
@@ -554,22 +557,19 @@ fn has_serve_listener(value: &Value, host_port: &str, port: u16, target: &str) -
 
 // Work on a complete JSON snapshot to retain unrelated and future Serve settings.
 // Apply only with the original ETag; do not retry or overwrite concurrent changes.
-fn configure(mut value: Value, host_port: &str, port: u16, target: &str) -> Result<Option<Value>> {
-    if has_serve_listener(&value, host_port, port, target)? {
-        return Ok(None);
-    }
+fn configure_free_port(mut value: Value, host_port: &str, port: u16, target: &str) -> Value {
     if value.is_null() {
         value = json!({});
     }
     value["TCP"][port.to_string()] = json!({"HTTPS":true});
     value["Web"][host_port] = json!({"Handlers":{"/":{"Proxy":target}}});
-    Ok(Some(value))
+    value
 }
 
 pub async fn phone_setup(config: &Config) -> Result<()> {
     let result = phone(config, false, true).await;
     if let Err(err) = &result {
-        eprintln!("Phone setup did not complete: {err}");
+        eprintln!("Phone setup did not complete: {err:#}");
         if io::stdin().is_terminal() {
             wait_to_close()?;
         }
@@ -650,42 +650,50 @@ fn candidate_ports(port: Option<u16>) -> Vec<u16> {
     port.map_or_else(|| AUTO_PORTS.to_vec(), |port| vec![port])
 }
 
-fn guard_funnel(cfg: &Value, host: &str, port: Option<u16>, target: &str) -> Result<()> {
-    if let Some(funnels) = cfg.get("AllowFunnel").filter(|v| !v.is_null()) {
-        for (key, enabled) in funnels.as_object().context(TS_CONFIG)? {
+fn guard_funnel(cfg: &Value, port: Option<u16>, target: &str) -> Result<()> {
+    ensure!(cfg.is_object() || cfg.is_null(), TS_CONFIG);
+    let web = serve_map(cfg, "Web")?;
+    serve_map(cfg, "TCP")?;
+    if let Some(funnels) = serve_map(cfg, "AllowFunnel")? {
+        for (key, enabled) in funnels {
             if enabled != &json!(false) {
-                let matches_explicit = port.is_some_and(|port| key == &format!("{host}:{port}"));
-                let points_to_gateway = cfg
-                    .get("Web")
-                    .and_then(|web| web.get(key))
-                    .and_then(|web| web.pointer("/Handlers/~1/Proxy"))
-                    .and_then(Value::as_str)
-                    == Some(target);
+                let matches_explicit = port.is_some_and(|port| listener_port(key) == Some(port));
+                let points_to_gateway =
+                    web.and_then(|web| web.get(key)).and_then(root_proxy) == Some(target);
                 ensure!(!(matches_explicit || points_to_gateway), TS_FUNNEL);
             }
         }
     }
-    if let Some(foreground) = cfg.get("Foreground").filter(|v| !v.is_null()) {
-        for config in foreground.as_object().context(TS_CONFIG)?.values() {
-            guard_funnel(config, host, port, target)?;
+    if let Some(foreground) = serve_map(cfg, "Foreground")? {
+        for config in foreground.values() {
+            guard_funnel(config, port, target)?;
         }
     }
     Ok(())
 }
 
-fn existing_port(
+fn scan_ports(
     cfg: &Value,
     host: &str,
     explicit: Option<u16>,
     target: &str,
-) -> Result<Option<u16>> {
-    guard_funnel(cfg, host, explicit, target)?;
-    Ok(candidate_ports(explicit).into_iter().find(|port| {
-        matches!(
-            has_serve_listener(cfg, &format!("{host}:{port}"), *port, target),
-            Ok(true)
-        )
-    }))
+) -> Result<(Option<u16>, Option<u16>)> {
+    guard_funnel(cfg, explicit, target)?;
+    let (mut existing, mut free) = (None, None);
+    for port in candidate_ports(explicit) {
+        match has_serve_listener(cfg, &format!("{host}:{port}"), port, target, true) {
+            Ok(true) => {
+                existing.get_or_insert(port);
+            }
+            Ok(false) => {
+                free.get_or_insert(port);
+            }
+            Err(err) if err.is::<PortOccupied>() && explicit.is_none() => (),
+            Err(err) if err.is::<PortOccupied>() => return Err(err.context(TS_PORT)),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok((existing, free))
 }
 
 fn plan_serve(
@@ -694,15 +702,50 @@ fn plan_serve(
     explicit: Option<u16>,
     target: &str,
 ) -> Result<(u16, Option<Value>)> {
-    if let Some(port) = existing_port(&cfg, host, explicit, target)? {
+    let (existing, free) = scan_ports(&cfg, host, explicit, target)?;
+    if let Some(port) = existing {
         return Ok((port, None));
     }
-    for port in candidate_ports(explicit) {
-        if let Ok(update) = configure(cfg.clone(), &format!("{host}:{port}"), port, target) {
-            return Ok((port, update));
+    let port = free.context(TS_PORT)?;
+    let update = configure_free_port(cfg, &format!("{host}:{port}"), port, target);
+    Ok((port, Some(update)))
+}
+
+fn has_unix_route(cfg: &Value, ports: &[u16], target: &str) -> Result<bool> {
+    ensure!(cfg.is_null() || cfg.is_object(), TS_CONFIG);
+    serve_map(cfg, "TCP")?;
+    serve_map(cfg, "AllowFunnel")?;
+    if serve_map(cfg, "Web")?.is_some_and(|web| {
+        web.iter().any(|(key, handler)| {
+            root_proxy(handler).is_some_and(|proxy| {
+                proxy == target
+                    || (proxy.starts_with("unix:")
+                        && listener_port(key).is_some_and(|port| ports.contains(&port)))
+            })
+        })
+    }) {
+        return Ok(true);
+    }
+    if let Some(foreground) = serve_map(cfg, "Foreground")? {
+        for config in foreground.values() {
+            if has_unix_route(config, ports, target)? {
+                return Ok(true);
+            }
         }
     }
-    Err(TS_PORT.into())
+    Ok(false)
+}
+
+async fn should_auto_open(serve: &ServeAddressConfig, backend: &Path) -> Result<bool> {
+    let target = backend_target(backend)?;
+    // Serve is the source of truth even without login or HTTPS certificates.
+    // If it cannot be read, we cannot infer that setup has not happened.
+    let result =
+        tokio::time::timeout(ADDRESS_LOOKUP_TIMEOUT, read_serve_config(&serve.local)).await;
+    let Ok(Ok((_, cfg))) = result else {
+        return Ok(false);
+    };
+    Ok(!has_unix_route(&cfg, &candidate_ports(serve.port), &target).unwrap_or(true))
 }
 
 async fn read_serve_config(local: &LocalApi) -> Result<(HeaderMap, Value)> {
@@ -723,7 +766,8 @@ pub async fn configured_url(
 ) -> Result<Option<String>> {
     let (_, previous) = read_serve_config(&serve.local).await?;
     Ok(
-        existing_port(&previous, host, serve.port, &backend_target(backend)?)?
+        scan_ports(&previous, host, serve.port, &backend_target(backend)?)?
+            .0
             .map(|port| https_url(host, port)),
     )
 }
@@ -737,7 +781,7 @@ async fn lookup_listener(serve: &ServeAddressConfig, backend: &Path) -> Result<O
     .context("timed out looking up Tailscale Serve")?
 }
 
-async fn check_serve_write(local: &LocalApi) -> Result<()> {
+pub async fn check_serve_write(local: &LocalApi) -> Result<()> {
     // check-prefs requires LocalAPI write permission, but does not change prefs or Serve.
     let (status, _, body) = local
         .call("/localapi/v0/check-prefs", Some((b"{}".to_vec(), None)))
@@ -768,39 +812,176 @@ async fn apply_serve(local: &LocalApi, config: &Value, etag: &str) -> Result<()>
 }
 
 async fn start_phone_gateway(config: &Config) -> Result<()> {
-    start(config).await.context(GATEWAY)?;
-    let status = ask(config, "status").await.context(GATEWAY)?;
-    let (running, _) = running_status(&status).context(GATEWAY)?;
+    let failed = || {
+        GATEWAY.with_fix("The gateway could not be started or did not answer after startup. Check gateway.log and the herdr socket, then retry.")
+    };
+    start(config).await.with_context(failed)?;
+    let status = ask(config, "status").await.with_context(failed)?;
+    let (running, _) = running_status(&status).with_context(failed)?;
     ensure!(running == fingerprint().await.context(BUILD)?, BUILD);
     Ok(())
 }
 
-async fn verify_phone_url(url: &str, dist: &Path) -> Result<()> {
+pub struct PhoneEndpoint {
+    host: String,
+    port: u16,
+    ips: Vec<IpAddr>,
+}
+
+pub struct ServePlan {
+    pub endpoint: PhoneEndpoint,
+    pub update: Option<(Value, String)>,
+}
+
+impl PhoneEndpoint {
+    fn url(&self) -> String {
+        https_url(&self.host, self.port)
+    }
+
+    fn check_ips(&self) -> Result<()> {
+        ensure!(!self.ips.is_empty(), TS_VERIFY.with_fix("LocalAPI did not report any address for this node. Check that Tailscale is connected, then retry."));
+        Ok(())
+    }
+
+    fn client(&self, builder: reqwest::ClientBuilder) -> Result<reqwest::Client> {
+        self.check_ips()?;
+        let addresses: Vec<_> = self
+            .ips
+            .iter()
+            .map(|ip| SocketAddr::new(*ip, self.port))
+            .collect();
+        builder
+            .resolve_to_addrs(&self.host, &addresses)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(18))
+            .timeout(Duration::from_secs(20))
+            .build()
+            .context(TS_VERIFY)
+    }
+}
+
+pub async fn serve_plan(
+    serve: &ServeAddressConfig,
+    backend: &Path,
+    status: &Status,
+    host: String,
+) -> Result<ServePlan> {
+    let (headers, previous) = read_serve_config(&serve.local).await?;
+    let target = backend_target(backend)?;
+    let (port, update) = plan_serve(previous, &host, serve.port, &target)?;
+    let update = update
+        .map(|value| {
+            let etag = headers
+                .get("etag")
+                .and_then(|etag| etag.to_str().ok())
+                .filter(|etag| !etag.trim().is_empty())
+                .context(TS_CONFIG)?;
+            Ok::<_, anyhow::Error>((value, etag.to_owned()))
+        })
+        .transpose()?;
+    let ips = status
+        .local
+        .as_ref()
+        .and_then(|node| node.ips.clone())
+        .unwrap_or_default();
+    Ok(ServePlan {
+        endpoint: PhoneEndpoint { host, port, ips },
+        update,
+    })
+}
+
+pub async fn verify_phone_url(endpoint: &PhoneEndpoint, dist: &Path, control: &Path) -> Result<()> {
+    verify_phone_url_with_client(endpoint, dist, control, reqwest::Client::builder(), 3).await
+}
+
+async fn verify_phone_url_with_client(
+    endpoint: &PhoneEndpoint,
+    dist: &Path,
+    control: &Path,
+    builder: reqwest::ClientBuilder,
+    attempts: usize,
+) -> Result<()> {
     use sha2::{Digest, Sha256};
 
     let index = tokio::fs::read(dist.join("index.html"))
         .await
         .context(FRONTEND)?;
-    let expected = hex::encode(Sha256::digest(&index));
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(15))
-        .build()
-        .context(TS_VERIFY)?;
-    let mut response = client
-        .get(format!("{url}/api/build"))
-        .send()
-        .await
-        .context(TS_VERIFY)?;
-    ensure!(response.status().is_success(), TS_VERIFY);
+    let expected_id = hex::encode(Sha256::digest(&index));
+    let client = endpoint.client(builder)?;
+    let url = format!("{}/api/build", endpoint.url());
+    for attempt in 0..attempts {
+        let challenge = crate::ask_at(control, "probe").await.context(GATEWAY)?;
+        let (key, expected_nonce) = challenge.split_once(' ').filter(|(key, nonce)| {
+            [*key, *nonce].into_iter().all(|part| part.len() == 32 && part.bytes().all(|byte| byte.is_ascii_hexdigit())) && key != nonce
+        }).context(TS_VERIFY.with_fix("The gateway did not issue an HTTPS probe. Check for concurrent setup attempts or restart the gateway with this build."))?;
+        match request_probe(&client, &url, key, &expected_id, expected_nonce).await {
+            Ok(()) => return Ok(()),
+            Err(error) if error.is::<RetryProbe>() && attempt + 1 < attempts => {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(TS_VERIFY.into())
+}
+
+#[derive(Debug)]
+struct RetryProbe;
+
+impl std::fmt::Display for RetryProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the HTTPS request did not complete")
+    }
+}
+
+impl std::error::Error for RetryProbe {}
+
+async fn request_probe(
+    client: &reqwest::Client,
+    url: &str,
+    key: &str,
+    id: &str,
+    nonce: &str,
+) -> Result<()> {
+    let timeout = || {
+        TS_VERIFY.with_fix("The HTTPS request timed out. First certificate issuance can take longer; wait and retry, and check Tailscale connectivity and policy.")
+    };
+    let mut response = client.get(url).query(&[("probe", key)]).send().await.map_err(|error| {
+        let issue = if error.is_timeout() { timeout() } else {
+            TS_VERIFY.with_fix("Could not connect with a valid HTTPS certificate. Check the local Tailscale listener, access policy and certificate status; first issuance can take time.")
+        };
+        anyhow::Error::new(error.without_url()).context(RetryProbe).context(issue)
+    })?;
+    let status = response.status();
+    let status_error = || anyhow::anyhow!("HTTPS responded with {status}");
+    if status.is_server_error() {
+        return Err(status_error()
+            .context(RetryProbe)
+            .context(TS_VERIFY.with_fix(
+                "Serve could not reach the gateway. Check the route target and gateway.log.",
+            )));
+    }
+    if !status.is_success() {
+        let issue = if matches!(status.as_u16(), 401 | 403) {
+            TS_VERIFY.with_fix("The HTTPS request was refused. Check the tailnet access policy and Serve's forwarded identity.")
+        } else {
+            TS_VERIFY.with_fix("The HTTPS route did not return a build probe. Check that Serve points to this gateway's Unix socket.")
+        };
+        return Err(status_error().context(issue));
+    }
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.context(TS_VERIFY)? {
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        anyhow::Error::new(error.without_url())
+            .context(RetryProbe)
+            .context(timeout())
+    })? {
         ensure!(body.len().saturating_add(chunk.len()) <= 1024, TS_VERIFY);
         body.extend_from_slice(&chunk);
     }
     let result: Value = serde_json::from_slice(&body).context(TS_VERIFY)?;
-    ensure!(result["id"].as_str() == Some(&expected), TS_VERIFY);
+    ensure!(result["id"].as_str() == Some(id) && result["nonce"].as_str() == Some(nonce),
+        TS_VERIFY.with_fix("The response did not prove it came from this gateway instance and frontend build. Check the Serve route target and restart the matching gateway build."));
     Ok(())
 }
 
@@ -816,74 +997,141 @@ pub async fn phone(config: &Config, manual_code: bool, setup_pane: bool) -> Resu
         report_noninteractive_phone();
         return Ok(());
     }
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout();
+    phone_with_io(
+        config,
+        manual_code,
+        setup_pane,
+        &mut input,
+        &mut output,
+        start_phone_gateway,
+        verify_phone_url,
+    )
+    .await
+}
+
+fn prompt(input: &mut impl BufRead, output: &mut impl Write, message: &str) -> Result<String> {
+    write!(output, "{message}")?;
+    output.flush()?;
+    let mut answer = String::new();
+    input.read_line(&mut answer)?;
+    Ok(answer)
+}
+
+async fn phone_with_io(
+    config: &Config,
+    manual_code: bool,
+    setup_pane: bool,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+    start_gateway: impl AsyncFnOnce(&Config) -> Result<()>,
+    verify: impl AsyncFnOnce(&PhoneEndpoint, &Path, &Path) -> Result<()>,
+) -> Result<()> {
     let serve = &config.serve;
     let status = tailscale_status(&serve.local).await?;
     let host = tailscale_host(&status)?;
     check_https(&status, &host)?;
-    let (headers, previous) = read_serve_config(&serve.local).await?;
-    let target = backend_target(&config.backend())?;
-    let (port, update) = plan_serve(previous, &host, serve.port, &target)?;
-    let url = https_url(&host, port);
+    let backend = config.backend();
+    let plan = serve_plan(serve, &backend, &status, host).await?;
+    let url = plan.endpoint.url();
     ensure!(config.dist.join("index.html").is_file(), FRONTEND);
-    if let Some(new) = update {
-        let etag = headers
-            .get("etag")
-            .and_then(|etag| etag.to_str().ok())
-            .filter(|etag| !etag.trim().is_empty())
-            .context(TS_CONFIG)?;
+    plan.endpoint.check_ips()?;
+    let changed = if let Some((new, etag)) = plan.update {
         check_serve_write(&serve.local).await?;
-        println!("Add a tailnet-only HTTPS listener at {url} for beardr ({target})?");
-        print!("Existing listeners will not be changed. Type yes to confirm: ");
-        io::stdout().flush()?;
-        let mut input = String::new();
-        io::stdin().read_line(&mut input)?;
-        if input.trim() != "yes" {
-            println!("No Serve settings changed.");
+        let target = backend_target(&backend)?;
+        writeln!(
+            output,
+            "Add a tailnet-only HTTPS listener at {url} for beardr ({target})?"
+        )?;
+        let answer = prompt(
+            input,
+            output,
+            "Existing listeners will not be changed. Type yes to confirm: ",
+        )?;
+        if answer.trim() != "yes" {
+            writeln!(output, "No Serve settings changed.")?;
+            if setup_pane {
+                prompt(input, output, "Press Enter to close. ")?;
+            }
             return Ok(());
         }
-        start_phone_gateway(config).await?;
-        apply_serve(&serve.local, &new, etag).await?;
+        start_gateway(config).await?;
+        apply_serve(&serve.local, &new, &etag).await?;
+        true
     } else {
-        start_phone_gateway(config).await?;
+        start_gateway(config).await?;
+        false
+    };
+    writeln!(
+        output,
+        "Checking the HTTPS route. First certificate issuance can take up to a minute."
+    )?;
+    output.flush()?;
+    if let Err(err) = verify(&plan.endpoint, &config.dist, &config.control()).await {
+        if changed {
+            writeln!(output, "The new Serve listener is still configured at {url}. To remove only this listener, review `tailscale serve status` and use `tailscale serve --https={} off` for that port. Do not reset other listeners.", plan.endpoint.port)?;
+        }
+        return Err(err);
     }
-    verify_phone_url(&url, &config.dist).await?;
-    println!("\nOpen {url} on a device connected to Tailscale.");
-    if !manual_code {
-        let secret = ask(config, "qr").await?;
-        ensure!(
-            crate::auth::qr_secret_well_formed(&secret),
-            "gateway did not provide a QR secret"
-        );
+    writeln!(output, "\nOpen {url} on a device connected to Tailscale.")?;
+    if manual_code {
+        return print_manual_code(config, output).await;
+    }
+    let secret = ask(config, "qr").await?;
+    ensure!(
+        crate::auth::qr_secret_well_formed(&secret),
+        "gateway did not provide a QR secret"
+    );
+    let shown = async {
         let qr = QrCode::new(format!("{url}/#pair={secret}"))?;
-        println!(
+        writeln!(
+            output,
             "{}\nScan this QR code within 10 minutes. It can only be used once.",
             qr.render::<unicode::Dense1x2>().build()
-        );
-    }
-    if setup_pane {
-        print!("Need a manual entry code? Type code to issue one, or press Enter to close: ");
-        io::stdout().flush()?;
-        let mut input = String::new();
-        io::stdin().read_line(&mut input)?;
-        if input.trim() == "code" {
-            print_manual_code(config).await?;
-            wait_to_close()?;
+        )?;
+        if setup_pane {
+            let answer = prompt(
+                input,
+                output,
+                "Type code for manual entry, or press Enter to close and revoke this QR: ",
+            )?;
+            if answer.trim() == "code" {
+                print_manual_code(config, output).await?;
+                prompt(input, output, "Press Enter to close. ")?;
+            }
+        } else {
+            writeln!(
+                output,
+                "For manual entry, run this command again with --code."
+            )?;
         }
-    } else if manual_code {
-        print_manual_code(config).await?;
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    if setup_pane || shown.is_err() {
+        let revoke = ask(config, &format!("qr-revoke {secret}")).await;
+        shown?;
+        ensure!(
+            revoke.context("could not revoke the unused QR secret")? == "ok",
+            "could not revoke the unused QR secret"
+        );
     } else {
-        println!("For manual entry, run this command again with --code.");
+        shown?;
     }
     Ok(())
 }
 
-async fn print_manual_code(config: &Config) -> Result<()> {
+async fn print_manual_code(config: &Config, output: &mut impl Write) -> Result<()> {
     let code = ask(config, "code").await?;
     ensure!(
         code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()),
         "gateway did not provide a manual entry code"
     );
-    println!("Manual entry code: {code} (valid for 10 minutes; single use)\n");
+    writeln!(
+        output,
+        "Manual entry code: {code} (valid for 10 minutes; single use)\n"
+    )?;
     Ok(())
 }
 
@@ -961,14 +1209,12 @@ mod tests {
         let backend = dir.path().join("http.sock");
         let target = format!("unix:{}", backend.display());
         let listener_config = |port: u16, target: &str| {
-            configure(
+            configure_free_port(
                 Value::Null,
                 &format!("pc.example.ts.net:{port}"),
                 port,
                 target,
             )
-            .unwrap()
-            .unwrap()
         };
         for (state, port, serve_config, expected) in [
             (
@@ -1035,9 +1281,7 @@ mod tests {
         let listener = UnixListener::bind(&socket).unwrap();
         let backend = dir.path().join("http.sock");
         let target = format!("unix:{}", backend.display());
-        let config = configure(Value::Null, "pc.example.ts.net:443", 443, &target)
-            .unwrap()
-            .unwrap();
+        let config = configure_free_port(Value::Null, "pc.example.ts.net:443", 443, &target);
         let second_requested = Arc::new(AtomicBool::new(false));
         let second = second_requested.clone();
         let delay = ADDRESS_LOOKUP_TIMEOUT * 2 / 3;
@@ -1184,31 +1428,44 @@ mod tests {
     }
 
     #[test]
-    fn serve_preserves_other_routes_and_refuses_port_collisions() {
+    fn serve_preserves_other_routes_and_refuses_stale_routes_or_explicit_collisions() {
         let original = json!({"TCP":{"8443":{"HTTPS":true}},"Unknown":42});
-        let host = "host.tail.ts.net:443";
+        let host = "host.tail.ts.net";
         let target = "unix:/tmp/example/http.sock";
-        let next = configure(original.clone(), host, 443, target)
+        let next = plan_serve(original.clone(), host, Some(443), target)
             .unwrap()
+            .1
             .unwrap();
         assert_eq!(next["TCP"]["8443"], original["TCP"]["8443"]);
         assert_eq!(next["Unknown"], 42);
-        assert_eq!(next["Web"][host]["Handlers"]["/"]["Proxy"], target);
-        assert!(configure(next.clone(), host, 443, target)
-            .unwrap()
-            .is_none());
-        let err = configure(next, host, 443, "unix:/other")
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains(target));
-        assert!(err.contains("unix:/other"));
-        assert!(err.contains("No settings changed"));
-        assert!(err.contains("BEARDR_HTTPS_PORT"));
-        for other in [
-            json!({"AllowFunnel":{(host):true}}),
-            json!({"Foreground":{"run":{"TCP":{"443":{"HTTPS":true}}}}}),
-        ] {
-            assert!(configure(other, host, 443, target).is_err());
-        }
+        assert_eq!(
+            next["Web"][format!("{host}:443")]["Handlers"]["/"]["Proxy"],
+            target
+        );
+        assert_eq!(
+            plan_serve(next.clone(), host, None, target).unwrap(),
+            (443, None)
+        );
+        let err = format!(
+            "{:#}",
+            plan_serve(next.clone(), host, None, "unix:/other").unwrap_err()
+        );
+        assert!(
+            err.contains(target)
+                && err.contains("unix:/other")
+                && err.contains("No settings changed"),
+            "{err}"
+        );
+        let collision = plan_serve(next, host, Some(8443), target).unwrap_err();
+        assert!(collision.is::<PortOccupied>() && collision.is::<Issue>());
+        let malformed = plan_serve(json!({"Web":42}), host, None, target).unwrap_err();
+        assert_eq!(
+            malformed.downcast_ref::<Issue>().unwrap().code,
+            TS_CONFIG.code
+        );
     }
 }
+
+#[cfg(test)]
+#[path = "plugin_setup_tests.rs"]
+mod setup_tests;
