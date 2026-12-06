@@ -61,6 +61,15 @@ Android는 성공한 단계를 `dns_ok`, `tcp_ok`, `tls_ok`, `auth_ok`, `version
 | `rate_limited` | 직접 입력 코드의 시도 한도를 넘었습니다. 잠시 뒤 다시 시도하세요. |
 | `identity_rate_limited` | 게이트웨이가 해당 원격 신원의 요청 속도를 제한했습니다. 잠시 뒤 다시 시도하세요. |
 | `pairing_unavailable` | 게이트웨이가 페어링을 처리하지 못했습니다. 호스트의 상태 디렉터리와 권한을 확인하세요. |
+| `app_auth_unsupported` | 이 게이트웨이에서 앱 인증 v1을 확인할 수 없습니다. 앱과 게이트웨이를 업데이트하세요. 쿠키로 대체하지 않습니다. |
+| `device_key_unavailable` | 기기에서 서명 키를 만들거나 읽지 못했습니다. 기기 키 저장소를 확인한 뒤 새 QR이나 코드로 페어링하세요. |
+| `invalid_app_request`, `invalid_device_key`, `app_body_digest_mismatch` | 앱 인증 요청의 형식, 공개키 또는 본문 다이제스트가 맞지 않습니다. 앱과 게이트웨이 버전을 확인하세요. |
+| `app_nonce_invalid` | 일회용 요청 값이 만료됐거나 이미 소비됐습니다. 새 값을 받아 다시 서명하세요. 결과가 불명확한 변경 요청이나 터미널 입력은 자동으로 재전송하지 않습니다. |
+| `app_clock_skew` | 서명 시각이 서버 UTC와 30초 넘게 차이 납니다. 앱은 유효한 TLS 응답의 `error.server_time`으로 해당 연결의 시각만 보정합니다. |
+| `pairing_not_open` | 해당 주소에 유효한 QR이나 직접 입력 코드가 없습니다. 호스트에서 새로 발급하세요. |
+| `app_rate_limited` | 앱 인증 요청, 일회용 값 또는 등록 수가 상한에 도달했습니다. `Retry-After` 이후에 다시 시도하세요. 등록 한도가 찼다면 쓰지 않는 기기를 해지하세요. |
+| `app_auth_unavailable` | 게이트웨이 시계 또는 앱 기기 저장소를 사용할 수 없습니다. 호스트에서 UTC, 상태 디렉터리와 쓰기 권한을 확인하세요. |
+| `tls_pin_mismatch` | LAN TLS 지문이 저장한 값과 다릅니다. 주소와 지문을 호스트에서 직접 확인하세요. |
 | `pairing_cookie_missing` | 페어링 응답에 사용할 수 있는 기기 인증 쿠키가 없습니다. 호스트 설정을 확인하세요. |
 | `credential_store_failed` | 기기 저장소에서 자격을 읽거나 쓰거나 삭제할 수 없습니다. 호스트를 다시 페어링하세요. |
 | `herdr_unavailable` | 게이트웨이가 herdr 세션에 연결할 수 없습니다. 호스트에서 herdr가 실행 중인지 확인하세요. |

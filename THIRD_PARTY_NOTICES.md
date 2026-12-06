@@ -15,6 +15,7 @@ beardr 자체 코드는 [MIT 라이선스](LICENSE)를 따른다. 아래 표는 
 
 ## 게이트웨이 바이너리 배포
 
+- 게이트웨이의 앱 인증은 RustCrypto `p256` 0.13과 `sha2`(MIT 또는 Apache-2.0), `subtle`(BSD-3-Clause)을 사용한다. HTTP 본문 프레임에는 `http-body-util`(MIT)을 사용한다. 잠금 파일에 있던 의존성이며, 릴리스에는 아래 Rust 라이선스 목록이 포함된다.
 - `BUNDLED-RUST-LICENSES.md`는 빌드 대상과 기능에 맞는 Rust 의존성 목록 및 라이선스 원문을 cargo-about으로 생성한 파일이다.
 - `frontend/dist/BUNDLED-NPM-LICENSES.md`는 실제 웹 번들에 들어간 npm 패키지의 버전과 라이선스를 Vite가 생성한 파일이다. 웹 글꼴과 같이 JavaScript 모듈 밖에서 제공하는 파일의 고지는 위 표의 위치에 함께 들어 있다.
 - `OPENSSL-LICENSE.txt`에는 정적으로 링크한 OpenSSL의 라이선스 원문을 싣는다. Linux에는 `MUSL-COPYRIGHT.txt`도 함께 싣는다.
