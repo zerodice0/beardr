@@ -9,15 +9,16 @@ export function normalizeCode(text: string): string | undefined {
   return /^[0-9]{6}$/.test(code) ? code : undefined;
 }
 
-export function takePairCode(): string | undefined {
+export function takePairSecret(): string | undefined {
   const url = new URL(location.href);
   const fragment = new URLSearchParams(url.hash.slice(1));
-  if (!fragment.has('pair')) return;
-  const code = normalizeCode(fragment.get('pair') ?? '');
+  const values = fragment.getAll('pair');
+  if (values.length === 0) return;
   fragment.delete('pair');
   url.hash = fragment.toString();
   history.replaceState(history.state, '', url);
-  return code;
+  const secret = values[0];
+  if (values.length === 1 && secret?.length === 32 && /^[A-Za-z0-9_-]+$/.test(secret)) return secret;
 }
 
 export async function currentAccess(signal?: AbortSignal): Promise<Access | null> {
@@ -41,7 +42,7 @@ function deviceLabel(): string {
   return [os, browser].filter(Boolean).join(' / ');
 }
 
-export function waitForPairing(initialCode?: string): Promise<Access> {
+export function waitForPairing(initialSecret?: string): Promise<Access> {
   const title = byId('access-title');
   const form = byId<HTMLFormElement>('pair-form');
   const input = byId<HTMLInputElement>('pair-code');
@@ -50,10 +51,11 @@ export function waitForPairing(initialCode?: string): Promise<Access> {
   const progress = byId('pair-status');
   let busy = false;
   let retryAt = 0;
+  let queuedSecret = initialSecret;
   title.textContent = '기기 페어링';
   byId('access-status').hidden = true;
   form.hidden = false;
-  input.value = initialCode ?? '';
+  input.value = '';
 
   return new Promise(resolve => {
     function setError(text: string, invalid = false) {
@@ -64,9 +66,12 @@ export function waitForPairing(initialCode?: string): Promise<Access> {
       } else input.removeAttribute('aria-invalid');
     }
     async function pair() {
-      if (busy || Date.now() < retryAt) return;
-      const code = normalizeCode(input.value);
-      if (!code) {
+      if (busy) return;
+      const secret = queuedSecret;
+      queuedSecret = undefined;
+      if (!secret && Date.now() < retryAt) return;
+      const code = secret ? undefined : normalizeCode(input.value);
+      if (!secret && !code) {
         setError('코드의 숫자 6자리를 모두 입력하세요.', true);
         input.focus();
         return;
@@ -80,31 +85,38 @@ export function waitForPairing(initialCode?: string): Promise<Access> {
       try {
         await apiRequest('devices/pair', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ code, label: deviceLabel() }),
+          body: JSON.stringify({ code, secret, label: deviceLabel() }),
         });
         const access = await currentAccess();
         if (access) {
-          window.removeEventListener('hashchange', newCode);
+          window.removeEventListener('hashchange', newSecret);
+          queuedSecret = undefined;
           input.value = '';
           resolve(access);
           return;
         }
-        problem = '인증이 저장되지 않았습니다. 브라우저에서 쿠키를 허용한 뒤 새 코드를 사용하세요.';
+        problem = '인증이 저장되지 않았습니다. 브라우저에서 쿠키를 허용한 뒤 다시 페어링하세요.';
       } catch (error) {
         if (error instanceof GatewayError && error.code === 'invalid_code') {
           invalid = true;
           const left = error.attemptsRemaining;
-          problem = left === 0 ? '코드를 더 이상 사용할 수 없습니다. PC에서 Phone setup을 열어 새 코드를 받으세요.'
+          problem = left === 0 ? '코드를 더 이상 사용할 수 없습니다. PC에서 Phone setup을 열어 새 직접 입력 코드를 발급하세요.'
             : left === undefined ? '코드가 틀렸거나 만료되었습니다. PC에서 코드를 확인하세요.'
               : `코드가 틀렸습니다. ${left}회 더 시도할 수 있습니다.`;
+        } else if (error instanceof GatewayError && error.code === 'invalid_qr_secret') {
+          problem = 'QR을 더 이상 사용할 수 없습니다. PC에서 Phone setup을 열어 새 QR을 스캔하세요.';
+        } else if (error instanceof GatewayError && error.status === 429 && secret) {
+          problem = 'Tailscale 신원 조회가 제한되었습니다. 잠시 후 QR을 다시 스캔하세요.';
         } else if (error instanceof GatewayError && error.status === 429) {
           const seconds = error.retryAfter ?? 1;
           retryAt = Date.now() + seconds * 1000;
           problem = '시도 횟수가 제한되었습니다.';
           progress.textContent = `${seconds}초 뒤에 다시 시도할 수 있습니다.`;
           window.setTimeout(() => {
-            submit.disabled = false;
-            progress.textContent = '다시 시도할 수 있습니다.';
+            if (!busy) {
+              submit.disabled = false;
+              progress.textContent = '다시 시도할 수 있습니다.';
+            }
           }, seconds * 1000);
         } else if (error instanceof GatewayError && error.status === 401) {
           problem = '이 기기의 Tailscale 신원을 확인할 수 없습니다. 연결 상태를 확인하세요.';
@@ -118,18 +130,18 @@ export function waitForPairing(initialCode?: string): Promise<Access> {
         }
       }
       setError(problem, invalid);
+      if (queuedSecret) void pair();
     }
-    function newCode() {
-      const code = takePairCode();
-      if (!code) return;
-      input.value = code;
-      setError('');
+    function newSecret() {
+      const secret = takePairSecret();
+      if (!secret) return;
+      queuedSecret = secret;
       void pair();
     }
-    window.addEventListener('hashchange', newCode);
+    window.addEventListener('hashchange', newSecret);
     input.addEventListener('input', () => setError(''));
     form.addEventListener('submit', event => { event.preventDefault(); void pair(); });
-    if (initialCode) void pair();
+    if (queuedSecret) void pair();
     else input.focus();
   });
 }
@@ -165,7 +177,7 @@ export function manageDevices() {
     button.setAttribute('aria-haspopup', 'dialog');
     button.addEventListener('click', () => {
       pending = { device, row, button };
-      byId('revoke-info').textContent = `${device.label} 기기의 연결을 끊습니다. 다시 연결하려면 새 코드로 페어링해야 합니다.`;
+      byId('revoke-info').textContent = `${device.label} 기기의 연결을 끊습니다. 다시 연결하려면 새 QR 또는 직접 입력 코드로 페어링해야 합니다.`;
       revokeError.textContent = '';
       confirm.showModal();
     });

@@ -24,7 +24,7 @@ type PrepareGateway = (fixture: {
 }) => Promise<void>;
 
 export async function withGateway<T>(evidence: string, run: (fixture: {
-  origin: string; root: string; paneCwd: string; issueCode(): Promise<string>; herdr(...args: string[]): string;
+  origin: string; root: string; paneCwd: string; issueCode(): Promise<string>; issueQr(): Promise<string>; herdr(...args: string[]): string;
   rpc(method: string, params: object): Promise<unknown>;
   killGateway(): Promise<void>; stopGateway(): Promise<void>; startGateway(): Promise<void>;
 }) => Promise<T>, prepare?: PrepareGateway, temporaryDirectory = tmpdir()) {
@@ -191,16 +191,16 @@ print('\\r\\n19048375')
     await once(proxy, 'listening');
     const address = proxy.address();
     if (!address || typeof address === 'string') throw new Error('HTTPS fixture did not start');
-    function issueCode() {
+    function issueCredential(command: 'code' | 'qr') {
       return new Promise<string>((resolve, reject) => {
         const socket = connect(join(state, 'ctl.sock'));
         track(socket);
         let output = '';
         socket.on('error', reject);
-        socket.setTimeout(2000, () => socket.destroy(new Error('Code request timed out')));
+        socket.setTimeout(2000, () => socket.destroy(new Error('Pairing credential request timed out')));
         socket.on('data', chunk => { output += chunk.toString(); });
         socket.on('end', () => resolve(output.trim()));
-        socket.write('code\n');
+        socket.write(`${command}\n`);
       });
     }
     async function stopGateway() {
@@ -234,7 +234,8 @@ print('\\r\\n19048375')
         socket.write(JSON.stringify({ id: 'graphics-fixture', method, params }) + '\n');
       });
     }
-    const result = await run({ origin: `beardr.test.ts.net:${address.port}`, root, paneCwd, issueCode, rpc, killGateway, stopGateway, startGateway,
+    const result = await run({ origin: `beardr.test.ts.net:${address.port}`, root, paneCwd,
+      issueCode: () => issueCredential('code'), issueQr: () => issueCredential('qr'), rpc, killGateway, stopGateway, startGateway,
       herdr: (...args) => execFileSync('herdr', ['--session', name, ...args], { env, timeout: 3000, encoding: 'utf8' }) });
     // Verify the control command stops the gateway and removes its sockets.
     await stopGateway();

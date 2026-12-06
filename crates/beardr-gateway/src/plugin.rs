@@ -549,7 +549,7 @@ fn configure(mut value: Value, host_port: &str, port: u16, target: &str) -> Resu
 }
 
 pub async fn phone_setup(config: &Config) -> Result<()> {
-    let result = phone(config).await;
+    let result = phone(config, false, true).await;
     if io::stdin().is_terminal() {
         if let Err(err) = &result {
             eprintln!("Phone setup did not complete: {err:#}");
@@ -637,7 +637,7 @@ async fn configured_address_line(serve: &ServeAddressConfig, backend: &Path) -> 
     ))
 }
 
-pub async fn phone(config: &Config) -> Result<()> {
+pub async fn phone(config: &Config, manual_code: bool, setup_pane: bool) -> Result<()> {
     if !phone_interactive() {
         report_noninteractive_phone();
         return Ok(());
@@ -672,13 +672,42 @@ pub async fn phone(config: &Config) -> Result<()> {
             .await?;
         ensure!(status.is_success(), "Tailscale did not add the listener ({status}); check HTTPS permissions or rerun setup if Serve changed");
     }
+    println!("\nOpen {url} on a device connected to Tailscale.");
+    if !manual_code {
+        let secret = ask(config, "qr").await?;
+        ensure!(
+            crate::auth::qr_secret_well_formed(&secret),
+            "gateway did not provide a QR secret"
+        );
+        let qr = QrCode::new(format!("{url}/#pair={secret}"))?;
+        println!(
+            "{}\nScan this QR code within 10 minutes. It can only be used once.",
+            qr.render::<unicode::Dense1x2>().build()
+        );
+    }
+    if setup_pane {
+        print!("Need a manual entry code? Type code to issue one, or press Enter to close: ");
+        io::stdout().flush()?;
+        let mut input = String::new();
+        io::stdin().read_line(&mut input)?;
+        if input.trim() == "code" {
+            print_manual_code(config).await?;
+        }
+    } else if manual_code {
+        print_manual_code(config).await?;
+    } else {
+        println!("For manual entry, run this command again with --code.");
+    }
+    Ok(())
+}
+
+async fn print_manual_code(config: &Config) -> Result<()> {
     let code = ask(config, "code").await?;
     ensure!(
         code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()),
-        "gateway did not provide a pairing code"
+        "gateway did not provide a manual entry code"
     );
-    let qr = QrCode::new(format!("{url}/#pair={code}"))?;
-    println!("\nOpen {url} on a device connected to Tailscale.\n{}\nPairing code: {code} (valid for 10 minutes; single use)\n", qr.render::<unicode::Dense1x2>().build());
+    println!("Manual entry code: {code} (valid for 10 minutes; single use)\n");
     Ok(())
 }
 

@@ -408,8 +408,10 @@ async fn session(State(app): State<Shared>, request: TailscaleRequest) -> Respon
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Pair {
-    code: String,
+    code: Option<String>,
+    secret: Option<String>,
     #[serde(default)]
     label: String,
 }
@@ -422,21 +424,31 @@ async fn pair(
     if !request.same_origin() {
         return forbidden();
     }
+    let (code, secret) = match (input.code, input.secret) {
+        (Some(code), None) => (Some(code), None),
+        (None, Some(secret)) => (None, Some(secret)),
+        _ => return error(StatusCode::BAD_REQUEST, "invalid_pairing_credential"),
+    };
     let (ip, node, _) = match app.identify(&request).await {
         Ok(identity) => identity,
         Err(err) => return err.response(),
     };
-    let result = app
-        .auth
-        .lock()
-        .unwrap()
-        .pair(ip, node, &input.code, &input.label, Instant::now());
+    let result = {
+        let mut auth = app.auth.lock().unwrap();
+        let now = Instant::now();
+        match (code, secret) {
+            (Some(code), _) => auth.pair(ip, node, &code, &input.label, now),
+            (_, Some(secret)) => auth.pair_qr(node, &secret, &input.label, now),
+            _ => unreachable!(),
+        }
+    };
     match result {
         Ok(token) => (StatusCode::NO_CONTENT, [(header::SET_COOKIE, format!("{COOKIE_NAME}={token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age={COOKIE_AGE}"))]).into_response(),
         Err(PairError::Invalid { attempts_remaining }) => (
             StatusCode::UNAUTHORIZED,
             Json(json!({"error": {"code": "invalid_code", "attemptsRemaining": attempts_remaining}})),
         ).into_response(),
+        Err(PairError::InvalidQr) => error(StatusCode::UNAUTHORIZED, "invalid_qr_secret"),
         Err(PairError::Storage) => error(StatusCode::SERVICE_UNAVAILABLE, "pairing_unavailable"),
         Err(PairError::RateLimited(seconds)) => {
             let mut response = error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");

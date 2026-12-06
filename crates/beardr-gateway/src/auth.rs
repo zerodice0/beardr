@@ -7,6 +7,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use rand::{rngs::OsRng, Rng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -17,6 +18,13 @@ use crate::host::NodeIdentity;
 pub const TTL: Duration = Duration::from_secs(600);
 pub const COOKIE_AGE: u64 = 31_536_000;
 pub const COOKIE_NAME: &str = "__Host-beardr_device";
+
+pub fn qr_secret_well_formed(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -72,9 +80,15 @@ struct Code {
     failures: u8,
 }
 
+struct QrSecret {
+    hash: [u8; 32],
+    expires: Instant,
+}
+
 #[derive(Debug)]
 pub enum PairError {
     Invalid { attempts_remaining: u8 },
+    InvalidQr,
     RateLimited(u64),
     Storage,
 }
@@ -89,6 +103,7 @@ pub struct Auth {
     path: PathBuf,
     devices: Vec<Stored>,
     pending: Option<Code>,
+    qr: Option<QrSecret>,
     rates: HashMap<IpAddr, (u32, Instant)>,
     shared: VecDeque<Instant>,
 }
@@ -104,6 +119,7 @@ impl Auth {
             path,
             devices,
             pending: None,
+            qr: None,
             rates: HashMap::new(),
             shared: VecDeque::new(),
         })
@@ -117,6 +133,37 @@ impl Auth {
             failures: 0,
         });
         value
+    }
+
+    pub fn issue_qr(&mut self, now: Instant) -> String {
+        let mut bytes = [0; 24];
+        OsRng.fill_bytes(&mut bytes);
+        let secret = URL_SAFE_NO_PAD.encode(bytes);
+        self.qr = Some(QrSecret {
+            hash: digest(&secret),
+            expires: now + TTL,
+        });
+        secret
+    }
+
+    pub fn pair_qr(
+        &mut self,
+        node: NodeIdentity,
+        secret: &str,
+        label: &str,
+        now: Instant,
+    ) -> Result<String, PairError> {
+        if !qr_secret_well_formed(secret)
+            || !self
+                .qr
+                .as_ref()
+                .is_some_and(|qr| now < qr.expires && bool::from(qr.hash.ct_eq(&digest(secret))))
+        {
+            return Err(PairError::InvalidQr);
+        }
+        let token = self.add_device(node, label)?;
+        self.qr = None;
+        Ok(token)
     }
 
     fn save(&self, devices: &[Stored]) -> io::Result<()> {
@@ -196,6 +243,13 @@ impl Auth {
             );
             return Err(PairError::Invalid { attempts_remaining });
         }
+        let token = self.add_device(node, label)?;
+        self.pending = None;
+        self.rates.remove(&ip);
+        Ok(token)
+    }
+
+    fn add_device(&mut self, node: NodeIdentity, label: &str) -> Result<String, PairError> {
         let token = random_hex::<32>();
         let label: String = label
             .split_whitespace()
@@ -223,8 +277,6 @@ impl Auth {
         });
         self.save(&devices).map_err(|_| PairError::Storage)?;
         self.devices = devices;
-        self.pending = None;
-        self.rates.remove(&ip);
         Ok(token)
     }
 
@@ -276,6 +328,64 @@ impl Auth {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qr_is_independent_of_manual_code_failures_and_is_single_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("devices.json");
+        let mut auth = Auth::load(file.clone()).unwrap();
+        let node = NodeIdentity {
+            stable_id: "guest".into(),
+            user: 42,
+        };
+        let t = Instant::now();
+        let ip = "100.64.0.10".parse().unwrap();
+        let qr = auth.issue_qr(t);
+        assert_eq!(URL_SAFE_NO_PAD.decode(&qr).unwrap().len(), 24);
+        assert!(matches!(
+            auth.pair(ip, node.clone(), "123456", "", t),
+            Err(PairError::Invalid {
+                attempts_remaining: 0
+            })
+        ));
+        let code = auth.issue(t);
+        for last in 11..60 {
+            assert!(matches!(
+                auth.pair(
+                    IpAddr::from([100, 64, 0, last]),
+                    node.clone(),
+                    "wrong",
+                    "",
+                    t
+                ),
+                Err(PairError::Invalid { .. })
+            ));
+        }
+        assert!(matches!(
+            auth.pair(ip, node.clone(), &code, "", t),
+            Err(PairError::RateLimited(_))
+        ));
+        assert!(matches!(
+            auth.pair_qr(node.clone(), &code, "", t),
+            Err(PairError::InvalidQr)
+        ));
+        let cookie = auth.pair_qr(node.clone(), &qr, "", t).unwrap();
+        assert!(Auth::load(file).unwrap().check(&cookie, &node).is_some());
+        assert!(matches!(
+            auth.pair_qr(node.clone(), &qr, "", t),
+            Err(PairError::InvalidQr)
+        ));
+        let old = auth.issue_qr(t);
+        let fresh = auth.issue_qr(t);
+        assert!(matches!(
+            auth.pair_qr(node.clone(), &old, "", t),
+            Err(PairError::InvalidQr)
+        ));
+        assert!(matches!(
+            auth.pair_qr(node, &fresh, "", t + TTL),
+            Err(PairError::InvalidQr)
+        ));
+    }
 
     #[test]
     fn code_expiry_invalidation_backoff_and_persistent_revocation() {

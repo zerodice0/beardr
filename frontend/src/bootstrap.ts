@@ -1,6 +1,6 @@
 import { byId } from './editor.ts';
 import { showStartupError, start } from './main.ts';
-import { currentAccess, manageDevices, takePairCode, waitForPairing } from './web-access.ts';
+import { currentAccess, manageDevices, takePairSecret, waitForPairing } from './web-access.ts';
 import { WebSocketTransport } from './web-transport.ts';
 
 function showWorkbench() {
@@ -10,7 +10,7 @@ function showWorkbench() {
 }
 
 async function boot() {
-  const qrCode = takePairCode();
+  const qrSecret = takePairSecret();
   const mode = new URLSearchParams(location.search).get('transport');
   const demo = mode === 'fake' || (import.meta.env.DEV && mode !== 'websocket');
   if (demo) {
@@ -20,7 +20,7 @@ async function boot() {
     await start(new FakeTransport(), { demo: true }).catch(showStartupError);
     return;
   }
-  const access = await currentAccess() ?? await waitForPairing(qrCode);
+  const access = await currentAccess() ?? await waitForPairing(qrSecret);
   showWorkbench();
   if (access.role === 'owner') manageDevices();
   await start(new WebSocketTransport(), {

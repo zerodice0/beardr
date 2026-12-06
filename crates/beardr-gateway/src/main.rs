@@ -413,6 +413,7 @@ async fn control(listener: UnixListener, app: Arc<App>, status: String) {
                     }
                     "stop\n" => "stopping".into(),
                     "code\n" => app.auth.lock().unwrap().issue(Instant::now()),
+                    "qr\n" => app.auth.lock().unwrap().issue_qr(Instant::now()),
                     _ => "invalid".into(),
                 };
                 let write = socket.write_all(format!("{response}\n").as_bytes()).await;
@@ -572,6 +573,16 @@ async fn wait_stopped(socket: &Path, limit: Duration) -> Result<()> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let command = env::args().nth(1).unwrap_or_else(|| "run".into());
+    let manual_code = if command == "phone" {
+        let mut options = env::args().skip(2);
+        match (options.next().as_deref(), options.next()) {
+            (None, None) => false,
+            (Some("--code"), None) => true,
+            _ => bail!("usage: beardr-gateway phone [--code]"),
+        }
+    } else {
+        false
+    };
     if command == "frontend-build" {
         plugin::frontend_build()?;
         plugin::report_frontend_build().await;
@@ -614,7 +625,7 @@ async fn main() -> Result<()> {
             plugin::report_address(&config.serve, &config.backend()).await;
             Ok(())
         }
-        "phone" => plugin::phone(&config).await,
+        "phone" => plugin::phone(&config, manual_code, false).await,
         "phone-setup" => plugin::phone_setup(&config).await,
         _ => bail!("usage: beardr-gateway [run|start|stop|status|phone]"),
     }

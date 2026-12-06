@@ -84,7 +84,7 @@ async function pasteImage(page: Page, source: 'paste' | 'beforeinput') {
 
 const isImageUpload = (url: URL) => url.pathname === '/api/pane/image';
 
-await withGateway(evidence, async ({ origin, issueCode, paneCwd, root, herdr, killGateway, stopGateway, startGateway }) => {
+await withGateway(evidence, async ({ origin, issueCode, issueQr, paneCwd, root, herdr, killGateway, stopGateway, startGateway }) => {
   async function uploaded(page: Page, select: () => Promise<void>) {
     const response = page.waitForResponse(response => response.request().method() === 'POST' &&
       isImageUpload(new URL(response.url())));
@@ -469,18 +469,20 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, root, herdr, ki
     await installPasteModeFixture(mobile, mobilePasteMarker);
     mobile.on('pageerror', error => errors.push(error.message));
     const deviceFrames = observe(mobile);
+    const secret = await issueQr();
+    assert.match(secret, /^[A-Za-z0-9_-]{32}$/);
     const code = await issueCode();
     assert.match(code, /^\d{6}$/);
     const deviceUrl = `https://device.${origin}/`;
-    await mobile.goto(deviceUrl);
+    await mobile.goto(`${deviceUrl}#pair=${code}`); // An old six-digit QR must not submit the live manual code.
+    assert.equal(new URL(mobile.url()).hash, '');
     await mobile.getByRole('heading', { name: '기기 페어링' }).waitFor();
     await mobile.locator('#pair-code').fill(code === '000000' ? '111111' : '000000');
     await mobile.getByRole('button', { name: '기기 연결' }).click();
     await mobile.getByText('코드가 틀렸습니다. 4회 더 시도할 수 있습니다.').waitFor();
     await mobile.screenshot({ path: `${evidence}pair-390x844.png` });
-    // Honor the real pair endpoint's first-failure backoff before exercising the QR flow.
-    await pause(1050);
-    await mobile.goto(`${deviceUrl}#pair=${code}`);
+    // A QR is not a manual code attempt; do not wait out the manual backoff.
+    await mobile.goto(`${deviceUrl}#pair=${secret}`);
     await mobile.getByText('보기 중 · 입력권 대기').waitFor();
     assert.equal(new URL(mobile.url()).hash, '');
     assert.equal(await mobile.getByRole('button', { name: '페어링된 기기' }).isHidden(), true);
