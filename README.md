@@ -11,7 +11,7 @@ beardr는 herdr의 pane을 원격에서 보고 입력하는 최소 클라이언�
 herdr plugin install zerodice0/beardr --ref vX.Y.Z
 ```
 
-설치기는 체크아웃에 포함된 공개키로 서명과 아카이브를 검증합니다. 서명, 체크섬, 버전, 플랫폼, 커밋이 일치하지 않으면 설치를 중단합니다. 아카이브가 없거나 다운로드 서버에 닿을 수 없을 때만 소스에서 빌드합니다. 이때 Rust/Cargo stable, Node.js 22.12 이상과 npm, C 컴파일러, OpenSSL 개발 헤더가 필요합니다(Linux에서는 `pkg-config`도 필요합니다). 릴리스 태그가 아닌 커밋을 받았거나 Git 정보 없이 소스를 풀었다면 처음부터 소스에서 빌드합니다. 개발 체크아웃에서는 `./scripts/install-plugin.sh`를 직접 실행할 수 있습니다.
+설치기는 체크아웃에 포함된 공개키로 서명과 아카이브를 검증합니다. 서명, 체크섬, 버전, 플랫폼, 커밋이 일치하지 않으면 설치를 중단합니다. 아카이브가 없거나 다운로드 서버에 닿을 수 없을 때만 소스에서 빌드합니다. 이때 `rust-toolchain.toml`에 지정한 Rust와 Cargo, Node.js 22.12 이상과 npm, C 컴파일러, OpenSSL 개발 헤더가 필요합니다(Linux에서는 `pkg-config`도 필요합니다). 릴리스 태그가 아닌 커밋을 받았거나, 작업 트리에 수정이 있거나, Git 정보 없이 소스를 풀었다면 처음부터 소스를 빌드합니다. 개발 체크아웃에서는 `./scripts/install-plugin.sh`를 직접 실행할 수 있습니다.
 
 배포용 키 설정과 태그 보호는 [릴리스 절차](docs/release.ko.md)를 참고하세요.
 
