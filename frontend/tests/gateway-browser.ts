@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash, X509Certificate } from 'node:crypto';
 import { mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -114,8 +115,11 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, root, herdr, ki
     }
     assert.fail('The isolated shell did not record its unsubmitted input line');
   }
+  // Chromium checks the service worker's certificate separately from the page.
+  const cert = new X509Certificate(await readFile(join(root, 'cert.pem')));
+  const spki = createHash('sha256').update(cert.publicKey.export({ type: 'spki', format: 'der' })).digest('base64');
   const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH || undefined,
-    args: ['--no-proxy-server', '--host-resolver-rules=MAP *.beardr.test.ts.net 127.0.0.1', ...(process.platform === 'linux'
+    args: [`--ignore-certificate-errors-spki-list=${spki}`, '--no-proxy-server', '--host-resolver-rules=MAP *.beardr.test.ts.net 127.0.0.1', ...(process.platform === 'linux'
       ? ['--use-gl=angle', '--use-angle=gl-egl', '--ignore-gpu-blocklist', '--enable-gpu-rasterization'] : [])] });
   try {
     const errors: string[] = [];
@@ -145,6 +149,15 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, root, herdr, ki
       return gl && info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : 'unavailable';
     }));
     await owner.screenshot({ path: `${evidence}owner-1440x900.png` });
+
+    assert.equal(await owner.evaluate(async () =>
+      (await fetch('/manifest.webmanifest')).headers.get('content-type')), 'application/manifest+json');
+    await openSettings(owner);
+    const togglePush = owner.locator('#push-toggle');
+    await togglePush.waitFor();
+    await until(() => togglePush.isEnabled(), 'The service worker did not activate');
+    assert.equal(await owner.evaluate(async () => new URL((await navigator.serviceWorker.ready).active!.scriptURL).pathname), '/sw.js');
+    await closeSettings(owner);
 
     const clipSentAt = frames.sent.length;
     let releaseImage!: () => void;

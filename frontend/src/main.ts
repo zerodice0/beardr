@@ -25,6 +25,7 @@ import { hostAllowsPane, type HostStatus, type NamedId, type PaneInfo, type Stre
 import { GatewayError } from './web-transport.ts';
 import { isTransientEnd, reconnectDelay } from './reconnect.ts';
 import { bindSidebar } from './sidebar.ts';
+import { bindPushSettings, listenForPushSelection, type PushSelection } from './push.ts';
 import { workspaceRows } from './workspace-tree.ts';
 import './style.css';
 const paneList = byId('pane-tree');
@@ -130,6 +131,12 @@ function message(error: unknown): string {
 }
 
 export async function start(transport: Transport, options: { demo?: boolean; checkAccess?: () => Promise<boolean> } = {}) {
+  let pendingPush: PushSelection | undefined;
+  let selectFromPush: (() => void) | undefined;
+  if (!options.demo) {
+    listenForPushSelection(pane => { pendingPush = pane; selectFromPush?.(); });
+    bindPushSettings();
+  }
   const imageAttachment = bindImageAttachment(byId<HTMLButtonElement>('attach-image'),
     byId<HTMLInputElement>('image-picker'), byId('image-status'));
   async function readPanes() {
@@ -303,6 +310,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     } else {
       reconnectNow();
     }
+    selectFromPush?.();
   }
   document.addEventListener('visibilitychange', () => { if (document.hidden) hideTab(); else showTab(); });
   window.addEventListener('pagehide', () => hideTab(true));
@@ -989,6 +997,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
       }
       shortcuts.update(panes, hosts, fresh ?? current?.pane);
       scheduleRefresh();
+      if (pendingPush && !hidden) applyPush();
     } finally { refreshing = false; }
   }
   renderPanes();
@@ -1060,7 +1069,20 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     refresh: () => { void refreshPanes(); },
   });
   agentPicker.update(panes, hosts);
-  const firstPane = panes.find(pane => hostAllowsPane(pane.host.id, hosts));
+  function pushedPane() {
+    const target = pendingPush;
+    return target && hostAllowsPane(target.machineId, hosts)
+      ? panes.find(pane => pane.host.id === target.machineId && pane.paneId === target.paneId)
+      : undefined;
+  }
+  function applyPush() {
+    const pane = pushedPane();
+    pendingPush = undefined;
+    if (pane) choosePane(pane);
+  }
+  const pushed = pushedPane();
+  if (pushed) pendingPush = undefined;
+  const firstPane = pushed ?? panes.find(pane => hostAllowsPane(pane.host.id, hosts));
   if (firstPane) selectPane(firstPane);
   else setStatus('선택할 pane이 없습니다.');
   if (hidden) hideTab();
@@ -1070,6 +1092,12 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     onDrawerOpen: () => { void refreshPanes(); },
     onSettingsOpen: () => { settingsProfile.value = paneProfile(session?.pane.agent); },
   });
+  selectFromPush = () => {
+    if (!pendingPush || hidden) return;
+    if (pushedPane()) applyPush();
+    else void refreshPanes();
+  };
+  selectFromPush();
 }
 
 export function showStartupError(error: unknown) {

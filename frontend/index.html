@@ -6,6 +6,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="description" content="beardr로 herdr pane을 보고 입력할 수 있습니다.">
   <link rel="icon" href="data:,">
+  <link rel="manifest" href="/manifest.webmanifest">
   <title>beardr</title>
 </head>
 <body>
@@ -111,6 +112,11 @@
           <label><input id="inline-images-enabled" type="checkbox" aria-describedby="inline-images-warning"> 인라인 이미지 표시</label>
           <p id="inline-images-status" role="status"></p>
         </details>
+        </section>
+        <section id="push-settings" aria-labelledby="push-settings-title" hidden>
+          <h2 id="push-settings-title">알림</h2>
+          <button id="push-toggle" type="button" aria-describedby="push-status" disabled>알림 켜기</button>
+          <p id="push-status" role="status"></p>
         </section>
         <section class="device-settings" aria-labelledby="device-settings-title">
           <h2 id="device-settings-title">기기</h2>
