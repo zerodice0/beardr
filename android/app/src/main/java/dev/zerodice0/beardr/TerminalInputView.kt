@@ -127,6 +127,8 @@ internal class TerminalInputView(context: Context, surface: TerminalSurface, pri
         private val buffer = SpannableStringBuilder()
         // The known remote suffix, not a queue: retaining it must never resend it.
         private var delivered = ""
+        // The IME can read submitted lines, but the terminal cannot edit them.
+        private var submittedEnd = 0
         // Recomposition may replace delivered text. Keep its original remotely
         // until commit; newly inserted preedit has an empty original.
         private var composingOriginal = ""
@@ -197,6 +199,7 @@ internal class TerminalInputView(context: Context, surface: TerminalSurface, pri
             buffer.clear()
             Selection.setSelection(buffer, 0)
             delivered = ""
+            submittedEnd = 0
             composingOriginal = ""
         }
 
@@ -240,8 +243,8 @@ internal class TerminalInputView(context: Context, surface: TerminalSurface, pri
             if (boundaryBefore(text, offset) != offset) offset + 1 else offset
 
         private fun normalizeSelection() {
-            val start = Selection.getSelectionStart(buffer).coerceIn(0, buffer.length)
-            val end = Selection.getSelectionEnd(buffer).coerceIn(0, buffer.length)
+            val start = Selection.getSelectionStart(buffer).coerceIn(submittedEnd, buffer.length)
+            val end = Selection.getSelectionEnd(buffer).coerceIn(submittedEnd, buffer.length)
             if (start == end) Selection.setSelection(buffer, boundaryBefore(buffer, start))
             else if (start < end) Selection.setSelection(buffer,
                 boundaryBefore(buffer, start), boundaryAfter(buffer, end))
@@ -261,7 +264,7 @@ internal class TerminalInputView(context: Context, surface: TerminalSurface, pri
 
         private fun reconcile(unknownBefore: Int = 0, unknownAfter: Int = 0) {
             val target = committedText()
-            var common = 0
+            var common = submittedEnd
             if (unknownBefore == 0) {
                 val limit = minOf(delivered.length, target.length)
                 while (common < limit && delivered[common] == target[common]) common++
@@ -290,6 +293,7 @@ internal class TerminalInputView(context: Context, surface: TerminalSurface, pri
             val end = Selection.getSelectionEnd(buffer)
             buffer.delete(0, cut)
             delivered = delivered.substring(cut)
+            submittedEnd = (submittedEnd - cut).coerceAtLeast(0)
             Selection.setSelection(buffer, (start - cut).coerceAtLeast(0), (end - cut).coerceAtLeast(0))
         }
 
@@ -336,7 +340,7 @@ internal class TerminalInputView(context: Context, surface: TerminalSurface, pri
         }
 
         override fun setComposingRegion(start: Int, end: Int): Boolean = edit {
-            if (start !in 0..buffer.length || end !in 0..buffer.length) return@edit false
+            if (start !in submittedEnd..buffer.length || end !in submittedEnd..buffer.length) return@edit false
             val left = boundaryBefore(buffer, minOf(start, end))
             val right = boundaryAfter(buffer, maxOf(start, end))
             val oldStart = getComposingSpanStart(buffer)
@@ -365,15 +369,22 @@ internal class TerminalInputView(context: Context, surface: TerminalSurface, pri
         override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean = edit {
             val value = text?.toString().orEmpty()
             if (value == "\n" || value == "\r\n") {
-                finishComposingText()
-                if (!duplicate("commit", "\n")) {
-                    clearContext()
-                    emitKey("enter")
-                }
+                if (!duplicate("commit", "\n")) submitLine()
                 return@edit true
             }
             if (duplicate("commit", value)) return@edit true
             commitReplacement(value, newCursorPosition)
+        }
+
+        private fun submitLine() {
+            finishComposingText()
+            // A soft IME expects a newline insertion, not a jump back to zero.
+            // Keep matching local coordinates without sending the newline twice.
+            buffer.append('\n')
+            Selection.setSelection(buffer, buffer.length)
+            delivered = buffer.toString()
+            submittedEnd = buffer.length
+            emitKey("enter")
         }
 
         private fun commitReplacement(value: String, newCursorPosition: Int): Boolean {
@@ -388,7 +399,7 @@ internal class TerminalInputView(context: Context, surface: TerminalSurface, pri
 
         override fun finishComposingText(): Boolean = edit {
             if (getComposingSpanStart(buffer) < 0) return@edit true
-            val literal = buffer.none { it.isISOControl() }
+            val literal = (submittedEnd until buffer.length).none { buffer[it].isISOControl() }
             super.finishComposingText()
             composingOriginal = ""
             reconcile()
@@ -406,7 +417,7 @@ internal class TerminalInputView(context: Context, surface: TerminalSurface, pri
             commitText(text, newCursorPosition)
         override fun replaceText(start: Int, end: Int, text: CharSequence, newCursorPosition: Int,
             textAttribute: TextAttribute?): Boolean = edit {
-            if (start !in 0..buffer.length || end !in 0..buffer.length) return@edit false
+            if (start !in submittedEnd..buffer.length || end !in submittedEnd..buffer.length) return@edit false
             val value = text.toString()
             val enter = value == "\n" || value == "\r\n"
             if (duplicate("commit", if (enter) "\n" else value)) return@edit true
@@ -418,8 +429,7 @@ internal class TerminalInputView(context: Context, surface: TerminalSurface, pri
             if (enter) {
                 buffer.delete(left, right)
                 reconcile()
-                clearContext()
-                emitKey("enter")
+                submitLine()
                 true
             } else commitReplacement(value, newCursorPosition)
         }
@@ -434,7 +444,7 @@ internal class TerminalInputView(context: Context, surface: TerminalSurface, pri
             if (before == 0 && after == 0) return@edit true
             val left = minOf(Selection.getSelectionStart(buffer), Selection.getSelectionEnd(buffer))
             val right = maxOf(Selection.getSelectionStart(buffer), Selection.getSelectionEnd(buffer))
-            val availableBefore = if (points) Character.codePointCount(buffer, 0, left) else left
+            val availableBefore = if (points) Character.codePointCount(buffer, submittedEnd, left) else left - submittedEnd
             val availableAfter = if (points) Character.codePointCount(buffer, right, buffer.length) else buffer.length - right
             val start = if (points) Character.offsetByCodePoints(buffer, left, -minOf(before, availableBefore))
                 else boundaryBefore(buffer, left - minOf(before, availableBefore))
@@ -452,7 +462,7 @@ internal class TerminalInputView(context: Context, surface: TerminalSurface, pri
 
         override fun sendKeyEvent(event: KeyEvent): Boolean = handleKey(event)
         override fun performEditorAction(editorAction: Int): Boolean = edit {
-            if (!duplicate("action", "\n")) sendKey("enter")
+            if (!duplicate("action", "\n")) submitLine()
             true
         }
         override fun closeConnection() {
