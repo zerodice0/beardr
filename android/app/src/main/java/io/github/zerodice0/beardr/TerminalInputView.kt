@@ -74,6 +74,7 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
         addView(preedit, LayoutParams(-2, -2))
         addView(selection.button, LayoutParams(-2, -2))
     }
+    var dismissDpadOnTap: (() -> Boolean)? = null
     fun clearSelection() { removeCallbacks(hold); selection.clear(); tap = null }
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
@@ -159,10 +160,13 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
             }
             MotionEvent.ACTION_UP -> {
                 removeCallbacks(hold)
-                if (selection.active) {
+                val isTap = !dragging && !moved && !movedForTap && event.eventTime - downTime <= 300
+                if (isTap && dismissDpadOnTap?.invoke() == true) {
+                    tap = null
+                } else if (selection.active) {
                     if (dragging || moved) selection.extend(event.x, event.y)
                     selection.finish()
-                } else if (!dragging && !moved && !movedForTap && event.eventTime - downTime <= 300) {
+                } else if (isTap) {
                     val candidate = tap
                     if (candidate != null) {
                         val endCursor = insideCursor(event.x, event.y)

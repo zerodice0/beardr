@@ -470,7 +470,7 @@ class MainActivity : ComponentActivity() {
                         if (drawer) refreshPanes()
                     }, closeDrawer = { drawer = false }, openAgents = { terminal.closeEditor(); agentPicker = true; refreshPanes() },
                     closeAgents = { agentPicker = false }, choose = { showTerminal(it) }, settings = ::showSettings, notice = showNotice,
-                    bindings = bindings)
+                    bindings = bindings, covered = settings || dialog != null)
             }
             if (settings) Box(Modifier.fillMaxSize().background(Ink.bezel)) {
                 // Shield otherwise empty areas without consuming the page's own gestures.

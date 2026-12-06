@@ -29,7 +29,11 @@ internal enum class KeyProfile(val title: String) {
     companion object { fun forPane(pane: Pane?) = entries.firstOrNull { it.name.equals(pane?.agent, true) } ?: SHELL }
 }
 
-internal data class KeyCap(val name: String, val value: String, val latch: Boolean = false, val action: Boolean = false)
+internal const val DPAD_KEY = "dpad"
+internal data class KeyCap(val name: String, val value: String, val latch: Boolean = false, val action: Boolean = false) {
+    val isDpad get() = value == DPAD_KEY && !latch && !action
+}
+private val dpad = KeyCap(DPAD_SYMBOL, DPAD_KEY)
 private val modifiers = listOf("Ctrl", "Alt", "Shift", "Super")
 private val arrows = listOf(KeyCap("←", "left"), KeyCap("↓", "down"), KeyCap("↑", "up"), KeyCap("→", "right"))
 private val common = modifiers.take(3).map { KeyCap(it, it.lowercase(), latch = true) }
@@ -37,8 +41,8 @@ internal fun defaultKeys(profile: KeyProfile): List<KeyCap> {
     val start = listOf(KeyCap("Esc", "esc"), KeyCap("Tab", "tab"), KeyCap("^C", "ctrl+c"))
     return when (profile) {
         KeyProfile.PI -> listOf(start.first(), KeyCap("^C", "app.clear", action = true),
-            KeyCap("줄바꿈", "tui.input.newLine", action = true)) + common + arrows
-        KeyProfile.SHELL -> start + common + arrows + KeyCap("Enter", "enter")
+            KeyCap("줄바꿈", "tui.input.newLine", action = true)) + common + dpad
+        KeyProfile.SHELL -> start + common + dpad + KeyCap("Enter", "enter")
         else -> start + KeyCap("⇧Tab", "shift+tab") + common + arrows + KeyCap("Enter", "enter")
     }
 }
@@ -46,6 +50,7 @@ internal fun defaultKeys(profile: KeyProfile): List<KeyCap> {
 internal class KeyPreferences(context: Context) {
     private val settings = context.getSharedPreferences("workbench", Context.MODE_PRIVATE)
     val bars = mutableStateMapOf<KeyProfile, List<KeyCap>>()
+    val corners = mutableStateMapOf<KeyProfile, Map<DpadCorner, String?>>()
     var font by mutableIntStateOf(settings.getInt("font", 15).coerceIn(10, 26))
         private set
     var collapsed by mutableStateOf(settings.getBoolean("collapsed", false))
@@ -54,20 +59,12 @@ internal class KeyPreferences(context: Context) {
         private set
     init {
         for (profile in KeyProfile.entries) {
+            corners[profile] = DpadCorner.entries.associateWith { corner ->
+                loadDpadCorner(corner, settings.getString(cornerPref(profile, corner), null))
+            }
             val raw = settings.getString("keys_${profile.name}", null)
             bars[profile] = raw?.let { value ->
-                runCatching {
-                    val array = JSONArray(value)
-                    List(array.length()) { index -> array.getJSONObject(index).let { item ->
-                        KeyCap(item.getString("name"), item.getString("value"), item.optBoolean("latch"), item.optBoolean("action"))
-                    } }.also { require(it.all { key ->
-                        key.name.isNotBlank() && when {
-                            key.action -> profile == KeyProfile.PI && !key.latch && piActionName.matches(key.value)
-                            key.latch -> key.value in setOf("ctrl", "alt", "shift")
-                            else -> validChord(key.value)
-                        }
-                    }) }
-                }.getOrElse {
+                runCatching { decodeKeyBar(value, profile) }.getOrElse {
                     settings.edit().putString("backup_${profile.name}", value).apply()
                     damaged = true
                     defaultKeys(profile)
@@ -79,25 +76,62 @@ internal class KeyPreferences(context: Context) {
     fun collapse(value: Boolean) { collapsed = value; settings.edit().putBoolean("collapsed", value).apply() }
     fun save(profile: KeyProfile, entries: List<KeyCap>) {
         bars[profile] = entries
-        val json = JSONArray().apply { entries.forEach {
-            put(JSONObject().put("name", it.name).put("value", it.value).put("latch", it.latch).put("action", it.action))
-        } }
-        settings.edit().putString("keys_${profile.name}", json.toString()).apply()
+        settings.edit().putString("keys_${profile.name}", encodeKeyBar(entries)).apply()
+    }
+    private fun cornerPref(profile: KeyProfile, corner: DpadCorner) = "dpad_${profile.name}_${corner.name}"
+    fun saveCorner(profile: KeyProfile, corner: DpadCorner, chord: String?) {
+        require(chord == null || chord in dpadCornerKeys)
+        corners[profile] = corners[profile].orEmpty() + (corner to chord)
+        settings.edit().putString(cornerPref(profile, corner), chord.orEmpty()).apply()
+    }
+    fun resetProfile(profile: KeyProfile) {
+        save(profile, defaultKeys(profile))
+        settings.edit().apply { DpadCorner.entries.forEach { remove(cornerPref(profile, it)) } }.apply()
+        corners[profile] = DpadCorner.entries.associateWith { it.default }
     }
     fun bindingPath(scope: String): String = settings.getString("bindings:$scope", "").orEmpty()
     fun saveBindingPath(scope: String, path: String) { settings.edit().putString("bindings:$scope", path).apply() }
 }
 
+internal fun decodeKeyBar(raw: String, profile: KeyProfile): List<KeyCap> {
+    val source = JSONArray(raw)
+    return List(source.length()) { index -> source.getJSONObject(index).let { item ->
+        KeyCap(item.getString("name"), item.getString("value"), item.optBoolean("latch"), item.optBoolean("action"))
+    } }.also { entries ->
+        require(entries.count { it.isDpad } <= 1)
+        require(entries.all { key -> key.name.isNotBlank() && when {
+            key.isDpad -> true
+            key.action -> profile == KeyProfile.PI && !key.latch && piActionName.matches(key.value)
+            key.latch -> key.value in setOf("ctrl", "alt", "shift")
+            else -> validChord(key.value)
+        } })
+    }
+}
+
+internal fun encodeKeyBar(entries: List<KeyCap>): String = JSONArray().apply { entries.forEach {
+    put(JSONObject().put("name", it.name).put("value", it.value).put("latch", it.latch).put("action", it.action))
+} }.toString()
+
+private const val dpadLabel = "십자키"
 private const val clearLabel = "Clear (전송 불가)"
 private val specialGroups = linkedMapOf(
     "기본 및 편집" to linkedMapOf("Esc" to "esc", "Tab" to "tab", "Enter" to "enter", "Backspace" to "backspace",
         "Delete" to "delete", "Insert" to "insert", "Space" to "space", "+" to "plus", clearLabel to "clear"),
-    "이동" to linkedMapOf("↑ 위" to "up", "↓ 아래" to "down", "← 왼쪽" to "left", "→ 오른쪽" to "right",
+    "이동" to linkedMapOf(dpadLabel to DPAD_KEY, "↑ 위" to "up", "↓ 아래" to "down", "← 왼쪽" to "left", "→ 오른쪽" to "right",
         "Home" to "home", "End" to "end", "PgUp" to "pageup", "PgDn" to "pagedown"),
     "기능 키" to (1..12).associate { "F$it" to "f$it" },
 )
 private val specials = specialGroups.values.flatMap { it.entries }.associate { it.key to it.value }
 private val specialLabels = specials.entries.associate { it.value to it.key }
+private const val emptyCorner = "비움"
+private val dpadCornerKeys = specialLabels.keys - setOf(DPAD_KEY, "clear")
+private val dpadCornerGroups = specialGroups.mapValues { (_, group) -> group.filterValues { it in dpadCornerKeys }.keys.toList() }
+internal fun loadDpadCorner(corner: DpadCorner, raw: String?): String? = when (raw) {
+    "" -> null
+    in dpadCornerKeys -> raw
+    else -> corner.default
+}
+internal fun specialKeyLabel(chord: String) = specialLabels[chord] ?: chord
 private val modifierTokens = modifiers.map(String::lowercase)
 private val asciiKey = Regex("[!-~]")
 internal fun validChord(value: String): Boolean {
@@ -105,7 +139,7 @@ internal fun validChord(value: String): Boolean {
     val base = parts.last()
     val prefixes = parts.dropLast(1)
     return prefixes.all { it in modifierTokens } && prefixes.distinct().size == prefixes.size &&
-        (base in specialLabels && base != "clear" || base.matches(asciiKey) && base == base.lowercase())
+        (base in specialLabels && base != "clear" && base != DPAD_KEY || base.matches(asciiKey) && base == base.lowercase())
 }
 
 internal fun chordFromEditor(special: String, letter: String, mods: Set<String>): String {
@@ -114,6 +148,7 @@ internal fun chordFromEditor(special: String, letter: String, mods: Set<String>)
         "+" -> "plus"
         else -> letter.lowercase()
     }
+    if (base == DPAD_KEY) return base
     val effective = if (special.isEmpty() && letter.singleOrNull() in 'A'..'Z') mods + "Shift" else mods
     return (modifiers.filter { it in effective }.map(String::lowercase) + base).joinToString("+")
 }
@@ -134,7 +169,7 @@ internal fun rawNavigation(chord: String): String? {
     return "\u001B[$value"
 }
 
-private fun chordCaption(chord: String): String {
+internal fun chordCaption(chord: String): String {
     val captions = mapOf("plus" to "+", "up" to "↑", "left" to "←", "right" to "→", "down" to "↓", "clear" to "Clear")
     return chord.split('+').joinToString("+") { token ->
         captions[token] ?: specialLabels[token] ?: token.replaceFirstChar(Char::uppercaseChar)
@@ -224,9 +259,11 @@ internal fun EditKeys(keys: KeyPreferences, profile: KeyProfile, bindingPath: St
     var mods by remember { mutableStateOf(emptySet<String>()) }
     val entries = keys.bars[profile].orEmpty()
     val chord = chordFromEditor(selected, letter, mods)
-    val valid = validChord(chord)
+    val addingDpad = chord == DPAD_KEY
+    val duplicateDpad = addingDpad && entries.any { it.isDpad }
+    val valid = if (addingDpad) !duplicateDpad else validChord(chord)
     val hasKey = selected.isNotEmpty() || letter.isNotEmpty()
-    val caption = if (hasKey) chordCaption(chord) else "키를 선택하세요"
+    val caption = if (addingDpad) DPAD_SYMBOL else if (hasKey) chordCaption(chord) else "키를 선택하세요"
     Modal(close, width = 560, gutter = 8, padding = 12) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Copy("${profile.title} 키 바 편집", Modifier.weight(1f), size = 14, weight = Strong)
@@ -248,7 +285,8 @@ internal fun EditKeys(keys: KeyPreferences, profile: KeyProfile, bindingPath: St
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                         modifiers.forEach { mod ->
                             val on = mod in mods
-                            Tap(Modifier.weight(if (mod == "Super") 4f else 3f), onClick = { mods = if (on) mods - mod else mods + mod }) {
+                            Tap(Modifier.weight(if (mod == "Super") 4f else 3f), enabled = !addingDpad,
+                                onClick = { mods = if (on) mods - mod else mods + mod }) {
                                 Box(Modifier.matchParentSize().background(if (on) Ink.keyPressed else Ink.key, RoundedCornerShape(6.dp))
                                     .border(1.dp, if (on) Ink.mint else Ink.edge, RoundedCornerShape(6.dp)))
                                 Copy(if (mod == "Super") "Super/Cmd" else mod, size = 11, mono = true, color = if (on) Ink.mint else Ink.dim, lines = 1)
@@ -260,14 +298,17 @@ internal fun EditKeys(keys: KeyPreferences, profile: KeyProfile, bindingPath: St
                             groups = specialGroups.mapValues { it.value.keys.toList() }) {
                             attempted = false
                             selected = it.takeIf(specials::containsKey).orEmpty(); if (selected.isNotEmpty()) letter = ""
+                            if (selected == dpadLabel) mods = emptySet()
                         }
                         Field("글자 한 개", letter, { letter = it.take(2); attempted = false; if (letter.isNotEmpty()) selected = "" },
                             Modifier.weight(1f), error = attempted && !valid && letter.isNotEmpty(), fill = Ink.bezel,
                             keyboard = KeyboardOptions(autoCorrectEnabled = false), placeholder = "예: t, 1, +")
                     }
-                    Copy(if (attempted && !valid) "특수키를 고르거나 영문 글자·숫자·기호 한 개를 입력하세요."
-                        else "특수키를 고르거나 글자·숫자·기호 한 개를 입력하세요.", size = 12,
-                        color = if (attempted && !valid) Ink.amber else Ink.dim)
+                    Copy(when {
+                        duplicateDpad -> "십자키는 하나만 추가할 수 있습니다."
+                        attempted && !valid -> "특수키를 고르거나 영문 글자·숫자·기호 한 개를 입력하세요."
+                        else -> "특수키를 고르거나 글자·숫자·기호 한 개를 입력하세요."
+                    }, size = 12, color = if (duplicateDpad || attempted && !valid) Ink.amber else Ink.dim)
                 } else if (kind == latchKind) {
                     Select("수식키", latch, modifiers.take(3)) { latch = it }
                 } else {
@@ -295,7 +336,7 @@ internal fun EditKeys(keys: KeyPreferences, profile: KeyProfile, bindingPath: St
                             }
                         }
                     }
-                    Action("키 추가", primary = true) {
+                    Action("키 추가", primary = true, enabled = kind != chordKind || !duplicateDpad) {
                         val custom = name.trim()
                         val entry = when (kind) {
                             latchKind -> KeyCap(custom.ifEmpty { latch }, latch.lowercase(), latch = true)
@@ -306,6 +347,18 @@ internal fun EditKeys(keys: KeyPreferences, profile: KeyProfile, bindingPath: St
                         else {
                             keys.save(profile, entries + entry)
                             selected = ""; letter = ""; name = ""; action = ""; mods = emptySet(); attempted = false
+                        }
+                    }
+                }
+            }
+            Heading(dpadLabel, 14)
+            val corners = keys.corners[profile].orEmpty()
+            DpadCorner.entries.chunked(2).forEach { row ->
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    row.forEach { corner ->
+                        Select(corner.label, corners[corner]?.let(::specialKeyLabel) ?: emptyCorner, listOf(emptyCorner),
+                            Modifier.weight(1f), groups = dpadCornerGroups) { label ->
+                            keys.saveCorner(profile, corner, specials[label])
                         }
                     }
                 }
@@ -321,7 +374,7 @@ internal fun EditKeys(keys: KeyPreferences, profile: KeyProfile, bindingPath: St
                             text = v.take(40)
                             if (text.isNotBlank()) keys.save(profile, entries.toMutableList().apply { set(i, item.copy(name = text)) })
                         })
-                        Copy(item.value, size = 11, mono = true, color = Ink.mint)
+                        Copy(if (item.isDpad) dpadLabel else item.value, size = 11, mono = true, color = Ink.mint)
                     }
                     fun move(to: Int) { keys.save(profile, entries.toMutableList().apply { add(to, removeAt(i)) }) }
                     IconTap("↑", "${item.name} 위로", enabled = i > 0, framed = true) { move(i - 1) }
@@ -339,7 +392,7 @@ internal fun EditKeys(keys: KeyPreferences, profile: KeyProfile, bindingPath: St
                     size = 12, color = if (bindings.error == null) Ink.dim else Ink.amber)
                 Seam()
             }
-            Action("기본값으로 되돌리기") { keys.save(profile, defaultKeys(profile)) }
+            Action("기본값으로 되돌리기") { keys.resetProfile(profile) }
         }
     }
 }

@@ -134,13 +134,31 @@ private fun StateGlyph(state: String) {
 internal fun Workbench(terminal: TerminalScreen, keys: KeyPreferences, pane: Pane?, previous: Pane?, panes: List<Pane>,
     drawer: Boolean, picking: Boolean, toggleDrawer: () -> Unit, closeDrawer: () -> Unit, openAgents: () -> Unit,
     closeAgents: () -> Unit, choose: (Pane) -> Unit, settings: () -> Unit, notice: @Composable () -> Unit,
-    bindings: PiBindings) {
+    bindings: PiBindings, covered: Boolean) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val rail = maxWidth >= 840.dp
         val wide = maxWidth >= 600.dp
         val drawerWidth = (maxWidth - 48.dp).coerceIn(0.dp, 320.dp)
         val current = pane?.let { p -> panes.firstOrNull { it.identity == p.identity } ?: p }
         val siblings = if (current == null) emptyList() else panes.filter { it.group == current.group }
+        val profile = KeyProfile.forPane(current)
+        val caps = keys.bars[profile].orEmpty()
+        val enabled = pane != null && terminal.inputReady
+        var held by remember(pane?.identity, enabled, keys.collapsed) { mutableStateOf(emptySet<String>()) }
+        val dpadAvailable = enabled && !keys.collapsed && caps.any { it.isDpad } && !drawer && !picking && !covered
+        var dpadOpen by remember(pane?.identity, profile, dpadAvailable) { mutableStateOf(false) }
+        val sendChord: (String, Boolean) -> Unit = { chord, action ->
+            val actual = keyBarChord(chord, action, held)
+            val raw = rawNavigation(actual) ?: if (action) null else when (actual) {
+                "space" -> " "
+                "plus" -> "+"
+                else -> actual.takeIf { it.length == 1 }
+            }
+            terminal.input.sendKey(actual, raw)
+            held = emptySet()
+        }
+        val sendDpad: (String) -> Unit = { sendChord(it, false) }
+        DpadBackHandler(dpadOpen) { dpadOpen = false }
         var readout by remember { mutableStateOf(false) }
         val images = rememberImageAttachment(terminal, pane)
         var lastFont by remember { mutableIntStateOf(keys.font) }
@@ -168,7 +186,16 @@ internal fun Workbench(terminal: TerminalScreen, keys: KeyPreferences, pane: Pan
                         }, modifier = Modifier.fillMaxSize()
                             .padding(start = if (wide) 16.dp else 8.dp, end = if (wide) 12.dp else 4.dp,
                                 top = if (wide) 12.dp else 6.dp, bottom = if (wide) 4.dp else 2.dp),
-                            update = { terminal.font(keys.font) })
+                            onReset = null,
+                            onRelease = { it.dismissDpadOnTap = null },
+                            update = { input ->
+                                terminal.font(keys.font)
+                                input.dismissDpadOnTap = {
+                                    val wasOpen = dpadOpen
+                                    dpadOpen = false
+                                    wasOpen
+                                }
+                            })
                     }
                     Column(Modifier.align(Alignment.TopCenter)) {
                         if (pane == null) ConnectionBand(TerminalStatus("empty", "선택할 pane이 없습니다.", false), terminal::retry, terminal::takeOver)
@@ -192,6 +219,9 @@ internal fun Workbench(terminal: TerminalScreen, keys: KeyPreferences, pane: Pan
                             Action("맨 아래로 ↓", Modifier.padding(end = 6.dp, bottom = 6.dp), takeFocus = false,
                                 onClick = terminal::scrollBottom)
                         }
+                        if (dpadOpen) Box(Modifier.padding(end = 8.dp, bottom = 6.dp)) {
+                            DpadOverlay(keys.corners[profile].orEmpty(), sendDpad)
+                        }
                         if (keys.collapsed) Tap(Modifier.size(48.dp), label = "키 바 펼치기", takeFocus = false,
                             onClick = { keys.collapse(false) }) { pressed ->
                             val shape = RoundedCornerShape(6.dp)
@@ -203,7 +233,10 @@ internal fun Workbench(terminal: TerminalScreen, keys: KeyPreferences, pane: Pan
                         }
                     }
                 }
-                if (!keys.collapsed) TerminalBar(terminal, keys, current, wide, images, bindings)
+                if (!keys.collapsed) TerminalBar(terminal, keys, current, wide, images, bindings, caps,
+                    held, toggleLatch = { held = if (it in held) held - it else held + it }, sendChord = sendChord,
+                    dpadOpen = dpadOpen, dpadAvailable = dpadAvailable,
+                    toggleDpad = { dpadOpen = !dpadOpen }, sendDpad = sendDpad)
             }
         }
         if (!rail && drawer) {
@@ -353,14 +386,13 @@ private fun ConnectionBand(status: TerminalStatus, retry: () -> Unit, takeOver: 
 
 @Composable
 private fun TerminalBar(terminal: TerminalScreen, keys: KeyPreferences, pane: Pane?, wide: Boolean, images: ImageAttachment,
-    bindings: PiBindings) {
-    val profile = KeyProfile.forPane(pane)
-    val caps = keys.bars[profile].orEmpty()
+    bindings: PiBindings, caps: List<KeyCap>, held: Set<String>, toggleLatch: (String) -> Unit,
+    sendChord: (String, Boolean) -> Unit, dpadOpen: Boolean, dpadAvailable: Boolean, toggleDpad: () -> Unit,
+    sendDpad: (String) -> Unit) {
     val enabled = pane != null && terminal.inputReady
     val configuration = LocalConfiguration.current
     val hardware = configuration.keyboard == Configuration.KEYBOARD_QWERTY &&
         configuration.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO
-    var held by remember(pane?.identity, enabled) { mutableStateOf(emptySet<String>()) }
     val scroll = rememberScrollState()
     val scope = rememberCoroutineScope()
     if (keys.damaged) Copy("읽을 수 없던 키 바 원본을 따로 보관했습니다.", Modifier.padding(horizontal = 12.dp), size = 12, color = Ink.amber)
@@ -386,52 +418,39 @@ private fun TerminalBar(terminal: TerminalScreen, keys: KeyPreferences, pane: Pa
                     verticalAlignment = Alignment.CenterVertically) {
                     if (caps.isEmpty()) Copy("표시할 키가 없습니다.", Modifier.padding(horizontal = 8.dp), color = Ink.faint, size = 12)
                     caps.forEach { cap ->
+                        if (cap.isDpad) {
+                            DpadControl(label = "방향키", enabled = dpadAvailable, expanded = dpadOpen,
+                                send = sendDpad, tap = toggleDpad) { pressed, direction ->
+                                KeyFace(DpadDirection.entries.firstOrNull { it.chord == direction }?.symbol ?: cap.name, wide, dpadAvailable, pressed || dpadOpen,
+                                    latched = direction != null)
+                            }
+                            return@forEach
+                        }
                         val latched = cap.value in held && cap.latch
                         val chord = if (cap.action) bindings.chord(cap.value, pane?.hostPlatform.orEmpty()) else cap.value
                         val keyEnabled = enabled && chord != null
                         val repeatable = chord?.substringAfterLast('+') in setOf("left", "right", "up", "down", "backspace",
                             "delete", "home", "end", "pageup", "pagedown")
                         var repeated by remember(cap) { mutableStateOf(false) }
-                        fun send() {
-                            val base = chord ?: return
-                            val actual = if (cap.action || '+' in base) base else (held.sorted() + base).joinToString("+")
-                            val raw = rawNavigation(actual) ?: if (cap.action) null else when (actual) {
-                                "space" -> " "
-                                "plus" -> "+"
-                                else -> actual.takeIf { it.length == 1 }
-                            }
-                            terminal.input.sendKey(actual, raw)
-                            held = emptySet()
-                        }
+                        val send by rememberUpdatedState(sendChord)
+                        fun sendCap() { if (chord != null) send(chord, cap.action) }
                         val unavailable = if (chord == null) "${cap.name}: ${bindings.unavailable(cap.value)}" else null
                         Tap(enabled = keyEnabled, label = unavailable, takeFocus = false, onClick = {
-                            if (cap.latch) held = if (latched) held - cap.value else held + cap.value
-                            else if (!repeated) send()
+                            if (cap.latch) toggleLatch(cap.value)
+                            else if (!repeated) sendCap()
                         }) { pressed ->
                             LaunchedEffect(pressed, keyEnabled, chord) {
                                 if (pressed && keyEnabled && repeatable) {
                                     repeated = false
-                                    delay(400)
+                                    delay(KEY_REPEAT_START_MS)
                                     repeated = true
-                                    while (true) { send(); delay(50) }
+                                    while (true) { sendCap(); delay(KEY_REPEAT_INTERVAL_MS) }
                                 } else if (repeated) {
-                                    delay(50)
+                                    delay(KEY_REPEAT_INTERVAL_MS)
                                     repeated = false
                                 }
                             }
-                            val fill = when { !keyEnabled -> Color.Transparent; latched -> Ink.mint.copy(alpha = .16f);
-                                pressed -> Color.White.copy(alpha = .14f); else -> Color.White.copy(alpha = .045f) }
-                            val shape = RoundedCornerShape(5.dp)
-                            Box(Modifier.heightIn(min = 28.dp).widthIn(min = 36.dp).background(fill, shape)
-                                .then(if (latched) Modifier.border(1.dp, Ink.mint.copy(alpha = .6f), shape) else Modifier)
-                                .then(if (!keyEnabled) Modifier.drawBehind {
-                                    val line = 1.dp.toPx()
-                                    drawRoundRect(Ink.edge, Offset(line / 2, line / 2), size.copy(width = size.width - line, height = size.height - line),
-                                        CornerRadius(5.dp.toPx()), style = Stroke(line, pathEffect = PathEffect.dashPathEffect(floatArrayOf(line * 2, line * 2))))
-                                } else Modifier).padding(horizontal = if (wide) 10.dp else 8.dp), contentAlignment = Alignment.Center) {
-                                Copy(cap.name, size = 13, mono = cap.name.all { it.code < 128 || it in "←↓↑→⇧⌫" },
-                                    color = if (!keyEnabled) Ink.faint else if (latched) Ink.mint else if (pressed) Ink.glyph else Ink.dim, lines = 1)
-                            }
+                            KeyFace(cap.name, wide, keyEnabled, pressed, latched)
                         }
                     }
                 }
@@ -454,6 +473,30 @@ private fun TerminalBar(terminal: TerminalScreen, keys: KeyPreferences, pane: Pa
                 Chevron(color = if (pressed) Ink.glyph else Ink.faint)
             }
         }
+    }
+}
+
+internal fun keyBarChord(chord: String, action: Boolean, held: Set<String>): String =
+    if (action || '+' in chord) chord else (held.sorted() + chord).joinToString("+")
+
+@Composable
+private fun KeyFace(name: String, wide: Boolean, enabled: Boolean, pressed: Boolean, latched: Boolean) {
+    val fill = when {
+        !enabled -> Color.Transparent
+        latched -> Ink.mint.copy(alpha = .16f)
+        pressed -> Color.White.copy(alpha = .14f)
+        else -> Color.White.copy(alpha = .045f)
+    }
+    val shape = RoundedCornerShape(5.dp)
+    Box(Modifier.heightIn(min = 28.dp).widthIn(min = 36.dp).background(fill, shape)
+        .then(if (latched) Modifier.border(1.dp, Ink.mint.copy(alpha = .6f), shape) else Modifier)
+        .then(if (!enabled) Modifier.drawBehind {
+            val line = 1.dp.toPx()
+            drawRoundRect(Ink.edge, Offset(line / 2, line / 2), size.copy(width = size.width - line, height = size.height - line),
+                CornerRadius(5.dp.toPx()), style = Stroke(line, pathEffect = PathEffect.dashPathEffect(floatArrayOf(line * 2, line * 2))))
+        } else Modifier).padding(horizontal = if (wide) 10.dp else 8.dp), contentAlignment = Alignment.Center) {
+        Copy(name, size = 13, mono = name.all { it.code < 128 || it in "←↓↑→⇧⌫" },
+            color = if (!enabled) Ink.faint else if (latched) Ink.mint else if (pressed) Ink.glyph else Ink.dim, lines = 1)
     }
 }
 
