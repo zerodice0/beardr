@@ -81,6 +81,10 @@ fn app(dir: &Path, socket: PathBuf) -> Arc<App> {
     })
 }
 
+fn tailscale_test_router(app: Shared) -> Router {
+    router(app).layer(axum::Extension(ConnectInfo(Ingress::Tailscale)))
+}
+
 fn req(method: &str, path: &str, ip: &str) -> axum::http::request::Builder {
     Request::builder()
         .method(method)
@@ -95,10 +99,59 @@ fn body() -> Body {
 }
 
 #[tokio::test]
+async fn non_tailscale_ingress_never_looks_up_forwarded_identity() {
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(dir.path(), dir.path().join("no-herdr.sock"));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let listener = UnixListener::bind(&app.local.0).unwrap();
+    let seen = calls.clone();
+    let fake = Router::new().route(
+        "/localapi/v0/whois",
+        get(move || async move {
+            seen.fetch_add(1, Ordering::Relaxed);
+            StatusCode::NOT_FOUND
+        }),
+    );
+    let local = tokio::spawn(axum::serve(listener, fake).into_future());
+    let base = router(app);
+    for kind in [None, Some(Ingress::Lan), Some(Ingress::Proxy)] {
+        let routes = match kind {
+            Some(kind) => base.clone().layer(axum::Extension(ConnectInfo(kind))),
+            None => base.clone(),
+        };
+        for path in ["/api/session", "/api/build", "/"] {
+            let response = routes
+                .clone()
+                .oneshot(
+                    req("GET", path, OWNER)
+                        .header("origin", ORIGIN)
+                        .header("tailscale-user-login", "owner@example.invalid")
+                        .body(body())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    let response = base
+        .layer(axum::Extension(ConnectInfo(Ingress::Tailscale)))
+        .oneshot(req("GET", "/api/session", OWNER).body(body()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    local.abort();
+}
+
+#[tokio::test]
 async fn frontend_build_identifies_the_served_html_and_controls_static_caching() {
     let dir = tempfile::tempdir().unwrap();
     let app = app(dir.path(), dir.path().join("no-herdr.sock"));
-    let router = router(app);
+    let router = tailscale_test_router(app);
     let index = dir.path().join("index.html");
     std::fs::write(&index, BUILD_META).unwrap();
     std::fs::create_dir(dir.path().join("assets")).unwrap();
@@ -150,7 +203,7 @@ async fn owner_whois_pair_cookie_revoke_and_origin() {
     let dir = tempfile::tempdir().unwrap();
     let app = app(dir.path(), dir.path().join("no-herdr.sock"));
     let local = fake_local(&app.local.0).await;
-    let router = router(app.clone());
+    let router = tailscale_test_router(app.clone());
     let response = router
         .clone()
         .oneshot(req("GET", "/api/session", OWNER).body(body()).unwrap())
@@ -445,7 +498,7 @@ async fn isolated_herdr_gateway_roundtrip() {
     let terminal = pane_list[0]["terminalId"].as_str().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let web = tokio::spawn(axum::serve(listener, router(app.clone())).into_future());
+    let web = tokio::spawn(axum::serve(listener, tailscale_test_router(app.clone())).into_future());
     let open =
         |kind| json!({"type":kind,"hostId":"local","terminalId":terminal,"cols":80,"rows":24});
     // Hold the real herdr terminal outside the gateway, then test both herdr's
@@ -587,7 +640,7 @@ async fn gateway_shutdown_closes_a_socket_waiting_for_attach() {
     let local = fake_local(&app.local.0).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let web = tokio::spawn(axum::serve(listener, router(app.clone())).into_future());
+    let web = tokio::spawn(axum::serve(listener, tailscale_test_router(app.clone())).into_future());
     let (mut ws, _) = tokio_tungstenite::connect_async(ws_request(addr, ORIGIN))
         .await
         .unwrap();
@@ -632,7 +685,7 @@ async fn heartbeat_requires_matching_pong_and_releases_viewer_on_timeout() {
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let web = tokio::spawn(axum::serve(listener, router(app.clone())).into_future());
+    let web = tokio::spawn(axum::serve(listener, tailscale_test_router(app.clone())).into_future());
     let (mut browser, _) = tokio_tungstenite::connect_async(ws_request(addr, ORIGIN))
         .await
         .unwrap();
@@ -869,7 +922,7 @@ async fn input_rpc_order_pty_exceptions_and_pane_move() {
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let web = tokio::spawn(axum::serve(listener, router(app.clone())).into_future());
+    let web = tokio::spawn(axum::serve(listener, tailscale_test_router(app.clone())).into_future());
     let (mut browser, _) = tokio_tungstenite::connect_async(ws_request(addr, ORIGIN))
         .await
         .unwrap();
@@ -1015,11 +1068,15 @@ async fn input_rpc_order_pty_exceptions_and_pane_move() {
         ),
     ] {
         assert_eq!(
-            router(app.clone()).oneshot(request).await.unwrap().status(),
+            tailscale_test_router(app.clone())
+                .oneshot(request)
+                .await
+                .unwrap()
+                .status(),
             expected
         );
     }
-    let uploaded = router(app.clone())
+    let uploaded = tailscale_test_router(app.clone())
         .oneshot(image_request(OWNER, &token, Body::from(image)))
         .await
         .unwrap();
@@ -1042,7 +1099,7 @@ async fn input_rpc_order_pty_exceptions_and_pane_move() {
         write(&mut browser, raw(id, input)).await;
         accept_output(&mut browser, id, pty).await;
         if input == prefix {
-            let blocked = router(app.clone())
+            let blocked = tailscale_test_router(app.clone())
                 .oneshot(image_request(OWNER, &token, Body::from("GIF89a")))
                 .await
                 .unwrap();
@@ -1109,9 +1166,9 @@ async fn uploads_time_out_and_lose_their_token_on_takeover() {
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let web = tokio::spawn(axum::serve(listener, router(app.clone())).into_future());
+    let web = tokio::spawn(axum::serve(listener, tailscale_test_router(app.clone())).into_future());
     let code = app.auth.lock().unwrap().issue(Instant::now());
-    let paired = router(app.clone())
+    let paired = tailscale_test_router(app.clone())
         .oneshot(
             req("POST", "/api/devices/pair", GUEST)
                 .header("origin", ORIGIN)
@@ -1154,7 +1211,13 @@ async fn uploads_time_out_and_lose_their_token_on_takeover() {
             pending::<Result<axum::body::Bytes, std::io::Error>>().await
         });
         let req = image_request(OWNER, token, Body::from_stream(stream));
-        let upload = tokio::spawn(async move { router(app).oneshot(req).await.unwrap().status() });
+        let upload = tokio::spawn(async move {
+            tailscale_test_router(app)
+                .oneshot(req)
+                .await
+                .unwrap()
+                .status()
+        });
         timeout(Duration::from_secs(3), wait)
             .await
             .unwrap()
@@ -1170,7 +1233,7 @@ async fn uploads_time_out_and_lose_their_token_on_takeover() {
         .headers_mut()
         .insert(header::COOKIE, HeaderValue::from_str(cookie).unwrap());
     assert_eq!(
-        router(app.clone())
+        tailscale_test_router(app.clone())
             .oneshot(wrong_principal)
             .await
             .unwrap()
@@ -1180,7 +1243,7 @@ async fn uploads_time_out_and_lose_their_token_on_takeover() {
 
     let stalled = begin_stalled_upload(app.clone(), &old).await;
     assert_eq!(
-        router(app.clone())
+        tailscale_test_router(app.clone())
             .oneshot(image_request(OWNER, &old, Body::from("GIF89a")))
             .await
             .unwrap()
@@ -1201,7 +1264,7 @@ async fn uploads_time_out_and_lose_their_token_on_takeover() {
         (&new, StatusCode::UNSUPPORTED_MEDIA_TYPE),
     ] {
         assert_eq!(
-            router(app.clone())
+            tailscale_test_router(app.clone())
                 .oneshot(image_request(OWNER, key, Body::from("bad")))
                 .await
                 .unwrap()
@@ -1238,7 +1301,7 @@ async fn full_output_window_still_accepts_ctrl_c_and_closes_with_4008() {
     ));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let web = tokio::spawn(axum::serve(listener, router(app.clone())).into_future());
+    let web = tokio::spawn(axum::serve(listener, tailscale_test_router(app.clone())).into_future());
     let (mut browser, _) = tokio_tungstenite::connect_async(ws_request(addr, ORIGIN))
         .await
         .unwrap();
@@ -1288,7 +1351,7 @@ async fn rejects_overload_before_opening_localapi_socket() {
     let permits: Vec<_> = (0..IP_CONCURRENT)
         .map(|_| app.identity_limit.admit(ip, now).unwrap())
         .collect();
-    let response = router(app.clone())
+    let response = tailscale_test_router(app.clone())
         .oneshot(req("GET", "/api/session", OWNER).body(body()).unwrap())
         .await
         .unwrap();
@@ -1320,7 +1383,7 @@ async fn one_peer_cannot_exhaust_other_peers_identity_budget_or_pairing() {
     let ip = flood.parse().unwrap();
     let now = Instant::now();
     let code = app.auth.lock().unwrap().issue(now);
-    let router = router(app.clone());
+    let router = tailscale_test_router(app.clone());
     let session = |ip| {
         router
             .clone()
@@ -1415,7 +1478,7 @@ async fn cached_self_cannot_grant_owner_after_identity_change() {
             )
         }
     });
-    let curl = router(app);
+    let curl = tailscale_test_router(app);
     let session = |ip| {
         curl.clone()
             .oneshot(req("GET", "/api/session", ip).body(body()).unwrap())
@@ -1475,7 +1538,7 @@ async fn advancing_slow_observer_is_closed_after_ten_seconds_and_writer_resumes(
     let api = tokio::spawn(fake_herdr_input(fake, trigger, &[("x", true)]));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let web = tokio::spawn(axum::serve(listener, router(app.clone())).into_future());
+    let web = tokio::spawn(axum::serve(listener, tailscale_test_router(app.clone())).into_future());
     let attach = json!({"type":"attach","hostId":"local","terminalId":"t1","cols":80,"rows":24});
     let (mut writer, _) = tokio_tungstenite::connect_async(ws_request(addr, ORIGIN))
         .await
@@ -1677,7 +1740,7 @@ esac
     let fail_snapshot = snapshot_failure.clone();
     let app = app(dir.path(), dir.path().join("local-herdr-not-running.sock"));
     let local = fake_local(&app.local.0).await;
-    let router = router(app.clone());
+    let router = tailscale_test_router(app.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let web = tokio::spawn(axum::serve(listener, router.clone()).into_future());

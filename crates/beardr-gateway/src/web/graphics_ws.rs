@@ -1,4 +1,4 @@
-use super::{same_origin, Access, Shared};
+use super::{Access, Shared, TailscaleRequest};
 use crate::graphics::{self, Geometry};
 use anyhow::{bail, Context, Result};
 use axum::{
@@ -6,7 +6,7 @@ use axum::{
         ws::{CloseFrame, Message, WebSocket},
         State, WebSocketUpgrade,
     },
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     response::{IntoResponse, Response},
 };
 use serde::Deserialize;
@@ -131,13 +131,13 @@ const REPLACED: u16 = 4001;
 
 pub(super) async fn upgrade(
     State(app): State<Shared>,
-    headers: HeaderMap,
+    request: TailscaleRequest,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if !same_origin(&headers) {
+    if !request.same_origin() {
         return super::forbidden();
     }
-    let access = match app.access(&headers).await {
+    let access = match app.access(&request).await {
         Ok(access) => access,
         Err(err) => return err.response(),
     };

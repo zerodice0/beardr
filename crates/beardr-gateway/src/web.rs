@@ -15,9 +15,9 @@ use axum::{
     body::{to_bytes, Body, Bytes},
     extract::{
         ws::{CloseFrame, Message, WebSocket},
-        DefaultBodyLimit, Path, Query, State, WebSocketUpgrade,
+        ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, State, WebSocketUpgrade,
     },
-    http::{header, HeaderMap, HeaderValue, StatusCode, Uri},
+    http::{header, request::Parts, HeaderMap, HeaderValue, StatusCode, Uri},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -64,6 +64,49 @@ pub struct App {
 }
 
 type Shared = Arc<App>;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Ingress {
+    Tailscale,
+    // No production listener constructs either of these yet.
+    #[allow(dead_code)]
+    Lan,
+    #[allow(dead_code)]
+    Proxy,
+}
+
+#[derive(Clone)]
+struct TailscaleIngress {
+    address: IpAddr,
+    authority: String,
+}
+
+struct TailscaleRequest {
+    ingress: TailscaleIngress,
+    headers: HeaderMap,
+}
+
+impl<S: Sync> FromRequestParts<S> for TailscaleRequest {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self {
+            ingress: parts
+                .extensions
+                .get::<TailscaleIngress>()
+                .cloned()
+                .ok_or_else(unauth)?,
+            headers: parts.headers.clone(),
+        })
+    }
+}
+
+impl TailscaleRequest {
+    fn same_origin(&self) -> bool {
+        one(&self.headers, "origin").and_then(|origin| origin.strip_prefix("https://"))
+            == Some(self.ingress.authority.as_str())
+    }
+}
 
 const IP_BURST: f64 = 16.0;
 const IP_PER_SECOND: f64 = 8.0;
@@ -193,9 +236,9 @@ impl IdentityError {
 impl App {
     async fn identify(
         &self,
-        headers: &HeaderMap,
+        request: &TailscaleRequest,
     ) -> Result<(IpAddr, NodeIdentity, Option<Access>), IdentityError> {
-        let address = ingress(headers).ok_or(IdentityError::Unknown)?;
+        let address = request.ingress.address;
         let _permit = self
             .identity_limit
             .admit(address, Instant::now())
@@ -205,7 +248,8 @@ impl App {
             .identify(address, &self.self_cache)
             .await
             .map_err(|_| IdentityError::Unknown)?;
-        let token = headers
+        let token = request
+            .headers
             .get_all(header::COOKIE)
             .iter()
             .filter_map(|value| value.to_str().ok())
@@ -226,8 +270,8 @@ impl App {
         Ok((address, node, access))
     }
 
-    async fn access(&self, headers: &HeaderMap) -> Result<Access, IdentityError> {
-        self.identify(headers)
+    async fn access(&self, request: &TailscaleRequest) -> Result<Access, IdentityError> {
+        self.identify(request)
             .await?
             .2
             .ok_or(IdentityError::Unknown)
@@ -269,23 +313,22 @@ fn authority(headers: &HeaderMap) -> Option<&str> {
     Some(value.strip_suffix(":443").unwrap_or(value))
 }
 
-fn ingress(headers: &HeaderMap) -> Option<IpAddr> {
+fn tailscale_ingress(headers: &HeaderMap) -> Option<TailscaleIngress> {
     if headers.contains_key("tailscale-funnel-request")
         || one(headers, "x-forwarded-proto")? != "https"
     {
         return None;
     }
-    authority(headers)?;
+    let authority = authority(headers)?;
     let ip = one(headers, "x-forwarded-for")?.parse::<IpAddr>().ok()?;
     let network = match ip {
         IpAddr::V4(ip) => u32::from(ip) >> 22 == u32::from(Ipv4Addr::new(100, 64, 0, 0)) >> 22,
         IpAddr::V6(ip) => ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
     };
-    network.then_some(ip)
-}
-
-fn same_origin(headers: &HeaderMap) -> bool {
-    matches!((authority(headers), one(headers, "origin")), (Some(host), Some(origin)) if origin.strip_prefix("https://") == Some(host))
+    network.then(|| TailscaleIngress {
+        address: ip,
+        authority: authority.to_owned(),
+    })
 }
 
 fn error(status: StatusCode, code: &str) -> Response {
@@ -318,8 +361,23 @@ pub fn router(app: Shared) -> Router {
         .route("/api/graphics", get(graphics_ws::upgrade))
         .fallback(static_file)
         .layer(DefaultBodyLimit::max(4 * 1024))
+        .layer(middleware::from_fn(accept_ingress))
         .layer(middleware::from_fn(headers))
         .with_state(app)
+}
+
+async fn accept_ingress(mut req: axum::extract::Request, next: Next) -> Response {
+    match req.extensions().get::<ConnectInfo<Ingress>>() {
+        Some(ConnectInfo(Ingress::Tailscale)) => {
+            let Some(ingress) = tailscale_ingress(req.headers()) else {
+                return unauth();
+            };
+            req.extensions_mut().insert(ingress);
+            next.run(req).await
+        }
+        // Never inspect Tailscale forwarding headers on a different listener.
+        Some(ConnectInfo(Ingress::Lan | Ingress::Proxy)) | None => unauth(),
+    }
 }
 
 async fn headers(req: axum::extract::Request, next: Next) -> Response {
@@ -341,8 +399,8 @@ async fn headers(req: axum::extract::Request, next: Next) -> Response {
     response
 }
 
-async fn session(State(app): State<Shared>, headers: HeaderMap) -> Response {
-    match app.access(&headers).await {
+async fn session(State(app): State<Shared>, request: TailscaleRequest) -> Response {
+    match app.access(&request).await {
         Ok(Access::Owner) => Json(json!({"role":"owner"})).into_response(),
         Ok(Access::Device(id)) => Json(json!({"role":"device", "deviceId":id})).into_response(),
         Err(err) => err.response(),
@@ -356,11 +414,15 @@ struct Pair {
     label: String,
 }
 
-async fn pair(State(app): State<Shared>, headers: HeaderMap, Json(input): Json<Pair>) -> Response {
-    if !same_origin(&headers) {
+async fn pair(
+    State(app): State<Shared>,
+    request: TailscaleRequest,
+    Json(input): Json<Pair>,
+) -> Response {
+    if !request.same_origin() {
         return forbidden();
     }
-    let (ip, node, _) = match app.identify(&headers).await {
+    let (ip, node, _) = match app.identify(&request).await {
         Ok(identity) => identity,
         Err(err) => return err.response(),
     };
@@ -384,8 +446,8 @@ async fn pair(State(app): State<Shared>, headers: HeaderMap, Json(input): Json<P
     }
 }
 
-async fn devices(State(app): State<Shared>, headers: HeaderMap) -> Response {
-    match app.access(&headers).await {
+async fn devices(State(app): State<Shared>, request: TailscaleRequest) -> Response {
+    match app.access(&request).await {
         Ok(Access::Owner) => {
             Json(json!({"devices": app.auth.lock().unwrap().devices()})).into_response()
         }
@@ -394,11 +456,15 @@ async fn devices(State(app): State<Shared>, headers: HeaderMap) -> Response {
     }
 }
 
-async fn revoke(State(app): State<Shared>, headers: HeaderMap, Path(id): Path<String>) -> Response {
-    if !same_origin(&headers) {
+async fn revoke(
+    State(app): State<Shared>,
+    request: TailscaleRequest,
+    Path(id): Path<String>,
+) -> Response {
+    if !request.same_origin() {
         return forbidden();
     }
-    match app.access(&headers).await {
+    match app.access(&request).await {
         Ok(Access::Owner) => match app.auth.lock().unwrap().revoke(&id) {
             Ok(true) => {
                 if app.push.remove_device(&id).is_err() {
@@ -416,8 +482,8 @@ async fn revoke(State(app): State<Shared>, headers: HeaderMap, Path(id): Path<St
     }
 }
 
-async fn push_key(State(app): State<Shared>, headers: HeaderMap) -> Response {
-    if let Err(err) = app.access(&headers).await {
+async fn push_key(State(app): State<Shared>, request: TailscaleRequest) -> Response {
+    if let Err(err) = app.access(&request).await {
         return err.response();
     }
     match app.push.public_key() {
@@ -426,12 +492,12 @@ async fn push_key(State(app): State<Shared>, headers: HeaderMap) -> Response {
     }
 }
 
-async fn push_device(app: &App, headers: &HeaderMap) -> Result<String, Response> {
-    if !same_origin(headers) {
+async fn push_device(app: &App, request: &TailscaleRequest) -> Result<String, Response> {
+    if !request.same_origin() {
         return Err(forbidden());
     }
     let (_, node, access) = app
-        .identify(headers)
+        .identify(request)
         .await
         .map_err(IdentityError::response)?;
     match access {
@@ -454,10 +520,10 @@ struct PushSubscribe {
 
 async fn push_subscribe(
     State(app): State<Shared>,
-    headers: HeaderMap,
+    request: TailscaleRequest,
     Json(input): Json<PushSubscribe>,
 ) -> Response {
-    let device = match push_device(&app, &headers).await {
+    let device = match push_device(&app, &request).await {
         Ok(device) => device,
         Err(err) => return err,
     };
@@ -506,10 +572,10 @@ struct PushUnsubscribe {
 
 async fn push_unsubscribe(
     State(app): State<Shared>,
-    headers: HeaderMap,
+    request: TailscaleRequest,
     Json(input): Json<PushUnsubscribe>,
 ) -> Response {
-    let device = match push_device(&app, &headers).await {
+    let device = match push_device(&app, &request).await {
         Ok(device) => device,
         Err(err) => return err,
     };
@@ -519,8 +585,8 @@ async fn push_unsubscribe(
     }
 }
 
-async fn panes(State(app): State<Shared>, headers: HeaderMap) -> Response {
-    if let Err(err) = app.access(&headers).await {
+async fn panes(State(app): State<Shared>, request: TailscaleRequest) -> Response {
+    if let Err(err) = app.access(&request).await {
         return err.response();
     }
     let local = app.herdr.list().await;
@@ -537,8 +603,8 @@ async fn panes(State(app): State<Shared>, headers: HeaderMap) -> Response {
     }
 }
 
-async fn hosts(State(app): State<Shared>, headers: HeaderMap) -> Response {
-    if let Err(err) = app.access(&headers).await {
+async fn hosts(State(app): State<Shared>, request: TailscaleRequest) -> Response {
+    if let Err(err) = app.access(&request).await {
         return err.response();
     }
     let status =
@@ -564,10 +630,10 @@ struct Bindings {
 
 async fn bindings(
     State(app): State<Shared>,
-    headers: HeaderMap,
+    request: TailscaleRequest,
     Query(query): Query<Bindings>,
 ) -> Response {
-    if let Err(err) = app.access(&headers).await {
+    if let Err(err) = app.access(&request).await {
         return err.response();
     }
     if query.host_id != "local" {
@@ -601,14 +667,14 @@ struct ImagePane {
 
 async fn pane_image(
     State(app): State<Shared>,
-    headers: HeaderMap,
+    request: TailscaleRequest,
     query: Result<Query<ImagePane>, axum::extract::rejection::QueryRejection>,
     body: Body,
 ) -> Response {
-    if !same_origin(&headers) {
+    if !request.same_origin() {
         return forbidden();
     }
-    let access = match app.access(&headers).await {
+    let access = match app.access(&request).await {
         Ok(access) => access,
         Err(err) => return err.response(),
     };
@@ -626,7 +692,8 @@ async fn pane_image(
             Err(err) => return image_error(ImageError::Machine(err)),
         }
     };
-    let Some(token) = one(&headers, "x-beardr-image-token").filter(|token| token.len() == 32)
+    let Some(token) =
+        one(&request.headers, "x-beardr-image-token").filter(|token| token.len() == 32)
     else {
         return error(StatusCode::CONFLICT, "input_not_ready");
     };
@@ -706,10 +773,7 @@ fn build_id(index: &[u8]) -> String {
     hex::encode(<sha2::Sha256 as sha2::Digest>::digest(index))
 }
 
-async fn build(State(app): State<Shared>, headers: HeaderMap) -> Response {
-    if ingress(&headers).is_none() {
-        return unauth();
-    }
+async fn build(State(app): State<Shared>) -> Response {
     match tokio::fs::read(app.dist.join("index.html")).await {
         Ok(index) => Json(json!({"id": build_id(&index)})).into_response(),
         Err(_) => error(StatusCode::NOT_FOUND, "build_unavailable"),
@@ -736,18 +800,10 @@ fn static_cache(path: &std::path::Path) -> &'static str {
     }
 }
 
-async fn static_file(
-    State(app): State<Shared>,
-    method: axum::http::Method,
-    headers: HeaderMap,
-    uri: Uri,
-) -> Response {
+async fn static_file(State(app): State<Shared>, method: axum::http::Method, uri: Uri) -> Response {
     use axum::http::Method;
     if !matches!(method, Method::GET | Method::HEAD) {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
-    }
-    if ingress(&headers).is_none() {
-        return unauth();
     }
     let name = uri.path().trim_start_matches('/');
     if name == "api" || name.starts_with("api/") {
@@ -802,11 +858,15 @@ async fn static_file(
         .into_response()
 }
 
-async fn upgrade(State(app): State<Shared>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
-    if !same_origin(&headers) {
+async fn upgrade(
+    State(app): State<Shared>,
+    request: TailscaleRequest,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if !request.same_origin() {
         return forbidden();
     }
-    let access = match app.access(&headers).await {
+    let access = match app.access(&request).await {
         Ok(access) => access,
         Err(err) => return err.response(),
     };

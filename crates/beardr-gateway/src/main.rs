@@ -374,6 +374,14 @@ impl axum::serve::Listener for TrustedListener {
     }
 }
 
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TrustedListener>>
+    for web::Ingress
+{
+    fn connect_info(_: axum::serve::IncomingStream<'_, TrustedListener>) -> Self {
+        Self::Tailscale
+    }
+}
+
 async fn control(listener: UnixListener, app: Arc<App>, status: String) {
     loop {
         let Ok((mut socket, _)) = listener.accept().await else {
@@ -496,7 +504,7 @@ async fn run(config: Config) -> Result<()> {
     };
     let mut sigterm = signal(SignalKind::terminate())?;
     let request_stop = app.stop.clone();
-    let router = web::router(app.clone());
+    let router = web::router(app.clone()).into_make_service_with_connect_info::<web::Ingress>();
     let server = tokio::spawn(async move { axum::serve(listener, router).await });
     let mut server = server;
     let outcome = tokio::select! {
