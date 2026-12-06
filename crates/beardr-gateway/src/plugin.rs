@@ -46,10 +46,28 @@ pub fn default_plugin_state_dir(home: &Path) -> PathBuf {
         .join(PLUGIN)
 }
 
+fn bundle_dir(executable: &Path) -> Option<&Path> {
+    let bundle = executable.parent()?;
+    let installs = bundle.parent()?;
+    installs
+        .ends_with("target/beardr-install")
+        .then_some(bundle)
+}
+
+pub fn bundled_dist(executable: &Path) -> Option<PathBuf> {
+    // Use the same resolved bundle for the executable and its assets, even if
+    // an installer changes the current symlink while this gateway is running.
+    Some(bundle_dir(executable)?.join("frontend/dist"))
+}
+
 pub fn installed_root(executable: &Path) -> Option<PathBuf> {
-    let profile = executable.parent()?;
-    let target = profile.parent().filter(|path| path.ends_with("target"))?;
-    let root = target.parent()?;
+    let root = if let Some(bundle) = bundle_dir(executable) {
+        bundle.ancestors().nth(3)?
+    } else {
+        let profile = executable.parent()?;
+        let target = profile.parent().filter(|path| path.ends_with("target"))?;
+        target.parent()?
+    };
     root.join("herdr-plugin.toml")
         .is_file()
         .then(|| root.into())
@@ -1165,6 +1183,20 @@ async fn print_manual_code(config: &Config, output: &mut impl Write) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundled_gateway_uses_assets_from_its_own_installation() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        fs::write(root.join("herdr-plugin.toml"), "").unwrap();
+        let bundle = root.join("target/beardr-install/bundle.example");
+        let binary = bundle.join("beardr-gateway");
+        assert_eq!(installed_root(&binary).as_deref(), Some(root));
+        assert_eq!(bundled_dist(&binary), Some(bundle.join("frontend/dist")));
+        let direct_build = root.join("target/release/beardr-gateway");
+        assert_eq!(installed_root(&direct_build).as_deref(), Some(root));
+        assert_eq!(bundled_dist(&direct_build), None);
+    }
 
     #[test]
     fn identifies_an_older_build_and_never_resolves_phone_action_on_path() {

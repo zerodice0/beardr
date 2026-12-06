@@ -34,6 +34,7 @@ async fn phone_confirms_starts_applies_then_verifies_before_issuing_and_revoking
         },
         daemon_uid: nix::unistd::geteuid().as_raw(),
         dist: root.into(),
+        executable: None,
         pi_dir: root.into(),
         home: root.into(),
         herdr: crate::host::Herdr {

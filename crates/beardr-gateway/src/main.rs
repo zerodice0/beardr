@@ -56,12 +56,11 @@ impl Config {
     async fn load(command: &str) -> Result<Self> {
         let status_only = command == "status";
         let home = absolute(env::var_os("HOME").context("missing HOME")?, "HOME")?;
+        let executable = env::current_exe()
+            .ok()
+            .and_then(|path| path.canonicalize().ok());
         let installed_root = (command == "phone")
-            .then(|| {
-                env::current_exe()
-                    .ok()
-                    .and_then(|path| plugin::installed_root(&path))
-            })
+            .then(|| executable.as_deref().and_then(plugin::installed_root))
             .flatten();
         let root = match env::var_os("HERDR_PLUGIN_ROOT")
             .map(PathBuf::from)
@@ -138,7 +137,11 @@ impl Config {
             file: settings_file,
             env_override: env::var_os(machines::ALLOW),
         };
-        let dist = path("BEARDR_DIST_DIR", root.join("frontend/dist"))?;
+        let default_dist = executable
+            .as_deref()
+            .and_then(plugin::bundled_dist)
+            .unwrap_or_else(|| root.join("frontend/dist"));
+        let dist = path("BEARDR_DIST_DIR", default_dist)?;
         let pi_dir = path("PI_CODING_AGENT_DIR", home.join(".pi/agent"))?;
         Ok(Self {
             state,

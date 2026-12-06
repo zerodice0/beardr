@@ -7,40 +7,37 @@ description = "View and control herdr panes from your browser over Tailscale Ser
 platforms = ["linux", "macos"]
 
 [[build]]
-command = ["cargo", "build", "--locked", "--release", "--target-dir", "target", "-p", "beardr-gateway"]
-
-[[build]]
-command = ["./target/release/beardr-gateway", "frontend-build"]
+command = ["./scripts/install-plugin.sh"]
 
 [[startup]]
-command = ["./target/release/beardr-gateway", "start"]
+command = ["./target/beardr-install/current/beardr-gateway", "start"]
 
 [[actions]]
 id = "start"
 title = "Start beardr gateway"
 contexts = ["workspace"]
-command = ["./target/release/beardr-gateway", "start"]
+command = ["./target/beardr-install/current/beardr-gateway", "start"]
 
 [[actions]]
 id = "stop"
 title = "Stop beardr gateway"
 contexts = ["workspace"]
-command = ["./target/release/beardr-gateway", "stop"]
+command = ["./target/beardr-install/current/beardr-gateway", "stop"]
 
 [[actions]]
 id = "status"
 title = "beardr gateway status"
 contexts = ["workspace"]
-command = ["./target/release/beardr-gateway", "status"]
+command = ["./target/beardr-install/current/beardr-gateway", "status"]
 
 [[panes]]
 id = "phone"
 title = "Phone setup"
 placement = "zoomed"
-command = ["./target/release/beardr-gateway", "phone-setup"]
+command = ["./target/beardr-install/current/beardr-gateway", "phone-setup"]
 
 [[actions]]
 id = "phone"
 title = "Phone setup"
 contexts = ["workspace"]
-command = ["./target/release/beardr-gateway", "phone-open"]
+command = ["./target/beardr-install/current/beardr-gateway", "phone-open"]
