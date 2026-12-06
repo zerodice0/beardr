@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
+import { mkdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import type { Browser, Page } from 'playwright';
 import type { TerminalScroll } from '../src/transport.ts';
 
 declare global {
   interface Window {
-    touchFixture: { ready: (allowed: boolean) => void; write: (text: string) => void; scrolls: TerminalScroll[] };
+    touchFixture: { ready: (allowed: boolean) => void; write: (text: string) => void; scrolls: TerminalScroll[]; inputs: string[] };
     openedTerminalLinks: unknown[][];
     allowTerminalPopup: boolean;
   }
@@ -30,7 +31,7 @@ async function setupFixture(page: Page, origin: string, writable = true) {
         attach() {
           let controller, offset = 0;
           const fixture = window.touchFixture = {
-            scrolls: [], write(text, snapshotRole) {
+            scrolls: [], inputs: [], write(text, snapshotRole) {
               const data = new TextEncoder().encode(text);
               controller.enqueue({ data, offset: offset += data.byteLength, snapshotRole });
             },
@@ -39,7 +40,8 @@ async function setupFixture(page: Page, origin: string, writable = true) {
           const output = new ReadableStream({ start(value) { controller = value; } });
           fixture.write('\\x1b[2J', 'observer');
           return { output, inputReady, ended: new Promise(() => {}), close: () => controller.close(), resize() {}, ack() {},
-            async write() {}, async sendKeys() {}, async scroll(request) { fixture.scrolls.push(request); return 0; },
+            async write(data) { fixture.inputs.push(data); }, async sendKeys(keys) { fixture.inputs.push(...keys); },
+            async scroll(request) { fixture.scrolls.push(request); return 0; },
           };
         }
       }
@@ -91,13 +93,17 @@ export async function checkMobileLinks(browser: Browser, origin: string) {
     const wrapped = 'https://wrap.test/' + 'a'.repeat(25) + '/complete';
     const cols = Number((await page.locator('#dimensions').textContent())?.split('×')[0]);
     const wrapStart = cols - 21;
-    await write(page, `\x1b[5;10H${linkText(oscUrl, 'Open docs')}\x1b[6;1H😀 ${autoUrl}` +
-      `\x1b[7;1H${linkText('mailto:a@example.test', 'https://cover.test/label')}\x1b[9;${wrapStart}H${wrapped}` +
-      '\x1b[12;1Hhttps://hard.test/a\r\nnot-part-of-url');
+    const wrappedOsc = 'https://osc.test/longer-path';
+    const neighboringUrl = 'https://near.test/';
+    await write(page, `\x1b[3;${cols - 14}H${linkText(wrappedOsc, wrappedOsc)}\x1b[5;10H${linkText(oscUrl, oscUrl)}` +
+      `\x1b[8;1H${linkText(oscUrl, oscUrl.slice(8))}${linkText(neighboringUrl, 'near.test')}` +
+      `\x1b[6;1H😀 ${autoUrl}\x1b[7;1H${linkText('mailto:a@example.test', 'https://cover.test/label')}` +
+      `\x1b[9;${wrapStart}H${wrapped}\x1b[12;1Hhttps://hard.test/a\r\nnot-part-of-url`);
     await noEditor(page);
     const expected: string[][] = [];
-    for (const [col, row, url] of [[10, 5, oscUrl], [4, 6, autoUrl], [wrapStart + 1, 9, wrapped],
-      [2, 10, wrapped], [3, 12, 'https://hard.test/a']] as const) {
+    for (const [col, row, url] of [[cols - 12, 3, wrappedOsc], [3, 4, wrappedOsc], [10, 5, oscUrl],
+      [4, 6, autoUrl], [2, 8, oscUrl], [oscUrl.length - 6, 8, neighboringUrl],
+      [wrapStart + 1, 9, wrapped], [2, 10, wrapped], [3, 12, 'https://hard.test/a']] as const) {
       await tap(col, row);
       expected.push(openArgs(url));
       assert.deepEqual(await openedLinks(page), expected, `Link at ${col},${row}`);
@@ -243,20 +249,55 @@ export async function checkMobileLinks(browser: Browser, origin: string) {
     await noEditor(page);
     await tap(10, 2); // Dismiss the selection from holding the OSC 8 label.
     await noEditor(page);
-    const popupUrl = new URL('/terminal-popup', origin).href;
-    await write(page, `\x1b[6;1H\x1b[2K${linkText(popupUrl, 'Open popup')}`);
+    const popupUrl = 'https://xn--bcher-kva.test/documentation/start';
+    await write(page, `\x1b[2J\x1b[6;1H${linkText('https://bücher.test/documentation/start', 'https://docs.test/start')}`);
     await page.context().route(popupUrl, route => route.fulfill({ body: 'Link destination', contentType: 'text/plain' }));
+    const dialog = page.getByRole('alertdialog', { name: '다른 주소로 연결되는 링크' });
+    const cancel = dialog.getByRole('button', { name: '취소' });
+    const open = dialog.getByRole('button', { name: '열기' });
+    const editor = page.locator('#terminal textarea');
+    const focused = (locator: typeof editor) => locator.evaluate(el => document.activeElement === el);
+    const focusWithoutKeyboard = () => editor.evaluate(el => [document.activeElement === el, el.getAttribute('inputmode')]);
+    await page.getByRole('button', { name: '키보드 열기', exact: true }).tap();
+    assert.equal(await editor.getAttribute('inputmode'), 'text');
+    await tap(4, 6);
+    await dialog.waitFor();
+    assert.equal(await dialog.locator('strong').textContent(), 'xn--bcher-kva.test');
+    assert.equal(await dialog.locator('#terminal-link-url').textContent(), popupUrl);
+    assert.equal(await focused(cancel), true, 'Initial focus is on the safe choice');
+    assert.deepEqual(await openedLinks(page), expected, 'A hidden destination cannot open without confirmation');
+    const evidence = new URL('../../spike/output/link-confirm/', import.meta.url);
+    await mkdir(evidence, { recursive: true });
+    await page.screenshot({ path: fileURLToPath(new URL('phone-390x844.png', evidence)) });
+    const beforeKeys = await page.evaluate(() => window.touchFixture.inputs.slice());
+    await page.keyboard.press('x');
+    await page.keyboard.press('Tab');
+    assert.equal(await focused(open), true);
+    await page.keyboard.press('Shift+Tab');
+    assert.equal(await focused(cancel), true);
+    await cancel.tap();
+    await dialog.waitFor({ state: 'hidden' });
+    assert.deepEqual(await openedLinks(page), expected, 'Cancellation must not open a tab');
+    assert.deepEqual(await page.evaluate(() => window.touchFixture.inputs), beforeKeys, 'Dialog keys must not reach the terminal');
+    assert.deepEqual(await focusWithoutKeyboard(), [true, 'none']);
+    await tap(4, 6);
+    await dialog.waitFor();
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'hidden' });
+    assert.deepEqual(await openedLinks(page), expected, 'Escape must not open a tab');
+    assert.deepEqual(await focusWithoutKeyboard(), [true, 'none']);
+    await tap(4, 6);
+    await dialog.waitFor();
     await page.evaluate(() => { window.allowTerminalPopup = true; });
-    const [popup] = await Promise.all([page.waitForEvent('popup'), tap(4, 6)]);
+    const [popup] = await Promise.all([page.waitForEvent('popup'), open.tap()]);
     try {
       await popup.waitForLoadState();
       assert.equal(popup.url(), popupUrl);
       assert.equal(await popup.evaluate(() => window.opener), null);
     } finally { await popup.close(); }
+    await dialog.waitFor({ state: 'hidden' });
     assert.deepEqual(await openedLinks(page), [...expected, openArgs(popupUrl)]);
-    await noEditor(page);
-    await tap(10, 2);
-    await noEditor(page);
+    assert.deepEqual(await focusWithoutKeyboard(), [true, 'none']);
   } finally {
     await cdp.detach();
     await page.close();
@@ -277,11 +318,15 @@ export async function checkDesktopLinks(browser: Browser, origin: string) {
     await page.keyboard.down('Control');
     await click(osc);
     await page.keyboard.up('Control');
+    const dialog = page.getByRole('alertdialog', { name: '다른 주소로 연결되는 링크' });
+    await dialog.waitFor();
+    assert.deepEqual(await openedLinks(page), [], 'Renderer modifier clicks cannot bypass confirmation');
+    await dialog.getByRole('button', { name: '열기' }).click();
     await page.keyboard.down('Meta');
     await click(auto);
     await page.keyboard.up('Meta');
     assert.deepEqual(await openedLinks(page), [openArgs(oscUrl), openArgs(autoUrl)]);
-    console.log('Terminal links: mobile OSC 8, plain and soft-wrapped URLs, gesture exclusions and focus; desktop modifier clicks');
+    console.log('Terminal links: mobile and desktop OSC 8 confirmation, plain and wrapped URLs, gesture exclusions and focus');
   } finally { await page.close(); }
 }
 

@@ -77,7 +77,7 @@ async function mockKeyboardViewport(page: Page) {
   }, { height, width });
 }
 
-const oscUrl = 'https://osc.test/destination';
+const oscUrl = 'https://osc.test/go';
 const autoUrl = 'http://auto.test/m';
 const openArgs = (url: string) => [url, '_blank', 'noopener,noreferrer'];
 const openedLinks = (page: Page) => page.evaluate(() => window.openedTerminalLinks);
@@ -171,7 +171,7 @@ export async function checkKeyboardOpen(browser: Browser, origin: string) {
     await page.waitForFunction(() => window.keyboardFixture.inputs.some(input => input.kind === 'raw' && input.data === 'x'));
     await editor.blur();
     await page.evaluate(text => window.keyboardFixture.write(text),
-      `\x1b[5;10H${linkText(oscUrl, 'Open docs')}\x1b[6;1H😀 ${autoUrl}\x1b[7;1H${linkText('mailto:a@example.test', 'https://cover.test/label')}\x1b[5;10H`);
+      `\x1b[5;10H${linkText(oscUrl, oscUrl)}\x1b[6;1H😀 ${autoUrl}\x1b[7;1H${linkText('mailto:a@example.test', 'https://cover.test/label')}\x1b[5;10H`);
     await settle();
     await tap(10, 5);
     await noEditor('An OSC 8 link on the cursor cell must not open the keyboard');
@@ -390,7 +390,7 @@ export async function checkPiKeyboardOpen(browser: Browser, origin: string) {
       await page.evaluate(text => new Promise<void>(done => {
         window.keyboardFixture.write(text);
         requestAnimationFrame(() => requestAnimationFrame(() => done()));
-      }), `\x1b[2J\x1b[2;1Hpi output\x1b[4;1H${border}\x1b[5;1Hpi input\x1b[6;1H${linkText(oscUrl, 'Docs')}\x1b[7;1H${border}\x1b[5;8H\x1b[?25l`);
+      }), `\x1b[2J\x1b[2;1Hpi output\x1b[4;1H${border}\x1b[5;1Hpi input\x1b[6;1H${linkText(oscUrl, oscUrl)}\x1b[7;1H${border}\x1b[5;8H\x1b[?25l`);
     };
     await editor();
     await page.evaluate(() => window.keyboardFixture.ready(false));
@@ -456,7 +456,7 @@ export async function checkDesktopLinks(browser: Browser, origin: string) {
     await page.evaluate(text => {
       window.keyboardFixture.ready(true);
       window.keyboardFixture.write(text);
-    }, `\x1b[5;1H${linkText(oscUrl, 'Open docs')}\x1b[6;1H${autoUrl}`);
+    }, `\x1b[5;1H${linkText(oscUrl, oscUrl)}\x1b[6;1H${autoUrl}`);
     await page.locator('#connection-indicator[data-ready="true"]').waitFor();
     const settle = () => page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => done())));
     await settle();

@@ -1,4 +1,4 @@
-import { openTerminalLink, type TerminalPoint, type terminalLinkHit } from './terminal-links.ts';
+import type { LinkHit, TerminalPoint, terminalLinkHit } from './terminal-links.ts';
 import type { createTerminalSelection } from './terminal-selection.ts';
 
 const TAP_TIME = 300;
@@ -7,7 +7,7 @@ const HOLD_TIME = 500;
 const moved = (a: TerminalPoint, b: TerminalPoint) => Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) >= TAP_SLOP;
 
 export function bindTerminalTouch(container: HTMLElement, canvas: HTMLCanvasElement, signal: AbortSignal,
-  linkAt: ReturnType<typeof terminalLinkHit>, selection: ReturnType<typeof createTerminalSelection>,
+  linkAt: ReturnType<typeof terminalLinkHit>, openLink: (hit: LinkHit) => void, selection: ReturnType<typeof createTerminalSelection>,
   keyboard: { hit: (point: TerminalPoint) => boolean; open: () => void }) {
   type Stroke = { start: Touch; point: Touch; time: number; target: ReturnType<typeof linkAt> | 'cursor';
     cancelled: boolean; held: boolean; dragged: boolean; dismiss: boolean };
@@ -35,7 +35,15 @@ export function bindTerminalTouch(container: HTMLElement, canvas: HTMLCanvasElem
     if (event.timeStamp - handledTouch < 800 && touchMouse(event)) claim(event);
   };
   container.addEventListener('mousedown', suppressTouchMouse, cancellable);
-  container.addEventListener('click', suppressTouchMouse, cancellable);
+  container.addEventListener('click', event => {
+    suppressTouchMouse(event);
+    if (event.defaultPrevented || event.button !== 0 || (!event.ctrlKey && !event.metaKey)) return;
+    if (event.target !== canvas) return;
+    // Keep Ghostty's built-in modifier click from bypassing the OSC 8 check.
+    claim(event);
+    const hit = linkAt(event);
+    if (hit) openLink(hit);
+  }, cancellable);
   document.addEventListener('touchstart', event => {
     const start = event.touches[0];
     window.clearTimeout(holdTimer);
@@ -99,7 +107,7 @@ export function bindTerminalTouch(container: HTMLElement, canvas: HTMLCanvasElem
     const target = targetAt(end);
     if (start === 'cursor' && target === 'cursor') keyboard.open();
     else if (typeof start === 'object' && typeof target === 'object' && target.key === start.key && target.link === start.link) {
-      openTerminalLink(target.link);
+      openLink({ ...target, confirmHost: start.confirmHost ?? target.confirmHost });
     }
   }, cancellable);
   document.addEventListener('touchcancel', () => {

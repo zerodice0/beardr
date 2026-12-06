@@ -15,7 +15,7 @@ import { bindPaneHeadingGesture } from './pane-heading-gesture.ts';
 import { createPaneShortcuts, paneKey } from './pane-shortcuts.ts';
 import './pane-shortcuts.css';
 import { bindTerminalKeyboard, keyboardTargetHit } from './terminal-keyboard.ts';
-import { terminalLinkHit } from './terminal-links.ts';
+import { openTerminalLink, terminalLinkHit, type LinkHit } from './terminal-links.ts';
 import { bindTerminalPaste } from './terminal-paste.ts';
 import { bindTerminalPinch } from './terminal-pinch.ts';
 import { clampFontSize, loadTerminalPreferences, MAX_FONT_SIZE, MIN_FONT_SIZE, saveTerminalPreferences } from './terminal-preferences.ts';
@@ -47,6 +47,7 @@ const container = byId('terminal');
 const terminalBottom = byId<HTMLButtonElement>('terminal-bottom');
 const terminalCopy = byId<HTMLButtonElement>('terminal-copy');
 const pasteDialog = byId<HTMLDialogElement>('paste-dialog');
+const terminalLinkDialog = byId<HTMLDialogElement>('terminal-link-dialog');
 const bar = byId('keybar');
 const strip = byId('key-strip');
 const prevKeys = byId<HTMLButtonElement>('prev-keys');
@@ -478,7 +479,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
   }
 
   async function send(resolved: ResolvedKey | { kind: 'raw'; value: string }, current = session) {
-    if (!current || session !== current) return;
+    if (!current || session !== current || terminalLinkDialog.open) return;
     if (resolved.kind === 'disabled') {
       showNotice(resolved.reason);
       return;
@@ -796,11 +797,45 @@ export async function start(transport: Transport, options: { demo?: boolean; che
         reportError: error => showNotice(`터미널을 스크롤하지 못했습니다. ${message(error)}`),
         focusInput: () => terminal.focus(),
       });
-      if (canvas && selection) bindTerminalTouch(container, canvas, current.events.signal, terminalLinkHit(terminal, canvas), selection, {
-        hit: point => session === current && ready && !pinching() && (current.scroll?.atBottom() ?? true) &&
-          keyboardTargetHit(terminal, canvas, point, paneProfile(current.pane.agent) === 'pi'),
-        open: focusKeyboard,
-      });
+      if (canvas && selection) {
+        const options = { signal: current.events.signal };
+        let pendingLink: string | undefined;
+        function closeLinkDialog() {
+          pendingLink = undefined;
+          terminalLinkDialog.close();
+          if (session === current && !options.signal.aborted) terminal.focus();
+        }
+        terminalLinkDialog.addEventListener('cancel', event => {
+          event.preventDefault();
+          closeLinkDialog();
+        }, options);
+        terminalLinkDialog.addEventListener('submit', event => {
+          event.preventDefault();
+          const link = pendingLink;
+          closeLinkDialog();
+          if (link && event.submitter instanceof HTMLButtonElement && event.submitter.value === 'open') openTerminalLink(link);
+        }, options);
+        options.signal.addEventListener('abort', () => {
+          if (terminalLinkDialog.open) closeLinkDialog();
+        }, { once: true });
+        const openLink = (hit: LinkHit) => {
+          if (terminalLinkDialog.open) return;
+          if (!hit.confirmHost) { openTerminalLink(hit.link); return; }
+          pendingLink = hit.link;
+          byId('terminal-link-host').textContent = hit.confirmHost;
+          byId('terminal-link-url').textContent = hit.link;
+          discardComposition();
+          // Native dialogs restore the previously focused editor on close.
+          // Disarm the mobile keyboard even if that editor was already focused.
+          if (input?.hasAttribute('inputmode')) input.inputMode = 'none';
+          terminalLinkDialog.showModal();
+        };
+        bindTerminalTouch(container, canvas, current.events.signal, terminalLinkHit(terminal, canvas), openLink, selection, {
+          hit: point => session === current && ready && !pinching() && (current.scroll?.atBottom() ?? true) &&
+            keyboardTargetHit(terminal, canvas, point, paneProfile(current.pane.agent) === 'pi'),
+          open: focusKeyboard,
+        });
+      }
       syncGraphics();
       imageAttachment.setTarget(stream);
       let pasting = false;

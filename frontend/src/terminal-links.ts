@@ -1,7 +1,7 @@
 import { UrlRegexProvider, type Terminal } from '@zerodice0/ghostty-web';
 
 export type TerminalPoint = { clientX: number; clientY: number };
-type LinkHit = { link: string; key: string };
+export type LinkHit = { link: string; key: string; confirmHost?: string };
 
 function httpUrl(link: string | null) {
   if (!link) return;
@@ -9,6 +9,18 @@ function httpUrl(link: string | null) {
     const url = new URL(link);
     if (url.protocol === 'https:' || url.protocol === 'http:') return url.href;
   } catch { /* Not a usable destination. */ }
+}
+
+export function osc8ConfirmationHost(label: string | undefined, destination: string): string | undefined {
+  const actual = new URL(destination);
+  const text = label?.trim();
+  if (text) {
+    const scheme = /^[a-z][a-z\d+.-]*:/i.test(text);
+    const hostWithPort = /^[^/?#:@]+:\d+(?:[/?#]|$)/.test(text) && !/^https?:/i.test(text);
+    const visible = httpUrl(scheme && !hostWithPort ? text : `https://${text}`);
+    if (visible && visible.replace(/\/$/, '') === actual.href.replace(/\/$/, '')) return;
+  }
+  return actual.hostname;
 }
 
 export function terminalCell(terminal: Terminal, canvas: HTMLCanvasElement, point: TerminalPoint) {
@@ -139,6 +151,50 @@ function inferredLink(terminal: Terminal, hitRow: number, hitCol: number): LinkH
   return result;
 }
 
+function osc8Link(terminal: Terminal, row: number, col: number, line: BufferLine): LinkHit | undefined {
+  const wasm = terminal.wasmTerm!;
+  const buffer = terminal.buffer.active;
+  const history = buffer.length - terminal.rows;
+  const uriAt = (y: number, x: number) => y < history
+    ? wasm.getScrollbackHyperlinkUri(y, x) : wasm.getHyperlinkUri(y - history, x);
+  const id = line.getCell(col)?.getHyperlinkId();
+  const uri = uriAt(row, col);
+  const link = httpUrl(uri);
+  if (!link) return;
+
+  // Ghostty currently exposes hyperlink IDs as a flag, so also compare the
+  // raw URI to keep neighboring links with different destinations separate.
+  let remaining = 4096;
+  function read(direction: -1 | 1) {
+    const text: string[] = [];
+    let y = row;
+    let x = col;
+    let part: BufferLine | undefined = line;
+    while (part) {
+      if (x < 0) {
+        part = buffer.getLine(--y);
+        if (!part) break;
+        x = part.length - 1;
+      } else if (x >= part.length) {
+        part = buffer.getLine(++y);
+        x = 0;
+      }
+      // The trailing cell of a wide glyph belongs to the glyph, not its own link.
+      if (x > 0 && part?.getCell(x - 1)?.getWidth() === 2) x--;
+      const cell = part?.getCell(x);
+      if (!cell || cell.getHyperlinkId() !== id || uriAt(y, x) !== uri) break;
+      if (--remaining < 0 || cell.isInvisible()) { remaining = -1; break; }
+      if (direction < 0 || y !== row || x !== col) {
+        text.push(y < history ? wasm.getScrollbackGraphemeString(y, x) : wasm.getGraphemeString(y - history, x));
+      }
+      x += direction === 1 && cell.getWidth() === 2 ? 2 : direction;
+    }
+    return direction === -1 ? text.reverse().join('') : text.join('');
+  }
+  const label = read(-1) + read(1);
+  return { link, key: `${buffer.type}:osc:${id}`, confirmHost: osc8ConfirmationHost(remaining < 0 ? undefined : label, link) };
+}
+
 export function terminalLinkHit(terminal: Terminal, canvas: HTMLCanvasElement) {
   // Use the renderer's own URL rules on one logical line, with soft-wrapped
   // physical rows presented as a single row to the provider.
@@ -155,16 +211,11 @@ export function terminalLinkHit(terminal: Terminal, canvas: HTMLCanvasElement) {
     const { col, row } = hit;
     const buffer = terminal.buffer.active;
     const bufferRow = terminalBufferStart(terminal) + row;
-    const activeRow = bufferRow - (buffer.length - terminal.rows);
     const line = buffer.getLine(bufferRow);
-    const cell = line?.getCell(col);
-    if (!line || !cell) return;
-    const id = cell.getHyperlinkId();
-    if (id) {
-      // An explicit OSC 8 destination takes precedence even over a URL label.
-      const link = httpUrl(activeRow < 0 ? wasm.getScrollbackHyperlinkUri(bufferRow, col) : wasm.getHyperlinkUri(activeRow, col));
-      return link ? { key: `${buffer.type}:osc:${id}`, link } : undefined;
-    }
+    if (!line?.getCell(col)) return;
+    const oscCol = col > 0 && line.getCell(col - 1)?.getWidth() === 2 ? col - 1 : col;
+    // An explicit OSC 8 destination takes precedence even over a URL label.
+    if (line.getCell(oscCol)?.getHyperlinkId()) return osc8Link(terminal, bufferRow, oscCol, line);
 
     // Prefer real VT wrap metadata; otherwise check whether a redraw left a
     // URL at the edge with a plausible continuation on the next physical row.

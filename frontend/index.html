@@ -273,6 +273,17 @@
       <button type="button" data-confirm>붙여넣기</button>
     </footer>
   </dialog>
+  <dialog id="terminal-link-dialog" class="access-dialog" role="alertdialog" aria-labelledby="terminal-link-title" aria-describedby="terminal-link-destination">
+    <h2 id="terminal-link-title">다른 주소로 연결되는 링크</h2>
+    <p id="terminal-link-destination" dir="ltr">
+      <strong id="terminal-link-host"></strong>
+      <span id="terminal-link-url"></span>
+    </p>
+    <form method="dialog" class="editor-footer">
+      <button type="submit" value="cancel" autofocus>취소</button>
+      <button type="submit" value="open">열기</button>
+    </form>
+  </dialog>
   <script type="module" src="/src/bootstrap.ts"></script>
 </body>
 </html>

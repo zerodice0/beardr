@@ -88,6 +88,9 @@ button:not(:disabled):hover { border-color: rgba(255, 255, 255, .24); }
 .access-dialog::backdrop, #key-editor::backdrop { background: rgba(5, 10, 13, .78); }
 .access-dialog h2 { font-size: 15px; font-weight: 650; }
 .access-dialog p:not(:empty) { margin-block: 8px; overflow-wrap: anywhere; }
+#terminal-link-host, #terminal-link-url { display: block; }
+#terminal-link-host { color: var(--glyph); font-size: var(--text-title); }
+#terminal-link-url { margin-top: 4px; font-size: var(--text-meta); }
 .devices-list { list-style: none; padding: 0; }
 .devices-list li { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 0; border-top: 1px solid var(--seam); }
 .devices-list li:first-child { margin-top: 8px; }
