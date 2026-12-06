@@ -109,6 +109,11 @@ async fn cli_status_and_stop_ignore_runtime_environment_and_show_version_warning
         let text = String::from_utf8(reply.stdout).unwrap();
         assert!(text.contains("beardr gateway"));
         assert!(text.contains("Warning:") && text.contains("0.9.x") && text.contains("0.10.2"));
+        assert_eq!(
+            text.lines().last()
+                == Some("Open Phone setup in herdr to see the address and QR code."),
+            action == "status"
+        );
     }
     assert_eq!(mode(&state), 0o700);
     assert_eq!(mode(&state.join("http.sock")), 0o600);
@@ -122,6 +127,96 @@ async fn cli_status_and_stop_ignore_runtime_environment_and_show_version_warning
     assert!(String::from_utf8(exited.stderr)
         .unwrap()
         .contains("expect herdr 0.9.x"));
+}
+
+#[tokio::test]
+async fn frontend_build_reports_address_and_setup_only_after_success() {
+    use axum::{routing::get, Json, Router};
+    use serde_json::json;
+    use sha2::Digest;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let fixture = Fixture::new("0.9.5");
+    fs::create_dir(fixture.path("frontend")).unwrap();
+    let npm = fixture.path("npm");
+    fs::write(
+        &npm,
+        "#!/bin/sh\n[ \"$1\" != run ] || [ \"$FAIL_BUILD\" != 1 ]\n",
+    )
+    .unwrap();
+    fs::set_permissions(&npm, fs::Permissions::from_mode(0o700)).unwrap();
+    let plugin = "io.github.zerodice0.beardr";
+    let settings = fixture.path("config/herdr/plugins/config").join(plugin);
+    fs::create_dir_all(&settings).unwrap();
+    let config = settings.join("env");
+    let local_socket = fixture.path("local.sock");
+    fs::write(
+        &config,
+        format!(
+            "BEARDR_HTTPS_PORT=8443\nBEARDR_TAILSCALED_SOCKET={}\n",
+            local_socket.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(config, fs::Permissions::from_mode(0o600)).unwrap();
+    let key = fixture.path("state/herdr/plugins").join(plugin);
+    let hash = sha2::Sha256::digest(key.as_os_str().as_encoded_bytes());
+    let backend = fixture.path(&format!(".beardr-{}/http.sock", hex::encode(&hash[..6])));
+    let listener = tokio::net::UnixListener::bind(&local_socket).unwrap();
+    let serve_config = json!({
+        "TCP":{"8443":{"HTTPS":true}},
+        "Web":{"pc.example.ts.net:8443":{"Handlers":{"/":{"Proxy":format!("unix:{}", backend.display())}}}},
+    });
+    let queries = Arc::new(AtomicUsize::new(0));
+    let status_queries = Arc::clone(&queries);
+    let routes = Router::new()
+        .route(
+            "/localapi/v0/status",
+            get(move || async move {
+                status_queries.fetch_add(1, Ordering::Relaxed);
+                Json(json!({"BackendState":"Running", "Self":{"DNSName":"pc.example.ts.net."}}))
+            }),
+        )
+        .route(
+            "/localapi/v0/serve-config",
+            get(move || async move { Json(serve_config) }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    // A managed herdr build has no plugin runtime environment or herdr socket.
+    let build = |fail: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_beardr-gateway"));
+        cmd.env_clear()
+            .env("HOME", fixture.root.path())
+            .env("XDG_CONFIG_HOME", fixture.path("config"))
+            .env("XDG_STATE_HOME", fixture.path("state"))
+            .env("PATH", fixture.root.path())
+            .env("FAIL_BUILD", if fail { "1" } else { "0" })
+            .current_dir(fixture.root.path())
+            .kill_on_drop(true)
+            .arg("frontend-build");
+        cmd
+    };
+    let failed = build(true).output().await.unwrap();
+    let looked_up_on_failure = queries.load(Ordering::Relaxed);
+    let built = build(false).output().await.unwrap();
+    server.abort();
+    let _ = server.await;
+    let offline = build(false).output().await.unwrap();
+
+    assert!(!failed.status.success() && failed.stdout.is_empty());
+    assert_eq!(looked_up_on_failure, 0);
+    assert!(built.status.success(), "{built:?}");
+    assert!(offline.status.success(), "{offline:?}");
+    let hint = "On this PC, open the Phone setup plugin action in herdr to see the address, QR code, and pairing code.\n";
+    assert_eq!(
+        String::from_utf8(built.stdout).unwrap(),
+        format!("Phone address: https://pc.example.ts.net:8443\n{hint}")
+    );
+    assert_eq!(String::from_utf8(offline.stdout).unwrap(), hint);
+    assert!(!key.exists() && !backend.exists());
 }
 
 #[tokio::test]

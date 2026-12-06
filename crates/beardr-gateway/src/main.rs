@@ -31,12 +31,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::{
-    auth::Auth,
-    host::{Herdr, LocalApi},
-    terminal::Terminals,
-    web::App,
-};
+use crate::{auth::Auth, host::Herdr, terminal::Terminals, web::App};
 
 const PLUGIN: &str = "io.github.zerodice0.beardr";
 const TERMINAL_SHUTDOWN: Duration = Duration::from_secs(3);
@@ -45,9 +40,8 @@ const STOP_WAIT: Duration = TERMINAL_SHUTDOWN.saturating_add(Duration::from_secs
 struct Config {
     state: PathBuf,
     devices: PathBuf,
-    local: LocalApi,
+    serve: plugin::ServeAddressConfig,
     daemon_uid: u32,
-    port: u16,
     dist: PathBuf,
     pi_dir: PathBuf,
     home: PathBuf,
@@ -62,7 +56,11 @@ impl Config {
             Some(value) => PathBuf::from(value),
             None => env::current_dir()?,
         };
-        let settings_file = plugin::settings_path();
+        let settings_file = if status_only {
+            Some(plugin::plugin_env_path(&home))
+        } else {
+            plugin::settings_path()
+        };
         let values = match plugin::settings(settings_file.as_deref()) {
             Ok(values) => values,
             Err(err) if status_only => {
@@ -71,7 +69,7 @@ impl Config {
             }
             Err(err) => return Err(err),
         };
-        let get = |key| env::var_os(key).or_else(|| values.get(key).cloned().map(Into::into));
+        let get = |key: &str| env::var_os(key).or_else(|| values.get(key).cloned().map(Into::into));
         let path =
             |key, fallback: PathBuf| absolute(get(key).unwrap_or_else(|| fallback.into()), key);
         let plugin_dir = env::var_os("HERDR_PLUGIN_STATE_DIR")
@@ -81,26 +79,20 @@ impl Config {
             .clone()
             .or_else(|| herdr_path.clone())
             .unwrap_or_else(|| root.clone().into());
-        let override_path = get("BEARDR_STATE_DIR")
-            .map(|value| absolute(value, "BEARDR_STATE_DIR"))
-            .transpose()?;
+        let override_path = plugin::state_override(&get)?;
         let state = state_path(&home, &key, override_path.as_deref())?;
-        let devices_dir = if let Some(path) = plugin_dir.filter(|_| override_path.is_none()) {
-            let dir = absolute(path, "herdr plugin state directory")?;
-            // herdr's state directory may not yet exist on first start.
-            protected_ancestor(&dir)?;
-            fs::create_dir_all(&dir)?;
-            secure_child(&dir.join("beardr-private"))?
-        } else {
-            state.clone()
-        };
+        let devices_dir =
+            if let Some(path) = plugin_dir.filter(|_| !status_only && override_path.is_none()) {
+                let dir = absolute(path, "herdr plugin state directory")?;
+                // herdr's state directory may not yet exist on first start.
+                protected_ancestor(&dir)?;
+                fs::create_dir_all(&dir)?;
+                secure_child(&dir.join("beardr-private"))?
+            } else {
+                state.clone()
+            };
         let devices = devices_dir.join("devices.json");
-        let default_local = if cfg!(target_os = "macos") {
-            "/var/run/tailscaled.socket"
-        } else {
-            "/run/tailscale/tailscaled.sock"
-        };
-        let local = LocalApi(path("BEARDR_TAILSCALED_SOCKET", default_local.into())?);
+        let serve = plugin::ServeAddressConfig::load(&get)?;
         // A missing daemon socket does not prevent plugin startup; whois still fails closed.
         let daemon_uid = match get("BEARDR_TAILSCALED_UID") {
             Some(value) => value
@@ -109,14 +101,6 @@ impl Config {
                 .parse()?,
             None => 0,
         };
-        let port = match get("BEARDR_HTTPS_PORT") {
-            Some(value) => value
-                .to_str()
-                .context("invalid BEARDR_HTTPS_PORT")?
-                .parse()?,
-            None => 443,
-        };
-        ensure!(port != 0, "BEARDR_HTTPS_PORT must not be zero");
         let herdr_path =
             herdr_path.context("set BEARDR_HERDR_SOCKET or run from a herdr plugin")?;
         let herdr = Herdr {
@@ -136,9 +120,8 @@ impl Config {
         Ok(Self {
             state,
             devices,
-            local,
+            serve,
             daemon_uid,
-            port,
             dist,
             pi_dir,
             home,
@@ -458,7 +441,7 @@ async fn run(config: Config) -> Result<()> {
     };
     let app = Arc::new(App {
         auth: Mutex::new(auth),
-        local: config.local,
+        local: config.serve.local,
         identity_limit: Default::default(),
         self_cache: Default::default(),
         herdr: config.herdr,
@@ -545,7 +528,9 @@ async fn wait_stopped(socket: &Path, limit: Duration) -> Result<()> {
 async fn main() -> Result<()> {
     let command = env::args().nth(1).unwrap_or_else(|| "run".into());
     if command == "frontend-build" {
-        return plugin::frontend_build();
+        plugin::frontend_build()?;
+        plugin::report_frontend_build().await;
+        return Ok(());
     }
     if command == "phone-open" {
         return plugin::phone_open();
@@ -570,6 +555,7 @@ async fn main() -> Result<()> {
             if let Some((_, machines)) = status.split_once('\n') {
                 println!("{machines}");
             }
+            plugin::report_address(&config.serve, &config.backend()).await;
             Ok(())
         }
         "phone-setup" => plugin::phone_setup(&config).await,

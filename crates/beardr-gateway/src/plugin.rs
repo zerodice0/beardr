@@ -1,6 +1,8 @@
 use std::{
     collections::HashMap,
-    env, fs,
+    env,
+    ffi::OsString,
+    fs,
     io::{self, IsTerminal, Read, Write},
     os::unix::{
         fs::{MetadataExt, OpenOptionsExt},
@@ -12,10 +14,70 @@ use std::{
 };
 
 use anyhow::{bail, ensure, Context, Result};
+use axum::http::HeaderMap;
 use qrcode::{render::unicode, QrCode};
 use serde_json::{json, Value};
 
-use crate::{ask, fingerprint, private_directory, Config, PLUGIN};
+use crate::{
+    absolute, ask, fingerprint, host::LocalApi, private_directory, state_path, Config, PLUGIN,
+};
+
+const SERVE_CONFIG_PATH: &str = "/localapi/v0/serve-config";
+const STATUS_SETUP_HINT: &str = "Open Phone setup in herdr to see the address and QR code.";
+const BUILD_SETUP_HINT: &str = "On this PC, open the Phone setup plugin action in herdr to see the address, QR code, and pairing code.";
+
+fn herdr_directory(home: &Path, xdg_var: &str, default: &str) -> PathBuf {
+    env::var(xdg_var)
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| home.join(default))
+        .join("herdr")
+}
+
+pub fn plugin_env_path(home: &Path) -> PathBuf {
+    // Unlike `herdr plugin config-dir`, computing the release path creates no directories.
+    env::var_os("HERDR_PLUGIN_CONFIG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            herdr_directory(home, "XDG_CONFIG_HOME", ".config")
+                .join("plugins/config")
+                .join(PLUGIN)
+        })
+        .join("env")
+}
+
+pub fn state_override(get: &impl Fn(&str) -> Option<OsString>) -> Result<Option<PathBuf>> {
+    get("BEARDR_STATE_DIR")
+        .map(|value| absolute(value, "BEARDR_STATE_DIR"))
+        .transpose()
+}
+
+pub struct ServeAddressConfig {
+    pub local: LocalApi,
+    port: u16,
+}
+
+impl ServeAddressConfig {
+    pub fn load(get: &impl Fn(&str) -> Option<OsString>) -> Result<Self> {
+        let default_local = if cfg!(target_os = "macos") {
+            "/var/run/tailscaled.socket"
+        } else {
+            "/run/tailscale/tailscaled.sock"
+        };
+        let local = LocalApi(absolute(
+            get("BEARDR_TAILSCALED_SOCKET").unwrap_or_else(|| default_local.into()),
+            "BEARDR_TAILSCALED_SOCKET",
+        )?);
+        let port = match get("BEARDR_HTTPS_PORT") {
+            Some(value) => value
+                .to_str()
+                .context("invalid BEARDR_HTTPS_PORT")?
+                .parse()?,
+            None => 443,
+        };
+        ensure!(port != 0, "BEARDR_HTTPS_PORT must not be zero");
+        Ok(Self { local, port })
+    }
+}
 
 pub fn settings_path() -> Option<PathBuf> {
     env::var_os("HERDR_PLUGIN_CONFIG_DIR")
@@ -116,6 +178,43 @@ pub fn frontend_build() -> Result<()> {
         ensure!(status.success(), "npm {} failed", args.join(" "));
     }
     Ok(())
+}
+
+fn build_address_config() -> Result<(ServeAddressConfig, PathBuf)> {
+    let home = absolute(env::var_os("HOME").context("missing HOME")?, "HOME")?;
+    let values = settings(Some(&plugin_env_path(&home)))?;
+    let get = |key: &str| env::var_os(key).or_else(|| values.get(key).cloned().map(Into::into));
+    // herdr strips runtime variables from managed builds. Use its stable plugin
+    // state path as the key unless building with an explicit runtime context.
+    let key = env::var_os("HERDR_PLUGIN_STATE_DIR")
+        .or_else(|| env::var_os("HERDR_PLUGIN_CONFIG_DIR"))
+        .or_else(|| {
+            env::var_os("HERDR_SOCKET_PATH").map(|path| get("BEARDR_HERDR_SOCKET").unwrap_or(path))
+        })
+        .unwrap_or_else(|| {
+            herdr_directory(&home, "XDG_STATE_HOME", ".local/state")
+                .join("plugins")
+                .join(PLUGIN)
+                .into()
+        });
+    let state = state_path(&home, &key, state_override(&get)?.as_deref())?;
+    Ok((ServeAddressConfig::load(&get)?, state.join("http.sock")))
+}
+
+pub async fn report_frontend_build() {
+    if let Ok((serve, backend)) = build_address_config() {
+        if let Some(address) = configured_address_line(&serve, &backend).await {
+            println!("{address}");
+        }
+    }
+    println!("{BUILD_SETUP_HINT}");
+}
+
+pub async fn report_address(serve: &ServeAddressConfig, backend: &Path) {
+    match configured_address_line(serve, backend).await {
+        Some(address) => println!("{address}"),
+        None => println!("{STATUS_SETUP_HINT}"),
+    }
 }
 
 fn running_status(status: &str) -> Option<(&str, Option<&str>)> {
@@ -234,9 +333,7 @@ pub async fn start(config: &Config) -> Result<()> {
     );
 }
 
-// Work on a complete JSON snapshot to retain unrelated and future Serve settings.
-// Apply only with the original ETag; do not retry or overwrite concurrent changes.
-fn configure(mut value: Value, host_port: &str, port: u16, target: &str) -> Result<Option<Value>> {
+fn has_serve_listener(value: &Value, host_port: &str, port: u16, target: &str) -> Result<bool> {
     fn free_or_ours(
         cfg: &Value,
         host_port: &str,
@@ -279,10 +376,10 @@ fn configure(mut value: Value, host_port: &str, port: u16, target: &str) -> Resu
         Ok(exact)
     }
     if value.is_null() {
-        value = json!({});
+        return Ok(false);
     }
     let port = port.to_string();
-    let exact = free_or_ours(&value, host_port, &port, target, true)?;
+    let exact = free_or_ours(value, host_port, &port, target, true)?;
     if let Some(foreground) = value.get("Foreground").filter(|v| !v.is_null()) {
         for config in foreground
             .as_object()
@@ -292,10 +389,19 @@ fn configure(mut value: Value, host_port: &str, port: u16, target: &str) -> Resu
             free_or_ours(config, host_port, &port, target, false)?;
         }
     }
-    if exact {
+    Ok(exact)
+}
+
+// Work on a complete JSON snapshot to retain unrelated and future Serve settings.
+// Apply only with the original ETag; do not retry or overwrite concurrent changes.
+fn configure(mut value: Value, host_port: &str, port: u16, target: &str) -> Result<Option<Value>> {
+    if has_serve_listener(&value, host_port, port, target)? {
         return Ok(None);
     }
-    value["TCP"][port] = json!({"HTTPS":true});
+    if value.is_null() {
+        value = json!({});
+    }
+    value["TCP"][port.to_string()] = json!({"HTTPS":true});
     value["Web"][host_port] = json!({"Handlers":{"/":{"Proxy":target}}});
     Ok(Some(value))
 }
@@ -314,12 +420,14 @@ pub async fn phone_setup(config: &Config) -> Result<()> {
     result
 }
 
-async fn setup(config: &Config) -> Result<()> {
-    ensure!(
-        io::stdin().is_terminal(),
-        "Phone setup requires an interactive terminal"
-    );
-    let status = config.local.status().await?;
+struct PhoneEndpoint {
+    host_port: String,
+    url: String,
+    target: String,
+}
+
+async fn phone_endpoint(serve: &ServeAddressConfig, backend: &Path) -> Result<PhoneEndpoint> {
+    let status = serve.local.status().await?;
     ensure!(
         status.backend_state == "Running",
         "Tailscale is not running"
@@ -333,21 +441,27 @@ async fn setup(config: &Config) -> Result<()> {
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-'),
         "Tailscale DNS name is unavailable"
     );
-    let host_port = format!("{host}:{}", config.port);
-    let url = if config.port == 443 {
+    let host_port = format!("{host}:{}", serve.port);
+    let url = if serve.port == 443 {
         format!("https://{host}")
     } else {
         format!("https://{host_port}")
     };
-    let backend = config.backend();
     let target = format!(
         "unix:{}",
         backend
             .to_str()
             .context("backend socket path is not UTF-8")?
     );
-    let path = "/localapi/v0/serve-config";
-    let (status, headers, bytes) = config.local.call(path, None).await?;
+    Ok(PhoneEndpoint {
+        host_port,
+        url,
+        target,
+    })
+}
+
+async fn read_serve_config(local: &LocalApi) -> Result<(HeaderMap, Value)> {
+    let (status, headers, bytes) = local.call(SERVE_CONFIG_PATH, None).await?;
     ensure!(
         status.is_success(),
         "cannot read Tailscale Serve configuration"
@@ -357,7 +471,34 @@ async fn setup(config: &Config) -> Result<()> {
     } else {
         serde_json::from_slice(&bytes)?
     };
-    let update = configure(previous, &host_port, config.port, &target)?;
+    Ok((headers, previous))
+}
+
+async fn configured_address_line(serve: &ServeAddressConfig, backend: &Path) -> Option<String> {
+    let PhoneEndpoint {
+        host_port,
+        url,
+        target,
+    } = phone_endpoint(serve, backend).await.ok()?;
+    let (_, previous) = read_serve_config(&serve.local).await.ok()?;
+    has_serve_listener(&previous, &host_port, serve.port, &target)
+        .ok()?
+        .then(|| format!("Phone address: {url}"))
+}
+
+async fn setup(config: &Config) -> Result<()> {
+    ensure!(
+        io::stdin().is_terminal(),
+        "Phone setup requires an interactive terminal"
+    );
+    let serve = &config.serve;
+    let PhoneEndpoint {
+        host_port,
+        url,
+        target,
+    } = phone_endpoint(serve, &config.backend()).await?;
+    let (headers, previous) = read_serve_config(&serve.local).await?;
+    let update = configure(previous, &host_port, serve.port, &target)?;
     start(config).await?;
     if let Some(new) = update {
         let etag = headers
@@ -374,9 +515,9 @@ async fn setup(config: &Config) -> Result<()> {
             println!("No Serve settings changed.");
             return Ok(());
         }
-        let (status, _, _) = config
+        let (status, _, _) = serve
             .local
-            .call(path, Some((serde_json::to_vec(&new)?, etag)))
+            .call(SERVE_CONFIG_PATH, Some((serde_json::to_vec(&new)?, etag)))
             .await?;
         ensure!(status.is_success(), "Tailscale did not add the listener ({status}); check HTTPS permissions or rerun setup if Serve changed");
     }
@@ -417,6 +558,75 @@ mod tests {
             phone_binary(Some("/custom/herdr".into())).unwrap(),
             PathBuf::from("/custom/herdr")
         );
+    }
+
+    #[tokio::test]
+    async fn address_queries_only_existing_gateway_https_routes() {
+        use axum::{routing::get, Json, Router};
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend = dir.path().join("http.sock");
+        let target = format!("unix:{}", backend.display());
+        let listener_config = |port: u16, target: &str| {
+            configure(
+                Value::Null,
+                &format!("pc.example.ts.net:{port}"),
+                port,
+                target,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        for (state, port, serve_config, expected) in [
+            (
+                "Running",
+                443,
+                listener_config(443, &target),
+                Some("Phone address: https://pc.example.ts.net"),
+            ),
+            (
+                "Running",
+                8443,
+                listener_config(8443, &target),
+                Some("Phone address: https://pc.example.ts.net:8443"),
+            ),
+            ("Stopped", 443, listener_config(443, &target), None),
+            ("Running", 443, Value::Null, None),
+            ("Running", 443, listener_config(8443, &target), None),
+            (
+                "Running",
+                443,
+                listener_config(443, "unix:/other.sock"),
+                None,
+            ),
+        ] {
+            let socket = dir.path().join("local.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let serve = ServeAddressConfig {
+                local: LocalApi(socket.clone()),
+                port,
+            };
+            let routes = Router::new()
+                .route(
+                    "/localapi/v0/status",
+                    get(move || async move {
+                        Json(json!({"BackendState":state, "Self":{"DNSName":"PC.Example.ts.net."}}))
+                    }),
+                )
+                .route(SERVE_CONFIG_PATH, get(move || async { Json(serve_config) }));
+            let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+            let address = configured_address_line(&serve, &backend).await;
+            server.abort();
+            let _ = server.await;
+            fs::remove_file(socket).unwrap();
+            assert_eq!(address.as_deref(), expected, "{state} on port {port}");
+        }
+        let missing = ServeAddressConfig {
+            local: LocalApi(dir.path().join("missing.sock")),
+            port: 443,
+        };
+        assert_eq!(configured_address_line(&missing, &backend).await, None);
     }
 
     #[test]
