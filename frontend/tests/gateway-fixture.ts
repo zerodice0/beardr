@@ -181,7 +181,11 @@ print('\\r\\n19048375')
       track(upstream);
       upstream.on('error', () => socket.destroy());
       socket.on('error', () => upstream.destroy());
-      upstream.on('close', () => socket.destroy());
+      upstream.on('close', () => {
+        // On EOF the pipe ends the TLS socket after flushing the final frames.
+        // Destroying it here can discard the gateway's error and close frames.
+        if (!upstream.readableEnded) socket.destroy();
+      });
       socket.on('close', () => upstream.destroy());
       const lines = Object.entries(forwarded(req)).flatMap(([name, value]) => (Array.isArray(value) ? value : [value]).map(item => `${name}: ${item}`));
       upstream.write(`${req.method} ${req.url} HTTP/1.1\r\n${lines.join('\r\n')}\r\n\r\n`);
