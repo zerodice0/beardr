@@ -64,6 +64,14 @@ dependencies {
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
     testImplementation("com.squareup.okhttp3:okhttp-tls:4.12.0")
     testImplementation("org.json:json:20240303")
+    // The JVM suite has no Android ICU implementation. Keep the stand-in out of the APK.
+    testImplementation("com.ibm.icu:icu4j:77.1")
+}
+
+tasks.withType<Test>().configureEach {
+    val linkCases = rootProject.file("../frontend/tests/fixtures/link-compare-cases.json")
+    inputs.file(linkCases).withPathSensitivity(PathSensitivity.RELATIVE)
+    systemProperty("beardr.linkCompareCases", linkCases.absolutePath)
 }
 
 val buildNative by tasks.registering(Exec::class) {

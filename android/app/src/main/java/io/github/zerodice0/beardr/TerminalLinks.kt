@@ -1,7 +1,10 @@
 package io.github.zerodice0.beardr
 
+import android.icu.text.IDNA
+import java.net.URLDecoder
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 internal data class TerminalLink(val url: String, val key: String, val confirmationHost: String? = null)
@@ -44,16 +47,112 @@ internal object TerminalLinks {
     private val hostWithPort = Regex("^[^/?#:@]+:[0-9]+(?:[/?#]|$)")
     private val httpScheme = Regex("^https?:", RegexOption.IGNORE_CASE)
 
-    fun explicit(uri: String, label: String, key: String = "osc"): TerminalLink? {
-        val target = uri.takeIf { it.length <= maxLinkBytes }?.toHttpUrlOrNull() ?: return null
+    private val authority = Regex("""^https?:[/\\]*([^/?#\\]+)""", RegexOption.IGNORE_CASE)
+    private val port = Regex(":([0-9]*)$")
+    private val idnaDeviation = Regex("[ßẞς\u200C\u200D]")
+    private val ipv4Host = Regex("[0-9]+(?:\\.[0-9]+){3}")
+    private val invalidPathEscape = Regex("%(?![0-9a-f]{2})", RegexOption.IGNORE_CASE)
+
+    fun explicit(uri: String, label: String, key: String = "osc", idnToAscii: (String) -> String? = ::uts46): TerminalLink? {
+        val target = parseExplicit(uri, idnToAscii) ?: return null
         val text = label.trim()
         val bareHostWithPort = hostWithPort.containsMatchIn(text) && !httpScheme.containsMatchIn(text)
-        val visible = if (text.isEmpty()) null else
-            http(if (scheme.containsMatchIn(text) && !bareHostWithPort) text else "https://$text")
-        val url = target.toString()
-        // HttpUrl canonicalizes the scheme and host, including ASCII encoding of IDNs.
-        val confirmationHost = target.host.takeUnless { visible?.removeSuffix("/") == url.removeSuffix("/") }
-        return TerminalLink(url, key, confirmationHost)
+        val source = if (scheme.containsMatchIn(text) && !bareHostWithPort) text else "https://$text"
+        val visible = if (text.isEmpty() || '\uFEFF' in label) null else parseExplicit(source, idnToAscii)
+        val comparable = visible?.comparisonHref(source)
+        val confirmationHost = target.host.takeUnless { comparable != null && comparable == target.comparisonHref(uri.trim()) }
+        return TerminalLink(target.href, key, confirmationHost)
+    }
+
+    private data class ExplicitUrl(val url: HttpUrl, val rawHost: String, val decodedHost: String) {
+        // OkHttp collapses mapped IPv6 into IPv4. Restore its bracketed browser host for both display and opening.
+        private val mapped = rawHost.startsWith('[') && ipv4Host.matches(url.host)
+        val host = when {
+            mapped -> {
+                val octets = url.host.split('.').map(String::toInt)
+                val high = (octets[0] * 256 + octets[1]).toString(16)
+                val low = (octets[2] * 256 + octets[3]).toString(16)
+                "[::ffff:$high:$low]"
+            }
+            ':' in url.host -> "[${url.host}]"
+            else -> url.host
+        }
+        val href = url.toString().let { serialized ->
+            if (!mapped) serialized else {
+                val field = checkNotNull(authority.find(serialized)?.groups?.get(1))
+                val hostStart = field.range.first + field.value.lastIndexOf('@') + 1
+                serialized.replaceRange(hostStart, hostStart + url.host.length, host)
+            }
+        }
+
+        fun comparisonHref(source: String): String? {
+            val schemeEnd = nestedHttp.find(source)?.range?.last ?: return null
+            val field = authority.find(source)?.groups?.get(1) ?: return null
+            if (field.range.first != schemeEnd + 1 || source.any { it in "\uFEFF\\\t\r\n" }) return null
+            if (field.value.endsWith(':') || mapped || rawHost.startsWith('[') && '.' in rawHost ||
+                idnaDeviation.containsMatchIn(decodedHost) || ipv4Host.matches(host) && rawHost != host) return null
+            val suffix = source.drop(field.range.last + 1)
+            // Clients disagree on how to serialize these literal path and fragment characters.
+            val path = suffix.substringBefore('?').substringBefore('#')
+            if (path.any { it == '^' || it == '|' } || invalidPathEscape.containsMatchIn(path) ||
+                suffix.substringAfter('#', "").any { it in " \"<>`" || it > '\u007F' }) return null
+            return if (url.encodedQuery == null && url.encodedFragment == null) href.removeSuffix("/") else href
+        }
+    }
+
+    private fun parseExplicit(uri: String, idnToAscii: (String) -> String?): ExplicitUrl? {
+        if (uri.length > maxLinkBytes) return null
+        val source = uri.trim { it <= ' ' }
+        val authority = authority.find(source)?.groups?.get(1) ?: return null
+        val hostAndPort = authority.value.substringAfterLast('@')
+        val raw = if (hostAndPort.startsWith('[')) hostAndPort.substringBefore(']') + "]" else hostAndPort.replace(port, "")
+        val decoded = try { URLDecoder.decode(raw.replace("+", "%2B"), "UTF-8") }
+            catch (_: IllegalArgumentException) { return null }
+        if (raw.startsWith('[')) return source.toHttpUrlOrNull()?.let { ExplicitUrl(it, raw, decoded) }
+        if (!validDomain(decoded)) return null
+        // OkHttp 4 uses transitional IDNA. Resolve the destination before handing it to Android's intent resolver.
+        val ascii = if (decoded.any { it > '\u007F' }) idnToAscii(decoded) ?: return null else decoded.lowercase()
+        if (!validDomain(ascii)) return null
+        val host = canonicalIpv4(ascii) ?: return null
+        val hostStart = authority.range.last + 1 - hostAndPort.length
+        val canonical = source.replaceRange(hostStart, hostStart + raw.length, host)
+        return canonical.toHttpUrlOrNull()?.let { ExplicitUrl(it, raw, decoded) }
+    }
+
+    private fun validDomain(host: String) = host.isNotEmpty() && host.none { it <= ' ' || it in "#%/:<>?@[\\]^|\u007F" }
+
+    private val browserIdna by lazy {
+        IDNA.getUTS46Instance(IDNA.NONTRANSITIONAL_TO_ASCII or IDNA.CHECK_BIDI or IDNA.CHECK_CONTEXTJ)
+    }
+
+    private fun uts46(host: String): String? {
+        val info = IDNA.Info()
+        val ascii = browserIdna.nameToASCII(host, StringBuilder(), info).toString()
+        return ascii.takeUnless { info.hasErrors() }
+    }
+
+    // WHATWG IPv4 accepts one to four numbers written in decimal, octal, or hexadecimal.
+    private fun canonicalIpv4(host: String): String? {
+        fun number(part: String): Long? {
+            val (digits, radix) = when {
+                part.startsWith("0x") -> part.drop(2) to 16
+                part.length > 1 && part.startsWith('0') -> part.drop(1) to 8
+                else -> part to 10
+            }
+            if (digits.isEmpty()) return if (part == "0x") 0 else null
+            if (!digits.all { it in '0'..'9' || radix == 16 && it in 'a'..'f' }) return null
+            return digits.toLongOrNull(radix)
+        }
+        val parts = host.removeSuffix(".").split('.')
+        val last = parts.last()
+        val endsInNumber = last.isNotEmpty() && last.all { it in '0'..'9' } ||
+            last.startsWith("0x") && last.drop(2).all { it in '0'..'9' || it in 'a'..'f' }
+        if (!endsInNumber) return host
+        if (parts.size > 4) return null
+        val values = parts.map { number(it) ?: return null }
+        if (values.dropLast(1).any { it > 255 } || values.last() >= (1L shl (8 * (5 - values.size)))) return null
+        val packed = values.dropLast(1).foldIndexed(values.last()) { i, result, value -> result or (value shl (24 - i * 8)) }
+        return (3 downTo 0).joinToString(".") { ((packed shr (it * 8)) and 255).toString() }
     }
 
     private fun http(uri: String): String? = uri.takeIf { it.length <= maxLinkBytes }?.toHttpUrlOrNull()?.toString()

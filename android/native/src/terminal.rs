@@ -87,8 +87,8 @@ impl Terminal {
         }
         Ok(wrapped)
     }
-    fn osc_label(&self, at: GhosttyPointCoordinate, cols: u16, screen_end: u32, uri: &[u8])
-        -> Result<(u16, u32, String), String> {
+    fn osc_label(&self, at: GhosttyPointCoordinate, cols: u16, screen_end: u32,
+        visible: std::ops::RangeInclusive<u32>, uri: &[u8]) -> Result<(u16, u32, String), String> {
         let grid = |x, y| self.grid_ref(GHOSTTY_POINT_TAG_SCREEN, x, y);
         let mut probe = vec![0; uri.len()];
         let mut same_link = |cell: &GhosttyGridRef| -> Result<bool, String> {
@@ -99,7 +99,7 @@ impl Terminal {
             Ok(len == uri.len() && probe == uri)
         };
         // Limit both grid work and repeated URI copies. A partial label must never bypass confirmation.
-        let limit = (8 * 1024 * 1024 / uri.len()).min(65_536);
+        let limit = (8 * 1024 * 1024 / uri.len()).min(4096);
         let (mut x, mut y) = (at.x, at.y);
         for n in 0..limit {
             let previous = if x > 0 { (x - 1, y) } else {
@@ -110,6 +110,7 @@ impl Terminal {
                 (cols - 1, y - 1)
             };
             if !same_link(&grid(previous.0, previous.1)?)? { break; }
+            if !visible.contains(&previous.1) { return Err("OSC label extends above viewport".into()); }
             if n + 1 == limit { return Err("OSC label exceeds scan limit".into()); }
             (x, y) = previous;
         }
@@ -144,6 +145,7 @@ impl Terminal {
                 (0, y + 1)
             };
             if !same_link(&grid(next.0, next.1)?)? { return Ok((start.0, start.1, label)); }
+            if !visible.contains(&next.1) { return Err("OSC label extends below viewport".into()); }
             (x, y) = next;
         }
         Err("OSC label exceeds scan limit".into())
@@ -173,7 +175,9 @@ impl Terminal {
             if result != GHOSTTY_OUT_OF_SPACE || len == 0 || len > 65_536 { return Ok(data); }
             let mut uri = vec![0; len];
             unsafe { check(ghostty_grid_ref_hyperlink_uri(&hit, uri.as_mut_ptr(), len, &mut len))?; }
-            let (start_x, start_y, label) = self.osc_label(at, cols, screen_end, &uri)
+            let visible_top = at.y.saturating_sub(y);
+            let visible_bottom = visible_top + u32::from(self.frame.height) - 1;
+            let (start_x, start_y, label) = self.osc_label(at, cols, screen_end, visible_top..=visible_bottom, &uri)
                 .unwrap_or_else(|_| (at.x, at.y, String::new()));
             // Little-endian: start cell, length-prefixed destination, then the label's UTF-8 bytes.
             data.extend(start_y.to_le_bytes());
@@ -355,4 +359,70 @@ impl Drop for Terminal {
         ghostty_render_state_free(self.state);
         if !self.vt.is_null() { ghostty_terminal_free(self.vt); }
     } }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const URL: &str = "https://docs.test/";
+
+    fn terminal(cols: u16, rows: u16) -> Terminal {
+        let mut terminal = Terminal::new(0).unwrap();
+        terminal.resize(cols, rows, 10, 20).unwrap();
+        terminal
+    }
+
+    fn write_link(terminal: &mut Terminal, text: &str) {
+        terminal.consume(format!("\x1b]8;;{URL}\x07{text}\x1b]8;;\x07").as_bytes());
+    }
+
+    fn payload_label(terminal: &Terminal, x: u16, y: u32) -> String {
+        let data = terminal.link_grid(x, y).unwrap();
+        assert_eq!(data[0], 1);
+        let len = u32::from_le_bytes(data[7..11].try_into().unwrap()) as usize;
+        assert_eq!(&data[11..11 + len], URL.as_bytes());
+        String::from_utf8(data[11 + len..].to_vec()).unwrap()
+    }
+
+    #[test]
+    fn osc_label_reads_wide_cells_and_taps_on_their_spacer() {
+        let mut terminal = terminal(12, 2);
+        write_link(&mut terminal, "a한b");
+        terminal.snapshot().unwrap();
+        for x in 0..4 { assert_eq!(payload_label(&terminal, x, 0), "a한b"); }
+    }
+
+    #[test]
+    fn osc_label_joins_visible_rows_and_ignores_wide_wrap_spacer() {
+        let mut terminal = terminal(4, 3);
+        write_link(&mut terminal, "abc한d");
+        terminal.snapshot().unwrap();
+        assert_eq!(payload_label(&terminal, 0, 0), "abc한d");
+        assert_eq!(payload_label(&terminal, 1, 1), "abc한d");
+    }
+
+    #[test]
+    fn osc_label_returns_no_text_if_either_end_extends_off_screen() {
+        let mut terminal = terminal(8, 2);
+        write_link(&mut terminal, "abcdefghijklmnopq");
+        terminal.snapshot().unwrap();
+        assert_eq!(payload_label(&terminal, 2, 0), "");
+        terminal.scroll(-1);
+        terminal.snapshot().unwrap();
+        assert_eq!(payload_label(&terminal, 2, 0), "");
+    }
+
+    #[test]
+    fn osc_label_does_not_return_hidden_or_over_limit_text() {
+        let mut hidden = terminal(16, 2);
+        write_link(&mut hidden, "a\x1b[8mb\x1b[28mc");
+        hidden.snapshot().unwrap();
+        assert_eq!(payload_label(&hidden, 0, 0), "");
+
+        let mut too_long = terminal(128, 33);
+        write_link(&mut too_long, &"a".repeat(4097));
+        too_long.snapshot().unwrap();
+        assert_eq!(payload_label(&too_long, 0, 0), "");
+    }
 }

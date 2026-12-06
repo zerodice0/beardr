@@ -20,6 +20,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -198,14 +201,17 @@ class MainActivity : ComponentActivity() {
         terminal.closeEditor()
         dialog = {
             Modal({ dialog = null }) {
+                val cancelFocus = remember { FocusRequester() }
+                LaunchedEffect(cancelFocus) { cancelFocus.requestFocus() }
                 Heading("다른 주소로 연결되는 링크", 15)
                 Copy(host, size = 15, mono = true, weight = FontWeight.Bold)
                 Copy(link.url, Modifier.heightIn(max = 120.dp).verticalScroll(rememberScrollState()),
                     color = Ink.dim, mono = true)
                 Seam()
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Action("취소", Modifier.weight(1f)) { dialog = null }
-                    Action("열기", Modifier.weight(1f), primary = true) { dialog = null; openTerminalUrl(link.url) }
+                    Action("취소", Modifier.weight(1f).focusRequester(cancelFocus).focusProperties { canFocus = true },
+                        primary = true) { dialog = null }
+                    Action("열기", Modifier.weight(1f)) { dialog = null; openTerminalUrl(link.url) }
                 }
             }
         }

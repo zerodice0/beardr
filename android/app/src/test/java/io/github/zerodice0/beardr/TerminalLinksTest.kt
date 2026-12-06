@@ -1,14 +1,25 @@
 package io.github.zerodice0.beardr
 
+import com.ibm.icu.text.IDNA
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import org.json.JSONArray
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TerminalLinksTest {
     private fun row(text: String, width: Int = 48, wrapped: Boolean = false, flags: Int = 0): TerminalLinks.Row =
         TerminalLinks.Row(text.padEnd(width).map { TerminalLinks.Cell(it.toString(), flags = flags) }, wrapped)
+
+    private val idna = IDNA.getUTS46Instance(IDNA.NONTRANSITIONAL_TO_ASCII or IDNA.CHECK_BIDI or IDNA.CHECK_CONTEXTJ)
+
+    private fun explicit(uri: String, label: String) = TerminalLinks.explicit(uri, label) { host ->
+        val info = IDNA.Info()
+        idna.nameToASCII(host, StringBuilder(), info).toString().takeUnless { info.hasErrors() }
+    }
 
     @Test fun onlyHttpDestinationsOpenAndExplicitLabelsDoNotFallThrough() {
         assertNull(TerminalLinks.explicit("mailto:a@example.test", "https://visible.test"))
@@ -42,9 +53,34 @@ class TerminalLinksTest {
             Case("Read the docs", "https://bücher.test/docs", "xn--bcher-kva.test"),
         )
         for ((label, destination, expected) in cases) {
-            val hit = checkNotNull(TerminalLinks.explicit(destination, label))
+            val hit = checkNotNull(explicit(destination, label))
             assertEquals(label, expected, hit.confirmationHost)
         }
+    }
+
+    @Test fun explicitLinksShareTheWebComparisonCases() {
+        val path = checkNotNull(System.getProperty("beardr.linkCompareCases"))
+        val cases = JSONArray(File(path).readText())
+        assertTrue("The shared comparison suite must include the baseline cases", cases.length() >= 36)
+        for (i in 0 until cases.length()) {
+            val case = cases.getJSONObject(i)
+            val url = case.getString("url")
+            val text = case.getString("text")
+            val expectedHost = if (case.isNull("host")) null else case.getString("host")
+            val context = "case $i: $text → $url"
+            val hit = checkNotNull(explicit(url, text)) { context }
+            assertEquals(context, case.getBoolean("confirm"), hit.confirmationHost != null)
+            assertEquals(context, expectedHost, hit.confirmationHost)
+        }
+    }
+
+    @Test fun opensTheSameCanonicalDestinationThatTheDialogShows() {
+        assertEquals("https://xn--strae-oqa.test/guide", explicit("https://straße.test/guide", "Docs")?.url)
+        assertEquals("https://127.0.0.1/guide", explicit("https://0177.0x1/guide", "Docs")?.url)
+        assertEquals("https://[::ffff:7f00:1]/guide", explicit("https://[::ffff:127.0.0.1]/guide", "Docs")?.url)
+        assertEquals("https://guest@[::ffff:7f00:1]:4433/guide", explicit("https://guest@[::ffff:7f00:1]:4433/guide", "Docs")?.url)
+        assertEquals("test.test", explicit("https://test.test", "te\u200Cst.test")?.confirmationHost)
+        assertNull(explicit("https://256.1", "Docs"))
     }
 
     @Test fun explicitGridPayloadIncludesLabelAndRunStart() {
