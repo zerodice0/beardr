@@ -14,6 +14,7 @@ import kotlinx.coroutines.launch
 internal class TerminalConnection(private val listener: Listener) {
     interface Listener {
         fun invalidated(generation: Int)
+        fun attaching(pane: Pane)
         fun output(generation: Int, bytes: ByteArray, snapshot: Boolean, consume: () -> Unit)
         fun status(code: String, guidance: String, retry: Boolean)
         fun inputReady(canAttachImage: Boolean)
@@ -39,6 +40,7 @@ internal class TerminalConnection(private val listener: Listener) {
     private var generation = 0
     private var visible = false
     private var rendererReady = false
+    private var rendererFailed = false
 
     fun select(gateway: Gateway, pane: Pane, viewed: () -> Unit, restoreFailed: ((String, String) -> Unit)?) {
         if (target != null) detach()
@@ -72,6 +74,11 @@ internal class TerminalConnection(private val listener: Listener) {
             delay(150)
             if (session === attached) attached.resize(cols, rows)
         }
+    }
+
+    fun rendererFailed() {
+        rendererFailed = true
+        graphics.detach()
     }
 
     fun graphicsEnabled(value: Boolean) = graphics.enabled(value)
@@ -113,6 +120,7 @@ internal class TerminalConnection(private val listener: Listener) {
         val (cols, rows) = size ?: return false
         val selection = target ?: return false
         val ticket = generation
+        listener.attaching(selection.pane)
         listener.status("ws_connecting", "연결 중", false)
         attaching = scope.launch {
             try {
@@ -125,7 +133,7 @@ internal class TerminalConnection(private val listener: Listener) {
                                 if (snapshot) {
                                     restorePending = false
                                     selection.viewed()
-                                    graphics.attached()
+                                    if (!rendererFailed) graphics.attached()
                                 }
                                 if (!atBottom) refreshScroll()
                             }

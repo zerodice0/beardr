@@ -29,6 +29,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -120,9 +121,12 @@ internal fun Action(text: String, modifier: Modifier = Modifier, primary: Boolea
 
 @Composable
 internal fun IconTap(symbol: String, label: String, modifier: Modifier = Modifier, enabled: Boolean = true,
-    active: Boolean = false, takeFocus: Boolean = true, action: () -> Unit) {
+    active: Boolean = false, takeFocus: Boolean = true, framed: Boolean = false, action: () -> Unit) {
     Tap(modifier.size(48.dp), enabled, label, takeFocus = takeFocus, onClick = action) { pressed ->
-        if (pressed || active) Box(Modifier.matchParentSize().background(Ink.key, RoundedCornerShape(8.dp)))
+        val shape = RoundedCornerShape(6.dp)
+        if (framed) Box(Modifier.matchParentSize().background(if (enabled || pressed) Ink.key else Color.Transparent, shape)
+            .border(1.dp, if (enabled) Ink.edge else Ink.seam, shape))
+        else if (pressed || active) Box(Modifier.matchParentSize().background(Ink.key, RoundedCornerShape(8.dp)))
         Text(symbol, color = if (!enabled) Ink.faint.copy(alpha = .35f) else if (active) Ink.mint else if (pressed) Ink.glyph else Ink.dim,
             style = lettering(20), modifier = Modifier.semantics { }, softWrap = false)
     }
@@ -181,8 +185,10 @@ internal fun Select(label: String, selected: String, options: List<String>, modi
     var expanded by remember { mutableStateOf(false) }
     Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
         if (showLabel && label.isNotEmpty()) Copy(label, size = 12, color = Ink.dim)
-        Box {
-            Tap(Modifier.fillMaxWidth().background(Ink.screen, RoundedCornerShape(6.dp))
+        BoxWithConstraints {
+            val menuShape = RoundedCornerShape(6.dp)
+            val menuSize = if (groups.isEmpty()) Modifier else Modifier.width(maxWidth).heightIn(max = 240.dp)
+            Tap(Modifier.fillMaxWidth().background(Ink.screen, menuShape)
                 .border(1.dp, Ink.edge, RoundedCornerShape(6.dp)),
                 label = label.takeIf(String::isNotEmpty), onClick = { expanded = true }) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically,
@@ -191,8 +197,9 @@ internal fun Select(label: String, selected: String, options: List<String>, modi
                     Chevron(up = expanded)
                 }
             }
-            DropdownMenu(expanded, { expanded = false }, modifier = Modifier.border(1.dp, Ink.edge, RoundedCornerShape(6.dp)),
-                shape = RoundedCornerShape(6.dp), containerColor = Ink.key, tonalElevation = 0.dp, shadowElevation = 0.dp) {
+            DropdownMenu(expanded, { expanded = false }, offset = DpOffset(0.dp, 2.dp),
+                modifier = menuSize.border(1.dp, Ink.edge, menuShape), shape = menuShape,
+                containerColor = Ink.key, tonalElevation = 0.dp, shadowElevation = 0.dp) {
                 (mapOf("" to options) + groups).forEach { (heading, items) ->
                     if (heading.isNotEmpty()) Copy(heading, Modifier.padding(horizontal = 12.dp, vertical = 5.dp), size = 11, color = Ink.dim)
                     items.forEach { item -> DropdownMenuItem(text = { Copy(item) }, onClick = { expanded = false; choose(item) }) }

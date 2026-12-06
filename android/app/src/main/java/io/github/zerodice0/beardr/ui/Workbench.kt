@@ -42,6 +42,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.PathEffect
@@ -50,6 +51,7 @@ import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -241,7 +243,7 @@ private fun Header(pane: Pane?, previous: Pane?, peers: List<Pane>, menu: Boolea
     val currentOpenMenu by rememberUpdatedState(openMenu)
     val currentChoose by rememberUpdatedState(choose)
     val lastPane = previous?.takeIf { it.selectable }
-    Row(Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = if (menu) 4.dp else 8.dp),
+    Row(Modifier.fillMaxWidth().background(Ink.bezel).workbenchTopInset().padding(horizontal = if (menu) 4.dp else 8.dp),
         verticalAlignment = Alignment.CenterVertically) {
         if (menu) IconTap("≡", "pane 메뉴", takeFocus = false, action = openMenu)
         val color = Ink.glyph
@@ -364,71 +366,89 @@ private fun TerminalBar(terminal: TerminalScreen, keys: KeyPreferences, pane: Pa
     if (keys.damaged) Copy("읽을 수 없던 키 바 원본을 따로 보관했습니다.", Modifier.padding(horizontal = 12.dp), size = 12, color = Ink.amber)
     Seam()
     BoxWithConstraints(Modifier.fillMaxWidth().background(Ink.screen)) {
-        // On compact screens let the strip scroll directly instead of spending 96 dp on paging buttons.
-        val showArrows = maxWidth >= 500.dp && scroll.maxValue > 0
-        Row(Modifier.fillMaxWidth().padding(horizontal = if (wide) 8.dp else 2.dp),
+        val gutter = if (wide) 8.dp else 2.dp
+        val attachImage = terminal.canAttachImage || images.busy
+        val actionCount = 1 + (if (hardware) 0 else 1) + (if (attachImage) 1 else 0)
+        val unpagedWidth = with(LocalDensity.current) {
+            maxWidth.roundToPx() - 2 * gutter.roundToPx() - actionCount * 48.dp.roundToPx() - 1.dp.roundToPx()
+        }
+        // Compare with the viewport without arrows, so their own width never causes overflow.
+        val measured = scroll.maxValue != Int.MAX_VALUE
+        val showArrows = wide && measured && scroll.viewportSize + scroll.maxValue > unpagedWidth
+        Row(Modifier.fillMaxWidth().padding(horizontal = gutter),
             verticalAlignment = Alignment.CenterVertically) {
             if (showArrows) IconTap("‹", "이전 키 보기", enabled = scroll.canScrollBackward, takeFocus = false) {
                 scope.launch { scroll.scrollTo((scroll.value - scroll.viewportSize).coerceAtLeast(0)) }
             }
-            Row(Modifier.weight(1f).horizontalScroll(scroll), horizontalArrangement = Arrangement.spacedBy(2.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                if (caps.isEmpty()) Copy("표시할 키가 없습니다.", Modifier.padding(horizontal = 8.dp), color = Ink.faint, size = 12)
-                caps.forEach { cap ->
-                    val latched = cap.value in held && cap.latch
-                    val chord = if (cap.action) bindings.chord(cap.value, pane?.hostPlatform.orEmpty()) else cap.value
-                    val keyEnabled = enabled && chord != null
-                    val repeatable = chord?.substringAfterLast('+') in setOf("left", "right", "up", "down", "backspace",
-                        "delete", "home", "end", "pageup", "pagedown")
-                    var repeated by remember(cap) { mutableStateOf(false) }
-                    fun send() {
-                        val base = chord ?: return
-                        val actual = if (cap.action || '+' in base) base else (held.sorted() + base).joinToString("+")
-                        val raw = rawNavigation(actual) ?: if (cap.action) null else when (actual) {
-                            "space" -> " "
-                            "plus" -> "+"
-                            else -> actual.takeIf { it.length == 1 }
+            Box(Modifier.weight(1f)) {
+                Row(Modifier.fillMaxWidth().horizontalScroll(scroll).padding(horizontal = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(if (wide) 4.dp else 2.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    if (caps.isEmpty()) Copy("표시할 키가 없습니다.", Modifier.padding(horizontal = 8.dp), color = Ink.faint, size = 12)
+                    caps.forEach { cap ->
+                        val latched = cap.value in held && cap.latch
+                        val chord = if (cap.action) bindings.chord(cap.value, pane?.hostPlatform.orEmpty()) else cap.value
+                        val keyEnabled = enabled && chord != null
+                        val repeatable = chord?.substringAfterLast('+') in setOf("left", "right", "up", "down", "backspace",
+                            "delete", "home", "end", "pageup", "pagedown")
+                        var repeated by remember(cap) { mutableStateOf(false) }
+                        fun send() {
+                            val base = chord ?: return
+                            val actual = if (cap.action || '+' in base) base else (held.sorted() + base).joinToString("+")
+                            val raw = rawNavigation(actual) ?: if (cap.action) null else when (actual) {
+                                "space" -> " "
+                                "plus" -> "+"
+                                else -> actual.takeIf { it.length == 1 }
+                            }
+                            terminal.input.sendKey(actual, raw)
+                            held = emptySet()
                         }
-                        terminal.input.sendKey(actual, raw)
-                        held = emptySet()
-                    }
-                    val unavailable = if (chord == null) "${cap.name}: ${bindings.unavailable(cap.value)}" else null
-                    Tap(enabled = keyEnabled, label = unavailable, takeFocus = false, onClick = {
-                        if (cap.latch) held = if (latched) held - cap.value else held + cap.value
-                        else if (!repeated) send()
-                    }) { pressed ->
-                        LaunchedEffect(pressed, keyEnabled, chord) {
-                            if (pressed && keyEnabled && repeatable) {
-                                repeated = false
-                                delay(400)
-                                repeated = true
-                                while (true) { send(); delay(50) }
-                            } else if (repeated) {
-                                delay(50)
-                                repeated = false
+                        val unavailable = if (chord == null) "${cap.name}: ${bindings.unavailable(cap.value)}" else null
+                        Tap(enabled = keyEnabled, label = unavailable, takeFocus = false, onClick = {
+                            if (cap.latch) held = if (latched) held - cap.value else held + cap.value
+                            else if (!repeated) send()
+                        }) { pressed ->
+                            LaunchedEffect(pressed, keyEnabled, chord) {
+                                if (pressed && keyEnabled && repeatable) {
+                                    repeated = false
+                                    delay(400)
+                                    repeated = true
+                                    while (true) { send(); delay(50) }
+                                } else if (repeated) {
+                                    delay(50)
+                                    repeated = false
+                                }
+                            }
+                            val fill = when { !keyEnabled -> Color.Transparent; latched -> Ink.mint.copy(alpha = .16f);
+                                pressed -> Color.White.copy(alpha = .14f); else -> Color.White.copy(alpha = .045f) }
+                            val shape = RoundedCornerShape(5.dp)
+                            Box(Modifier.heightIn(min = 28.dp).widthIn(min = 36.dp).background(fill, shape)
+                                .then(if (latched) Modifier.border(1.dp, Ink.mint.copy(alpha = .6f), shape) else Modifier)
+                                .then(if (!keyEnabled) Modifier.drawBehind {
+                                    val line = 1.dp.toPx()
+                                    drawRoundRect(Ink.edge, Offset(line / 2, line / 2), size.copy(width = size.width - line, height = size.height - line),
+                                        CornerRadius(5.dp.toPx()), style = Stroke(line, pathEffect = PathEffect.dashPathEffect(floatArrayOf(line * 2, line * 2))))
+                                } else Modifier).padding(horizontal = if (wide) 10.dp else 8.dp), contentAlignment = Alignment.Center) {
+                                Copy(cap.name, size = 13, mono = cap.name.all { it.code < 128 || it in "←↓↑→⇧⌫" },
+                                    color = if (!keyEnabled) Ink.faint else if (latched) Ink.mint else if (pressed) Ink.glyph else Ink.dim, lines = 1)
                             }
                         }
-                        val fill = when { !keyEnabled -> Color.Transparent; latched -> Ink.mint.copy(alpha = .16f);
-                            pressed -> Color.White.copy(alpha = .14f); else -> Color.White.copy(alpha = .045f) }
-                        val shape = RoundedCornerShape(5.dp)
-                        Box(Modifier.heightIn(min = 28.dp).widthIn(min = 36.dp).background(fill, shape)
-                            .then(if (latched) Modifier.border(1.dp, Ink.mint.copy(alpha = .6f), shape) else Modifier)
-                            .then(if (!keyEnabled) Modifier.drawBehind {
-                                val line = 1.dp.toPx()
-                                drawRoundRect(Ink.edge, Offset(line / 2, line / 2), size.copy(width = size.width - line, height = size.height - line),
-                                    CornerRadius(5.dp.toPx()), style = Stroke(line, pathEffect = PathEffect.dashPathEffect(floatArrayOf(line * 2, line * 2))))
-                            } else Modifier).padding(horizontal = if (wide) 10.dp else 8.dp), contentAlignment = Alignment.Center) {
-                            Copy(cap.name, size = 13, mono = cap.name.all { it.code < 128 || it in "←↓↑→⇧⌫" },
-                                color = if (!keyEnabled) Ink.faint else if (latched) Ink.mint else if (pressed) Ink.glyph else Ink.dim, lines = 1)
-                        }
                     }
+                }
+                if (!showArrows && measured && scroll.canScrollBackward) {
+                    Box(Modifier.align(Alignment.CenterStart).size(14.dp, 48.dp)
+                        .background(Brush.horizontalGradient(listOf(Ink.screen, Color.Transparent))))
+                }
+                if (!showArrows && measured && scroll.canScrollForward) {
+                    Box(Modifier.align(Alignment.CenterEnd).size(14.dp, 48.dp)
+                        .background(Brush.horizontalGradient(listOf(Color.Transparent, Ink.screen))))
                 }
             }
             if (showArrows) IconTap("›", "다음 키 보기", enabled = scroll.canScrollForward, takeFocus = false) {
                 scope.launch { scroll.scrollTo((scroll.value + scroll.viewportSize).coerceAtMost(scroll.maxValue)) }
             }
             Box(Modifier.height(25.dp).width(1.dp).background(Ink.seam))
-            if (terminal.canAttachImage || images.busy) IconTap("▧", "이미지 첨부", enabled = !images.busy, takeFocus = false, action = images.pick)
+            if (attachImage) IconTap("▧", "이미지 첨부", enabled = !images.busy, takeFocus = false, action = images.pick)
             if (!hardware) IconTap("⌨", "키보드 열기", enabled = enabled, takeFocus = false) { terminal.input.showKeyboard() }
             Tap(Modifier.size(48.dp), label = "키 바 접기", takeFocus = false, onClick = { keys.collapse(true) }) { pressed ->
                 Chevron(color = if (pressed) Ink.glyph else Ink.faint)
@@ -507,6 +527,11 @@ private fun readImage(resolver: android.content.ContentResolver, uri: Uri): Byte
 }
 
 @Composable
+private fun Modifier.workbenchTopInset(): Modifier = windowInsetsPadding(
+    WindowInsets.statusBars.only(WindowInsetsSides.Top)
+)
+
+@Composable
 private fun Panel(width: Dp, selected: Pane?, previous: Pane?, panes: List<Pane>, choose: (Pane) -> Unit,
     openAgents: () -> Unit, settings: () -> Unit, close: (() -> Unit)? = null) {
     Column(Modifier.width(width).fillMaxHeight().background(Ink.bezel)
@@ -514,7 +539,7 @@ private fun Panel(width: Dp, selected: Pane?, previous: Pane?, panes: List<Pane>
             // Join hit testing behind the controls so blank panel space won't hit the scrim.
             awaitPointerEventScope { while (true) awaitPointerEvent() }
         } else Modifier)) {
-        Row(Modifier.fillMaxWidth().statusBarsPadding().heightIn(min = 48.dp).padding(start = 16.dp),
+        Row(Modifier.fillMaxWidth().workbenchTopInset().height(48.dp).padding(start = 16.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.weight(1f)) { Mark(size = 16) }
             if (close != null) IconTap("×", "pane 목록 닫기", action = close)
@@ -524,8 +549,8 @@ private fun Panel(width: Dp, selected: Pane?, previous: Pane?, panes: List<Pane>
                 Copy("에이전트 선택", size = 12, weight = Strong)
             }
         }
-        Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Column(Modifier.weight(1f).verticalScroll(rememberScrollState())
+            .padding(start = 8.dp, end = 8.dp, top = 3.dp, bottom = 8.dp)) {
             if (previous != null) {
                 Copy("최근 pane", Modifier.padding(horizontal = 8.dp), size = 12, color = Ink.dim, weight = FontWeight.SemiBold)
                 PaneRow(previous, selected, choose, previous.place)
@@ -534,7 +559,7 @@ private fun Panel(width: Dp, selected: Pane?, previous: Pane?, panes: List<Pane>
             if (panes.isEmpty()) Copy("열 수 있는 pane 없음", Modifier.padding(8.dp), color = Ink.dim)
             panes.groupBy { it.host }.values.forEach { machine ->
                 val host = machine.first()
-                Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp)) {
+                Row(Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 10.dp, bottom = 2.dp)) {
                     Copy(display(host.machine), Modifier.weight(1f), size = 12, mono = true, color = Ink.faint, lines = 1)
                     val status = when (host.hostStatus) {
                         "connected" -> "연결됨"; "connecting" -> "연결 중"; "local" -> ""; else -> "연결 불가"
@@ -543,15 +568,18 @@ private fun Panel(width: Dp, selected: Pane?, previous: Pane?, panes: List<Pane>
                 }
                 machine.groupBy { it.workspaceId.ifEmpty { it.workspace } }.values.forEach { group ->
                     val first = group.first()
-                    Column(Modifier.fillMaxWidth().padding(start = if (first.linkedWorktree) 13.dp else 0.dp)
+                    Column(Modifier.fillMaxWidth().padding(start = if (first.linkedWorktree) 13.dp else 0.dp,
+                        top = if (first.linkedWorktree) 2.dp else 6.dp)
                         .background(if (first.linkedWorktree) Color.Transparent else Color.White.copy(alpha = .028f), RoundedCornerShape(8.dp))
                         .padding(bottom = 2.dp)) {
                         Copy(first.place, Modifier.padding(start = 8.dp, top = 8.dp), size = 12, color = Ink.dim,
                             weight = FontWeight.SemiBold, lines = 1)
-                        group.groupBy { it.tabId }.values.forEach { tab ->
-                            val title = tab.first().tabName
-                            if (title.isNotEmpty()) Copy(title, Modifier.padding(start = 26.dp), size = 11, color = Ink.faint)
-                            tab.forEach { PaneRow(it, selected, choose) }
+                        group.groupBy { it.tabId }.values.forEachIndexed { index, tab ->
+                            Column(Modifier.padding(top = if (index > 0) 4.dp else 0.dp)) {
+                                val title = tab.first().tabName
+                                if (title.isNotEmpty()) Copy(title, Modifier.padding(start = 26.dp, top = 4.dp), size = 11, color = Ink.faint)
+                                tab.forEach { PaneRow(it, selected, choose) }
+                            }
                         }
                     }
                 }
@@ -584,11 +612,11 @@ private fun PaneRow(p: Pane, current: Pane?, choose: (Pane) -> Unit, secondary: 
     Tap(Modifier.fillMaxWidth().clip(shape).alpha(if (p.selectable) 1f else .60f), enabled = p.selectable,
         onClick = { choose(p) }) { pressed ->
         val shade = if (active || pressed) Ink.key else Color.Transparent
-        Column(Modifier.fillMaxWidth().background(shade, shape)
+        Column(Modifier.fillMaxWidth().heightIn(min = 48.dp).background(shade, shape)
             .then(if (active) Modifier.border(1.dp, Ink.mint.copy(alpha = .30f), shape) else Modifier)
             .drawBehind {
                 ticks[p.color]?.let { tick -> drawRect(Color(tick).copy(alpha = .85f), Offset.Zero, size.copy(width = 2.dp.toPx())) }
-            }.padding(horizontal = 8.dp, vertical = 5.dp)) {
+            }.padding(start = 8.dp, end = 8.dp, top = 5.dp, bottom = 6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 StateGlyph(p.state)
                 Copy(p.drawerName, weight = if (active) Strong else FontWeight.Normal, lines = 1)

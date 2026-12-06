@@ -38,7 +38,8 @@ internal class TerminalSurface(context: Context, private val onSize: (IntArray, 
         requestRender()
     }
     fun receiveGraphics(epoch: Long, frame: GraphicsFrame, consumed: (GraphicsResult?) -> Unit) {
-        if (failed) { consumed(null); return }
+        // The connection detaches on renderer failure; do not request recovery for this frame.
+        if (failed) return
         pendingGraphics.set(PendingGraphics(epoch, frame, consumed))
         requestRender()
     }
@@ -157,6 +158,10 @@ internal class TerminalSurface(context: Context, private val onSize: (IntArray, 
     }
     private inline fun guard(action: () -> Unit) {
         if (failed) return
-        try { action() } catch (_: Exception) { failed = true; post { onDiagnostic("NATIVE_RENDER_ERROR") } }
+        try { action() } catch (_: Exception) {
+            failed = true
+            pendingGraphics.set(null)
+            post { onDiagnostic("NATIVE_RENDER_ERROR") }
+        }
     }
 }

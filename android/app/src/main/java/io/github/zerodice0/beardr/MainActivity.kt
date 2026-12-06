@@ -381,9 +381,14 @@ class MainActivity : ComponentActivity() {
         val pi = KeyProfile.forPane(activePane) == KeyProfile.PI
         var bindingPath by remember(bindingScope) { mutableStateOf(bindingScope?.let(keys::bindingPath).orEmpty()) }
         var refresh by remember(bindingScope) { mutableIntStateOf(0) }
+        var handledRefresh by remember(bindingScope) { mutableIntStateOf(0) }
+        val piAttach = terminal.attachAttempt?.takeIf {
+            pi && it.pane.host == bindingHost && it.pane.terminal == selected?.terminal
+        }
         var bindings by remember(client, bindingScope, pi) { mutableStateOf(PiBindings(loading = pi)) }
-        LaunchedEffect(client, bindingScope, pi, refresh) {
-            if (client == null || bindingHost == null || (!pi && refresh == 0)) return@LaunchedEffect
+        LaunchedEffect(client, bindingScope, piAttach, refresh) {
+            if (client == null || bindingHost == null || (piAttach == null && refresh == handledRefresh)) return@LaunchedEffect
+            handledRefresh = refresh
             bindings = PiBindings(loading = true, status = "호스트의 pi 키 설정을 읽는 중입니다.")
             bindings = try {
                 val contents = client.readKeybindings(bindingHost, bindingPath.ifBlank { null })
@@ -403,6 +408,7 @@ class MainActivity : ComponentActivity() {
             refresh++
         }
         val outerInsets = if (route == Route.TERMINAL) {
+            // Leave the top inset to the header of each surface, not the workbench frame.
             WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
         } else WindowInsets.safeDrawing
         Box(Modifier.fillMaxSize().windowInsetsPadding(outerInsets).imePadding()) {
@@ -445,6 +451,10 @@ class MainActivity : ComponentActivity() {
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         if (route == Route.CONFIRM && event.flags and MotionEvent.FLAG_WINDOW_IS_OBSCURED != 0) return false
+        if (route == Route.FIRST || settings || licenses) {
+            if (event.flags and MotionEvent.FLAG_WINDOW_IS_OBSCURED != 0) return false
+            if (android.os.Build.VERSION.SDK_INT >= 29 && event.flags and MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED != 0) return false
+        }
         return super.dispatchTouchEvent(event)
     }
 

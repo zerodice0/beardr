@@ -278,7 +278,8 @@ internal fun EditKeys(keys: KeyPreferences, profile: KeyProfile, bindingPath: St
                     if (matches.isNotEmpty()) Select("pi 동작 목록", "pi 동작 선택", matches) { action = it; attempted = false }
                     if (attempted && !piActionName.matches(action.trim())) Copy("pi 동작 이름을 입력하세요.", size = 12, color = Ink.amber)
                 }
-                Field("버튼 이름 (선택)", name, { name = it.take(40) }, fill = Ink.bezel)
+                Field("버튼 이름 (선택)", name, { name = it.take(40) }, fill = Ink.bezel,
+                    placeholder = "비워 두면 키 이름을 씁니다")
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                         if (kind == chordKind) {
@@ -323,8 +324,8 @@ internal fun EditKeys(keys: KeyPreferences, profile: KeyProfile, bindingPath: St
                         Copy(item.value, size = 11, mono = true, color = Ink.mint)
                     }
                     fun move(to: Int) { keys.save(profile, entries.toMutableList().apply { add(to, removeAt(i)) }) }
-                    IconTap("↑", "${item.name} 위로", enabled = i > 0) { move(i - 1) }
-                    IconTap("↓", "${item.name} 아래로", enabled = i < entries.lastIndex) { move(i + 1) }
+                    IconTap("↑", "${item.name} 위로", enabled = i > 0, framed = true) { move(i - 1) }
+                    IconTap("↓", "${item.name} 아래로", enabled = i < entries.lastIndex, framed = true) { move(i + 1) }
                     Action("삭제", label = "${item.name} 삭제") { keys.save(profile, entries.filterIndexed { index, _ -> index != i }) }
                 }
                 Seam()

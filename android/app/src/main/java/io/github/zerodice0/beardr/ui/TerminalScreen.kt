@@ -23,6 +23,10 @@ internal class TerminalScreen(private val activity: Activity, private val record
         private set
     private var open = false
     private var paused = true
+    // A new token for each attach attempt, even when the pane has not changed.
+    class AttachAttempt(val pane: Pane)
+    var attachAttempt by mutableStateOf<AttachAttempt?>(null)
+        private set
     var status by mutableStateOf(TerminalStatus("ws_connecting", "연결 중", false))
         private set
     var inputReady by mutableStateOf(false)
@@ -40,6 +44,8 @@ internal class TerminalScreen(private val activity: Activity, private val record
     var graphicsMessage by mutableStateOf(GRAPHICS_IDLE)
         private set
     private val connection = TerminalConnection(object : TerminalConnection.Listener {
+        override fun attaching(pane: Pane) { attachAttempt = AttachAttempt(pane) }
+
         override fun output(generation: Int, bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) =
             surface.receive(generation, bytes, snapshot, consume)
 
@@ -67,6 +73,7 @@ internal class TerminalScreen(private val activity: Activity, private val record
         override fun graphicsStatus(message: String) { graphicsMessage = message }
 
         override fun invalidated(generation: Int) {
+            attachAttempt = null
             scrolledBack = false
             inputReady = false
             canAttachImage = false
@@ -89,6 +96,7 @@ internal class TerminalScreen(private val activity: Activity, private val record
             }, { input.cursor(it) }, { event ->
                 record(event)
                 if (event == "NATIVE_RENDER_ERROR") {
+                    connection.rendererFailed()
                     status = TerminalStatus(event.lowercase(), "네이티브 렌더러가 화면을 그리지 못했습니다.", true)
                 }
             }, connection::graphicsContextLost)
