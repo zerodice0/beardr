@@ -39,7 +39,9 @@ Ovis에 있는 아래 기능은 넣지 않는다. 필요해지면 사용자 승�
 | 항목 | 결정 |
 |---|---|
 | 터미널 | ghostty-web을 포크해서 Ghostty v1.4.0 / libghostty-vt 1.0.x로 다시 빌드한다 |
-| 대상 | Android 먼저, 같은 코드로 iOS와 웹 |
+| 대상 | Android 먼저, 같은 코드로 iOS와 웹 (2026-12-06: Android는 아래 네이티브 앱으로 바꾼다) |
+| Android 앱 (2026-12-06) | Tauri 2(WebView) 대신 Kotlin + NDK 네이티브 앱을 이 저장소에 만든다. 터미널 코어는 libghostty-vt(Ghostty 1.4.0, Android 빌드 확인)를 `.so`로 넣고, 화면은 GLES 3 렌더러로 직접 그린다. 연결은 웹과 같은 beardr 게이트웨이를 쓴다. herdr-terminal-android의 렌더러·글꼴·한글 IME·키바·Keystore 코드는 옮겨 와 고친다. iOS와 데스크톱 앱은 이후에 정한다 |
+| 앱 푸시 (2026-12-06) | 네이티브 앱은 Web Push를 받지 못하므로 FCM을 쓴다. 게이트웨이는 개발자가 운영하는 푸시 중계 서버로 보내고, 중계 서버가 FCM으로 전달한다. 중계 서버의 위치와 내용 암호화는 3단계(앱 푸시) 전에 정한다 |
 | 화면 | pane 목록 + `herdr terminal attach` (herdr TUI 전체를 띄우지 않는다) |
 | 앱 페어링 | herdr-terminal-android의 `herdr-mobile pair`와 `herdrpair:v1` 형식을 재사용한다 |
 | 웹 | 호스트에 최소 WebSocket 게이트웨이를 새로 작성한다. 인증과 흐름 제어는 Ovis 설계를 따른다 |
@@ -79,6 +81,8 @@ Ovis에 있는 아래 기능은 넣지 않는다. 필요해지면 사용자 승�
                        호스트: sshd ─▶ herdr CLI      호스트: 최소 게이트웨이 ─▶ herdr CLI
 ```
 
+2026-12-06부터 Android는 위 Tauri 경로 대신 네이티브 앱(Kotlin + NDK, libghostty-vt, GLES 3)이 웹과 같은 게이트웨이에 HTTPS·WebSocket으로 붙는다. 공통 프런트엔드는 웹 전용이 된다. 자세한 내용은 '앱 경로 (Android 네이티브)'에 있다.
+
 ### Transport 인터페이스
 
 1단계에서 정한 형태다(2026-12-05, 전문은 `frontend/src/transport.ts`).
@@ -106,7 +110,16 @@ interface Stream {                                // 모든 동작은 이 attach
 - `write`와 `sendKeys`는 한 대기열에서 부른 순서대로 보내고, 앞 입력이 수락된 뒤 다음 입력을 보낸다. 연결이 끊기면 보내지 못한 입력은 버리고 자동으로 다시 보내지 않는다.
 - 웹 게이트웨이(2026-12-05 결정): herdr 0.9.5의 attach는 원시 입력이 pane에 도착했는지 알려 주지 않아, attach PTY로 보낸 글자 뒤의 논리 키가 먼저 도착하는 일이 측정됐다(`spike/herdr-input-order.ko.md`). 그래서 일반 입력은 `pane.send_text`, 붙여넣기는 `pane.send_input`, 논리 키는 `pane.send_keys`로 보내 herdr의 같은 pane 입력 큐에서 순서를 지킨다. 보내기 전에 `pane.get`으로 스크롤 위치를 보고 맨 아래가 아닐 때만 `pane.scroll`한다. herdr가 attach에서 직접 해석하는 입력(수식키 없는 PgUp·PgDn, 마우스, 포커스 보고, Ctrl+B 접두키와 그다음 입력)만 attach PTY로 보내며, 이 예외 입력과 소켓 입력 사이의 순서는 보장하지 않는다. `input-accepted`는 herdr 큐가 받았거나 PTY에 썼다는 뜻이고 pane 프로그램이 읽었다는 뜻은 아니다. 앱(SSH) Transport도 같은 분류를 따를지는 2단계에서 정한다.
 
-### 앱 경로 (Tauri 2)
+### 앱 경로 (Android 네이티브, 2026-12-06)
+
+- 연결: 게이트웨이의 `/api/ws`(터미널 바이트·입력·ACK)와 `/api/graphics`(Kitty 이미지 장면)를 그대로 쓴다. 기기 인증은 웹과 같은 페어링 코드·QR이며, 앱은 QR을 카메라로 읽는다.
+- 터미널 코어: libghostty-vt C API(`ghostty_terminal_*`, `ghostty_render_state_*`, `ghostty_kitty_graphics_*`, `ghostty_key_encoder_*`)를 얇은 JNI로 감싼다. 바이트 해석과 바뀐 행 계산은 네이티브 쪽에서 하고, Kotlin에는 그릴 정보만 넘긴다. 2026-12-06 `zig build -Demit-lib-vt -Dtarget=aarch64-linux-android`(NDK r28c)가 성공했다. strip 뒤 2.1MB, 16KB 페이지 정렬, `libc`·`libm`만 의존한다.
+- 렌더러: Ghostty의 OpenGL 렌더러는 데스크톱 GL 4.3(`#version 430 core`)이라 쓰지 않는다. 바뀐 행만 다시 올리는 GLES 3 렌더러를 만든다.
+- 입력: 자체 `InputConnection`으로 한글 조합을 처리하고, 키보드는 입력 영역을 누를 때만 연다.
+- 오류 추적: 연결 단계(주소, TLS, 인증, 게이트웨이 버전, herdr)마다 오류 코드와 해결 안내를 보이고, `ApplicationExitInfo`로 네이티브 크래시를 모으며, 앱 안 로그를 공유 시트로 내보낸다. 릴리스마다 심볼 파일을 보관한다.
+- 처음 쓰는 사람: herdr 플러그인 설치 → Phone setup의 QR → 앱 스캔 → 연결 진단 → pane 목록. Tailscale이 필요한 점을 앱과 README에서 안내한다.
+
+### 예전 앱 경로 (Tauri 2, 2026-12-06 Android 네이티브로 대체)
 
 - Rust 코어에서 herdr-terminal-android의 `herdr-ssh`와 `herdr-pairing`을 가져온다(라이선스 MIT). 인라인 이미지를 받기 위해 `herdr-gen1`(Apache-2.0)도 필요한 부분만 가져오고 고지를 남긴다.
 - `herdr-ssh`에 PTY 채널(`request_pty`, `window_change`)을 추가한다. 목록은 exec 채널로 `herdr pane list`를, 화면은 PTY 채널로 `herdr terminal attach <terminal_id>`를 실행한다.
@@ -221,12 +234,14 @@ pi의 주요 단축키는 수식키가 붙은 Enter·Tab·화살표다(Shift+Ent
 - 가짜 `keybindings.json`(키 변경, 빈 목록, 파일 없음)에 따라 pi 버튼이 보내는 키가 바뀐다.
 - 박스 문자, 트루컬러, 한글 폭, 이모지가 herdr 화면과 어긋나지 않는다.
 
-### 2. Android 앱
+### 2. Android 앱 (2026-12-06 네이티브로 변경)
 
-- Tauri 2 Android 빌드에서 QR 스캔 → 호스트 승인 → `authorized_keys` 등록 → 지문 고정 연결이 된다.
-- 지문이 다르면 연결하지 않는다.
-- `--takeover` 선택과 "다른 클라이언트가 가져감" 안내가 동작한다.
+- 스파이크: libghostty-vt + JNI + GLES 3로 게이트웨이의 pane 하나를 그리고, 한글 입력과 스크롤 성능을 실기기에서 잰다.
+- 앱 QR 스캔으로 게이트웨이 페어링이 끝나고, 실패하면 단계별 오류 코드와 안내가 보인다.
+- 다른 클라이언트가 가져간 경우의 안내와 다시 가져오기가 동작한다.
 - 연결이 끊기면 다시 연결한다.
+- arm64-v8a, x86_64 `.so`가 16KB 페이지 정렬이다.
+- 앱 푸시: 중계 서버와 FCM으로 blocked·done 알림이 온다.
 
 ### 3. 한글 입력부
 
@@ -240,7 +255,7 @@ pi의 주요 단축키는 수식키가 붙은 Enter·Tab·화살표다(Shift+Ent
 - `tailscale serve` 뒤에서 본인 기기는 코드 없이, 다른 기기는 코드·QR 페어링으로 들어온다. 직접 `/api/session`을 열면 401이다.
 - 흐름 제어 기준(256/64 KiB, 4008, 128 KiB 재전송)을 시험으로 확인한다.
 
-### 5. iOS 앱
+### 5. iOS 앱 (2026-12-06: 방식은 Android 네이티브 앱 이후에 정한다)
 
 - Mac에서 Tauri 2 iOS 빌드, Keychain 보관, 백그라운드 복귀 재연결
 - iPhone 화면 키보드와 iPad 하드웨어 키보드 한글 입력

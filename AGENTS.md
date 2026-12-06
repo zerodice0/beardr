@@ -10,7 +10,7 @@ beardr(bear + herdr)는 herdr pane을 원격에서 보고 입력하는 최소 �
 
 ## 저장소 구성
 
-- 이 저장소(MIT): 앱(Tauri 2), 웹 게이트웨이(Rust), 호스트 도우미, 공통 프런트엔드.
+- 이 저장소(MIT): Android 네이티브 앱(Kotlin + NDK, libghostty-vt, 2026-12-06 Tauri 2에서 변경), 웹 게이트웨이(Rust), 호스트 도우미, 웹 프런트엔드.
 - 터미널 렌더러: `zerodice0/ghostty-web` 포크(로컬 `../beardr-ghostty-web`). Ghostty v1.4.0 업그레이드와 Kitty 이미지 그리기를 브랜치로 관리하고, 이 저장소는 특정 커밋을 고정해 쓴다.
 - herdr-terminal-android의 `herdr-ssh`, `herdr-pairing`은 이 저장소로 복사해 쓰고 출처를 `THIRD_PARTY_NOTICES.md`에 남긴다. 공개 저장소에서 빌드되지 않는 경로 의존성을 두지 않는다.
 
