@@ -48,9 +48,10 @@ export async function checkSidebar(browser: Browser, origin: string) {
     assert.equal(await menu.getAttribute('aria-expanded'), 'true');
     assert.equal(await heading.getAttribute('aria-expanded'), 'true');
     assert.equal(await drawer.evaluate(el => el.contains(document.activeElement)), true);
-    const title = (await mobile.locator('#panes-title').boundingBox())!;
-    const workspace = (await mobile.locator('.space-row').first().boundingBox())!;
-    assert.ok(title.y + title.height <= workspace.y);
+    const namedDrawer = mobile.getByRole('dialog', { name: 'pane 목록', exact: true });
+    assert.ok(await namedDrawer.getByRole('navigation', { name: 'pane 목록', exact: true }).isVisible());
+    const title = await namedDrawer.getByRole('heading', { name: 'pane 목록', exact: true }).boundingBox();
+    assert.ok(title && title.width <= 1 && title.height <= 1);
     assert.equal(await drawer.locator('.panel-foot > button').count(), 1);
     await mobile.screenshot({ path: join(evidence, 'mobile-open.png') });
     await mobile.touchscreen.tap(404, 100);
@@ -89,10 +90,16 @@ export async function checkSidebar(browser: Browser, origin: string) {
       const transport = new FakeTransport();
       const panes = await transport.listPanes();
       for (const pane of panes.filter(pane => pane.host.id === 'local')) {
-        if (pane.paneId === 'p3') pane.workspace = { ...pane.workspace, id: 'linked', label: 'linked',
-          worktree: { repoKey: 'repo', isLinkedWorktree: true } };
-        else if (pane.paneId === 'p4') pane.workspace = { ...pane.workspace, id: 'other', label: 'other' };
-        else pane.workspace = { ...pane.workspace, worktree: { repoKey: 'repo', isLinkedWorktree: false } };
+        if (pane.paneId === 'p3') {
+          pane.workspace = { ...pane.workspace, id: 'linked', label: 'linked',
+            worktree: { repoKey: 'repo', isLinkedWorktree: true } };
+          pane.label = '  🟪 Claude Code';
+          pane.color = 'purple';
+        } else if (pane.paneId === 'p4') {
+          pane.workspace = { ...pane.workspace, id: 'other', label: 'other' };
+          pane.label = 'Codex 🟩';
+          pane.color = 'green';
+        } else pane.workspace = { ...pane.workspace, worktree: { repoKey: 'repo', isLinkedWorktree: false } };
       }
       transport.listPanes = async () => panes;
       for (const id of ['workbench', 'pane-toggle']) document.getElementById(id).hidden = false;
@@ -114,8 +121,14 @@ export async function checkSidebar(browser: Browser, origin: string) {
     const firstBox = (await parent.boundingBox())!;
     const nextBox = (await spaces.last().boundingBox())!;
     assert.equal(nextBox.y - firstBox.y - firstBox.height, 6);
-    const choice = linked.getByRole('button', { name: 'Claude Code', exact: true });
-    assert.ok((await choice.boundingBox())!.height >= 44);
+    const choice = linked.getByRole('button', { name: '🟪 Claude Code', exact: true });
+    const other = spaces.last().getByRole('button', { name: 'Codex 🟩', exact: true });
+    assert.equal(await choice.evaluate(el => getComputedStyle(el, '::before').content), 'none');
+    assert.equal(await other.evaluate(el => getComputedStyle(el, '::before').content), '""');
+    const box = (await choice.boundingBox())!;
+    const line = (await choice.locator('.choice-line').boundingBox())!;
+    assert.ok(box.height >= 44);
+    assert.equal(line.y - box.y, 6);
     await parent.getByRole('button', { name: '셸', exact: true }).focus();
     await desktop.keyboard.press('Tab');
     assert.equal(await choice.evaluate(el => el === document.activeElement && el.matches(':focus-visible')), true);

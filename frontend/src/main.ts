@@ -869,6 +869,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     target_changed: 'SSH 대상 변경 확인 필요', incompatible: '호환되지 않음',
   };
   let treeVersion = '';
+  const leadingColorSquare = /^[\u{1F7E5}-\u{1F7EB}\u2B1B\u2B1C]/u;
   // Name it by the pane name alone; state and summary are its description.
   function paneChoice(pane: PaneInfo, disabledReasonId: string | undefined, selected: string | undefined) {
     const li = document.createElement('li');
@@ -877,7 +878,8 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     const state = agentStatus(pane.agentStatus);
     const summary = displayText(pane.summary);
     const ids = paneIds++;
-    const name = span('choice-name', displayText(pane.label, 80) || pane.paneId);
+    const label = displayText(pane.label, 80) || pane.paneId;
+    const name = span('choice-name', label);
     name.id = `pane-name-${ids}`;
     const stateName = state ? span('visually-hidden', statusNames[state]) : undefined;
     const summaryLine = summary ? span('choice-summary', summary) : undefined;
@@ -892,7 +894,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     button.className = 'pane-choice';
     button.dataset.state = state ?? 'none';
     const color = paneColor(pane.color);
-    if (color) button.dataset.color = color;
+    if (color && !leadingColorSquare.test(label)) button.dataset.color = color;
     button.setAttribute('aria-labelledby', name.id);
     const descriptionIds = [...disabledReasonId ? [disabledReasonId] : [], ...details.map(detail => detail.id)];
     if (descriptionIds.length) button.setAttribute('aria-describedby', descriptionIds.join(' '));
