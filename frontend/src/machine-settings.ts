@@ -1,6 +1,8 @@
 import { byId } from './editor.ts';
 import { apiRequest, GatewayError } from './web-transport.ts';
 
+type Readiness = { status: 'pending' | 'ready' } | { status: 'failed'; code: string; help: string };
+
 interface Machine {
   id: string;
   label: string;
@@ -8,6 +10,7 @@ interface Machine {
   shared: boolean;
   legacy: boolean;
   saved: boolean;
+  readiness: Readiness;
 }
 interface Catalog { canManage: boolean; machines: Machine[] }
 
@@ -35,10 +38,18 @@ const fixes: Record<string, string> = {
   machine_incompatible: '저장한 SSH 대상과 herdr 설정을 확인하세요.',
 };
 
+function describeFailure(code: string, help: string) {
+  return `${Object.hasOwn(fixes, code) ? fixes[code] : help} (${code})`;
+}
+
+function describeReadiness(readiness: Readiness) {
+  if (readiness.status === 'failed') return describeFailure(readiness.code, readiness.help);
+  return readiness.status === 'ready' ? '준비 조건을 모두 충족합니다.' : '준비 조건을 점검하고 있습니다.';
+}
+
 function problem(error: unknown) {
   if (error instanceof GatewayError) {
-    const fix = Object.hasOwn(fixes, error.code) ? fixes[error.code] : error.message;
-    return `${fix} (${error.code})`;
+    return describeFailure(error.code, error.message);
   }
   return '게이트웨이 연결을 확인한 뒤 다시 시도하세요.';
 }
@@ -48,7 +59,19 @@ export function bindMachineSettings() {
   const status = byId('machine-settings-status');
   const list = byId('machine-settings-list');
   let loadVersion = 0;
+  const settings = byId('settings-screen');
   let pending = false;
+  let poll: ReturnType<typeof setTimeout> | undefined;
+  let waiting = false;
+  let rows: ReturnType<typeof render>[] = [];
+  let layout = '';
+
+  function schedulePoll() {
+    clearTimeout(poll);
+    if (waiting && !pending && !settings.hidden) {
+      poll = setTimeout(() => { if (!settings.hidden && !pending) void refresh(); }, 1000);
+    }
+  }
 
   function render(machine: Machine, canManage: boolean) {
     const row = document.createElement('li');
@@ -58,8 +81,8 @@ export function bindMachineSettings() {
     summary.textContent = `${machine.shared ? '공유 중' : '공유 안 함'}${machine.legacy ? ' · 이전 설정에서 허용' : ''}`;
     const readiness = document.createElement('p');
     readiness.setAttribute('role', 'status');
-    readiness.textContent = machine.enabled ? '준비 조건을 아직 점검하지 않았습니다.'
-      : 'herdr에서 머신 프로필을 활성화하거나 복구하세요. (machine_profile_disabled)';
+    let readinessText = describeReadiness(machine.readiness);
+    readiness.textContent = readinessText;
     const actions = document.createElement('div');
     const check = document.createElement('button');
     check.type = 'button';
@@ -77,6 +100,8 @@ export function bindMachineSettings() {
       if (pending) return;
       if (action === 'share' && !window.confirm(`“${machine.label}”의 공유를 켜면 페어링된 모든 기기가 이 머신의 셸에 접근할 수 있습니다. 공유를 켤까요?`)) return;
       pending = check.disabled = toggle.disabled = true;
+      ++loadVersion;
+      clearTimeout(poll);
       readiness.textContent = action === 'unshare' ? '공유를 끄고 있습니다.' : '준비 조건을 점검하고 있습니다.';
       try {
         if (action === 'check') {
@@ -94,36 +119,53 @@ export function bindMachineSettings() {
         pending = false;
         check.disabled = !machine.enabled;
         toggle.disabled = !canToggle;
+        schedulePoll();
       }
     }
     check.addEventListener('click', () => { void run('check'); });
     toggle.addEventListener('click', () => { void run(machine.saved || machine.shared ? 'unshare' : 'share'); });
     actions.append(check, toggle);
     row.append(title, summary, readiness, actions);
-    return { row, readiness };
+    return { row, readiness, update(next: Readiness) {
+      const text = describeReadiness(next);
+      if (text !== readinessText) readiness.textContent = readinessText = text;
+    } };
   }
 
   async function refresh(changedId?: string, result?: string) {
     const version = ++loadVersion;
-    status.textContent = '머신 목록을 불러오고 있습니다.';
+    if (!layout) status.textContent = '머신 목록을 불러오고 있습니다.';
     try {
       const catalog: Catalog = await (await apiRequest('machines')).json();
       if (version !== loadVersion) return;
       section.hidden = false;
       status.textContent = !catalog.canManage ? '공유를 바꾸려면 이 브라우저를 페어링하고 호스트에서 관리자 표시를 붙이세요.'
         : catalog.machines.length ? '' : 'herdr에 저장된 머신이 없습니다.';
-      list.replaceChildren(...catalog.machines.map(machine => {
-        const { row, readiness } = render(machine, catalog.canManage);
-        if (machine.id === changedId && result) readiness.textContent = result;
-        return row;
-      }));
+      const nextLayout = JSON.stringify([catalog.canManage, catalog.machines.map(({ readiness: _readiness, ...machine }) => machine)]);
+      if (layout === nextLayout) {
+        catalog.machines.forEach((machine, index) => rows[index].update(machine.readiness));
+      } else {
+        layout = nextLayout;
+        rows = catalog.machines.map(machine => render(machine, catalog.canManage));
+        list.replaceChildren(...rows.map(({ row }) => row));
+      }
+      const changed = catalog.machines.findIndex(machine => machine.id === changedId);
+      if (changed !== -1 && result) rows[changed].readiness.textContent = result;
+      waiting = catalog.machines.some(machine => machine.readiness.status === 'pending');
+      schedulePoll();
     } catch (error) {
       if (version !== loadVersion) return;
+      waiting = false;
+      layout = '';
+      rows = [];
       list.replaceChildren();
       section.hidden = error instanceof GatewayError && error.code === 'machine_admin_required';
       status.textContent = problem(error);
     }
   }
 
-  return () => { if (!pending) void refresh(); };
+  return () => {
+    clearTimeout(poll);
+    if (!pending) void refresh();
+  };
 }

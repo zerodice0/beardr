@@ -3,6 +3,33 @@ use serde::Serialize;
 
 const CHECK_LIMIT: Duration = Duration::from_secs(9);
 const CHECK_CONCURRENCY: usize = 2;
+const READINESS_TTL: Duration = Duration::from_secs(20);
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Readiness {
+    Pending,
+    Ready,
+    Failed { code: String, help: String },
+}
+
+impl From<MachineResult<()>> for Readiness {
+    fn from(result: MachineResult<()>) -> Self {
+        match result {
+            Ok(()) => Self::Ready,
+            Err(error) => Self::Failed {
+                code: error.code().into(),
+                help: error.help().into(),
+            },
+        }
+    }
+}
+
+struct CachedReadiness {
+    profile: Profile,
+    result: Readiness,
+    finished: tokio::time::Instant,
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -13,6 +40,7 @@ pub struct ShareRow {
     pub shared: bool,
     pub legacy: bool,
     pub saved: bool,
+    pub readiness: Readiness,
 }
 
 pub struct Sharing {
@@ -20,7 +48,9 @@ pub struct Sharing {
     pub(super) herdr: OsString,
     pub(super) ssh: OsString,
     pub(super) state: PathBuf,
-    checks: Semaphore,
+    checks: Arc<Semaphore>,
+    readiness: Mutex<BTreeMap<String, CachedReadiness>>,
+    background: Mutex<BTreeSet<String>>,
     pub(super) changed: watch::Sender<()>,
 }
 
@@ -36,7 +66,9 @@ impl Sharing {
             herdr,
             ssh,
             state,
-            checks: Semaphore::new(CHECK_CONCURRENCY),
+            checks: Arc::new(Semaphore::new(CHECK_CONCURRENCY)),
+            readiness: Mutex::default(),
+            background: Mutex::default(),
             changed: watch::channel(()).0,
         }
     }
@@ -48,20 +80,60 @@ impl Sharing {
         Ok(rows.into_iter().filter(|row| profile_id(&row.id)).collect())
     }
 
-    pub async fn list(&self) -> MachineResult<Vec<ShareRow>> {
-        let _permit = self
-            .checks
-            .try_acquire()
-            .map_err(|_| MachineError::CheckBusy)?;
+    pub async fn list(self: &Arc<Self>, start_checks: bool) -> MachineResult<Vec<ShareRow>> {
         let rows = self.catalog().await?;
         let saved = self.policy.saved().map_err(|_| MachineError::Policy)?;
         let legacy = self.policy.legacy().map_err(|_| MachineError::Policy)?;
+        let mut cache = self.readiness.lock().unwrap();
+        let current: BTreeMap<_, _> = rows.iter().map(|p| (p.id.as_str(), p)).collect();
+        cache.retain(|id, entry| current.get(id.as_str()) == Some(&&entry.profile));
+        if start_checks {
+            let mut needs_check: Vec<_> = rows
+                .iter()
+                .filter(|p| p.enabled)
+                .filter_map(|p| {
+                    let previous = cache.get(&p.id).map(|entry| entry.finished);
+                    previous
+                        .is_none_or(|at| at.elapsed() >= READINESS_TTL)
+                        .then_some((previous, p))
+                })
+                .collect();
+            // Check profiles without a result first, then refresh the oldest results.
+            needs_check.sort_by_key(|(at, _)| *at);
+            let mut running = self.background.lock().unwrap();
+            for (_, profile) in needs_check {
+                if running.contains(&profile.id) {
+                    continue;
+                }
+                let Ok(permit) = self.checks.clone().try_acquire_owned() else {
+                    break;
+                };
+                running.insert(profile.id.clone());
+                let profile = profile.clone();
+                let sharing = self.clone();
+                tokio::spawn(async move {
+                    let result = probe(&profile, &sharing.ssh, &sharing.state).await;
+                    let id = profile.id.clone();
+                    sharing.remember(profile, result);
+                    sharing.background.lock().unwrap().remove(&id);
+                    drop(permit);
+                });
+            }
+        }
         let mut result: Vec<_> = rows
             .into_iter()
             .map(|p| ShareRow {
                 shared: p.enabled && (legacy.contains(&p.id) || saved.contains(&p.id)),
                 legacy: legacy.contains(&p.id),
                 saved: saved.contains(&p.id),
+                readiness: if !p.enabled {
+                    Err(MachineError::Disabled).into()
+                } else {
+                    cache
+                        .get(&p.id)
+                        .filter(|entry| entry.finished.elapsed() < READINESS_TTL)
+                        .map_or(Readiness::Pending, |entry| entry.result.clone())
+                },
                 id: p.id,
                 label: p.label,
                 enabled: p.enabled,
@@ -78,10 +150,22 @@ impl Sharing {
                 shared: false,
                 legacy: legacy.contains(id),
                 saved: saved.contains(id),
+                readiness: Err(MachineError::Disabled).into(),
             })
             .collect();
         result.extend(missing);
         Ok(result)
+    }
+
+    fn remember(&self, profile: Profile, result: MachineResult<()>) {
+        self.readiness.lock().unwrap().insert(
+            profile.id.clone(),
+            CachedReadiness {
+                profile,
+                result: result.into(),
+                finished: tokio::time::Instant::now(),
+            },
+        );
     }
 
     async fn profile(&self, id: &str) -> MachineResult<Profile> {
@@ -107,7 +191,9 @@ impl Sharing {
             .map_err(|_| MachineError::CheckBusy)?;
         let revision = machines.0.lock().unwrap().revision;
         let profile = self.profile(id).await?;
-        probe(&profile, &self.ssh, &self.state).await?;
+        let result = probe(&profile, &self.ssh, &self.state).await;
+        self.remember(profile.clone(), result);
+        result?;
         if for_share {
             let current = self.profile(id).await?;
             if !current.enabled
@@ -333,6 +419,67 @@ mod tests {
             sharing.share(&machines, old_check),
             Err(MachineError::PolicyChanged)
         );
+    }
+
+    #[tokio::test]
+    async fn list_uses_current_cached_results_without_waiting_for_probe_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = dir.path().join("herdr");
+        let write_catalog = |target: &str| {
+            let rows = json!([
+                {"id": A, "label": "Shared", "target": target, "session": "test", "enabled": true},
+                {"id": B, "label": "New", "target": "fixture", "session": "test", "enabled": true}
+            ]);
+            fs::write(&catalog, format!("#!/bin/sh\ncat <<'ROWS'\n{rows}\nROWS\n")).unwrap();
+            fs::set_permissions(&catalog, fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        write_catalog("fixture");
+        let sharing = Arc::new(Sharing::new(
+            Policy {
+                file: None,
+                env_override: Some(A.into()),
+                saved: None,
+            },
+            catalog.clone().into_os_string(),
+            "unused".into(),
+            dir.path().to_owned(),
+        ));
+        let _busy = sharing
+            .checks
+            .try_acquire_many(CHECK_CONCURRENCY as u32)
+            .unwrap();
+        let mut profile = sharing.profile(A).await.unwrap();
+        sharing.remember(profile.clone(), Err(MachineError::Authentication));
+        let rows = sharing.list(true).await.unwrap();
+        assert!(rows[0].shared);
+        assert!(
+            matches!(&rows[0].readiness, Readiness::Failed { code, .. } if code == "machine_auth_required")
+        );
+        assert!(matches!(rows[1].readiness, Readiness::Pending));
+
+        sharing
+            .readiness
+            .lock()
+            .unwrap()
+            .get_mut(A)
+            .unwrap()
+            .finished -= READINESS_TTL;
+        assert!(matches!(
+            sharing.list(true).await.unwrap()[0].readiness,
+            Readiness::Pending
+        ));
+
+        sharing.remember(profile.clone(), Ok(()));
+        assert!(matches!(
+            sharing.list(true).await.unwrap()[0].readiness,
+            Readiness::Ready
+        ));
+        profile.target = "updated-fixture".into();
+        write_catalog(&profile.target);
+        assert!(matches!(
+            sharing.list(true).await.unwrap()[0].readiness,
+            Readiness::Pending
+        ));
     }
 
     #[test]

@@ -554,7 +554,7 @@ async fn machine_list(State(app): State<Shared>, request: TailscaleRequest) -> R
     if !access.owner && !access.admin(&app.auth.lock().unwrap()) {
         return machine_problem(MachineError::AdminRequired);
     }
-    match app.sharing.list().await {
+    match app.sharing.list(true).await {
         Ok(machines) => {
             let admin = access.admin(&app.auth.lock().unwrap());
             if !access.owner && !admin {

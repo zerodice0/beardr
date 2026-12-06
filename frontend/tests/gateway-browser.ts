@@ -810,13 +810,15 @@ await withGateway(evidence, async ({ origin, issueCode, issueQr, revokeQr, issue
     console.log('reconnect: CLI stop/start recovers without an online event or button; retry count reset');
 
     let shared = false;
+    let lists = 0;
     const calls: string[] = [];
     await owner.route('**/api/machines**', async route => {
       const request = route.request();
       const path = new URL(request.url()).pathname;
       calls.push(`${request.method()} ${path}`);
       if (path === '/api/machines') {
-        return route.fulfill({ json: { canManage: true, machines: [{ id: '1'.repeat(32), label: 'Remote fixture', enabled: true, shared, legacy: false, saved: shared }] } });
+        const readiness = { status: lists++ === 0 ? 'pending' : 'ready' };
+        return route.fulfill({ json: { canManage: true, machines: [{ id: '1'.repeat(32), label: 'Remote fixture', enabled: true, shared, legacy: false, saved: shared, readiness }] } });
       }
       if (request.method() === 'POST' && path.endsWith('/check')) {
         return route.fulfill({ status: 409, json: { error: { code: 'machine_auth_required', help: 'fixture' } } });
@@ -827,6 +829,8 @@ await withGateway(evidence, async ({ origin, issueCode, issueQr, revokeQr, issue
     await openSettings(owner);
     const machines = owner.locator('#machine-settings');
     await machines.getByText('Remote fixture').waitFor();
+    await machines.getByText('준비 조건을 점검하고 있습니다.').waitFor();
+    await machines.getByText('준비 조건을 모두 충족합니다.').waitFor();
     await machines.getByRole('button', { name: '준비 조건 점검' }).click();
     await machines.getByText(/machine_auth_required/).waitFor();
     let warning = '';

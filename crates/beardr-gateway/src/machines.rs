@@ -15,7 +15,7 @@ use serde::Deserialize;
 
 mod sharing;
 use serde_json::{json, Value};
-pub use sharing::{ShareRow, Sharing};
+pub use sharing::{Readiness, ShareRow, Sharing};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::{Child, Command},
@@ -236,7 +236,7 @@ impl Policy {
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 struct Profile {
     id: String,
     label: String,

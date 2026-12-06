@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 use crate::{
     ask,
-    machines::{MachineError, ShareRow, SHARE_WARNING},
+    machines::{MachineError, Readiness, ShareRow, SHARE_WARNING},
     web::App,
     Config,
 };
@@ -21,7 +21,11 @@ pub async fn control(app: &App, command: &str) -> Option<String> {
     }
     let (action, id) = command.split_once(' ').unwrap_or((command, ""));
     let result = match action {
-        "machines-list" if id.is_empty() => app.sharing.list().await.map(|rows| json!(rows)),
+        "machines-list" | "machines-catalog" if id.is_empty() => app
+            .sharing
+            .list(action == "machines-list")
+            .await
+            .map(|rows| json!(rows)),
         "machines-check" => app
             .sharing
             .check(&app.machines, id, false)
@@ -108,17 +112,10 @@ pub async fn machines(config: &Config, mut args: impl Iterator<Item = String>) -
                 };
                 let legacy = if row.legacy { "; legacy allowlist" } else { "" };
                 println!("{}  {:?}  ({status}{legacy})", row.id, row.label);
-                let readiness = if row.enabled {
-                    request(config, &format!("machines-check {}", row.id))
-                        .await
-                        .map(|_| "ok".into())
-                        .unwrap_or_else(|error| format!("{error:#}"))
-                } else {
-                    format!(
-                        "{}: {}",
-                        MachineError::Disabled.code(),
-                        MachineError::Disabled.help()
-                    )
+                let readiness = match row.readiness {
+                    Readiness::Pending => "checking; rerun machines list for the result".into(),
+                    Readiness::Ready => "ok".into(),
+                    Readiness::Failed { code, help } => format!("{code}: {help}"),
                 };
                 println!("  readiness: {readiness}");
             }
@@ -129,7 +126,7 @@ pub async fn machines(config: &Config, mut args: impl Iterator<Item = String>) -
         }
         (Some(action @ ("share" | "unshare")), Some(name), None) => {
             let rows: Vec<ShareRow> =
-                serde_json::from_value(request(config, "machines-list").await?)?;
+                serde_json::from_value(request(config, "machines-catalog").await?)?;
             let row = resolve(&rows, &name)?;
             if action == "share" {
                 ensure!(
