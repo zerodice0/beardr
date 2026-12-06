@@ -242,6 +242,8 @@ pub struct Pane {
     tab_id: String,
     label: Option<String>,
     title: Option<String>,
+    cwd: Option<String>,
+    foreground_cwd: Option<String>,
     display_agent: Option<String>,
     terminal_title_stripped: Option<String>,
     agent: Option<String>,
@@ -255,7 +257,7 @@ pub struct Pane {
 }
 
 impl Pane {
-    pub fn notification_title(&self) -> String {
+    fn display_label(&self, max: usize) -> Option<String> {
         [
             &self.label,
             &self.title,
@@ -263,11 +265,25 @@ impl Pane {
             &self.display_agent,
         ]
         .into_iter()
-        .find_map(|text| {
-            text.as_deref()
-                .and_then(|text| display_text(text, LABEL_MAX))
-        })
-        .unwrap_or_else(|| self.pane_id.clone())
+        .find_map(|text| text.as_deref().and_then(|text| display_text(text, max)))
+    }
+
+    pub fn notification_title(&self) -> String {
+        self.display_label(LABEL_MAX)
+            .unwrap_or_else(|| self.pane_id.clone())
+    }
+
+    fn cwd_name(&self) -> Option<String> {
+        [self.foreground_cwd.as_deref(), self.cwd.as_deref()]
+            .into_iter()
+            .flatten()
+            .find_map(|cwd| {
+                // Only a display name is needed: don't export the whole path.
+                let path = Path::new(cwd);
+                let name = path.file_name().and_then(|name| name.to_str());
+                name.or_else(|| (path.has_root() && path.parent().is_none()).then_some("/"))
+                    .and_then(|name| display_text(name, LABEL_MAX))
+            })
     }
 
     pub fn status(&self) -> Option<&str> {
@@ -695,6 +711,14 @@ fn project_list(
             let status = agent_status(pane.agent_status.as_deref());
             if let Some(status) = status {
                 item["agentStatus"] = json!(status);
+            } else if item.get("agentName").is_none() {
+                // Retain the original title for the drawer without lengthening the shared label.
+                if let Some(full_label) = pane.display_label(usize::MAX) {
+                    item["fullLabel"] = json!(full_label);
+                }
+                if let Some(cwd_name) = pane.cwd_name() {
+                    item["cwdName"] = json!(cwd_name);
+                }
             }
             // The state label for the current state is the agent's own one-line summary.
             let summary = status
@@ -930,6 +954,39 @@ mod tests {
         assert!(list[3].get("stateChangeSeq").is_none());
         assert_eq!(list[4]["label"], "Renamed");
         assert!(list[4].get("agentName").is_none());
+    }
+
+    #[test]
+    fn shell_display_metadata_preserves_full_label_and_exports_only_the_directory_name() {
+        let title = format!("~/example/{}demo - fish", "parent/".repeat(16));
+        let panes: Value = json!([
+            {"pane_id":"p1","terminal_id":"t1","workspace_id":"w1","tab_id":"tab1",
+             "terminal_title_stripped":title,"cwd":"/example/stale", "foreground_cwd":"/example/한글 work/"},
+            {"pane_id":"p2","terminal_id":"t2","workspace_id":"w1","tab_id":"tab1",
+             "cwd":"/example/demo/", "foreground_cwd":""},
+            {"pane_id":"p3","terminal_id":"t3","workspace_id":"w1","tab_id":"tab1",
+             "agent":"pi","title":"Agent title","cwd":"/example/agent"}
+        ]);
+        for host in ["local", "machine"] {
+            let list = project_list(
+                serde_json::from_value(panes.clone()).unwrap(),
+                &json!([]),
+                &json!([]),
+                &Value::Null,
+                host,
+                "Test machine",
+                "linux",
+            )
+            .unwrap();
+            assert_ne!(list[0]["label"], title);
+            assert_eq!(list[0]["fullLabel"], title);
+            assert_eq!(list[0]["cwdName"], "한글 work");
+            assert_eq!(list[1]["cwdName"], "demo");
+            assert!(list[1].get("fullLabel").is_none());
+            assert!(list[0].get("cwd").is_none());
+            assert!(list[2].get("fullLabel").is_none());
+            assert!(list[2].get("cwdName").is_none());
+        }
     }
 
     #[test]

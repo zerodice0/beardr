@@ -127,7 +127,7 @@ async function checkUnavailableShortcuts(browser: Browser, origin: string) {
     const tree = drawer.locator('#pane-tree');
     const notice = drawer.locator('#pane-host-notice');
     const choice = (name: string) => tree.getByRole('button', { name, exact: true });
-    const local = choice('셸');
+    const local = choice('셸 터미널');
     const remote = choice('pi · 키 변경');
     const unreachable = choice('pi · WSL');
     const chips = page.locator('#pane-chips');

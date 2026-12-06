@@ -136,6 +136,7 @@ await withGateway(evidence, async ({ origin, issueCode, paneCwd, root, herdr, ki
     assert.equal(listed.length, 1);
     assert.equal(listed[0].host.label, 'Isolated test PC');
     assert.deepEqual([listed[0].workspace.label, typeof listed[0].workspace.number], ['Gateway test', 'number']);
+    assert.equal(listed[0].cwdName, '한글 work');
     await ready(owner);
     assert.equal(frames.received.find(frame => frame.type === 'snapshot')?.role, 'writer');
     await until(() => frames.output().includes('BEARDR_READY$'), 'Disposable shell prompt missing');

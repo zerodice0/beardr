@@ -42,6 +42,9 @@ export interface PaneInfo {
   terminalId: string;
   /** herdr's display name. Label, summary and agent can come from pane output: render as text only. */
   label: string;
+  /** Unclamped display title and current directory basename, when supplied for a terminal pane. */
+  fullLabel?: string;
+  cwdName?: string;
   host: HostInfo;
   workspace: WorkspaceInfo;
   tab: PaneGroup;

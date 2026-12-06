@@ -459,7 +459,7 @@ export async function checkMobileSelection(browser: Browser, origin: string) {
     await touch('touchEnd', []);
     await copy.waitFor();
     await page.locator('#pane-toggle').tap();
-    await page.getByRole('button', { name: '셸', exact: true }).tap();
+    await page.getByRole('button', { name: '셸 터미널', exact: true }).tap();
     await copy.waitFor({ state: 'hidden' });
     assert.equal(await highlight.count(), 0);
   } finally {

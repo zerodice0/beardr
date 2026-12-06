@@ -29,6 +29,24 @@ export function paneColor(value: unknown): PaneColor | undefined {
   return paneColors.find(color => color === value);
 }
 
+/** The drawer alone shortens shell titles; the shared pane label is unchanged. */
+export function terminalRowName(pane: { paneId: string; label: string; fullLabel?: string; cwdName?: string }) {
+  const fullLabel = displayText(pane.fullLabel, Infinity);
+  const label = displayText(pane.label, 80);
+  // The gateway uses the pane ID in place of a missing title.
+  const original = fullLabel || (label !== pane.paneId ? displayText(pane.label, Infinity) : '');
+  const cwd = displayText(pane.cwdName, 80);
+  // Split at the last delimiter so folder names can themselves contain ` - `.
+  const shellTitle = original.match(/^(\/.*|~(?:\/.*)?) - ([\p{L}\p{N}_][\p{L}\p{N}_.+-]*)$/u);
+  let name = original ? label || displayText(original, 80) : cwd || pane.paneId;
+  if (shellTitle) {
+    const path = shellTitle[1].replace(/\/+$/, '');
+    const folder = cwd || path.slice(path.lastIndexOf('/') + 1) || '/';
+    name = displayText(`${shellTitle[2]} · ${folder}`, 80);
+  }
+  return { name, title: original || name };
+}
+
 export function workspaceName(workspace: PaneGroup): string {
   return displayText(workspace.label, 80) || workspace.id;
 }

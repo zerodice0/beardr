@@ -8,7 +8,7 @@ import { defaultEntries } from '../src/keybar-model.ts';
 import { checkAgentPicker } from './agent-picker-browser.ts';
 import { checkKeyboardViewport } from './keyboard-viewport-browser.ts';
 import { checkPaneShortcuts } from './pane-shortcuts-browser.ts';
-import { checkSidebar, closeSettings, openSettings } from './sidebar-browser.ts';
+import { checkSidebar, checkTerminalRows, closeSettings, openSettings } from './sidebar-browser.ts';
 import { checkTerminalControls } from './terminal-controls-browser.ts';
 import { checkDesktopLinks as checkKeyboardBranchDesktopLinks, checkKeyboardOpen, checkPiKeyboardOpen } from './terminal-keyboard-browser.ts';
 import { checkTerminalFontFallback } from './terminal-font-browser.ts';
@@ -239,7 +239,7 @@ async function checkMobileIme(page: Page) {
       assert.equal(await drawer.evaluate(el => el.contains(document.activeElement)), true);
       await composition.waitFor({ state: 'hidden' });
       await assertNoPreeditSent(text);
-      await drawer.getByRole('button', { name: target, exact: true }).tap();
+      await drawer.getByRole('button', { name: target === '셸' ? '셸 터미널' : target, exact: true }).tap();
       await drawer.waitFor({ state: 'hidden' });
       await page.getByRole('main', { name: target, exact: true }).waitFor();
       await ready(page);
@@ -425,7 +425,7 @@ try {
     assert.deepEqual(await keyLabels(desktop), piPresetLabels);
     assert.deepEqual(JSON.parse((await desktop.evaluate(name => localStorage.getItem(name), piStorage))!), defaultEntries('pi'));
 
-    const shell = desktop.getByRole('button', { name: '셸', exact: true });
+    const shell = desktop.getByRole('button', { name: '셸 터미널', exact: true });
     await shell.click();
     await ready(desktop);
     // A plain shell has no agent state; without a summary its name is what line 2 says.
@@ -648,7 +648,7 @@ try {
     const damaged = '[{"id":"survivor","label":"보존 키","type":"key","value":"ctrl+home"},null]';
     await phone.evaluate(raw => localStorage.setItem('beardr.keybar.v1:shell', raw), damaged);
     await chooser.tap();
-    await phone.getByRole('button', { name: '셸', exact: true }).tap();
+    await phone.getByRole('button', { name: '셸 터미널', exact: true }).tap();
     await phone.getByRole('main', { name: '셸', exact: true }).waitFor();
     await phone.getByRole('region', { name: '셸', exact: true }).waitFor();
     assert.equal(await phone.locator('#profile').textContent(), '셸과 기타');
@@ -676,6 +676,7 @@ try {
     await phone.close();
     const refreshPage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     try { await checkPaneRefresh(refreshPage, origin); } finally { await refreshPage.close(); }
+    await checkTerminalRows(browser, origin);
     await checkSidebar(browser, origin);
     await checkAgentPicker(browser, origin);
     await checkPaneShortcuts(browser, origin);

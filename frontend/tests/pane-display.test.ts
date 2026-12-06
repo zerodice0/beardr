@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { agentStatus, displayText, paneColor, paneHeading, tabName, workspaceName } from '../src/pane-display.ts';
+import { agentStatus, displayText, paneColor, paneHeading, tabName, terminalRowName, workspaceName } from '../src/pane-display.ts';
 
 test('pane text from herdr is cleaned and clamped before display', () => {
   assert.equal(displayText('a\x1b[31m\tb\n\u202ec\u200dd  '), 'a [31m b c\u200dd');
@@ -24,6 +24,29 @@ test('workspaces show only their name and unnamed tabs do not get a title row', 
   assert.equal(tabName({ id: 't1', label: '1', number: 1 }), undefined);
   assert.equal(tabName({ id: 't2', label: 't2' }), undefined);
   assert.equal(tabName({ id: 't3', label: 'logs', number: 3 }), 'logs');
+});
+
+test('terminal rows use the title’s shell and prefer the directory from metadata', () => {
+  const title = '~/projects/demo - fish';
+  const pane = { paneId: 'p1', label: title };
+  assert.deepEqual(terminalRowName(pane), { name: 'fish · demo', title });
+  assert.deepEqual(terminalRowName({ ...pane, cwdName: 'current folder' }), { name: 'fish · current folder', title });
+  assert.equal(terminalRowName({ ...pane, label: '/example/dash - folder/ - zsh' }).name, 'zsh · dash - folder');
+  assert.equal(terminalRowName({ ...pane, label: '/ - sh' }).name, 'sh · /');
+  assert.equal(terminalRowName({ ...pane, label: '~ - bash' }).name, 'bash · ~');
+});
+
+test('terminal rows keep the full cleaned title and leave unrecognized names alone', () => {
+  const fullLabel = `~/projects/${'nested/'.repeat(16)}demo - fish`;
+  const pane = { paneId: 'p1', label: displayText(fullLabel, 80), fullLabel };
+  assert.deepEqual(terminalRowName(pane), { name: 'fish · demo', title: fullLabel });
+  assert.deepEqual(terminalRowName({ ...pane, fullLabel: `${fullLabel}\u202e\u0007` }), terminalRowName(pane));
+  for (const label of ['Build - paused', '~/demo - build log', '~/demo', 'Custom name']) {
+    assert.deepEqual(terminalRowName({ paneId: 'p1', label, cwdName: 'demo' }), { name: label, title: label });
+  }
+  assert.deepEqual(terminalRowName({ paneId: 'p1', label: '' }), { name: 'p1', title: 'p1' });
+  assert.deepEqual(terminalRowName({ paneId: 'p1', label: 'p1', cwdName: 'demo' }), { name: 'demo', title: 'demo' });
+  assert.deepEqual(terminalRowName({ paneId: 'p1', label: 'p1', fullLabel: 'p1', cwdName: 'demo' }), { name: 'p1', title: 'p1' });
 });
 
 test('the heading leads with state and workspace, then what the pane is doing', () => {

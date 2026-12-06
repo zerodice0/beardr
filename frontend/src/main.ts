@@ -8,7 +8,7 @@ import { keyFace, loadEntries, paneProfile, parseKeybindings, profileNames, reso
   type Keybindings, type KeyEntry, type Profile } from './keybar-model.ts';
 import { chordFromData, physicalChord, physicalOptionText, resolveChord, type Latch, type ResolvedKey } from './keys.ts';
 import { connectTerminalGraphics, graphicsPreference, graphicsReplaced, type GraphicsViewer } from './terminal-graphics.ts';
-import { agentStatus, displayText, headingStateNames, paneColor, paneHeading, statusNames, tabName, workspaceName } from './pane-display.ts';
+import { agentStatus, displayText, headingStateNames, paneColor, paneHeading, statusNames, tabName, terminalRowName, workspaceName } from './pane-display.ts';
 import { bindPaneHeadingGesture } from './pane-heading-gesture.ts';
 import { createPaneShortcuts, paneKey } from './pane-shortcuts.ts';
 import './pane-shortcuts.css';
@@ -116,6 +116,14 @@ function glyph(state: string | undefined) {
   mark.className = 'state-glyph';
   mark.dataset.state = state ?? 'none';
   mark.setAttribute('aria-hidden', 'true');
+  if (state === 'terminal') {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 10 10');
+    const prompt = document.createElementNS(svg.namespaceURI, 'path');
+    prompt.setAttribute('d', 'M1.25 2.5 3.75 5 1.25 7.5 M5.75 7.5H9');
+    svg.append(prompt);
+    mark.append(svg);
+  }
   return mark;
 }
 
@@ -871,7 +879,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
   };
   let treeVersion = '';
   const leadingColorSquare = /^[\u{1F7E5}-\u{1F7EB}\u2B1B\u2B1C]/u;
-  // Name it by the pane name alone; state and summary are its description.
+  // State and summary describe the button without becoming part of its name.
   function paneChoice(pane: PaneInfo, disabledReasonId: string | undefined, selected: string | undefined) {
     const li = document.createElement('li');
     const button = document.createElement('button');
@@ -880,14 +888,18 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     const summary = displayText(pane.summary);
     const ids = paneIds++;
     const label = displayText(pane.label, 80) || pane.paneId;
-    const name = span('choice-name', label);
+    const terminal = !pane.agent && !pane.agentName && !state ? terminalRowName(pane) : undefined;
+    const name = span('choice-name', terminal?.name ?? label);
     name.id = `pane-name-${ids}`;
+    const terminalName = terminal ? span('visually-hidden', '터미널') : undefined;
+    if (terminalName) terminalName.id = `pane-kind-${ids}`;
     const stateName = state ? span('visually-hidden', statusNames[state]) : undefined;
     const summaryLine = summary ? span('choice-summary', summary) : undefined;
     const line = document.createElement('span');
     line.className = 'choice-line';
-    line.append(glyph(state), name, ...stateName ? [stateName] : []);
-    if (state) button.title = statusNames[state];
+    line.append(glyph(terminal ? 'terminal' : state), name, ...terminalName ? [terminalName] : [], ...stateName ? [stateName] : []);
+    if (terminal) button.title = terminal.title;
+    else if (state) button.title = statusNames[state];
     button.append(line, ...summaryLine ? [summaryLine] : []);
     const details = [stateName, summaryLine].filter(node => node !== undefined);
     details.forEach((detail, index) => { detail.id = `pane-detail-${ids}-${index}`; });
@@ -896,7 +908,7 @@ export async function start(transport: Transport, options: { demo?: boolean; che
     button.dataset.state = state ?? 'none';
     const color = paneColor(pane.color);
     if (color && !leadingColorSquare.test(label)) button.dataset.color = color;
-    button.setAttribute('aria-labelledby', name.id);
+    button.setAttribute('aria-labelledby', terminalName ? `${name.id} ${terminalName.id}` : name.id);
     const descriptionIds = [...disabledReasonId ? [disabledReasonId] : [], ...details.map(detail => detail.id)];
     if (descriptionIds.length) button.setAttribute('aria-describedby', descriptionIds.join(' '));
     button.disabled = disabledReasonId !== undefined;

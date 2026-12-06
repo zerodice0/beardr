@@ -26,6 +26,86 @@ export async function closeSettings(page: Page) {
   }
 }
 
+export async function checkTerminalRows(browser: Browser, origin: string) {
+  const evidence = fileURLToPath(new URL('../../spike/output/shell-rows/', import.meta.url));
+  await mkdir(evidence, { recursive: true });
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 1, isMobile: true, hasTouch: true });
+  const localTitle = `~/projects/${'nested/'.repeat(12)}demo - fish`;
+  try {
+    await page.route('**/src/bootstrap.ts', route => route.fulfill({ contentType: 'application/javascript', body: `
+      import { FakeTransport } from '/src/fake-transport.ts';
+      import { displayText } from '/src/pane-display.ts';
+      import { start, showStartupError } from '/src/main.ts';
+      const transport = new FakeTransport();
+      const panes = await transport.listPanes();
+      const agent = panes.find(pane => pane.host.id === 'local' && pane.paneId === 'p1');
+      const shell = panes.find(pane => pane.host.id === 'local' && pane.paneId === 'p2');
+      const remote = panes.find(pane => pane.host.id === 'review');
+      const fullLabel = ${JSON.stringify(localTitle)};
+      Object.assign(agent, { label: '🟩 [메인] demo-agent', agentStatus: 'idle', summary: undefined, color: 'green' });
+      Object.assign(shell, { label: displayText(fullLabel, 80), fullLabel });
+      const remoteShell = { ...shell, fullLabel: undefined, label: '~/projects/old - zsh', cwdName: 'remote-demo',
+        host: remote.host, workspace: remote.workspace, tab: remote.tab };
+      transport.listPanes = async () => [agent, shell, remote, remoteShell];
+      const hosts = await transport.listHosts();
+      transport.listHosts = async () => hosts.filter(host => host.id === 'local' || host.id === 'review');
+      for (const id of ['workbench', 'pane-toggle']) document.getElementById(id).hidden = false;
+      document.getElementById('access-screen').hidden = true;
+      start(transport, { demo: true }).catch(showStartupError);` }));
+    await page.goto(origin);
+    const menu = page.locator('#pane-menu');
+    const ready = page.locator('#connection-indicator[data-ready="true"]');
+    const drawer = page.locator('#pane-drawer');
+    await ready.waitFor();
+    await menu.tap();
+    const agent = drawer.getByRole('button', { name: '🟩 [메인] demo-agent', exact: true });
+    const shell = drawer.getByRole('button', { name: 'fish · demo 터미널', exact: true });
+    const remote = drawer.getByRole('button', { name: 'zsh · remote-demo 터미널', exact: true });
+    const agentMark = agent.locator('.state-glyph[data-state="idle"]');
+    const promptMark = shell.locator('.state-glyph[data-state="terminal"]');
+    assert.equal(await agent.getAttribute('title'), '대기');
+    assert.equal(await shell.getAttribute('title'), localTitle);
+    assert.equal(await remote.getAttribute('title'), '~/projects/old - zsh');
+    assert.equal(await promptMark.getAttribute('aria-hidden'), 'true');
+    assert.ok(await promptMark.locator('svg path').isVisible());
+    const dot = (await agentMark.boundingBox())!;
+    const prompt = (await promptMark.boundingBox())!;
+    assert.deepEqual([prompt.x, prompt.width, prompt.height], [dot.x, 10, 10]);
+    assert.equal((await shell.locator('.choice-name').boundingBox())!.x, (await agent.locator('.choice-name').boundingBox())!.x);
+
+    const contrast = () => shell.evaluate(row => {
+      const channels = (value: string) => value.match(/[\d.]+/g)!.map(Number);
+      const composite = (fg: number[], bg: number[]) => {
+        const alpha = fg[3] ?? 1;
+        return bg.map((channel, i) => fg[i] * alpha + channel * (1 - alpha));
+      };
+      const luminance = (rgb: number[]) => rgb.map(value => value / 255)
+        .map(value => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4)
+        .reduce((total, value, i) => total + value * [0.2126, 0.7152, 0.0722][i], 0);
+      const surface = (el: Element | null): number[] => el
+        ? composite(channels(getComputedStyle(el).backgroundColor), surface(el.parentElement))
+        : [255, 255, 255];
+      const bg = luminance(surface(row));
+      return ['.state-glyph path', '.choice-name'].map((selector, i) => {
+        const style = getComputedStyle(row.querySelector(selector)!);
+        return (luminance(channels(i ? style.color : style.stroke)) + 0.05) / (bg + 0.05);
+      });
+    });
+    const unselected = await contrast();
+    assert.ok(unselected[0] >= 3 && unselected[1] >= 4.5, `Unselected prompt and text contrast: ${unselected}`);
+    await page.screenshot({ path: join(evidence, 'drawer-390x844.png') });
+    await shell.tap();
+    await drawer.waitFor({ state: 'hidden' });
+    await ready.waitFor();
+    assert.equal(await page.locator('#pane-status').textContent(), `${localTitle.slice(0, 79)}…`);
+    await menu.tap();
+    assert.equal(await shell.getAttribute('aria-current'), 'true');
+    const selected = await contrast();
+    assert.ok(selected[0] >= 3 && selected[1] >= 4.5, `Selected prompt and text contrast: ${selected}`);
+    console.log(`Drawer terminal rows: unselected prompt/text ${unselected.map(n => n.toFixed(2)).join('/')}, selected ${selected.map(n => n.toFixed(2)).join('/')}`);
+  } finally { await page.close(); }
+}
+
 export async function checkSidebar(browser: Browser, origin: string) {
   const evidence = process.env.BEARDR_SIDEBAR_SCREENSHOTS ?? fileURLToPath(new URL('../../spike/output/sidebar/', import.meta.url));
   await mkdir(evidence, { recursive: true });
@@ -129,7 +209,7 @@ export async function checkSidebar(browser: Browser, origin: string) {
     const line = (await choice.locator('.choice-line').boundingBox())!;
     assert.ok(box.height >= 44);
     assert.equal(line.y - box.y, 6);
-    await parent.getByRole('button', { name: '셸', exact: true }).focus();
+    await parent.getByRole('button', { name: '셸 터미널', exact: true }).focus();
     await desktop.keyboard.press('Tab');
     assert.equal(await choice.evaluate(el => el === document.activeElement && el.matches(':focus-visible')), true);
     await desktop.screenshot({ path: join(evidence, 'desktop-rail.png') });
