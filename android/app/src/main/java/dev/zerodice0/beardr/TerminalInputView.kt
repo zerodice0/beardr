@@ -81,7 +81,8 @@ internal class TerminalInputView(context: Context, surface: TerminalSurface, pri
                     val steps = ((lastY - event.y) / cellSize[1].coerceAtLeast(1)).toInt().coerceIn(-32, 32)
                     if (steps != 0) {
                         lastY -= steps * cellSize[1]
-                        onScroll(steps, (event.x / cellSize[0]).toInt().coerceAtLeast(0), (event.y / cellSize[1]).toInt().coerceAtLeast(0))
+                        // Dragging the content down reveals older rows (wheel up).
+                        onScroll(-steps, (event.x / cellSize[0]).toInt().coerceAtLeast(0), (event.y / cellSize[1]).toInt().coerceAtLeast(0))
                     }
                 }
             }
