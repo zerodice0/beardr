@@ -105,7 +105,7 @@ impl MachineError {
             Self::HerdrMissing | Self::HerdrVersion => "Install herdr 0.9.5 on the remote host and restart the named session with it.",
             Self::NamedSession => "Start a named herdr session on the remote host and select that session in the saved profile.",
             Self::StreamLocal => "Allow local Unix-socket forwarding in sshd (AllowStreamLocalForwarding and key restrictions) and check the herdr socket.",
-            Self::TargetChanged => "Review the saved SSH target and session before sharing this machine again.",
+            Self::TargetChanged => "The SSH target or named session is not approved. Review it and confirm sharing again.",
             Self::SessionRefused | Self::Incompatible => "Check that the saved target and named session match a supported herdr server.",
             Self::Disabled => "Enable the saved profile in herdr first.",
             Self::Ambiguous => "More than one profile has this name. Use its profile ID.",
@@ -138,6 +138,45 @@ pub struct Policy {
     pub file: Option<PathBuf>,
     pub env_override: Option<OsString>,
     pub saved: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Destination {
+    pub target: String,
+    pub session: String,
+}
+
+impl Destination {
+    fn valid(&self) -> bool {
+        safe_target(&self.target) && safe_session(&self.session) && self.session != "default"
+    }
+}
+
+type SavedShares = BTreeMap<String, Option<Destination>>;
+
+#[derive(Default, PartialEq, Eq)]
+struct SharePolicy {
+    legacy: BTreeSet<String>,
+    saved: SavedShares,
+}
+
+impl SharePolicy {
+    fn allowed(&self) -> BTreeSet<String> {
+        self.legacy
+            .iter()
+            .cloned()
+            .chain(
+                self.saved
+                    .iter()
+                    .filter_map(|(id, dest)| dest.as_ref().map(|_| id.clone())),
+            )
+            .collect()
+    }
+
+    fn pin(&self, id: &str) -> Option<&Destination> {
+        self.saved.get(id).and_then(Option::as_ref)
+    }
 }
 
 pub fn profile_id(id: &str) -> bool {
@@ -175,14 +214,19 @@ impl Policy {
     }
 
     pub(crate) fn read(&self) -> Result<BTreeSet<String>> {
-        let mut ids = self.legacy()?;
-        ids.extend(self.saved()?);
-        Ok(ids)
+        self.snapshot().map(|policy| policy.allowed())
     }
 
-    fn saved(&self) -> Result<BTreeSet<String>> {
+    fn snapshot(&self) -> Result<SharePolicy> {
+        Ok(SharePolicy {
+            legacy: self.legacy()?,
+            saved: self.saved()?,
+        })
+    }
+
+    fn saved(&self) -> Result<SavedShares> {
         let Some(path) = &self.saved else {
-            return Ok(BTreeSet::new());
+            return Ok(BTreeMap::new());
         };
         use std::os::unix::fs::OpenOptionsExt;
         let file = match fs::OpenOptions::new()
@@ -191,7 +235,7 @@ impl Policy {
             .open(path)
         {
             Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
             Err(error) => return Err(error).context("open machines.json"),
         };
         let meta = file.metadata()?;
@@ -207,19 +251,30 @@ impl Policy {
             bytes.len() as u64 <= POLICY_SIZE,
             "machines.json is too large"
         );
-        let ids: BTreeSet<String> =
-            serde_json::from_slice(&bytes).context("decode machines.json")?;
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum FileFormat {
+            Bound(SavedShares),
+            Older(BTreeSet<String>),
+        }
+        let shares = match serde_json::from_slice(&bytes).context("decode machines.json")? {
+            FileFormat::Bound(shares) => shares,
+            FileFormat::Older(ids) => ids.into_iter().map(|id| (id, None)).collect(),
+        };
         ensure!(
-            ids.iter().all(|id| profile_id(id)),
-            "invalid profile ID in machines.json"
+            shares
+                .iter()
+                .all(|(id, dest)| profile_id(id) && dest.as_ref().is_none_or(Destination::valid)),
+            "invalid profile ID or destination in machines.json"
         );
-        Ok(ids)
+        Ok(shares)
     }
 
-    fn save(&self, ids: &BTreeSet<String>) -> Result<()> {
+    fn prepare(&self, shares: &SavedShares) -> Result<(tempfile::NamedTempFile, fs::File)> {
         let path = self.saved.as_ref().context("missing machines.json path")?;
         let parent = path.parent().context("missing machine state directory")?;
-        let bytes = serde_json::to_vec(ids)?;
+        let directory = fs::File::open(parent)?;
+        let bytes = serde_json::to_vec(shares)?;
         ensure!(
             bytes.len() as u64 <= POLICY_SIZE,
             "machines.json is too large"
@@ -231,8 +286,7 @@ impl Policy {
             .set_permissions(fs::Permissions::from_mode(0o600))?;
         file.write_all(&bytes)?;
         file.as_file().sync_all()?;
-        file.persist(path)?;
-        Ok(())
+        Ok((file, directory))
     }
 }
 
@@ -243,6 +297,19 @@ struct Profile {
     target: String,
     session: String,
     enabled: bool,
+}
+
+impl Profile {
+    fn destination(&self) -> Destination {
+        Destination {
+            target: self.target.clone(),
+            session: self.session.clone(),
+        }
+    }
+
+    fn matches(&self, dest: &Destination) -> bool {
+        self.target == dest.target && self.session == dest.session
+    }
 }
 
 fn safe_target(target: &str) -> bool {
@@ -803,7 +870,7 @@ impl Entry {
 struct Registry {
     entries: BTreeMap<String, Arc<Entry>>,
     targets: BTreeMap<String, String>,
-    checked_sessions: BTreeMap<String, String>,
+    policy: SharePolicy,
     revision: u64,
     allowed: BTreeSet<String>,
     known: Vec<Profile>,
@@ -945,15 +1012,15 @@ impl Machines {
         desired
             .into_values()
             .filter_map(|profile| {
-                let target = registry
-                    .targets
-                    .entry(profile.id.clone())
-                    .or_insert_with(|| profile.target.clone());
-                let changed = *target != profile.target
-                    || registry
-                        .checked_sessions
-                        .get(&profile.id)
-                        .is_some_and(|session| session != &profile.session);
+                let changed = if let Some(pin) = registry.policy.pin(&profile.id) {
+                    !profile.matches(pin)
+                } else {
+                    let target = registry
+                        .targets
+                        .entry(profile.id.clone())
+                        .or_insert_with(|| profile.target.clone());
+                    *target != profile.target
+                };
                 let (stop, _) = watch::channel(false);
                 let entry = Arc::new(Entry {
                     label: Mutex::new(profile.label.clone()),
@@ -987,7 +1054,7 @@ impl Machines {
                 _ = workers.join_next(), if !workers.is_empty() => {},
                 _ = async { tokio::select! { _ = tick.tick() => {}, _ = changed.changed() => {} } } => {
                     // Revoke removed IDs before waiting on the catalog command.
-                    self.0.lock().unwrap().apply_policy(sharing.policy.read());
+                    sharing.refresh_policy(self).await;
                     let result = tokio::select! {
                         _ = stop.wait_for(|stopped| *stopped) => break,
                         _ = changed.changed() => { tick.reset_immediately(); continue; }

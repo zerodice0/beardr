@@ -2371,9 +2371,23 @@ async fn machine_changes_need_an_admin_mark_and_an_origin() {
         call("POST", path.clone(), cookie.clone(), false).await,
         StatusCode::FORBIDDEN
     );
-    assert_ne!(
+    assert_eq!(
         call("POST", path.clone(), cookie.clone(), true).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        call(
+            "POST",
+            "/api/machines/refresh".into(),
+            cookie.clone(),
+            false
+        )
+        .await,
         StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call("POST", "/api/machines/refresh".into(), cookie, true).await,
+        StatusCode::OK
     );
     let owner = req("DELETE", &path, OWNER)
         .header("origin", ORIGIN)
@@ -2381,6 +2395,45 @@ async fn machine_changes_need_an_admin_mark_and_an_origin() {
         .unwrap();
     assert_eq!(
         router.clone().oneshot(owner).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let owner_cookie = {
+        let mut auth = app.auth.lock().unwrap();
+        let code = auth.issue(Instant::now());
+        let token = auth
+            .pair(
+                OWNER.parse().unwrap(),
+                crate::host::NodeIdentity {
+                    stable_id: "owner".into(),
+                    user: 1,
+                },
+                &code,
+                "owner fixture",
+                Instant::now(),
+            )
+            .unwrap();
+        let id = auth
+            .devices()
+            .into_iter()
+            .find(|entry| entry.id != device)
+            .unwrap()
+            .id;
+        auth.set_admin(&id, true).unwrap();
+        format!("{COOKIE_NAME}={token}")
+    };
+    let owner_list = req("GET", "/api/machines", OWNER)
+        .header("cookie", &owner_cookie)
+        .body(body())
+        .unwrap();
+    let response = router.clone().oneshot(owner_list).await.unwrap();
+    let json: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(json["canManage"], true);
+    let cross_site = req("POST", "/api/machines/refresh", OWNER)
+        .body(body())
+        .unwrap();
+    assert_eq!(
+        router.clone().oneshot(cross_site).await.unwrap().status(),
         StatusCode::FORBIDDEN
     );
     local.abort();

@@ -422,7 +422,10 @@ async fn control(listener: UnixListener, app: Arc<App>, status: String) {
             if !matches!(
                 timeout(
                     Duration::from_secs(2),
-                    BufReader::new(&mut socket).take(64).read_line(&mut command)
+                    // The longest management request includes the approved SSH target and session.
+                    BufReader::new(&mut socket)
+                        .take(384)
+                        .read_line(&mut command)
                 )
                 .await,
                 Ok(Ok(_))

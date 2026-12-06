@@ -22,6 +22,7 @@
 | `machine_check_timeout` | 준비 점검이 제한 시간 안에 끝나지 않았습니다. SSH 연결을 확인하세요. |
 | `machine_policy_changed` | 점검하는 동안 공유 설정이 바뀌었습니다. 현재 상태를 확인하고 다시 시도하세요. |
 | `machine_admin_required` | 공유 변경은 호스트에서 관리자 표시를 붙인 기기만 할 수 있습니다. `beardr-gateway devices promote <기기 ID>`를 실행하세요. |
+| `machine_target_changed` | SSH 대상 또는 이름 있는 세션이 승인된 값과 다릅니다. 현재 대상과 세션을 확인하고 공유를 다시 켜세요. |
 | `machine_share_confirmation_required` | 공유를 켜기 전 확인이 필요합니다. 경고를 확인하고 다시 켜세요. |
 | `tailscale_not_installed` | LocalAPI 소켓이 없고 PATH에 `tailscale`이나 `tailscaled` 실행 파일도 없습니다. Tailscale을 설치하고 `tailscaled`를 시작하세요. |
 | `tailscale_localapi_unavailable` | Tailscale LocalAPI에 연결하거나 상태를 읽을 수 없습니다. 데몬을 시작하고 LocalAPI 소켓 경로와 권한을 확인하세요. |

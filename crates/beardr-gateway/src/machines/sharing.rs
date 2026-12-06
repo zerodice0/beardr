@@ -1,46 +1,41 @@
-use super::*;
-use serde::Serialize;
+use std::time::Instant;
 
-const CHECK_LIMIT: Duration = Duration::from_secs(9);
+use serde::{Deserialize, Serialize};
+
+use super::*;
+
 const CHECK_CONCURRENCY: usize = 2;
+const CHECK_LIMIT: Duration = Duration::from_secs(9);
 const READINESS_TTL: Duration = Duration::from_secs(20);
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum Readiness {
-    Pending,
-    Ready,
-    Failed { code: String, help: String },
-}
-
-impl From<MachineResult<()>> for Readiness {
-    fn from(result: MachineResult<()>) -> Self {
-        match result {
-            Ok(()) => Self::Ready,
-            Err(error) => Self::Failed {
-                code: error.code().into(),
-                help: error.help().into(),
-            },
-        }
-    }
-}
-
-struct CachedReadiness {
-    profile: Profile,
-    result: Readiness,
-    finished: tokio::time::Instant,
-}
-
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShareRow {
     pub id: String,
     pub label: String,
     pub enabled: bool,
     pub shared: bool,
-    pub legacy: bool,
     pub saved: bool,
+    pub legacy: bool,
+    pub destination: Option<Destination>,
+    pub needs_approval: bool,
+    pub destination_changed: bool,
     pub readiness: Readiness,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Readiness {
+    Unchecked,
+    Pending,
+    Ready,
+    Failed { code: String, help: String },
+}
+
+struct CachedCheck {
+    profile: Profile,
+    result: MachineResult<()>,
+    finished: Instant,
 }
 
 pub struct Sharing {
@@ -48,16 +43,19 @@ pub struct Sharing {
     pub(super) herdr: OsString,
     pub(super) ssh: OsString,
     pub(super) state: PathBuf,
-    checks: Arc<Semaphore>,
-    readiness: Mutex<BTreeMap<String, CachedReadiness>>,
-    background: Mutex<BTreeSet<String>>,
     pub(super) changed: watch::Sender<()>,
+    writer: Arc<tokio::sync::Mutex<()>>,
+    checks: Arc<Semaphore>,
+    background: Arc<Semaphore>,
+    readiness: Mutex<BTreeMap<String, CachedCheck>>,
 }
 
 pub struct CheckedProfile {
     profile: Profile,
     revision: u64,
 }
+
+type Commit = dyn FnOnce() -> MachineResult<()>;
 
 impl Sharing {
     pub fn new(policy: Policy, herdr: OsString, ssh: OsString, state: PathBuf) -> Self {
@@ -66,217 +64,303 @@ impl Sharing {
             herdr,
             ssh,
             state,
-            checks: Arc::new(Semaphore::new(CHECK_CONCURRENCY)),
-            readiness: Mutex::default(),
-            background: Mutex::default(),
             changed: watch::channel(()).0,
+            writer: Default::default(),
+            checks: Arc::new(Semaphore::new(CHECK_CONCURRENCY)),
+            background: Arc::new(Semaphore::new(1)),
+            readiness: Mutex::default(),
         }
     }
 
-    async fn catalog(&self) -> MachineResult<Vec<Profile>> {
-        let rows = catalog(&self.herdr)
+    pub async fn refresh_policy(&self, machines: &Machines) {
+        let _writer = self.writer.lock().await;
+        let policy = self.policy.clone();
+        let snapshot = tokio::task::spawn_blocking(move || policy.snapshot())
             .await
-            .map_err(|_| MachineError::Catalog)?;
-        Ok(rows.into_iter().filter(|row| profile_id(&row.id)).collect())
+            .unwrap_or_else(|err| Err(err.into()));
+        machines.0.lock().unwrap().apply_policy(snapshot);
     }
 
-    pub async fn list(self: &Arc<Self>, start_checks: bool) -> MachineResult<Vec<ShareRow>> {
-        let rows = self.catalog().await?;
-        let saved = self.policy.saved().map_err(|_| MachineError::Policy)?;
-        let legacy = self.policy.legacy().map_err(|_| MachineError::Policy)?;
-        let mut cache = self.readiness.lock().unwrap();
-        let current: BTreeMap<_, _> = rows.iter().map(|p| (p.id.as_str(), p)).collect();
-        cache.retain(|id, entry| current.get(id.as_str()) == Some(&&entry.profile));
-        if start_checks {
-            let mut needs_check: Vec<_> = rows
-                .iter()
-                .filter(|p| p.enabled)
-                .filter_map(|p| {
-                    let previous = cache.get(&p.id).map(|entry| entry.finished);
-                    previous
-                        .is_none_or(|at| at.elapsed() >= READINESS_TTL)
-                        .then_some((previous, p))
-                })
-                .collect();
-            // Check profiles without a result first, then refresh the oldest results.
-            needs_check.sort_by_key(|(at, _)| *at);
-            let mut running = self.background.lock().unwrap();
-            for (_, profile) in needs_check {
-                if running.contains(&profile.id) {
-                    continue;
-                }
-                let Ok(permit) = self.checks.clone().try_acquire_owned() else {
-                    break;
-                };
-                running.insert(profile.id.clone());
-                let profile = profile.clone();
-                let sharing = self.clone();
-                tokio::spawn(async move {
-                    let result = probe(&profile, &sharing.ssh, &sharing.state).await;
-                    let id = profile.id.clone();
-                    sharing.remember(profile, result);
-                    sharing.background.lock().unwrap().remove(&id);
-                    drop(permit);
-                });
-            }
+    pub fn list(
+        self: &Arc<Self>,
+        machines: &Machines,
+        schedule: bool,
+    ) -> MachineResult<Vec<ShareRow>> {
+        // Only the registry's catalog snapshot is used by the web listing.
+        let (mut rows, saved, legacy, targets, policy_error, catalog_failed) = {
+            let registry = machines.0.lock().unwrap();
+            (
+                registry.known.clone(),
+                registry.policy.saved.clone(),
+                registry.policy.legacy.clone(),
+                registry.targets.clone(),
+                registry.policy_error.is_some(),
+                registry.catalog_failures >= FAILURE_LIMIT,
+            )
+        };
+        if policy_error {
+            return Err(MachineError::Policy);
         }
-        let mut result: Vec<_> = rows
-            .into_iter()
-            .map(|p| ShareRow {
-                shared: p.enabled && (legacy.contains(&p.id) || saved.contains(&p.id)),
-                legacy: legacy.contains(&p.id),
-                saved: saved.contains(&p.id),
-                readiness: if !p.enabled {
-                    Err(MachineError::Disabled).into()
-                } else {
-                    cache
-                        .get(&p.id)
-                        .filter(|entry| entry.finished.elapsed() < READINESS_TTL)
-                        .map_or(Readiness::Pending, |entry| entry.result.clone())
-                },
-                id: p.id,
-                label: p.label,
-                enabled: p.enabled,
-            })
-            .collect();
-        let known: BTreeSet<_> = result.iter().map(|row| row.id.as_str()).collect();
-        let missing: Vec<_> = saved
-            .union(&legacy)
-            .filter(|id| !known.contains(id.as_str()))
-            .map(|id| ShareRow {
+        if catalog_failed {
+            rows.clear();
+        }
+        let known: BTreeSet<_> = rows.iter().map(|row| row.id.clone()).collect();
+        for id in saved
+            .keys()
+            .chain(&legacy)
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .difference(&known)
+        {
+            rows.push(Profile {
                 id: id.clone(),
                 label: id.clone(),
+                target: String::new(),
+                session: String::new(),
                 enabled: false,
-                shared: false,
-                legacy: legacy.contains(id),
-                saved: saved.contains(id),
-                readiness: Err(MachineError::Disabled).into(),
+            });
+        }
+        rows.retain(|row| profile_id(&row.id));
+        let mut output = Vec::new();
+        for row in rows {
+            let legacy = legacy.contains(&row.id);
+            let pin = saved.get(&row.id);
+            let destination_changed = match pin {
+                Some(Some(pin)) => !row.matches(pin),
+                _ => targets
+                    .get(&row.id)
+                    .is_some_and(|target| *target != row.target),
+            };
+            let needs_approval = destination_changed || (!legacy && pin == Some(&None));
+            let shared = row.enabled && !needs_approval && (legacy || pin.is_some());
+            let readiness = if !row.enabled {
+                Self::failed(MachineError::Disabled)
+            } else if let Some(cached) = self.cached(&row) {
+                cached
+            } else if shared {
+                if schedule {
+                    self.schedule(&row);
+                }
+                Readiness::Pending
+            } else {
+                Readiness::Unchecked
+            };
+            let destination = row
+                .enabled
+                .then(|| row.destination())
+                .filter(Destination::valid);
+            output.push(ShareRow {
+                id: row.id,
+                label: row.label,
+                enabled: row.enabled,
+                shared,
+                saved: pin.is_some(),
+                legacy,
+                readiness,
+                destination,
+                needs_approval,
+                destination_changed,
+            });
+        }
+        Ok(output)
+    }
+
+    fn failed(error: MachineError) -> Readiness {
+        Readiness::Failed {
+            code: error.code().into(),
+            help: error.help().into(),
+        }
+    }
+
+    fn cached(&self, profile: &Profile) -> Option<Readiness> {
+        let mut cache = self.readiness.lock().unwrap();
+        cache.retain(|_, entry| entry.finished.elapsed() < READINESS_TTL);
+        cache
+            .get(&profile.id)
+            .filter(|entry| entry.profile == *profile)
+            .map(|entry| match entry.result {
+                Ok(()) => Readiness::Ready,
+                Err(error) => Self::failed(error),
             })
-            .collect();
-        result.extend(missing);
-        Ok(result)
     }
 
     fn remember(&self, profile: Profile, result: MachineResult<()>) {
         self.readiness.lock().unwrap().insert(
             profile.id.clone(),
-            CachedReadiness {
+            CachedCheck {
                 profile,
-                result: result.into(),
-                finished: tokio::time::Instant::now(),
+                result,
+                finished: Instant::now(),
             },
         );
     }
 
+    fn schedule(self: &Arc<Self>, profile: &Profile) {
+        let Ok(background) = self.background.clone().try_acquire_owned() else {
+            return;
+        };
+        let Ok(permit) = self.checks.clone().try_acquire_owned() else {
+            return;
+        };
+        let profile = profile.clone();
+        let sharing = self.clone();
+        tokio::spawn(async move {
+            let (_background, _permit) = (background, permit);
+            let result = probe(&profile, &sharing.ssh, &sharing.state).await;
+            sharing.remember(profile, result);
+        });
+    }
+
     async fn profile(&self, id: &str) -> MachineResult<Profile> {
-        self.catalog()
-            .await?
+        if !profile_id(id) {
+            return Err(MachineError::Unknown);
+        }
+        catalog(&self.herdr)
+            .await
+            .map_err(|_| MachineError::Catalog)?
             .into_iter()
             .find(|row| row.id == id)
             .ok_or(MachineError::Unknown)
     }
 
     pub async fn check(
-        &self,
+        self: &Arc<Self>,
         machines: &Machines,
         id: &str,
-        for_share: bool,
+        consent: Option<Destination>,
     ) -> MachineResult<CheckedProfile> {
-        if !profile_id(id) {
-            return Err(MachineError::Unknown);
-        }
-        let _permit = self
+        let permit = self
             .checks
-            .try_acquire()
+            .clone()
+            .try_acquire_owned()
             .map_err(|_| MachineError::CheckBusy)?;
         let revision = machines.0.lock().unwrap().revision;
-        let profile = self.profile(id).await?;
-        let result = probe(&profile, &self.ssh, &self.state).await;
-        self.remember(profile.clone(), result);
-        result?;
-        if for_share {
-            let current = self.profile(id).await?;
-            if !current.enabled
-                || current.target != profile.target
-                || current.session != profile.session
-            {
+        let sharing = self.clone();
+        let id = id.to_owned();
+        // A disconnected caller must not bypass the master's graceful shutdown.
+        tokio::spawn(async move {
+            let _permit = permit;
+            let profile = sharing.profile(&id).await?;
+            if consent.as_ref().is_some_and(|dest| !profile.matches(dest)) {
                 return Err(MachineError::TargetChanged);
             }
-        }
-        Ok(CheckedProfile { profile, revision })
+            let result = probe(&profile, &sharing.ssh, &sharing.state).await;
+            sharing.remember(profile.clone(), result);
+            result?;
+            if consent.is_some() {
+                let current = sharing.profile(&id).await?;
+                if !current.enabled {
+                    return Err(MachineError::Disabled);
+                }
+                if !current.matches(&profile.destination()) {
+                    return Err(MachineError::TargetChanged);
+                }
+            }
+            Ok(CheckedProfile { profile, revision })
+        })
+        .await
+        .unwrap_or(Err(MachineError::Unavailable))
     }
 
-    pub fn share(&self, machines: &Machines, checked: CheckedProfile) -> MachineResult<()> {
-        let CheckedProfile { profile, revision } = checked;
-        let mut registry = machines.0.lock().unwrap();
-        if registry.revision != revision {
-            return Err(MachineError::PolicyChanged);
-        }
-        if registry
-            .targets
-            .get(&profile.id)
-            .is_some_and(|target| target != &profile.target)
-        {
-            return Err(MachineError::TargetChanged);
-        }
-        self.set(&mut registry, &profile.id, true)?;
-        // Refresh cannot start a connection until we release this lock.
-        registry.targets.insert(profile.id.clone(), profile.target);
-        registry
-            .checked_sessions
-            .insert(profile.id, profile.session);
-        Ok(())
+    pub async fn share(
+        self: &Arc<Self>,
+        machines: Arc<Machines>,
+        checked: CheckedProfile,
+        authorize: impl FnOnce(Box<Commit>) -> MachineResult<()> + Send + 'static,
+    ) -> MachineResult<()> {
+        let dest = checked.profile.destination();
+        self.set(
+            machines,
+            checked.profile.id,
+            Some((dest, checked.revision)),
+            authorize,
+        )
+        .await
     }
 
-    pub fn unshare(&self, machines: &Machines, id: &str) -> MachineResult<()> {
-        if !profile_id(id) {
+    pub async fn unshare(
+        self: &Arc<Self>,
+        machines: Arc<Machines>,
+        id: &str,
+        authorize: impl FnOnce(Box<Commit>) -> MachineResult<()> + Send + 'static,
+    ) -> MachineResult<()> {
+        self.set(machines, id.into(), None, authorize).await
+    }
+
+    async fn set(
+        self: &Arc<Self>,
+        machines: Arc<Machines>,
+        id: String,
+        share: Option<(Destination, u64)>,
+        authorize: impl FnOnce(Box<Commit>) -> MachineResult<()> + Send + 'static,
+    ) -> MachineResult<()> {
+        if !profile_id(&id) {
             return Err(MachineError::Unknown);
         }
-        self.set(&mut machines.0.lock().unwrap(), id, false)
-    }
-
-    fn set(&self, registry: &mut Registry, id: &str, shared: bool) -> MachineResult<()> {
-        let mut saved = self.policy.saved().map_err(|_| MachineError::Policy)?;
-        let legacy = self.policy.legacy().map_err(|_| MachineError::Policy)?;
-        if !shared && legacy.contains(id) {
-            return Err(MachineError::Legacy);
-        }
-        let changed = if shared {
-            saved.insert(id.into())
-        } else {
-            saved.remove(id)
-        };
-        if changed {
-            self.policy.save(&saved).map_err(|_| MachineError::Policy)?;
-        }
-        registry.revision = registry.revision.wrapping_add(1);
-        registry.apply_policy(Ok(legacy.union(&saved).cloned().collect()));
-        self.changed.send_replace(());
-        Ok(())
+        let writer = self.writer.clone().lock_owned().await;
+        let sharing = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _writer = writer;
+            let mut policy = sharing
+                .policy
+                .snapshot()
+                .map_err(|_| MachineError::Policy)?;
+            if let Some((dest, revision)) = share {
+                if machines.0.lock().unwrap().revision != revision {
+                    return Err(MachineError::PolicyChanged);
+                }
+                policy.saved.insert(id.clone(), Some(dest));
+            } else {
+                if policy.legacy.contains(&id) {
+                    return Err(MachineError::Legacy);
+                }
+                policy.saved.remove(&id);
+            }
+            let path = sharing.policy.saved.clone().ok_or(MachineError::Policy)?;
+            let (file, directory) = sharing
+                .policy
+                .prepare(&policy.saved)
+                .map_err(|_| MachineError::Policy)?;
+            let changed = sharing.changed.clone();
+            authorize(Box::new(move || {
+                // Only the rename and in-memory commit run under the final auth check.
+                // Hold the registry through both so no attach can see the old policy.
+                let mut registry = machines.0.lock().unwrap();
+                file.persist(path).map_err(|_| MachineError::Policy)?;
+                registry.targets.remove(&id);
+                registry.apply_policy(Ok(policy));
+                changed.send_replace(());
+                Ok(())
+            }))?;
+            directory.sync_all().map_err(|_| MachineError::Policy)
+        })
+        .await
+        .unwrap_or(Err(MachineError::Policy))
     }
 }
 
 impl Registry {
-    pub(super) fn apply_policy(&mut self, policy: Result<BTreeSet<String>>) {
-        match policy {
-            Ok(ids) => {
-                self.allowed = ids;
-                self.policy_error = None;
-            }
-            Err(error) => {
-                self.allowed.clear();
-                self.policy_error = Some(format!("{error:#}"));
-            }
+    pub(super) fn apply_policy(&mut self, policy: Result<SharePolicy>) {
+        let (next, error) = match policy {
+            Ok(policy) => (policy, None),
+            Err(error) => (SharePolicy::default(), Some(error.to_string())),
+        };
+        if self.policy != next || self.policy_error != error {
+            self.revision = self.revision.wrapping_add(1);
         }
-        self.checked_sessions
-            .retain(|id, _| self.allowed.contains(id));
+        self.allowed = next.allowed();
+        self.targets
+            .retain(|id, _| self.allowed.contains(id) && next.pin(id).is_none());
         self.entries.retain(|id, entry| {
-            let keep = self.allowed.contains(id);
-            if !keep {
+            let allowed = self.allowed.contains(id);
+            let repinned = self.policy.pin(id) != next.pin(id);
+            if !allowed || repinned {
                 entry.stop();
             }
-            keep
+            allowed && !repinned
         });
+        self.policy = next;
+        self.policy_error = error;
     }
 }
 
@@ -299,6 +383,15 @@ fn ssh_version_supported(output: &[u8]) -> bool {
 }
 
 async fn probe(profile: &Profile, ssh: &OsStr, state: &Path) -> MachineResult<()> {
+    probe_with_limit(profile, ssh, state, CHECK_LIMIT).await
+}
+
+async fn probe_with_limit(
+    profile: &Profile,
+    ssh: &OsStr,
+    state: &Path,
+    limit: Duration,
+) -> MachineResult<()> {
     if !profile.enabled {
         return Err(MachineError::Disabled);
     }
@@ -333,7 +426,7 @@ async fn probe(profile: &Profile, ssh: &OsStr, state: &Path) -> MachineResult<()
     let answer = tokio::select! {
         biased;
         _ = master.child.wait() => Err(master.failure().await),
-        result = timeout(CHECK_LIMIT, async {
+        result = timeout(limit, async {
             discover(profile, ssh, &control, &socket).await?;
             // A local listener can bind even when sshd denies the channel.
             let herdr = Herdr { binary: OsString::new(), socket, label: String::new(), remote: None };
@@ -352,111 +445,179 @@ mod tests {
     const A: &str = "11111111111111111111111111111111";
     const B: &str = "22222222222222222222222222222222";
 
-    #[test]
-    fn policy_combines_legacy_and_atomically_saved_ids() {
+    fn profile(id: &str, target: &str) -> Profile {
+        Profile {
+            id: id.into(),
+            target: target.into(),
+            session: "isolated".into(),
+            label: "Fixture".into(),
+            enabled: true,
+        }
+    }
+
+    fn fixture(path: &Path) -> Arc<Sharing> {
+        Arc::new(Sharing::new(
+            Policy {
+                file: None,
+                env_override: Some(A.into()),
+                saved: Some(path.join("machines.json")),
+            },
+            path.join("catalog").into_os_string(),
+            path.join("ssh").into_os_string(),
+            path.to_owned(),
+        ))
+    }
+
+    fn write_script(path: &Path, body: &str) {
+        fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn policy_combines_legacy_and_bound_shares_but_old_id_only_requires_approval() {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("machines.json");
-        let policy = Policy {
-            file: None,
-            env_override: Some(A.into()),
-            saved: Some(file.clone()),
-        };
-        policy.save(&BTreeSet::from([B.into()])).unwrap();
-        assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
-        assert_eq!(policy.read().unwrap(), BTreeSet::from([A.into(), B.into()]));
-        policy.save(&BTreeSet::new()).unwrap();
+        let sharing = fixture(dir.path());
+        let policy = &sharing.policy;
+        let file = policy.saved.as_ref().unwrap();
+        fs::write(file, json!([B]).to_string()).unwrap();
+        fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(policy.read().unwrap(), BTreeSet::from([A.into()]));
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(policy.saved().unwrap().get(B), Some(&None));
+        let machines = Arc::new(Machines::default());
+        sharing
+            .share(
+                machines.clone(),
+                CheckedProfile {
+                    profile: profile(B, "first"),
+                    revision: 0,
+                },
+                |commit| commit(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fs::metadata(file).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(policy.read().unwrap(), BTreeSet::from([A.into(), B.into()]));
+        sharing
+            .unshare(machines, B, |commit| commit())
+            .await
+            .unwrap();
+        assert_eq!(policy.read().unwrap(), BTreeSet::from([A.into()]));
+        fs::set_permissions(file, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(policy.read().is_err());
-        fs::remove_file(&file).unwrap();
-        std::os::unix::fs::symlink("missing", &file).unwrap();
+        fs::remove_file(file).unwrap();
+        std::os::unix::fs::symlink("missing", file).unwrap();
         assert!(policy.read().is_err());
     }
 
-    #[test]
-    fn unsharing_retires_entries_even_before_the_next_catalog_read() {
+    #[tokio::test]
+    async fn restart_keeps_pin_and_reapproval_replaces_it_and_unshare_removes_it() {
         let dir = tempfile::tempdir().unwrap();
-        let policy = Policy {
-            file: None,
-            env_override: Some(A.into()),
-            saved: Some(dir.path().join("machines.json")),
-        };
-        let sharing = Sharing::new(
-            policy,
-            "unused".into(),
-            "unused".into(),
-            dir.path().to_owned(),
+        let sharing = fixture(dir.path());
+        let machines = Arc::new(Machines::default());
+        let before = profile(B, "before");
+        let after = profile(B, "after");
+        sharing
+            .share(
+                machines,
+                CheckedProfile {
+                    profile: before.clone(),
+                    revision: 0,
+                },
+                |commit| commit(),
+            )
+            .await
+            .unwrap();
+
+        let restarted = Arc::new(Machines::default());
+        sharing.refresh_policy(&restarted).await;
+        assert!(restarted.reconcile(vec![after.clone()]).is_empty());
+        assert_eq!(
+            restarted.route(&format!("{HOST_PREFIX}{B}")).err(),
+            Some(MachineError::TargetChanged)
         );
-        let machines = Machines::default();
-        let profile = Profile {
-            id: B.into(),
-            label: "Test".into(),
-            target: "fixture".into(),
-            session: "isolated".into(),
-            enabled: true,
-        };
+        write_script(
+            Path::new(&sharing.herdr),
+            &format!(
+                "echo '{}'",
+                json!([{
+                    "id": B, "label": "Fixture", "target": "after", "session": "isolated", "enabled": true
+                }])
+            ),
+        );
+        assert_eq!(
+            sharing
+                .check(&restarted, B, Some(before.destination()))
+                .await
+                .err(),
+            Some(MachineError::TargetChanged)
+        );
+
+        let revision = restarted.0.lock().unwrap().revision;
         let old_check = CheckedProfile {
-            profile: profile.clone(),
-            revision: 0,
+            profile: after.clone(),
+            revision,
         };
         sharing
             .share(
-                &machines,
+                restarted.clone(),
                 CheckedProfile {
-                    profile: profile.clone(),
-                    revision: 0,
+                    profile: after.clone(),
+                    revision,
                 },
+                |commit| commit(),
             )
+            .await
             .unwrap();
-        let entry = machines.reconcile(vec![profile]).pop().unwrap();
+        let entry = restarted.reconcile(vec![after.clone()]).pop().unwrap();
+        assert_eq!(
+            sharing.policy.snapshot().unwrap().pin(B),
+            Some(&after.destination())
+        );
         let (retire, retired) = watch::channel(None);
         entry.cache.lock().unwrap().retire = Some(retire);
-        assert_eq!(sharing.unshare(&machines, A), Err(MachineError::Legacy));
-        sharing.unshare(&machines, B).unwrap();
-        assert_eq!(*retired.borrow(), Some(MachineError::Unknown));
-        assert!(machines.hosts().is_empty());
         assert_eq!(
-            sharing.share(&machines, old_check),
+            sharing
+                .unshare(restarted.clone(), A, |commit| commit())
+                .await,
+            Err(MachineError::Legacy)
+        );
+        sharing
+            .unshare(restarted.clone(), B, |commit| commit())
+            .await
+            .unwrap();
+        assert_eq!(*retired.borrow(), Some(MachineError::Unknown));
+        assert!(restarted.hosts().is_empty());
+        assert!(!sharing.policy.saved().unwrap().contains_key(B));
+        assert_eq!(
+            sharing.share(restarted, old_check, |commit| commit()).await,
             Err(MachineError::PolicyChanged)
         );
     }
 
     #[tokio::test]
-    async fn list_uses_current_cached_results_without_waiting_for_probe_slots() {
+    async fn list_uses_cached_results_and_background_leaves_one_foreground_slot() {
         let dir = tempfile::tempdir().unwrap();
-        let catalog = dir.path().join("herdr");
-        let write_catalog = |target: &str| {
-            let rows = json!([
-                {"id": A, "label": "Shared", "target": target, "session": "test", "enabled": true},
-                {"id": B, "label": "New", "target": "fixture", "session": "test", "enabled": true}
-            ]);
-            fs::write(&catalog, format!("#!/bin/sh\ncat <<'ROWS'\n{rows}\nROWS\n")).unwrap();
-            fs::set_permissions(&catalog, fs::Permissions::from_mode(0o700)).unwrap();
-        };
-        write_catalog("fixture");
-        let sharing = Arc::new(Sharing::new(
-            Policy {
-                file: None,
-                env_override: Some(A.into()),
-                saved: None,
-            },
-            catalog.clone().into_os_string(),
-            "unused".into(),
-            dir.path().to_owned(),
-        ));
-        let _busy = sharing
+        let sharing = fixture(dir.path());
+        let machines = Machines::default();
+        sharing.refresh_policy(&machines).await;
+        let a = profile(A, "first");
+        let b = profile(B, "second");
+        machines.0.lock().unwrap().known = vec![a.clone(), b];
+        let busy = sharing
             .checks
             .try_acquire_many(CHECK_CONCURRENCY as u32)
             .unwrap();
-        let mut profile = sharing.profile(A).await.unwrap();
-        sharing.remember(profile.clone(), Err(MachineError::Authentication));
-        let rows = sharing.list(true).await.unwrap();
+        assert_eq!(
+            sharing.check(&machines, A, None).await.err(),
+            Some(MachineError::CheckBusy)
+        );
+        sharing.remember(a.clone(), Err(MachineError::Authentication));
+        let rows = sharing.list(&machines, true).unwrap();
         assert!(rows[0].shared);
         assert!(
             matches!(&rows[0].readiness, Readiness::Failed { code, .. } if code == "machine_auth_required")
         );
-        assert!(matches!(rows[1].readiness, Readiness::Pending));
-
+        assert!(matches!(rows[1].readiness, Readiness::Unchecked));
         sharing
             .readiness
             .lock()
@@ -465,21 +626,91 @@ mod tests {
             .unwrap()
             .finished -= READINESS_TTL;
         assert!(matches!(
-            sharing.list(true).await.unwrap()[0].readiness,
+            sharing.list(&machines, false).unwrap()[0].readiness,
             Readiness::Pending
         ));
-
-        sharing.remember(profile.clone(), Ok(()));
+        drop(busy);
+        assert_eq!(
+            sharing.checks.available_permits(),
+            2,
+            "GET must not take a probe slot"
+        );
+        sharing.list(&machines, true).unwrap();
+        assert_eq!(sharing.checks.available_permits(), 1);
+        let foreground = sharing.checks.try_acquire().unwrap();
+        assert_eq!(sharing.checks.available_permits(), 0);
+        drop(foreground);
+        let _background_done = sharing.background.acquire().await.unwrap();
+        sharing.remember(a, Ok(()));
         assert!(matches!(
-            sharing.list(true).await.unwrap()[0].readiness,
+            sharing.list(&machines, false).unwrap()[0].readiness,
             Readiness::Ready
         ));
-        profile.target = "updated-fixture".into();
-        write_catalog(&profile.target);
+        machines.0.lock().unwrap().known[0].target = "updated".into();
         assert!(matches!(
-            sharing.list(true).await.unwrap()[0].readiness,
+            sharing.list(&machines, false).unwrap()[0].readiness,
             Readiness::Pending
         ));
+    }
+
+    #[tokio::test]
+    async fn probe_rejects_old_ssh_and_reports_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = dir.path().join("ssh");
+        let profile = profile(A, "first");
+        write_script(&ssh, "echo OpenSSH_8.6p1 >&2");
+        assert_eq!(
+            probe(&profile, ssh.as_os_str(), dir.path()).await,
+            Err(MachineError::SshVersion)
+        );
+        write_script(
+            &ssh,
+            r#"if [ "$1" = -V ]; then echo OpenSSH_8.7p1 >&2; exit; fi
+exec sleep 5"#,
+        );
+        assert_eq!(
+            probe_with_limit(
+                &profile,
+                ssh.as_os_str(),
+                dir.path(),
+                Duration::from_millis(30)
+            )
+            .await,
+            Err(MachineError::CheckTimeout)
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_reports_unsupported_remote_herdr() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = dir.path().join("ssh");
+        // Mock the mux response and bind the master's socket from the test.
+        write_script(
+            &ssh,
+            r#"case "$1" in
+-V) echo OpenSSH_8.7p1 >&2;;
+-F) printf '/bin/herdr\nLinux fixture\nherdr 0.9.4\n';;
+*) exec sleep 5;;
+esac"#,
+        );
+        let bind = async {
+            loop {
+                if let Some(path) = fs::read_dir(dir.path())
+                    .unwrap()
+                    .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                    .find(|path| path.is_dir())
+                {
+                    return tokio::net::UnixListener::bind(path.join("c")).unwrap();
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let profile = profile(A, "first");
+        let (_, result) = tokio::join!(
+            timeout(Duration::from_secs(1), bind),
+            probe(&profile, ssh.as_os_str(), dir.path())
+        );
+        assert_eq!(result, Err(MachineError::HerdrVersion));
     }
 
     #[test]

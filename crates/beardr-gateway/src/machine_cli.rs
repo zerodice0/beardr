@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 use crate::{
     ask,
-    machines::{MachineError, Readiness, ShareRow, SHARE_WARNING},
+    machines::{Destination, MachineError, Readiness, ShareRow, SHARE_WARNING},
     web::App,
     Config,
 };
@@ -23,22 +23,42 @@ pub async fn control(app: &App, command: &str) -> Option<String> {
     let result = match action {
         "machines-list" | "machines-catalog" if id.is_empty() => app
             .sharing
-            .list(action == "machines-list")
-            .await
+            .list(&app.machines, action == "machines-list")
             .map(|rows| json!(rows)),
         "machines-check" => app
             .sharing
-            .check(&app.machines, id, false)
+            .check(&app.machines, id, None)
             .await
             .map(|_| json!(true)),
-        "machines-share" => match app.sharing.check(&app.machines, id, true).await {
-            Ok(checked) => app
-                .sharing
-                .share(&app.machines, checked)
-                .map(|()| json!(true)),
-            Err(error) => Err(error),
-        },
-        "machines-unshare" => app.sharing.unshare(&app.machines, id).map(|()| json!(true)),
+        "machines-share" => {
+            let mut parts = id.split_ascii_whitespace();
+            match (parts.next(), parts.next(), parts.next(), parts.next()) {
+                (Some(id), Some(target), Some(session), None) => {
+                    let destination = Destination {
+                        target: target.into(),
+                        session: session.into(),
+                    };
+                    match app
+                        .sharing
+                        .check(&app.machines, id, Some(destination))
+                        .await
+                    {
+                        Ok(checked) => app
+                            .sharing
+                            .share(app.machines.clone(), checked, |commit| commit())
+                            .await
+                            .map(|()| json!(true)),
+                        Err(error) => Err(error),
+                    }
+                }
+                _ => Err(MachineError::TargetChanged),
+            }
+        }
+        "machines-unshare" => app
+            .sharing
+            .unshare(app.machines.clone(), id, |commit| commit())
+            .await
+            .map(|()| json!(true)),
         "devices-list" if id.is_empty() => Ok(json!(app.auth.lock().unwrap().devices())),
         "devices-promote" | "devices-demote" => {
             let mut auth = app.auth.lock().unwrap();
@@ -105,6 +125,8 @@ pub async fn machines(config: &Config, mut args: impl Iterator<Item = String>) -
             for row in rows {
                 let status = if !row.enabled {
                     "disabled or not found"
+                } else if row.needs_approval {
+                    "approval required"
                 } else if row.shared {
                     "shared"
                 } else {
@@ -113,6 +135,7 @@ pub async fn machines(config: &Config, mut args: impl Iterator<Item = String>) -
                 let legacy = if row.legacy { "; legacy allowlist" } else { "" };
                 println!("{}  {:?}  ({status}{legacy})", row.id, row.label);
                 let readiness = match row.readiness {
+                    Readiness::Unchecked => "not checked".into(),
                     Readiness::Pending => "checking; rerun machines list for the result".into(),
                     Readiness::Ready => "ok".into(),
                     Readiness::Failed { code, help } => format!("{code}: {help}"),
@@ -133,8 +156,19 @@ pub async fn machines(config: &Config, mut args: impl Iterator<Item = String>) -
                     io::stdin().is_terminal(),
                     "Sharing requires an interactive terminal."
                 );
+                let dest = row.destination.as_ref().context(
+                    "Enable the profile and select a valid SSH target and named session first.",
+                )?;
                 println!("{SHARE_WARNING}");
-                print!("Share {:?}? Type yes to confirm: ", row.label);
+                if row.destination_changed {
+                    println!("The SSH target or named session changed.");
+                } else if row.needs_approval {
+                    println!("The SSH target and named session have not been approved yet.");
+                }
+                print!(
+                    "Share {:?} (SSH target {:?}, named session {:?})? Type yes to confirm: ",
+                    row.label, dest.target, dest.session
+                );
                 io::stdout().flush()?;
                 let mut answer = String::new();
                 io::stdin().read_line(&mut answer)?;
@@ -142,8 +176,14 @@ pub async fn machines(config: &Config, mut args: impl Iterator<Item = String>) -
                     println!("Sharing was not changed.");
                     return Ok(());
                 }
+                request(
+                    config,
+                    &format!("machines-share {} {} {}", row.id, dest.target, dest.session),
+                )
+                .await?;
+            } else {
+                request(config, &format!("machines-unshare {}", row.id)).await?;
             }
-            request(config, &format!("machines-{action} {}", row.id)).await?;
             println!(
                 "{} {:?}",
                 if action == "share" {
@@ -163,7 +203,7 @@ pub async fn devices(config: &Config, mut args: impl Iterator<Item = String>) ->
     match (args.next().as_deref(), args.next(), args.next()) {
         (Some("list"), None, None) => println!(
             "{}",
-            serde_json::to_string_pretty(&request(config, "devices-list").await?)?
+            terminal_json(&request(config, "devices-list").await?)?
         ),
         (Some(action @ ("promote" | "demote")), Some(id), None) => {
             ensure!(
@@ -183,4 +223,29 @@ pub async fn devices(config: &Config, mut args: impl Iterator<Item = String>) ->
         _ => bail!("usage: beardr-gateway devices [list|promote <device ID>|demote <device ID>]"),
     }
     Ok(())
+}
+
+fn terminal_json(value: &Value) -> Result<String> {
+    use std::fmt::Write as _;
+    let json = serde_json::to_string_pretty(value)?;
+    let mut safe = String::with_capacity(json.len());
+    for ch in json.chars() {
+        match ch {
+            '\u{007f}'..='\u{009f}'
+            | '\u{061c}'
+            | '\u{200e}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2066}'..='\u{206f}' => write!(safe, "\\u{:04x}", ch as u32)?,
+            _ => safe.push(ch),
+        }
+    }
+    Ok(safe)
+}
+
+#[test]
+fn device_labels_are_inert_in_terminal_json() {
+    let label = json!([{"label": "hello\u{009b}\u{202e}\u{001b}"}]);
+    let text = terminal_json(&label).unwrap();
+    assert!(text.contains(r"hello\u009b\u202e\u001b"));
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), label);
 }

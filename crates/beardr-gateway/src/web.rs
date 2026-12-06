@@ -354,6 +354,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/panes", get(panes))
         .route("/api/hosts", get(hosts))
         .route("/api/machines", get(machine_list))
+        .route("/api/machines/refresh", post(machine_refresh))
         .route("/api/machines/{id}/check", post(machine_check))
         .route(
             "/api/machines/{id}/share",
@@ -547,21 +548,27 @@ fn machine_problem(problem: MachineError) -> Response {
 }
 
 async fn machine_list(State(app): State<Shared>, request: TailscaleRequest) -> Response {
+    machine_rows(app, request, false).await
+}
+
+async fn machine_refresh(State(app): State<Shared>, request: TailscaleRequest) -> Response {
+    if !request.same_origin() {
+        return forbidden();
+    }
+    machine_rows(app, request, true).await
+}
+
+async fn machine_rows(app: Shared, request: TailscaleRequest, schedule: bool) -> Response {
     let access = match machine_access(&app, &request).await {
         Ok(access) => access,
         Err(err) => return err.response(),
     };
-    if !access.owner && !access.admin(&app.auth.lock().unwrap()) {
+    let admin = access.admin(&app.auth.lock().unwrap());
+    if !access.owner && !admin {
         return machine_problem(MachineError::AdminRequired);
     }
-    match app.sharing.list(true).await {
-        Ok(machines) => {
-            let admin = access.admin(&app.auth.lock().unwrap());
-            if !access.owner && !admin {
-                return machine_problem(MachineError::AdminRequired);
-            }
-            Json(json!({"canManage": admin, "machines": machines})).into_response()
-        }
+    match app.sharing.list(&app.machines, schedule) {
+        Ok(machines) => Json(json!({"canManage": admin, "machines": machines})).into_response(),
         Err(err) => machine_problem(err),
     }
 }
@@ -581,7 +588,7 @@ async fn machine_check(
     if !access.owner && !access.admin(&app.auth.lock().unwrap()) {
         return machine_problem(MachineError::AdminRequired);
     }
-    let result = app.sharing.check(&app.machines, &id, false).await;
+    let result = app.sharing.check(&app.machines, &id, None).await;
     if !access.owner && !access.admin(&app.auth.lock().unwrap()) {
         return machine_problem(MachineError::AdminRequired);
     }
@@ -595,6 +602,7 @@ async fn machine_check(
 #[serde(deny_unknown_fields)]
 struct ConfirmShare {
     confirmed: bool,
+    destination: Option<crate::machines::Destination>,
 }
 
 async fn machine_share(
@@ -613,21 +621,32 @@ async fn machine_share(
     if !access.admin(&app.auth.lock().unwrap()) {
         return machine_problem(MachineError::AdminRequired);
     }
-    if !input.confirmed {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "machine_share_confirmation_required",
-        );
-    }
-    let checked = match app.sharing.check(&app.machines, &id, true).await {
+    let Some(destination) = input.destination.filter(|_| input.confirmed) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": {
+            "code": "machine_share_confirmation_required",
+            "help": "Review and confirm sharing this SSH target and named session with all paired devices."
+        }}))).into_response();
+    };
+    let checked = match app
+        .sharing
+        .check(&app.machines, &id, Some(destination))
+        .await
+    {
         Ok(checked) => checked,
         Err(err) => return machine_problem(err),
     };
-    let auth = app.auth.lock().unwrap();
-    if !access.admin(&auth) {
-        return machine_problem(MachineError::AdminRequired);
-    }
-    match app.sharing.share(&app.machines, checked) {
+    let auth_app = app.clone();
+    match app
+        .sharing
+        .share(app.machines.clone(), checked, move |commit| {
+            let auth = auth_app.auth.lock().unwrap();
+            if !access.admin(&auth) {
+                return Err(MachineError::AdminRequired);
+            }
+            commit()
+        })
+        .await
+    {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(err) => machine_problem(err),
     }
@@ -645,11 +664,21 @@ async fn machine_unshare(
         Ok(access) => access,
         Err(err) => return err.response(),
     };
-    let auth = app.auth.lock().unwrap();
-    if !access.admin(&auth) {
+    if !access.admin(&app.auth.lock().unwrap()) {
         return machine_problem(MachineError::AdminRequired);
     }
-    match app.sharing.unshare(&app.machines, &id) {
+    let auth_app = app.clone();
+    match app
+        .sharing
+        .unshare(app.machines.clone(), &id, move |commit| {
+            let auth = auth_app.auth.lock().unwrap();
+            if !access.admin(&auth) {
+                return Err(MachineError::AdminRequired);
+            }
+            commit()
+        })
+        .await
+    {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(err) => machine_problem(err),
     }
