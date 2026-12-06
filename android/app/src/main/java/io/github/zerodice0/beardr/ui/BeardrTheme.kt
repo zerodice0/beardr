@@ -106,8 +106,8 @@ internal fun Tap(modifier: Modifier = Modifier, enabled: Boolean = true, label: 
 
 @Composable
 internal fun Action(text: String, modifier: Modifier = Modifier, primary: Boolean = false, enabled: Boolean = true,
-    outline: Boolean = false, takeFocus: Boolean = true, onClick: () -> Unit) {
-    Tap(modifier, enabled, takeFocus = takeFocus, onClick = onClick) { down ->
+    outline: Boolean = false, takeFocus: Boolean = true, label: String? = null, onClick: () -> Unit) {
+    Tap(modifier, enabled, label = label, takeFocus = takeFocus, onClick = onClick) { down ->
         val shape = RoundedCornerShape(6.dp)
         val fill = when { primary && enabled -> Ink.mint; outline -> Color.Transparent; else -> Ink.key }
         val fg = when { !enabled -> Ink.faint; primary -> Ink.screen; outline -> Ink.mint; else -> Ink.glyph }
@@ -131,9 +131,9 @@ internal fun IconTap(symbol: String, label: String, modifier: Modifier = Modifie
 @Composable internal fun Seam() = HorizontalDivider(thickness = 1.dp, color = Ink.seam)
 
 @Composable
-internal fun Mark(muted: Boolean = false) = Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-    Copy("›_", color = Ink.mint, mono = true, weight = Strong, size = 14)
-    Copy("beardr", color = if (muted) Ink.dim else Ink.glyph, weight = Strong, size = 14)
+internal fun Mark(muted: Boolean = false, size: Int = 14) = Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+    Copy("›_", color = Ink.mint, mono = true, weight = Strong, size = size)
+    Copy("beardr", color = if (muted) Ink.dim else Ink.glyph, weight = Strong, size = size)
 }
 
 @Composable internal fun Heading(title: String, size: Int = 20) =
@@ -142,7 +142,7 @@ internal fun Mark(muted: Boolean = false) = Row(horizontalArrangement = Arrangem
 @Composable
 internal fun Field(label: String, value: String, change: (String) -> Unit, modifier: Modifier = Modifier,
     error: Boolean = false, mono: Boolean = false, keyboard: KeyboardOptions = KeyboardOptions.Default,
-    transform: VisualTransformation = VisualTransformation.None, fill: Color = Ink.screen) {
+    transform: VisualTransformation = VisualTransformation.None, fill: Color = Ink.screen, placeholder: String? = null) {
     val source = remember { MutableInteractionSource() }
     val focused by source.collectIsFocusedAsState()
     val shape = RoundedCornerShape(6.dp)
@@ -154,34 +154,56 @@ internal fun Field(label: String, value: String, change: (String) -> Unit, modif
             cursorBrush = SolidColor(Ink.mint), interactionSource = source) { inner ->
             Box(Modifier.fillMaxWidth().heightIn(min = 48.dp).background(fill, shape)
                 .border(if (focused) 2.dp else 1.dp, if (error) Ink.amber else if (focused) Ink.mint else Ink.edge, shape)
-                .padding(horizontal = 8.dp, vertical = 6.dp), contentAlignment = Alignment.CenterStart) { inner() }
+                .padding(horizontal = 8.dp, vertical = 6.dp), contentAlignment = Alignment.CenterStart) {
+                if (value.isEmpty() && placeholder != null) Copy(placeholder, size = 16, color = Ink.faint, lines = 1)
+                inner()
+            }
         }
+    }
+}
+
+@Composable
+internal fun Chevron(up: Boolean = false, color: Color = Ink.dim) {
+    androidx.compose.foundation.Canvas(Modifier.size(14.dp, 8.dp)) {
+        val edge = if (up) size.height * .75f else size.height * .25f
+        val center = size.height - edge
+        val from = androidx.compose.ui.geometry.Offset(size.width * .12f, edge)
+        val mid = androidx.compose.ui.geometry.Offset(size.width / 2, center)
+        val to = androidx.compose.ui.geometry.Offset(size.width * .88f, edge)
+        drawLine(color, from, mid, 1.5.dp.toPx(), androidx.compose.ui.graphics.StrokeCap.Round)
+        drawLine(color, mid, to, 1.5.dp.toPx(), androidx.compose.ui.graphics.StrokeCap.Round)
     }
 }
 
 @Composable
 internal fun Select(label: String, selected: String, options: List<String>, modifier: Modifier = Modifier,
-    choose: (String) -> Unit) {
+    groups: Map<String, List<String>> = emptyMap(), showLabel: Boolean = true, choose: (String) -> Unit) {
     var expanded by remember { mutableStateOf(false) }
     Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        if (label.isNotEmpty()) Copy(label, size = 12, color = Ink.dim)
+        if (showLabel && label.isNotEmpty()) Copy(label, size = 12, color = Ink.dim)
         Box {
             Tap(Modifier.fillMaxWidth().background(Ink.screen, RoundedCornerShape(6.dp))
-                .border(1.dp, Ink.edge, RoundedCornerShape(6.dp)), onClick = { expanded = true }) {
-                Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Copy(selected, Modifier.weight(1f), size = 14, lines = 1); Copy("⌄", color = Ink.dim)
+                .border(1.dp, Ink.edge, RoundedCornerShape(6.dp)),
+                label = label.takeIf(String::isNotEmpty), onClick = { expanded = true }) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Copy(selected, Modifier.weight(1f), size = 16, lines = 1)
+                    Chevron(up = expanded)
                 }
             }
             DropdownMenu(expanded, { expanded = false }, modifier = Modifier.border(1.dp, Ink.edge, RoundedCornerShape(6.dp)),
                 shape = RoundedCornerShape(6.dp), containerColor = Ink.key, tonalElevation = 0.dp, shadowElevation = 0.dp) {
-                options.forEach { item -> DropdownMenuItem(text = { Copy(item) }, onClick = { expanded = false; choose(item) }) }
+                (mapOf("" to options) + groups).forEach { (heading, items) ->
+                    if (heading.isNotEmpty()) Copy(heading, Modifier.padding(horizontal = 12.dp, vertical = 5.dp), size = 11, color = Ink.dim)
+                    items.forEach { item -> DropdownMenuItem(text = { Copy(item) }, onClick = { expanded = false; choose(item) }) }
+                }
             }
         }
     }
 }
 
 @Composable
-internal fun Modal(dismiss: () -> Unit, width: Int = 448, gutter: Int = 12,
+internal fun Modal(dismiss: () -> Unit, width: Int = 448, gutter: Int = 12, padding: Int = 16,
     content: @Composable ColumnScope.() -> Unit) {
     Dialog(dismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         val view = LocalView.current
@@ -194,7 +216,7 @@ internal fun Modal(dismiss: () -> Unit, width: Int = 448, gutter: Int = 12,
         val shape = RoundedCornerShape(10.dp)
         Box(Modifier.fillMaxWidth().padding(horizontal = gutter.dp, vertical = 12.dp), contentAlignment = Alignment.Center) {
             Column(Modifier.widthIn(max = width.dp).fillMaxWidth().fillMaxHeight(.94f).wrapContentHeight()
-                .clip(shape).background(Ink.bezel).border(1.dp, Ink.edge, shape).padding(16.dp),
+                .clip(shape).background(Ink.bezel).border(1.dp, Ink.edge, shape).padding(padding.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
         }
     }

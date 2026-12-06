@@ -7,11 +7,14 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -22,7 +25,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 internal enum class KeyProfile(val title: String) {
-    PI("pi"), CLAUDE("Claude Code"), CODEX("Codex"), SHELL("셸과 기타");
+    SHELL("셸과 기타"), PI("pi"), CLAUDE("Claude Code"), CODEX("Codex");
     companion object { fun forPane(pane: Pane?) = entries.firstOrNull { it.name.equals(pane?.agent, true) } ?: SHELL }
 }
 
@@ -74,13 +77,57 @@ internal class KeyPreferences(context: Context) {
     }
 }
 
-private val specials = linkedMapOf("Esc" to "esc", "Tab" to "tab", "Enter" to "enter", "Space" to "space",
-    "⌫" to "backspace", "Delete" to "delete", "Home" to "home", "End" to "end", "PgUp" to "pageup", "PgDn" to "pagedown") +
-    arrows.associate { it.name to it.value } + (1..12).associate { "F$it" to "f$it" }
-private fun validChord(value: String): Boolean {
+private const val clearLabel = "Clear (전송 불가)"
+private val specialGroups = linkedMapOf(
+    "기본 및 편집" to linkedMapOf("Esc" to "esc", "Tab" to "tab", "Enter" to "enter", "Backspace" to "backspace",
+        "Delete" to "delete", "Insert" to "insert", "Space" to "space", "+" to "plus", clearLabel to "clear"),
+    "이동" to linkedMapOf("↑ 위" to "up", "↓ 아래" to "down", "← 왼쪽" to "left", "→ 오른쪽" to "right",
+        "Home" to "home", "End" to "end", "PgUp" to "pageup", "PgDn" to "pagedown"),
+    "기능 키" to (1..12).associate { "F$it" to "f$it" },
+)
+private val specials = specialGroups.values.flatMap { it.entries }.associate { it.key to it.value }
+private val specialLabels = specials.entries.associate { it.value to it.key }
+private val modifierTokens = modifiers.map(String::lowercase)
+private val asciiKey = Regex("[!-~]")
+internal fun validChord(value: String): Boolean {
     val parts = value.split('+')
-    return parts.dropLast(1).all { part -> modifiers.any { it.equals(part, true) } } &&
-        (parts.last() in specials.values || parts.last().matches(Regex("[a-z0-9.,/;=_'`\\[\\]\\\\-]")))
+    val base = parts.last()
+    val prefixes = parts.dropLast(1)
+    return prefixes.all { it in modifierTokens } && prefixes.distinct().size == prefixes.size &&
+        (base in specialLabels && base != "clear" || base.matches(asciiKey) && base == base.lowercase())
+}
+
+internal fun chordFromEditor(special: String, letter: String, mods: Set<String>): String {
+    val base = specials[special] ?: when (letter) {
+        " " -> "space"
+        "+" -> "plus"
+        else -> letter.lowercase()
+    }
+    val effective = if (special.isEmpty() && letter.singleOrNull() in 'A'..'Z') mods + "Shift" else mods
+    return (modifiers.filter { it in effective }.map(String::lowercase) + base).joinToString("+")
+}
+
+// Match the web key bar: these names are not accepted by herdr send-keys, but its attach input parses CSI.
+internal fun rawNavigation(chord: String): String? {
+    val parts = chord.split('+')
+    val cursor = when (parts.last()) { "home" -> 'H'; "end" -> 'F'; else -> null }
+    val tilde = when (parts.last()) {
+        "insert" -> 2; "delete" -> 3; "pageup" -> 5; "pagedown" -> 6; else -> null
+    }
+    if (cursor == null && tilde == null) return null
+    val mods = parts.dropLast(1)
+    val bits = listOf("shift", "alt", "ctrl", "super").withIndex()
+        .fold(0) { flag, (i, mod) -> if (mod in mods) flag or (1 shl i) else flag }
+    val suffix = if (bits == 0) "" else ";${bits + 1}"
+    val value = if (cursor == null) "$tilde$suffix~" else "${if (bits == 0) "" else "1$suffix"}$cursor"
+    return "\u001B[$value"
+}
+
+private fun chordCaption(chord: String): String {
+    val captions = mapOf("plus" to "+", "up" to "↑", "left" to "←", "right" to "→", "down" to "↓", "clear" to "Clear")
+    return chord.split('+').joinToString("+") { token ->
+        captions[token] ?: specialLabels[token] ?: token.replaceFirstChar(Char::uppercaseChar)
+    }
 }
 
 @Composable
@@ -93,16 +140,22 @@ internal fun SettingsScreen(keys: KeyPreferences, pane: Pane?, available: Boolea
     Page("설정", back) {
         notice()
         Section("키 바 단축키") {
-            Select("프로필", profile.title, KeyProfile.entries.map { it.title }) { name -> profile = KeyProfile.entries.first { it.title == name } }
-            Action("키 바 편집") { editor = true }
+            Copy("프로필", color = Ink.dim)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Select("프로필", profile.title, KeyProfile.entries.map { it.title }, Modifier.weight(1f), showLabel = false) { name ->
+                    profile = KeyProfile.entries.first { it.title == name }
+                }
+                Action("키 바 편집") { editor = true }
+            }
         }
         Seam()
         Section("터미널") {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Copy("터미널 글꼴 크기", Modifier.weight(1f), color = Ink.dim)
-                IconTap("−", "글꼴 작게", enabled = keys.font > 10) { keys.size(keys.font - 1) }
-                Copy("${keys.font} px", size = 12, mono = true)
-                IconTap("+", "글꼴 크게", enabled = keys.font < 26) { keys.size(keys.font + 1) }
+                IconTap("−", "터미널 글꼴 줄이기", enabled = keys.font > 10) { keys.size(keys.font - 1) }
+                Copy("${keys.font} px", Modifier.clearAndSetSemantics { contentDescription = "터미널 글꼴 크기 ${keys.font} px" },
+                    size = 12, mono = true)
+                IconTap("+", "터미널 글꼴 키우기", enabled = keys.font < 26) { keys.size(keys.font + 1) }
             }
             Action(if (imageDetails) "▾ 인라인 이미지 (실험 기능)" else "▸ 인라인 이미지 (실험 기능)") {
                 imageDetails = !imageDetails
@@ -143,15 +196,23 @@ private fun Section(title: String, content: @Composable ColumnScope.() -> Unit) 
 }
 
 @Composable
-private fun EditKeys(keys: KeyPreferences, profile: KeyProfile, close: () -> Unit) {
+internal fun EditKeys(keys: KeyPreferences, profile: KeyProfile, close: () -> Unit) {
+    val chordKind = "키 또는 조합"
+    val latchKind = "수식키 고정"
+    val actionKind = "pi 동작"
+    var kind by remember { mutableStateOf(chordKind) }
+    var latch by remember { mutableStateOf(modifiers.first()) }
+    var attempted by remember { mutableStateOf(false) }
     var selected by remember { mutableStateOf("") }
     var letter by remember { mutableStateOf("") }
     var name by remember { mutableStateOf("") }
     var mods by remember { mutableStateOf(emptySet<String>()) }
     val entries = keys.bars[profile].orEmpty()
-    val value = specials[selected] ?: letter.trim().lowercase()
-    val chord = (modifiers.filter { it in mods }.map { it.lowercase() } + value).joinToString("+")
-    Modal(close, width = 560, gutter = 8) {
+    val chord = chordFromEditor(selected, letter, mods)
+    val valid = validChord(chord)
+    val hasKey = selected.isNotEmpty() || letter.isNotEmpty()
+    val caption = if (hasKey) chordCaption(chord) else "키를 선택하세요"
+    Modal(close, width = 560, gutter = 8, padding = 12) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Copy("${profile.title} 키 바 편집", Modifier.weight(1f), size = 14, weight = Strong)
             Action("닫기", onClick = close)
@@ -162,30 +223,66 @@ private fun EditKeys(keys: KeyPreferences, profile: KeyProfile, close: () -> Uni
             val shape = RoundedCornerShape(8.dp)
             Column(Modifier.fillMaxWidth().background(Ink.screen, shape).border(1.dp, Ink.edge, shape).padding(10.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Heading("새 키", 14)
-                Copy("수식키", size = 12, color = Ink.dim)
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                    modifiers.forEach { mod ->
-                        val on = mod in mods
-                        Tap(Modifier.weight(if (mod == "Super") 4f else 3f), onClick = { mods = if (on) mods - mod else mods + mod }) {
-                            Box(Modifier.matchParentSize().background(if (on) Ink.keyPressed else Ink.key, RoundedCornerShape(6.dp))
-                                .border(1.dp, if (on) Ink.mint else Ink.edge, RoundedCornerShape(6.dp)))
-                            Copy(if (mod == "Super") "Super/Cmd" else mod, size = 11, mono = true, color = if (on) Ink.mint else Ink.dim, lines = 1)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Heading("새 키", 14)
+                    val kinds = listOf(chordKind, latchKind) + if (profile == KeyProfile.PI) listOf(actionKind) else emptyList()
+                    Select("버튼 종류", kind, kinds, Modifier.weight(1f), showLabel = false) { kind = it; attempted = false }
+                }
+                if (kind == chordKind) {
+                    Copy("수식키", size = 12, color = Ink.dim)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        modifiers.forEach { mod ->
+                            val on = mod in mods
+                            Tap(Modifier.weight(if (mod == "Super") 4f else 3f), onClick = { mods = if (on) mods - mod else mods + mod }) {
+                                Box(Modifier.matchParentSize().background(if (on) Ink.keyPressed else Ink.key, RoundedCornerShape(6.dp))
+                                    .border(1.dp, if (on) Ink.mint else Ink.edge, RoundedCornerShape(6.dp)))
+                                Copy(if (mod == "Super") "Super/Cmd" else mod, size = 11, mono = true, color = if (on) Ink.mint else Ink.dim, lines = 1)
+                            }
                         }
                     }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Select("특수키", selected.ifEmpty { "특수키 선택" }, listOf("특수키 선택") + specials.keys, Modifier.weight(1f)) {
-                        selected = it.takeIf(specials::containsKey).orEmpty(); if (selected.isNotEmpty()) letter = ""
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Select("특수키", selected.ifEmpty { "특수키 선택" }, listOf("특수키 선택"), Modifier.weight(1f),
+                            groups = specialGroups.mapValues { it.value.keys.toList() }) {
+                            attempted = false
+                            selected = it.takeIf(specials::containsKey).orEmpty(); if (selected.isNotEmpty()) letter = ""
+                        }
+                        Field("글자 한 개", letter, { letter = it.take(2); attempted = false; if (letter.isNotEmpty()) selected = "" },
+                            Modifier.weight(1f), error = attempted && !valid && letter.isNotEmpty(), fill = Ink.bezel,
+                            keyboard = KeyboardOptions(autoCorrectEnabled = false), placeholder = "예: t, 1, +")
                     }
-                    Field("글자 한 개", letter, { letter = it.take(1); if (letter.isNotEmpty()) selected = "" }, Modifier.weight(1f), fill = Ink.bezel)
+                    Copy(if (attempted && !valid) "특수키를 고르거나 영문 글자·숫자·기호 한 개를 입력하세요."
+                        else "특수키를 고르거나 글자·숫자·기호 한 개를 입력하세요.", size = 12,
+                        color = if (attempted && !valid) Ink.amber else Ink.dim)
+                } else if (kind == latchKind) {
+                    Select("수식키", latch, modifiers.take(3)) { latch = it }
+                } else {
+                    Copy("Android 앱에서는 호스트의 pi 키 설정을 읽을 수 없습니다. 키 또는 조합을 직접 등록하세요.",
+                        size = 12, color = Ink.dim)
                 }
-                Field("버튼 이름 (선택)", name, { name = it.take(40) }, fill = Ink.bezel)
-                Copy("버튼 미리보기", size = 12, color = Ink.dim)
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Copy(if (value.isEmpty()) "키를 선택하세요" else name.ifBlank { chord }, color = Ink.dim, mono = true)
-                    Action("키 추가", primary = true, enabled = validChord(chord)) {
-                        keys.save(profile, entries + KeyCap(name.trim().ifEmpty { chord }, chord)); selected = ""; letter = ""; name = ""; mods = emptySet()
+                if (kind != actionKind) Field("버튼 이름 (선택)", name, { name = it.take(40) }, fill = Ink.bezel)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        if (kind == chordKind) {
+                            Copy("버튼 미리보기", size = 12, color = Ink.dim)
+                            val cap = RoundedCornerShape(6.dp)
+                            val label = if (hasKey && name.isNotBlank()) name.trim() else caption
+                            Column(Modifier.heightIn(min = 44.dp).background(if (hasKey && !valid) Ink.screen else Ink.key, cap)
+                                .border(1.dp, Ink.edge, cap).padding(horizontal = 8.dp, vertical = 4.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+                                Copy(label, lines = 1, color = if (hasKey && !valid) Ink.faint else Ink.glyph)
+                                if (hasKey && (!valid || label != caption)) Copy(if (valid) caption else "보낼 수 없음",
+                                    size = 11, color = Ink.dim, mono = true)
+                            }
+                        }
+                    }
+                    if (kind != actionKind) Action("키 추가", primary = true) {
+                        if (kind == chordKind && !valid) attempted = true
+                        else {
+                            val entry = if (kind == latchKind) KeyCap(name.trim().ifEmpty { latch }, latch.lowercase(), latch = true)
+                                else KeyCap(name.trim().ifEmpty { caption }, chord)
+                            keys.save(profile, entries + entry)
+                            selected = ""; letter = ""; name = ""; mods = emptySet(); attempted = false
+                        }
                     }
                 }
             }
@@ -205,11 +302,11 @@ private fun EditKeys(keys: KeyPreferences, profile: KeyProfile, close: () -> Uni
                     fun move(to: Int) { keys.save(profile, entries.toMutableList().apply { add(to, removeAt(i)) }) }
                     IconTap("↑", "${item.name} 위로", enabled = i > 0) { move(i - 1) }
                     IconTap("↓", "${item.name} 아래로", enabled = i < entries.lastIndex) { move(i + 1) }
-                    IconTap("×", "${item.name} 삭제") { keys.save(profile, entries.filterIndexed { index, _ -> index != i }) }
+                    Action("삭제", label = "${item.name} 삭제") { keys.save(profile, entries.filterIndexed { index, _ -> index != i }) }
                 }
                 Seam()
             }
-            Action("기본값 복원") { keys.save(profile, defaultKeys(profile)) }
+            Action("기본값으로 되돌리기") { keys.save(profile, defaultKeys(profile)) }
         }
     }
 }

@@ -1,10 +1,14 @@
 package io.github.zerodice0.beardr.ui
 
+import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import io.github.zerodice0.beardr.connection.Pairing
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -21,6 +25,22 @@ class EntryTest {
         ui.onNodeWithText("Phone setup의 주소와 일치합니다").performClick()
         ui.onNodeWithText("확인하고 연결").assertIsEnabled().performClick()
         ui.runOnIdle { assertEquals(true, confirmed) }
+    }
+
+    @Test fun keyEditorShowsGroupedSpecialKeysAndRejectsClear() {
+        ui.setContent {
+            BeardrTheme {
+                val context = LocalContext.current
+                EditKeys(remember(context) { KeyPreferences(context) }, KeyProfile.SHELL) {}
+            }
+        }
+        ui.onNodeWithContentDescription("특수키").performClick()
+        ui.onNodeWithText("기본 및 편집").assertExists()
+        ui.onNodeWithText("이동").assertExists()
+        ui.onNodeWithText("기능 키").assertExists()
+        ui.onNodeWithText("Clear (전송 불가)").performScrollTo().performClick()
+        ui.onNodeWithText("키 추가").performScrollTo().performClick()
+        ui.onNodeWithText("보낼 수 없음").assertExists()
     }
 
     @Test fun nativeCrashConsentRequiresSeparateChoice() {

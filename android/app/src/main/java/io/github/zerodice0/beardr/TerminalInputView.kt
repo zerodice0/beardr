@@ -235,7 +235,10 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
     }
 
     override fun performClick(): Boolean { super.performClick(); showKeyboard(); return true }
-    fun sendKey(key: String) { connection?.externalInput { emitKey(key) } ?: emitKey(key) }
+    fun sendKey(key: String, raw: String? = null) {
+        fun send() = if (raw == null) emitKey(key) else onText(raw)
+        connection?.externalInput(::send) ?: send()
+    }
     private fun emitKey(key: String) = onKeys(key)
     private fun handleKey(event: KeyEvent): Boolean {
         if (event.action == KeyEvent.ACTION_UP) return true

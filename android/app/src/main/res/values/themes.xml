@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Beardr.Base" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0B1318</item>
+        <item name="android:colorBackground">#0B1318</item>
+        <item name="android:colorAccent">#91DDCB</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+    <style name="Theme.Beardr" parent="Theme.Beardr.Base" />
+</resources>

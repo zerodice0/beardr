@@ -168,6 +168,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun ask(title: String, body: String, cancel: String, confirm: String, proceed: () -> Unit) {
+        if (route == Route.TERMINAL) terminal.closeEditor()
         dialog = {
             Modal({ dialog = null }) {
                 Heading(title, 15)
@@ -372,7 +373,10 @@ class MainActivity : ComponentActivity() {
     private fun Content() {
         BackHandler(route != Route.HOSTS || settings || dialog != null, ::back)
         val showNotice: @Composable () -> Unit = { notice?.let { Notice(it.first, it.second) } }
-        Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).imePadding()) {
+        val outerInsets = if (route == Route.TERMINAL) {
+            WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
+        } else WindowInsets.safeDrawing
+        Box(Modifier.fillMaxSize().windowInsetsPadding(outerInsets).imePadding()) {
             when (route) {
                 Route.FIRST -> FirstConsent(reporting.available, ::firstConsent)
                 Route.HOSTS -> HostList(store.hosts(), { connect(it, null) }, ::manageHost, ::showAdd, ::showSettings, showNotice)
@@ -398,9 +402,11 @@ class MainActivity : ComponentActivity() {
                         while (true) awaitPointerEvent().changes.forEach { it.consume() }
                     }
                 })
-                if (licenses) LicenseScreen { licenses = false }
-                else SettingsScreen(keys, selected, reporting.available, consent, ::changeCrashConsent,
-                    { licenses = true }, ::share, ::back, showNotice, inlineImages, terminal.graphicsMessage, ::changeInlineImages)
+                Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))) {
+                    if (licenses) LicenseScreen { licenses = false }
+                    else SettingsScreen(keys, selected, reporting.available, consent, ::changeCrashConsent,
+                        { licenses = true }, ::share, ::back, showNotice, inlineImages, terminal.graphicsMessage, ::changeInlineImages)
+                }
             }
             dialog?.invoke()
         }
