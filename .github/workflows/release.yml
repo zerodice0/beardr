@@ -11,7 +11,44 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  rust-notices:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-unknown-linux-musl
+          - aarch64-unknown-linux-musl
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
+    env:
+      RUST_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Generate Rust dependency notices
+        shell: bash
+        run: |
+          tools=$(mktemp -d)
+          trap 'rm -rf "$tools"' EXIT
+          cargo install --locked --features cli --version 0.9.3 --root "$tools" cargo-about
+          "$tools/bin/cargo-about" about generate --locked --fail \
+            --manifest-path crates/beardr-gateway/Cargo.toml --config scripts/release-about.toml \
+            --target "$RUST_TARGET" --features vendored-openssl \
+            --output-file "$RUNNER_TEMP/BUNDLED-RUST-LICENSES.md" scripts/release-about.hbs
+          test -s "$RUNNER_TEMP/BUNDLED-RUST-LICENSES.md"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: rust-notices-${{ matrix.target }}
+          path: ${{ runner.temp }}/BUNDLED-RUST-LICENSES.md
+          if-no-files-found: error
+          retention-days: 3
+
   build:
+    needs: rust-notices
     permissions:
       contents: read
     strategy:
@@ -82,18 +119,10 @@ jobs:
             [[ $(lipo -archs "$binary") == "${PLATFORM#macos-}" ]]
             otool -L "$binary" | awk 'NR > 1 && $1 !~ /^\/(usr\/lib|System\/Library)\// {print; bad=1} END {exit bad}'
           fi
-      - name: Generate Rust dependency notices
-        shell: bash
-        run: |
-          tools=$(mktemp -d)
-          trap 'rm -rf "$tools"' EXIT
-          cargo install --locked --features cli --version 0.9.3 --root "$tools" cargo-about
-          mkdir -p release
-          "$tools/bin/cargo-about" about generate --locked --fail \
-            --manifest-path crates/beardr-gateway/Cargo.toml --config scripts/release-about.toml \
-            --target "$RUST_TARGET" --features vendored-openssl \
-            --output-file release/BUNDLED-RUST-LICENSES.md scripts/release-about.hbs
-          test -s release/BUNDLED-RUST-LICENSES.md
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: rust-notices-${{ matrix.target }}
+          path: ${{ runner.temp }}/rust-notices
       - name: Package gateway and web assets
         shell: bash
         run: |
@@ -102,7 +131,10 @@ jobs:
           mkdir -p "$staging/frontend" release
           cp "target/$RUST_TARGET/release/beardr-gateway" "$staging/beardr-gateway"
           cp -R frontend/dist "$staging/frontend/dist"
-          cp LICENSE THIRD_PARTY_NOTICES.md release/BUNDLED-RUST-LICENSES.md "$staging/"
+          cp LICENSE THIRD_PARTY_NOTICES.md "$staging/"
+          rust_notices="$RUNNER_TEMP/rust-notices/BUNDLED-RUST-LICENSES.md"
+          [[ -f "$rust_notices" && ! -L "$rust_notices" && -s "$rust_notices" ]]
+          cp "$rust_notices" "$staging/"
           cp frontend/node_modules/@zerodice0/ghostty-web/THIRD_PARTY_NOTICES.md "$staging/GHOSTTY-WEB-NOTICES.md"
           openssl_version=$(awk -F '"' '/^name = "openssl-src"$/ {getline; print $2; exit}' Cargo.lock)
           openssl_license=$(find "${CARGO_HOME:-$HOME/.cargo}/registry/src" \
@@ -138,6 +170,7 @@ jobs:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           path: release
+          pattern: '{linux-x86_64,linux-aarch64,macos-arm64,macos-x86_64}'
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: 'release/*/*.tar.gz'
@@ -156,6 +189,7 @@ jobs:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           path: release
+          pattern: '{linux-x86_64,linux-aarch64,macos-arm64,macos-x86_64}'
       - name: Install minisign
         run: |
           sudo apt-get update
