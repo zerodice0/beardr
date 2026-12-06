@@ -816,9 +816,9 @@ await withGateway(evidence, async ({ origin, issueCode, issueQr, revokeQr, issue
       const request = route.request();
       const path = new URL(request.url()).pathname;
       calls.push(`${request.method()} ${path}`);
-      if (path === '/api/machines') {
+      if (path === '/api/machines' || path === '/api/machines/refresh') {
         const readiness = { status: lists++ === 0 ? 'pending' : 'ready' };
-        return route.fulfill({ json: { canManage: true, machines: [{ id: '1'.repeat(32), label: 'Remote fixture', enabled: true, shared, legacy: false, saved: shared, readiness }] } });
+        return route.fulfill({ json: { canManage: true, machines: [{ id: '1'.repeat(32), label: 'Remote fixture', enabled: true, shared, legacy: false, saved: shared, readiness, needsApproval: !shared, destinationChanged: !shared, destination: { target: 'fixture', session: 'test' } }] } });
       }
       if (request.method() === 'POST' && path.endsWith('/check')) {
         return route.fulfill({ status: 409, json: { error: { code: 'machine_auth_required', help: 'fixture' } } });
@@ -833,11 +833,13 @@ await withGateway(evidence, async ({ origin, issueCode, issueQr, revokeQr, issue
     await machines.getByText('준비 조건을 모두 충족합니다.').waitFor();
     await machines.getByRole('button', { name: '준비 조건 점검' }).click();
     await machines.getByText(/machine_auth_required/).waitFor();
-    let warning = '';
-    owner.once('dialog', dialog => { warning = dialog.message(); void dialog.accept(); });
-    await machines.getByRole('button', { name: '공유 켜기' }).click();
+    await machines.getByRole('button', { name: '다시 공유' }).click();
+    const shareDialog = owner.getByRole('alertdialog', { name: '원격 머신 공유' });
+    assert.match(await shareDialog.innerText(), /모든 기기가 이 머신의 셸에 접근/);
+    assert.match(await shareDialog.innerText(), /SSH 대상 또는 이름 있는 세션이 바뀌었습니다/);
+    await shareDialog.getByRole('button', { name: '공유 켜기' }).click();
     await machines.getByText('공유 중').waitFor();
-    assert.match(warning, /모든 기기가 이 머신의 셸에 접근/);
+    assert.ok(calls.includes('POST /api/machines/refresh'));
     assert.ok(calls.includes('POST /api/machines/' + '1'.repeat(32) + '/share'));
     await owner.screenshot({ path: `${evidence}machines-settings-1060x720.png` });
     await owner.unroute('**/api/machines**');

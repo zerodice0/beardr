@@ -8,6 +8,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { withGateway } from './gateway-fixture.ts';
+import { openSettings } from './sidebar-browser.ts';
 import { startLoopbackSsh } from './loopback-sshd.ts';
 import type { PaneInfo } from '../src/transport.ts';
 
@@ -23,6 +24,7 @@ const fixtures = [
 ];
 const sharedId = fixtures[0].digit.repeat(32);
 const hostId = `ssh:${sharedId}`;
+const sharedLabel = 'Shared SSH fixture';
 
 async function until<T>(read: () => Promise<T | undefined>, message: string, attempts = 80) {
   for (let i = 0; i < attempts; i++) {
@@ -50,7 +52,7 @@ function control(root: string, command: string): Promise<{ result?: unknown; err
 }
 
 let fixtureEnv: NodeJS.ProcessEnv;
-await withGateway(evidence, async ({ root, origin }) => {
+await withGateway(evidence, async ({ root, origin, issueCode }) => {
   for (const { digit, code } of fixtures) {
     const reply = await control(root, `machines-check ${digit.repeat(32)}`);
     if (code) assert.equal(reply.error?.code, code, JSON.stringify(reply));
@@ -129,6 +131,45 @@ await withGateway(evidence, async ({ root, origin }) => {
     assert.doesNotMatch(await readFile(policy, 'utf8'), new RegExp(sharedId));
     await until(async () => (await masters()).length === 0 || undefined, 'SSH master survived unshare', 30);
     console.log('Unshare: the active attach and SSH master closed, and the remote pane disappeared');
+
+    const code = await issueCode();
+    const paired = await page.evaluate(async code => (await fetch('/api/devices/pair', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, label: 'Machine admin test' }),
+    })).status, code);
+    assert.equal(paired, 204);
+    const devices: { id: string }[] = JSON.parse(cli(['devices', 'list']));
+    cli(['devices', 'promote', devices[0].id]);
+    await page.goto(`${base}/`);
+    await openSettings(page);
+    const row = page.locator('#machine-settings-list li').filter({ has: page.getByText(sharedLabel, { exact: true }) });
+    await row.getByRole('button', { name: '공유 켜기' }).click();
+    const dialog = page.getByRole('alertdialog', { name: '원격 머신 공유' });
+    assert.match(await dialog.innerText(), /SSH 대상: beardr-loopback,/);
+    await dialog.getByRole('button', { name: '공유 켜기' }).click();
+    await row.getByText('공유 중', { exact: true }).waitFor();
+    assert.equal(JSON.parse(await readFile(policy, 'utf8'))[sharedId].target, fixtures[0].target);
+    await until(async () => (await panes()).find(p => p.host.id === hostId), 'Web-shared SSH pane did not appear');
+
+    const catalogFile = join(root, 'state/herdr/client/endpoints.json');
+    const catalog = JSON.parse(await readFile(catalogFile, 'utf8'));
+    const newTarget = 'beardr-loopback-updated';
+    catalog.ssh[0].target = newTarget;
+    await writeFile(catalogFile, JSON.stringify(catalog));
+    await until(async () => (await panes()).every(p => p.host.id !== hostId) || undefined, 'Changed target continued to serve panes');
+    // Reopen the settings to read the latest catalog snapshot.
+    await page.locator('#close-settings').click();
+    await openSettings(page);
+    await row.getByRole('button', { name: '다시 공유' }).click();
+    assert.match(await dialog.innerText(), /SSH 대상 또는 이름 있는 세션이 바뀌었습니다/);
+    assert.match(await dialog.innerText(), /SSH 대상: beardr-loopback-updated,/);
+    await dialog.getByRole('button', { name: '공유 켜기' }).click();
+    await row.getByText('공유 중', { exact: true }).waitFor();
+    assert.equal(JSON.parse(await readFile(policy, 'utf8'))[sharedId].target, newTarget);
+    await until(async () => (await panes()).find(p => p.host.id === hostId), 'Reapproved SSH pane did not appear');
+    await row.getByRole('button', { name: '공유 끄기' }).click();
+    await row.getByText('공유 안 함', { exact: true }).waitFor();
+    await until(async () => (await masters()).length === 0 || undefined, 'Reapproved SSH master survived web unshare', 30);
+    console.log('Web share: promoted owner cookie + dialog, changed target blocked then reapproved, and web unshare cleaned up');
   } finally {
     await browser.close();
   }
@@ -144,6 +185,6 @@ await withGateway(evidence, async ({ root, origin }) => {
   const catalog = join(root, 'state/herdr/client');
   await mkdir(catalog, { recursive: true });
   await writeFile(join(catalog, 'endpoints.json'), JSON.stringify({ version: 1, ssh: fixtures.map(({ digit, target, session }) => ({
-    id: digit.repeat(32), label: target, target, session, enabled: true,
+    id: digit.repeat(32), label: digit === fixtures[0].digit ? sharedLabel : target, target, session, enabled: true,
   })) }));
 }, '/tmp');

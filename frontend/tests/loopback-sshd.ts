@@ -42,7 +42,7 @@ export async function startLoopbackSsh({ root, env, start }: Parameters<PrepareG
   const hostKeyPublic = (await readFile(`${hostKey}.pub`, 'utf8')).trim();
   await writeFile(known, [...ports.values()].map(port => `[127.0.0.1]:${port} ${hostKeyPublic}\n`).join(''), { mode: 0o600 });
   let client = `Host beardr-no-auth\n IdentityFile ${badKey}\nHost beardr-unknown-key\n UserKnownHostsFile ${unknown}\n`;
-  client += `Host beardr-loopback beardr-no-auth beardr-unknown-key\n Port ${ports.get('beardr-loopback')}\n`;
+  client += `Host beardr-loopback beardr-loopback-updated beardr-no-auth beardr-unknown-key\n Port ${ports.get('beardr-loopback')}\n`;
   client += `Host beardr-no-stream\n Port ${ports.get('beardr-no-stream')}\n`;
   client += `Host *\n HostName 127.0.0.1\n User root\n UserKnownHostsFile ${known}\n GlobalKnownHostsFile /dev/null\n StrictHostKeyChecking yes\n IdentityAgent none\n IdentitiesOnly yes\n BatchMode yes\n ConnectTimeout 1\n`;
   // IdentityFile is cumulative, unlike UserKnownHostsFile; never add the valid key to the bad-auth alias.

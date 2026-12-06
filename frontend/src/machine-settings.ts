@@ -1,7 +1,9 @@
 import { byId } from './editor.ts';
 import { apiRequest, GatewayError } from './web-transport.ts';
 
-type Readiness = { status: 'pending' | 'ready' } | { status: 'failed'; code: string; help: string };
+type Readiness = { status: 'unchecked' | 'pending' | 'ready' } | { status: 'failed'; code: string; help: string };
+
+interface Destination { target: string; session: string }
 
 interface Machine {
   id: string;
@@ -11,6 +13,9 @@ interface Machine {
   legacy: boolean;
   saved: boolean;
   readiness: Readiness;
+  destination: Destination | null;
+  needsApproval: boolean;
+  destinationChanged: boolean;
 }
 interface Catalog { canManage: boolean; machines: Machine[] }
 
@@ -33,7 +38,7 @@ const fixes: Record<string, string> = {
   machine_herdr_unsupported: '원격 머신에 herdr 0.9.5를 설치하고 해당 버전으로 세션을 시작하세요.',
   machine_named_session_required: '원격 머신에서 이름 있는 herdr 세션을 시작하고 프로필에서 선택하세요.',
   machine_streamlocal_unavailable: 'sshd의 AllowStreamLocalForwarding, SSH 키 제한과 herdr 소켓을 확인하세요.',
-  machine_target_changed: '호스트에서 저장한 SSH 대상과 세션을 확인하세요.',
+  machine_target_changed: '저장된 SSH 대상과 세션을 다시 확인한 뒤 공유를 켜세요.',
   machine_session_refused: 'SSH 서버의 새 세션 한도를 확인하세요.',
   machine_incompatible: '저장한 SSH 대상과 herdr 설정을 확인하세요.',
 };
@@ -44,6 +49,7 @@ function describeFailure(code: string, help: string) {
 
 function describeReadiness(readiness: Readiness) {
   if (readiness.status === 'failed') return describeFailure(readiness.code, readiness.help);
+  if (readiness.status === 'unchecked') return '아직 점검하지 않았습니다.';
   return readiness.status === 'ready' ? '준비 조건을 모두 충족합니다.' : '준비 조건을 점검하고 있습니다.';
 }
 
@@ -58,6 +64,8 @@ export function bindMachineSettings() {
   const section = byId('machine-settings');
   const status = byId('machine-settings-status');
   const list = byId('machine-settings-list');
+  const dialog = byId<HTMLDialogElement>('machine-share-dialog');
+  const dialogInfo = byId('machine-share-info');
   let loadVersion = 0;
   const settings = byId('settings-screen');
   let pending = false;
@@ -69,7 +77,7 @@ export function bindMachineSettings() {
   function schedulePoll() {
     clearTimeout(poll);
     if (waiting && !pending && !settings.hidden) {
-      poll = setTimeout(() => { if (!settings.hidden && !pending) void refresh(); }, 1000);
+      poll = setTimeout(() => { if (!settings.hidden && !pending) void refresh(true); }, 1000);
     }
   }
 
@@ -78,7 +86,9 @@ export function bindMachineSettings() {
     const title = document.createElement('strong');
     title.textContent = machine.label;
     const summary = document.createElement('p');
-    summary.textContent = `${machine.shared ? '공유 중' : '공유 안 함'}${machine.legacy ? ' · 이전 설정에서 허용' : ''}`;
+    const state = machine.shared ? '공유 중' : !machine.enabled && machine.saved ? '공유 일시 중지 · 프로필 비활성 또는 없음'
+      : machine.needsApproval ? 'SSH 대상 또는 세션 확인 필요' : '공유 안 함';
+    summary.textContent = `${state}${machine.legacy ? ' · 이전 설정에서 허용' : ''}`;
     const readiness = document.createElement('p');
     readiness.setAttribute('role', 'status');
     let readinessText = describeReadiness(machine.readiness);
@@ -89,42 +99,60 @@ export function bindMachineSettings() {
     check.textContent = '준비 조건 점검';
     const toggle = document.createElement('button');
     toggle.type = 'button';
-    toggle.textContent = machine.saved || machine.shared ? '공유 끄기' : '공유 켜기';
-    toggle.hidden = !canManage;
-    const canToggle = !machine.legacy && (machine.enabled || machine.saved);
+    toggle.textContent = '공유 끄기';
+    const share = document.createElement('button');
+    share.type = 'button';
+    share.textContent = machine.needsApproval ? '다시 공유' : '공유 켜기';
+    share.setAttribute('aria-haspopup', 'dialog');
+    share.hidden = !canManage || (machine.shared && !machine.needsApproval) || !machine.destination;
+    toggle.hidden = !canManage || !machine.saved || machine.legacy;
     check.disabled = !machine.enabled;
-    toggle.disabled = !canToggle;
     const path = `machines/${encodeURIComponent(machine.id)}`;
 
     async function run(action: 'check' | 'share' | 'unshare') {
       if (pending) return;
-      if (action === 'share' && !window.confirm(`“${machine.label}”의 공유를 켜면 페어링된 모든 기기가 이 머신의 셸에 접근할 수 있습니다. 공유를 켤까요?`)) return;
-      pending = check.disabled = toggle.disabled = true;
+      pending = check.disabled = toggle.disabled = share.disabled = true;
       ++loadVersion;
       clearTimeout(poll);
       readiness.textContent = action === 'unshare' ? '공유를 끄고 있습니다.' : '준비 조건을 점검하고 있습니다.';
       try {
         if (action === 'check') {
           await apiRequest(`${path}/check`, { method: 'POST' });
-          readiness.textContent = '준비 조건을 모두 충족합니다.';
+          readiness.textContent = readinessText = '준비 조건을 모두 충족합니다.';
         } else {
           await apiRequest(`${path}/share`, action === 'unshare' ? { method: 'DELETE' } : {
-            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ confirmed: true }),
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ confirmed: true, destination: machine.destination }),
           });
-          await refresh(machine.id, action === 'share' ? '공유를 켰습니다. 준비 조건을 모두 충족합니다.' : '공유를 껐습니다.');
+          await refresh(false, machine.id, action === 'share' ? '공유를 켰습니다. 준비 조건을 모두 충족합니다.' : '공유를 껐습니다.');
         }
       } catch (error) {
-        readiness.textContent = problem(error);
+        if (action === 'share' && error instanceof GatewayError && error.code === 'machine_target_changed') {
+          await refresh(false, machine.id, problem(error));
+        } else {
+          readiness.textContent = readinessText = problem(error);
+        }
       } finally {
         pending = false;
         check.disabled = !machine.enabled;
-        toggle.disabled = !canToggle;
+        toggle.disabled = share.disabled = false;
         schedulePoll();
       }
     }
     check.addEventListener('click', () => { void run('check'); });
-    toggle.addEventListener('click', () => { void run(machine.saved || machine.shared ? 'unshare' : 'share'); });
-    actions.append(check, toggle);
+    toggle.addEventListener('click', () => { void run('unshare'); });
+    share.addEventListener('click', () => {
+      if (pending || !machine.destination) return;
+      const { target, session } = machine.destination;
+      const changed = machine.destinationChanged ? 'SSH 대상 또는 이름 있는 세션이 바뀌었습니다. '
+        : machine.needsApproval ? 'SSH 대상과 이름 있는 세션을 아직 승인하지 않았습니다. ' : '';
+      dialogInfo.textContent = `${changed}“${machine.label}”의 공유를 켜면 페어링된 모든 기기가 이 머신의 셸에 접근할 수 있습니다. SSH 대상: ${target}, 세션: ${session}`;
+      dialog.returnValue = '';
+      dialog.addEventListener('close', () => {
+        if (dialog.returnValue === 'confirm') void run('share');
+      }, { once: true });
+      dialog.showModal();
+    });
+    actions.append(check, share, toggle);
     row.append(title, summary, readiness, actions);
     return { row, readiness, update(next: Readiness) {
       const text = describeReadiness(next);
@@ -132,11 +160,11 @@ export function bindMachineSettings() {
     } };
   }
 
-  async function refresh(changedId?: string, result?: string) {
+  async function refresh(schedule: boolean, changedId?: string, result?: string) {
     const version = ++loadVersion;
     if (!layout) status.textContent = '머신 목록을 불러오고 있습니다.';
     try {
-      const catalog: Catalog = await (await apiRequest('machines')).json();
+      const catalog: Catalog = await (await apiRequest(schedule ? 'machines/refresh' : 'machines', schedule ? { method: 'POST' } : undefined)).json();
       if (version !== loadVersion) return;
       section.hidden = false;
       status.textContent = !catalog.canManage ? '공유를 바꾸려면 이 브라우저를 페어링하고 호스트에서 관리자 표시를 붙이세요.'
@@ -166,6 +194,6 @@ export function bindMachineSettings() {
 
   return () => {
     clearTimeout(poll);
-    if (!pending) void refresh();
+    if (!pending) void refresh(true);
   };
 }
