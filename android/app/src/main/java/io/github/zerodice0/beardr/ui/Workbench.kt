@@ -2,6 +2,7 @@ package io.github.zerodice0.beardr.ui
 
 import android.content.res.Configuration
 import android.net.Uri
+import android.view.ViewGroup
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -22,6 +23,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -51,6 +53,9 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.onLongClick
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
@@ -149,11 +154,13 @@ internal fun Workbench(terminal: TerminalScreen, keys: KeyPreferences, pane: Pan
                 Box(Modifier.fillMaxHeight().width(1.dp).background(Ink.seam))
             }
             Column(Modifier.weight(1f).fillMaxHeight()) {
-                Header(current, previous, siblings, !rail, toggleDrawer, openAgents, choose)
+                Header(current, previous, siblings, !rail, toggleDrawer, choose)
                 if (current != null && siblings.size > 1) ChipStrip(siblings, current, choose)
                 Box(Modifier.weight(1f).fillMaxWidth().background(Ink.screen)) {
                     if (pane != null) {
-                        AndroidView(factory = { terminal.input }, modifier = Modifier.fillMaxSize()
+                        AndroidView(factory = {
+                            terminal.input.also { (it.parent as? ViewGroup)?.removeView(it) }
+                        }, modifier = Modifier.fillMaxSize()
                             .padding(start = if (wide) 16.dp else 8.dp, end = if (wide) 12.dp else 4.dp,
                                 top = if (wide) 12.dp else 6.dp, bottom = if (wide) 4.dp else 2.dp),
                             update = { terminal.font(keys.font) })
@@ -215,16 +222,27 @@ private fun GridReadout(visible: Boolean, grid: Pair<Int, Int>, font: Int, previ
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun Header(pane: Pane?, previous: Pane?, peers: List<Pane>, menu: Boolean, openMenu: () -> Unit,
-    agents: () -> Unit, choose: (Pane) -> Unit) {
+    choose: (Pane) -> Unit) {
+    val currentOpenMenu by rememberUpdatedState(openMenu)
+    val currentChoose by rememberUpdatedState(choose)
+    val lastPane = previous?.takeIf { it.selectable }
     Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         if (menu) IconTap("≡", "pane 메뉴", takeFocus = false, action = openMenu)
-        val source = remember { MutableInteractionSource() }
         val color = Ink.glyph
         Column(Modifier.weight(1f).heightIn(min = 48.dp).clip(RoundedCornerShape(8.dp))
-            .semantics { contentDescription = "pane 목록" }
-            .focusProperties { canFocus = false }
-            .combinedClickable(source, null, role = Role.Button, onLongClickLabel = "직전에 본 pane",
-                onLongClick = previous?.takeIf { it.selectable }?.let { target -> { choose(target) } }, onClick = agents)
+            .semantics {
+                if (menu) {
+                    contentDescription = "pane 목록"
+                    role = Role.Button
+                    onClick { openMenu(); true }
+                }
+                if (lastPane != null) onLongClick(label = "직전에 본 pane") { choose(lastPane); true }
+            }
+            .pointerInput(menu, lastPane) {
+                if (menu || lastPane != null) detectTapGestures(
+                    onTap = if (menu) { _ -> currentOpenMenu() } else null,
+                    onLongPress = lastPane?.let { target -> { _ -> currentChoose(target) } })
+            }
             .pointerInput(pane, peers) {
                 var x = 0f; var y = 0f
                 val threshold = 44.dp.toPx()
@@ -232,7 +250,7 @@ private fun Header(pane: Pane?, previous: Pane?, peers: List<Pane>, menu: Boolea
                     if (kotlin.math.abs(x) >= threshold && kotlin.math.abs(x) >= kotlin.math.abs(y) * 1.5f) {
                         val index = peers.indexOfFirst { it.identity == pane?.identity }
                         val next = index + if (x < 0) 1 else -1
-                        peers.getOrNull(next)?.takeIf { index >= 0 && it.selectable }?.let(choose)
+                        peers.getOrNull(next)?.takeIf { index >= 0 && it.selectable }?.let(currentChoose)
                     }
                 }) { change, drag -> x += drag.x; y += drag.y; change.consume() }
             }.padding(horizontal = 8.dp, vertical = 4.dp), verticalArrangement = Arrangement.Center) {

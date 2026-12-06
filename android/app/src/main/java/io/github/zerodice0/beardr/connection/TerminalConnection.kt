@@ -59,10 +59,12 @@ internal class TerminalConnection(private val listener: Listener) {
     }
 
     fun resize(cols: Int, rows: Int) {
+        if (cols <= 0 || rows <= 0) return
         val next = cols to rows
-        if (cols <= 0 || rows <= 0 || next == size) return
+        val changed = next != size
         size = next
-        if (start()) return
+        // A newly mounted surface can report the same grid as the previous connection.
+        if (start() || !changed) return
         val attached = session ?: return
         // Keep the editor viewport responsive while coalescing IME-driven PTY resizes.
         resizing?.cancel()

@@ -16,6 +16,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import io.github.zerodice0.beardr.connection.Gateway
 import io.github.zerodice0.beardr.connection.HostIdentity
@@ -391,6 +392,12 @@ class MainActivity : ComponentActivity() {
                     closeAgents = { agentPicker = false }, choose = { showTerminal(it) }, settings = ::showSettings, notice = showNotice)
             }
             if (settings) Box(Modifier.fillMaxSize().background(Ink.bezel)) {
+                // Shield otherwise empty areas without consuming the page's own gestures.
+                Box(Modifier.matchParentSize().pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) awaitPointerEvent().changes.forEach { it.consume() }
+                    }
+                })
                 if (licenses) LicenseScreen { licenses = false }
                 else SettingsScreen(keys, selected, reporting.available, consent, ::changeCrashConsent,
                     { licenses = true }, ::share, ::back, showNotice, inlineImages, terminal.graphicsMessage, ::changeInlineImages)
