@@ -87,7 +87,8 @@ async function pasteImage(page: Page, source: 'paste' | 'beforeinput') {
 const isImageUpload = (url: URL) => url.pathname === '/api/pane/image';
 
 let lastPaneFixture: Parameters<PrepareGateway>[0];
-await withGateway(join(evidence, 'last-pane'), async ({ origin, herdr, root }) => {
+const lastPaneEvidence = join(evidence, 'last-pane');
+await withGateway(lastPaneEvidence, async ({ origin, herdr, root }) => {
   const focused = JSON.parse(herdr('api', 'snapshot')).result.snapshot.focused_pane_id as string;
   herdr('pane', 'split', '--pane', focused, '--direction', 'right');
   const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH || undefined,
@@ -105,10 +106,21 @@ await withGateway(join(evidence, 'last-pane'), async ({ origin, herdr, root }) =
     const attachments = (from: number) => frames.sent.slice(from).filter(frame => frame.type === 'attach' || frame.type === 'take-over')
       .map(({ type, hostId, terminalId }) => ({ type, hostId, terminalId }));
     const expectedAttach = (pane: PaneInfo) => ({ type: 'attach', hostId: pane.host.id, terminalId: pane.terminalId });
-    async function assertAttach(from: number, pane: PaneInfo) {
-      await until(() => attachments(from).length, 'No pane attachment was sent');
-      assert.deepEqual(attachments(from), [expectedAttach(pane)]);
-      await ready(page);
+    async function assertAttach(from: number, pane: PaneInfo, waitForState = () => ready(page)) {
+      const expected = expectedAttach(pane);
+      try {
+        await until(() => attachments(from).length, 'No pane attachment was sent');
+        await waitForState();
+        assert.deepEqual(attachments(from), [expected]);
+      } catch (error) {
+        const path = join(lastPaneEvidence, 'attach-failure-frames.json');
+        const trace = { from, expected, sockets: frames.sockets, sent: frames.sent, received: frames.received };
+        await writeFile(path, JSON.stringify(trace, null, 2)).then(
+          () => console.error(`Pane attachment frames saved to ${path}`),
+          writeError => console.error(`Could not save pane attachment frames to ${path}:`, writeError),
+        );
+        throw error;
+      }
     }
     await assertAttach(0, first);
     let from = frames.sent.length;
@@ -164,10 +176,11 @@ finally:
     from = frames.sent.length;
     const received = frames.received.length;
     await page.goto(url);
-    await page.getByText('다른 클라이언트가 이 pane에 연결되어 있습니다.', { exact: true }).waitFor({ timeout: 8500 });
-    await page.getByRole('button', { name: '연결 가져오기', exact: true }).waitFor({ timeout: 8500 });
-    assert.ok(frames.received.slice(received).some(frame => frame.type === 'error' && frame.code === 'attach_busy'));
-    assert.deepEqual(attachments(from), [expectedAttach(last)]);
+    await assertAttach(from, last, async () => {
+      await page.getByText('다른 클라이언트가 이 pane에 연결되어 있습니다.', { exact: true }).waitFor({ timeout: 8500 });
+      await page.getByRole('button', { name: '연결 가져오기', exact: true }).waitFor({ timeout: 8500 });
+      assert.ok(frames.received.slice(received).some(frame => frame.type === 'error' && frame.code === 'attach_busy'));
+    });
     assert.equal(native.exitCode, null);
     assert.equal(native.signalCode, null);
     console.log('last pane: a native client kept its connection; reload showed attach_busy without sending take-over');

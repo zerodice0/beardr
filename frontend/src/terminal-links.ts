@@ -17,14 +17,20 @@ function comparisonHref(source: string, parsed: URL) {
   const parts = /^https?:\/\/([^/?#\\]+)([\s\S]*)$/i.exec(source);
   if (!parts || /[\uFEFF\\\t\r\n]/u.test(source)) return;
   const [, authority, suffix] = parts;
-  const rawHost = authority.slice(authority.lastIndexOf('@') + 1).replace(/:\d*$/, '');
-  // Legacy IPv4 spellings and transitional IDNA mappings can send different
-  // clients to different hosts. Don't use these spellings to skip confirmation.
+  const hostAndPort = authority.slice(authority.lastIndexOf('@') + 1);
+  if (hostAndPort.endsWith(':')) return; // Some clients reject an explicitly empty port.
+  const rawHost = hostAndPort.replace(/:\d+$/, '');
+  // Clients can disagree on legacy IPv4, embedded IPv4 and transitional IDNA.
   if (/^\d+(?:\.\d+){3}$/.test(parsed.hostname) && rawHost !== parsed.hostname) return;
-  if (/[ßẞς\u200C\u200D]/u.test(decodeURIComponent(rawHost))) return;
+  if (/^\[::ffff:[\da-f]+:[\da-f]+\]$/i.test(parsed.hostname) || rawHost.startsWith('[') && rawHost.includes('.')) return;
+  try {
+    if (/[ßẞς\u200C\u200D]/u.test(decodeURIComponent(rawHost))) return;
+  } catch { return; }
   // Clients disagree on whether to encode these literal path/fragment characters.
+  const path = suffix.split(/[?#]/, 1)[0];
+  if (/[|^]|%(?![\da-f]{2})/i.test(path)) return;
   const fragment = suffix.indexOf('#');
-  if (/[|^]/.test(suffix.split(/[?#]/, 1)[0]) || fragment !== -1 && /[^\p{ASCII}]/u.test(suffix.slice(fragment + 1))) return;
+  if (fragment !== -1 && /[ "<>`]|[^\p{ASCII}]/u.test(suffix.slice(fragment + 1))) return;
   // Checking the serialized delimiters also preserves an empty query or fragment.
   return /[?#]/.test(parsed.href) ? parsed.href : parsed.href.replace(/\/$/, '');
 }

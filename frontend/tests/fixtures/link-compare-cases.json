@@ -34,5 +34,15 @@
   {"text": "https://docs.test/a^b", "url": "https://docs.test/a%5Eb", "confirm": true, "host": "docs.test"},
   {"text": "https://docs.test/a|b", "url": "https://docs.test/a%7Cb", "confirm": true, "host": "docs.test"},
   {"text": "https://docs.test/#한글", "url": "https://docs.test/#%ED%95%9C%EA%B8%80", "confirm": true, "host": "docs.test"},
-  {"text": "\ufeffhttps://docs.test/guide\ufeff", "url": "https://docs.test/guide", "confirm": true, "host": "docs.test"}
+  {"text": "\ufeffhttps://docs.test/guide\ufeff", "url": "https://docs.test/guide", "confirm": true, "host": "docs.test"},
+  {"text": "https://[::ffff:127.0.0.1]/", "url": "https://[::ffff:127.0.0.1]/", "confirm": true, "host": "[::ffff:7f00:1]"},
+  {"text": "https://[::ffff:7f00:1]/", "url": "https://[::ffff:7f00:1]/", "confirm": true, "host": "[::ffff:7f00:1]"},
+  {"text": "https://docs.test/a%zz", "url": "https://docs.test/a%zz", "confirm": true, "host": "docs.test"},
+  {"text": "https://docs.test/#a b", "url": "https://docs.test/#a%20b", "confirm": true, "host": "docs.test"},
+  {"text": "https://docs.test/#a\"b", "url": "https://docs.test/#a%22b", "confirm": true, "host": "docs.test"},
+  {"text": "https://docs.test/#a<b", "url": "https://docs.test/#a%3Cb", "confirm": true, "host": "docs.test"},
+  {"text": "https://docs.test/#a>b", "url": "https://docs.test/#a%3Eb", "confirm": true, "host": "docs.test"},
+  {"text": "https://docs.test/#a`b", "url": "https://docs.test/#a%60b", "confirm": true, "host": "docs.test"},
+  {"text": "docs.test:/", "url": "https://docs.test:/", "confirm": true, "host": "docs.test"},
+  {"text": "https://docs.test/", "url": "https://docs.test:/", "confirm": true, "host": "docs.test"}
 ]
