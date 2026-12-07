@@ -24,7 +24,7 @@
   "secrets": {
     "required": ["FCM_CLIENT_EMAIL", "FCM_PRIVATE_KEY", "FCM_REGISTRATION_KEYS"]
   },
-  "triggers": { "crons": ["7 * * * *"] },
+  "triggers": { "crons": ["7,37 * * * *"] },
   "observability": {
     "enabled": true,
     "logs": { "enabled": true, "invocation_logs": false },

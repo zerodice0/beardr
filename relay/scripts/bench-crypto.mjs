@@ -56,11 +56,11 @@ if (process.argv[2] === "sign") {
   let row;
   const db = {
     prepare(sql) {
-      if (sql.startsWith("SELECT")) return { first: async () => row ?? null };
+      if (sql.trimStart().startsWith("SELECT")) return { bind: () => ({ first: async () => row ?? null }) };
       if (!sql.trimStart().startsWith("INSERT")) throw new Error("Unexpected cache write");
-      return { bind: (revision, expires_at, ciphertext) => ({ run: async () => {
+      return { bind: (config_id, revision, issued_at, expires_at, ciphertext) => ({ run: async () => {
         if (row) return { meta: { changes: 0 } };
-        row = { revision, expires_at, ciphertext };
+        row = { config_id, revision, issued_at, expires_at, ciphertext };
         return { meta: { changes: 1 } };
       } }) };
     },

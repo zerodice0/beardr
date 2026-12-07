@@ -234,20 +234,26 @@ export default {
     }
   },
   async scheduled(controller: ScheduledController, env: Env): Promise<void> {
-    registrationLimits(env);
-    const day = utcDay(controller.scheduledTime);
-    await database(() => env.DB.batch([
-      env.DB.prepare(`
-        DELETE FROM registrations WHERE send_hash IN (
-          SELECT send_hash FROM registrations WHERE expires_day <= ?1 ORDER BY expires_day LIMIT ?2
-        )
-      `).bind(day, cleanupBatch),
-      env.DB.prepare(`
-        DELETE FROM registration_budgets WHERE (day, bucket) IN (
-          SELECT day, bucket FROM registration_budgets WHERE day < ?1 ORDER BY day, bucket LIMIT ?2
-        )
-      `).bind(day, cleanupBatch),
-    ]));
-    await warmFcmCache(env);
+    try {
+      // Keep cleanup hourly even though OAuth warming runs every half hour.
+      if (new Date(controller.scheduledTime).getUTCMinutes() === 7) {
+        registrationLimits(env);
+        const day = utcDay(controller.scheduledTime);
+        await database(() => env.DB.batch([
+          env.DB.prepare(`
+            DELETE FROM registrations WHERE send_hash IN (
+              SELECT send_hash FROM registrations WHERE expires_day <= ?1 ORDER BY expires_day LIMIT ?2
+            )
+          `).bind(day, cleanupBatch),
+          env.DB.prepare(`
+            DELETE FROM registration_budgets WHERE (day, bucket) IN (
+              SELECT day, bucket FROM registration_budgets WHERE day < ?1 ORDER BY day, bucket LIMIT ?2
+            )
+          `).bind(day, cleanupBatch),
+        ]));
+      }
+    } finally {
+      await warmFcmCache(env);
+    }
   },
 } satisfies ExportedHandler<Env>;
