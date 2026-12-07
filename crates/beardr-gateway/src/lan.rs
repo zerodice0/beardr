@@ -4,22 +4,23 @@ pub(crate) mod tests;
 mod tls;
 
 use std::{
+    collections::HashMap,
     future::Future,
     io::{self, BufRead, Write},
     net::{IpAddr, Ipv4Addr, SocketAddrV4},
     path::Path,
-    sync::Arc,
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 
 use anyhow::{bail, ensure, Context, Result};
-use axum::{extract::ConnectInfo, middleware, Extension, Router};
+use axum::{extract::ConnectInfo, Extension, Router};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use hyper_util::service::TowerToHyperService;
 use serde::{Deserialize, Serialize};
 use tokio::{
     net::TcpListener,
-    sync::{watch, Semaphore},
+    sync::{watch, OwnedSemaphorePermit, Semaphore},
     task::JoinHandle,
     time::timeout,
 };
@@ -29,7 +30,7 @@ use crate::{auth::PathKind, proxy, web, App, Config};
 
 pub const DEFAULT_PORT: u16 = 8443;
 pub const RISK: &str = "Other devices on this LAN can reach the port. The phone must be on the same network, and the host firewall or Wi-Fi client isolation can block the connection.";
-const CHECK_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_CONNECTIONS_PER_IP: usize = 8;
 const RENEW_INTERVAL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const USAGE: &str =
     "usage: beardr-gateway lan enable <private IPv4> [--port <port>] | lan disable | lan status";
@@ -140,6 +141,14 @@ impl Drop for Running {
     }
 }
 
+struct TaskStop(watch::Sender<()>);
+
+impl Drop for TaskStop {
+    fn drop(&mut self) {
+        self.0.send_replace(());
+    }
+}
+
 // The runtime never persists the enabled bit; only the TLS key survives restart.
 #[derive(Default)]
 pub struct Runtime {
@@ -158,6 +167,16 @@ impl Runtime {
                     Status::On(running.endpoint.clone())
                 }
             })
+    }
+
+    fn reap(&mut self, app: &App) {
+        if self
+            .running
+            .as_ref()
+            .is_some_and(|running| running.task.is_finished())
+        {
+            self.disable(app, OffReason::ListenerFailed);
+        }
     }
 
     fn disable(&mut self, app: &App, reason: OffReason) {
@@ -192,34 +211,69 @@ pub fn private_address(value: &str, port: u16) -> Result<SocketAddrV4> {
 }
 
 async fn start(app: &Arc<App>, address: SocketAddrV4) -> Result<Endpoint> {
+    let address = private_address(&address.ip().to_string(), address.port())?;
     let events = network::Events::subscribe().context(crate::diagnostic::LAN_NETWORK)?;
-    let initial = network::snapshot()
+    let events = Arc::new(events);
+    start_monitored(
+        app,
+        address,
+        move || {
+            let events = events.clone();
+            async move { events.changed().await }
+        },
+        move || network::snapshot(*address.ip()),
+    )
+    .await
+}
+
+async fn start_monitored<E, S>(
+    app: &Arc<App>,
+    address: SocketAddrV4,
+    event: impl FnMut() -> E + Send + 'static,
+    mut snapshot: impl FnMut() -> S + Send + 'static,
+) -> Result<Endpoint>
+where
+    E: Future<Output = Result<()>> + Send + 'static,
+    S: Future<Output = Result<Option<network::Snapshot>>> + Send + 'static,
+{
+    let initial = snapshot()
         .await
-        .context(crate::diagnostic::LAN_NETWORK)?;
-    ensure!(
-        initial.private_addresses().contains(address.ip()),
-        "LAN address is not assigned to an active interface"
-    );
+        .context(crate::diagnostic::LAN_NETWORK)?
+        .context("LAN address is not assigned to an active interface")?;
+    launch(app, address, network::monitor(initial, event, snapshot))
+}
+
+fn launch(
+    app: &Arc<App>,
+    address: SocketAddrV4,
+    monitor: impl Future<Output = OffReason> + Send + 'static,
+) -> Result<Endpoint> {
     let key = tls::load_key(&app.state_dir)?;
-    let (endpoint, tls) = tls::server(address, &key)?;
     let mut runtime = app.lan.lock().unwrap();
+    runtime.reap(app);
     ensure!(!*app.stop.borrow(), "gateway is stopping");
     ensure!(
         runtime.running.is_none(),
         "LAN is already enabled; disable it before changing the address or port"
     );
     let socket = tokio::net::TcpSocket::new_v4()?;
+    // On BSD, SO_REUSEADDR can overlap another process's wildcard listener.
+    #[cfg(target_os = "linux")]
     socket.set_reuseaddr(true)?;
     socket.bind(address.into()).with_context(|| {
-        format!(
-            "could not bind {address}; if the port is in use, select an unused port with --port"
-        )
+        format!("could not bind {address}; if the port is in use, run `beardr-gateway lan enable {} --port <unused-port>`", address.ip())
     })?;
     let listener = socket.listen(proxy::MAX_CONNECTIONS as u32)?;
+    let std::net::SocketAddr::V4(address) = listener.local_addr()? else {
+        unreachable!()
+    };
+    let (endpoint, tls) = tls::server(address, &key)?;
     let (stop, stopped) = watch::channel(());
+    let guard = TaskStop(stop.clone());
     let app = app.clone();
     let live = endpoint.clone();
     let task = tokio::spawn(async move {
+        // Capture before spawn so even abort before the task's first poll signals stop.
         let reason = run(
             listener,
             live,
@@ -227,29 +281,10 @@ async fn start(app: &Arc<App>, address: SocketAddrV4) -> Result<Endpoint> {
             tls,
             stopped.clone(),
             web::router(app.clone()),
-            async move {
-                tokio::select! {
-                    biased;
-                    event = events.changed() => match event {
-                        Ok(()) => OffReason::NetworkChanged,
-                        Err(_) => OffReason::NetworkUnknown,
-                    },
-                    reason = async {
-                        let mut checks = tokio::time::interval(CHECK_INTERVAL);
-                        checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                        loop {
-                            checks.tick().await;
-                            match network::snapshot().await {
-                                Ok(current) if current == initial => (),
-                                Ok(_) => return OffReason::NetworkChanged,
-                                Err(_) => return OffReason::NetworkUnknown,
-                            }
-                        }
-                    } => reason,
-                }
-            },
+            monitor,
         )
         .await;
+        drop(guard);
         let mut runtime = app.lan.lock().unwrap();
         runtime.finish(&app, &stopped, reason);
     });
@@ -259,6 +294,56 @@ async fn start(app: &Arc<App>, address: SocketAddrV4) -> Result<Endpoint> {
         task,
     });
     Ok(endpoint)
+}
+
+struct ConnectionLimits {
+    total: Arc<Semaphore>,
+    peers: HashMap<IpAddr, Weak<Semaphore>>,
+}
+
+impl Default for ConnectionLimits {
+    fn default() -> Self {
+        Self {
+            total: Arc::new(Semaphore::new(proxy::MAX_CONNECTIONS)),
+            peers: HashMap::new(),
+        }
+    }
+}
+
+impl ConnectionLimits {
+    fn admit(&mut self, ip: IpAddr) -> Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)> {
+        let total = self.total.clone().try_acquire_owned().ok()?;
+        let peer = self
+            .peers
+            .get(&ip)
+            .and_then(Weak::upgrade)
+            .unwrap_or_else(|| {
+                self.peers.retain(|_, peer| peer.strong_count() != 0);
+                let peer = Arc::new(Semaphore::new(MAX_CONNECTIONS_PER_IP));
+                self.peers.insert(ip, Arc::downgrade(&peer));
+                peer
+            });
+        Some((total, peer.try_acquire_owned().ok()?))
+    }
+}
+
+fn transient_accept_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+    ) || matches!(
+        error.raw_os_error(),
+        Some(
+            nix::libc::EMFILE
+                | nix::libc::ENFILE
+                | nix::libc::ENOBUFS
+                | nix::libc::ENOMEM
+                | nix::libc::EPROTO
+        )
+    )
 }
 
 async fn run(
@@ -271,13 +356,8 @@ async fn run(
     monitor: impl Future<Output = OffReason>,
 ) -> OffReason {
     // Each connection adds only the listener-owned endpoint and the kernel peer address.
-    let router = router
-        .layer(Extension(ConnectInfo(web::Ingress::Lan)))
-        .layer(middleware::from_fn_with_state(
-            Arc::new(Semaphore::new(proxy::MAX_PENDING_UPGRADES)),
-            proxy::limit_pending_upgrades,
-        ));
-    let connections = Arc::new(Semaphore::new(proxy::MAX_CONNECTIONS));
+    let router = router.layer(Extension(ConnectInfo(web::Ingress::Lan)));
+    let mut connections = ConnectionLimits::default();
     let renewal = tokio::time::sleep(RENEW_INTERVAL);
     tokio::pin!(monitor, renewal);
     loop {
@@ -294,10 +374,18 @@ async fn run(
             }
             accepted = listener.accept() => accepted,
         };
-        let Ok((stream, peer)) = accepted else {
-            return OffReason::ListenerFailed;
+        let (stream, peer) = match accepted {
+            Ok(connection) => connection,
+            Err(error) if transient_accept_error(&error) => {
+                tokio::select! {
+                    biased;
+                    reason = &mut monitor => return reason,
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => continue,
+                }
+            }
+            Err(_) => return OffReason::ListenerFailed,
         };
-        let Ok(permit) = connections.clone().try_acquire_owned() else {
+        let Some(permit) = connections.admit(peer.ip()) else {
             continue;
         };
         let tls = tls.clone();
@@ -329,7 +417,9 @@ pub async fn control(app: &Arc<App>, command: &str) -> Option<String> {
     let line = command.strip_suffix('\n')?;
     let result = match line {
         "lan-status" => {
-            serde_json::to_string(&app.lan.lock().unwrap().status()).map_err(Into::into)
+            let mut runtime = app.lan.lock().unwrap();
+            runtime.reap(app);
+            serde_json::to_string(&runtime.status()).map_err(Into::into)
         }
         "lan-disable" => {
             app.lan.lock().unwrap().disable(app, OffReason::Disabled);
@@ -348,7 +438,8 @@ pub async fn control(app: &Arc<App>, command: &str) -> Option<String> {
                     .await
                 }
                 "lan-code" | "lan-qr" => (|| {
-                    let runtime = app.lan.lock().unwrap();
+                    let mut runtime = app.lan.lock().unwrap();
+                    runtime.reap(app);
                     let Status::On(endpoint) = runtime.status() else {
                         bail!("LAN is disabled")
                     };
@@ -380,7 +471,7 @@ pub async fn status_at(socket: &Path) -> Result<Status> {
 }
 
 pub fn addresses() -> Result<Vec<Ipv4Addr>> {
-    Ok(network::interfaces()?.private_addresses())
+    network::private_addresses()
 }
 
 pub fn confirm(

@@ -1,44 +1,56 @@
 use super::*;
 use tokio::net::TcpStream;
 
-pub(crate) async fn fixture(app: &Arc<App>) -> (Endpoint, tokio::sync::oneshot::Sender<()>) {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let std::net::SocketAddr::V4(address) = listener.local_addr().unwrap() else {
-        unreachable!()
-    };
-    let key = tls::load_key(&app.state_dir).unwrap();
-    let (endpoint, acceptor) = tls::server(address, &key).unwrap();
-    let (stop, stopped) = watch::channel(());
-    let (change, changed) = tokio::sync::oneshot::channel();
-    let app = app.clone();
-    let live = endpoint.clone();
-    let mut runtime = app.lan.lock().unwrap();
-    let owner = Arc::downgrade(&app);
-    let router = web::router(app.clone());
-    let task = tokio::spawn(async move {
-        let reason = run(
-            listener,
-            live,
-            key,
-            acceptor,
-            stopped.clone(),
-            router,
-            async {
-                let _ = changed.await;
-                OffReason::NetworkChanged
-            },
-        )
-        .await;
-        if let Some(app) = owner.upgrade() {
-            app.lan.lock().unwrap().finish(&app, &stopped, reason);
-        }
-    });
-    runtime.running = Some(Running {
-        endpoint: endpoint.clone(),
-        stop,
-        task,
-    });
-    (endpoint, change)
+pub(crate) struct TestNetwork {
+    pub index: Arc<std::sync::atomic::AtomicU32>,
+    pub events: tokio::sync::mpsc::UnboundedSender<Event>,
+    pub snapshots: tokio::sync::mpsc::UnboundedReceiver<u32>,
+}
+
+pub(crate) enum Event {
+    Notification,
+    Failure,
+    Panic,
+}
+
+pub(crate) async fn fixture(app: &Arc<App>) -> (Endpoint, TestNetwork) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use tokio::sync::{mpsc, Mutex};
+    let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
+    let (events, changed) = mpsc::unbounded_channel();
+    let changed = Arc::new(Mutex::new(changed));
+    let (observed, snapshots) = mpsc::unbounded_channel();
+    let index = Arc::new(AtomicU32::new(1));
+    let read_index = index.clone();
+    let endpoint = start_monitored(
+        app,
+        address,
+        move || {
+            let changed = changed.clone();
+            async move {
+                match changed.lock().await.recv().await {
+                    Some(Event::Notification) => Ok(()),
+                    Some(Event::Panic) => panic!("test listener panic"),
+                    Some(Event::Failure) | None => bail!("test network monitor failed"),
+                }
+            }
+        },
+        move || {
+            let index = read_index.load(Ordering::Relaxed);
+            let _ = observed.send(index);
+            std::future::ready(Ok(Some(network::test_snapshot(index))))
+        },
+    )
+    .await
+    .unwrap();
+    (
+        endpoint,
+        TestNetwork {
+            index,
+            events,
+            snapshots,
+        },
+    )
 }
 
 pub(crate) async fn connect(
@@ -73,6 +85,136 @@ fn address_rejects_everything_outside_rfc1918() {
         assert!(private_address(address, DEFAULT_PORT).is_ok(), "{address}");
     }
     assert!(private_address("10.1.2.3", 0).is_err());
+}
+
+#[tokio::test]
+async fn start_checks_assigned_private_address_and_port_through_real_monitor() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = web::tests::app(dir.path(), dir.path().join("herdr.sock"));
+    assert!(start(&app, SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8443))
+        .await
+        .is_err());
+    let addresses = addresses().unwrap();
+    for address in [
+        Ipv4Addr::new(10, 255, 255, 254),
+        Ipv4Addr::new(172, 31, 255, 254),
+    ] {
+        if !addresses.contains(&address) {
+            let error = start(&app, SocketAddrV4::new(address, 8443))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("not assigned"));
+        }
+    }
+    // Opening a port on a real interface is opt-in; routine tests need only loopback.
+    if std::env::var_os("BEARDR_TEST_NATIVE_LAN").is_none() {
+        return;
+    }
+    let ip = addresses
+        .first()
+        .expect("no assigned private IPv4 for native LAN test");
+    let occupied = TcpListener::bind((*ip, 0)).await.unwrap();
+    let std::net::SocketAddr::V4(address) = occupied.local_addr().unwrap() else {
+        unreachable!()
+    };
+    let error = start(&app, address).await.unwrap_err();
+    assert!(error
+        .to_string()
+        .contains(&format!("beardr-gateway lan enable {ip} --port")));
+    drop(occupied);
+    let endpoint = start(&app, address).await.unwrap();
+    let verified = tls::probe(&endpoint).await;
+    app.lan.lock().unwrap().shutdown(&app);
+    verified.unwrap();
+}
+
+#[tokio::test]
+async fn lan_control_client_reads_to_eof_and_rejects_oversized_reply() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ctl.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let server = tokio::spawn(async move {
+        for reply in [vec![b'a'; 4096], vec![b'b'; 4097]] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut stream)
+                .read_line(&mut line)
+                .await
+                .unwrap();
+            assert_eq!(line, "lan-status\n");
+            stream.write_all(&reply[..16]).await.unwrap();
+            tokio::task::yield_now().await;
+            stream.write_all(&reply[16..]).await.unwrap();
+        }
+    });
+    assert_eq!(
+        crate::ask_at(&path, "lan-status").await.unwrap().len(),
+        4096
+    );
+    let error = crate::ask_at(&path, "lan-status").await.unwrap_err();
+    assert!(format!("{error:#}").contains("LAN response too large"));
+    server.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn running_listener_renews_the_certificate_without_changing_its_pin() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = web::tests::app(dir.path(), dir.path().join("herdr.sock"));
+    let (endpoint, _network) = fixture(&app).await;
+    async fn certificate(endpoint: &Endpoint) -> Vec<u8> {
+        connect(endpoint)
+            .await
+            .unwrap()
+            .get_ref()
+            .1
+            .peer_certificates()
+            .unwrap()[0]
+            .to_vec()
+    }
+    let before = certificate(&endpoint).await;
+    tokio::time::advance(RENEW_INTERVAL).await;
+    let after = certificate(&endpoint).await;
+    app.lan.lock().unwrap().shutdown(&app);
+    assert_ne!(before, after);
+}
+
+#[tokio::test]
+async fn lan_times_out_a_tls_client_that_does_not_complete_http_headers() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = tempfile::tempdir().unwrap();
+    let app = web::tests::app(dir.path(), dir.path().join("herdr.sock"));
+    let (endpoint, _network) = fixture(&app).await;
+    let mut stream = connect(&endpoint).await.unwrap();
+    stream
+        .write_all(b"GET /api/build HTTP/1.1\r\nHost: ")
+        .await
+        .unwrap();
+    let result = timeout(
+        proxy::HEADER_TIMEOUT + Duration::from_secs(2),
+        stream.read(&mut [0; 1]),
+    )
+    .await;
+    app.lan.lock().unwrap().shutdown(&app);
+    assert!(!result.unwrap().is_ok_and(|bytes| bytes > 0));
+}
+
+#[test]
+fn connection_limits_hold_until_the_connection_is_dropped() {
+    let mut limits = ConnectionLimits::default();
+    let ip = |id| IpAddr::V4(Ipv4Addr::new(192, 168, 0, id));
+    let mut slots: Vec<_> = (0..MAX_CONNECTIONS_PER_IP)
+        .map(|_| limits.admit(ip(1)).unwrap())
+        .collect();
+    assert!(limits.admit(ip(1)).is_none());
+    for id in 2..=16 {
+        slots.extend((0..MAX_CONNECTIONS_PER_IP).map(|_| limits.admit(ip(id)).unwrap()));
+    }
+    assert_eq!(slots.len(), proxy::MAX_CONNECTIONS);
+    assert!(limits.admit(ip(17)).is_none());
+    drop(slots.pop());
+    assert!(limits.admit(ip(17)).is_some());
 }
 
 #[test]

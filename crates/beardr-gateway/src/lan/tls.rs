@@ -79,7 +79,8 @@ pub fn server(address: SocketAddrV4, key: &KeyPair) -> Result<(Endpoint, TlsAcce
     params.serial_number = Some(rand::random::<u64>().into());
     let cert = params.self_signed(key)?;
     let spki = hex::encode(fingerprint(cert.der())?);
-    let mut tls = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+    let mut tls = ServerConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
         .with_single_cert(
             vec![cert.der().clone()],
@@ -145,10 +146,18 @@ impl ServerCertVerifier for Pinned {
     }
 }
 
+// This crate uses ring without post-quantum key exchange. Select it locally rather
+// than inheriting a process-wide provider installed by another client.
+#[allow(deprecated)]
+fn provider() -> Arc<crypto::CryptoProvider> {
+    Arc::new(crypto::ring::default_provider())
+}
+
 pub(super) fn client(spki: &str) -> Result<TlsConnector> {
     let mut pin = [0; 32];
     hex::decode_to_slice(spki, &mut pin)?;
-    let builder = ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13]);
+    let builder = ClientConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])?;
     let verifier = Arc::new(Pinned {
         spki: pin,
         algorithms: builder.crypto_provider().signature_verification_algorithms,

@@ -54,7 +54,7 @@ fn fake_local_with_status(
     tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() })
 }
 
-fn app(dir: &Path, socket: PathBuf) -> Arc<App> {
+pub(crate) fn app(dir: &Path, socket: PathBuf) -> Arc<App> {
     let app = default_app(dir, socket);
     app.owner_auth.persist(true).unwrap();
     app.owner_auth.publish(true);
@@ -3278,7 +3278,22 @@ mod signed_app {
                 .unwrap();
             rpc_reply(conn, json!({"result":{}})).await;
         });
-        let (endpoint, change) = lan_test::fixture(&app).await;
+        let (endpoint, mut network) = lan_test::fixture(&app).await;
+        for _ in 0..2 {
+            assert_eq!(
+                timeout(Duration::from_secs(2), network.snapshots.recv())
+                    .await
+                    .unwrap(),
+                Some(1)
+            );
+        }
+        network.events.send(lan_test::Event::Notification).unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(2), network.snapshots.recv())
+                .await
+                .unwrap(),
+            Some(1)
+        );
         let mut wrong = endpoint.clone();
         wrong.spki = "00".repeat(32);
         assert!(lan_test::connect(&wrong).await.is_err());
@@ -3321,6 +3336,28 @@ mod signed_app {
             "http",
         );
         assert_eq!(lan_http(&mut http, build).await.status(), StatusCode::OK);
+        let pending: Vec<_> = (0..crate::proxy::MAX_PENDING_UPGRADES)
+            .map(|_| app.lan_app_admission.upgrades.try_acquire().unwrap())
+            .collect();
+        let offer = json(lan_http(&mut http, get_nonce(176)).await, StatusCode::OK).await;
+        let mut blocked = format!("wss://{}/api/ws", endpoint.authority())
+            .into_client_request()
+            .unwrap();
+        blocked.headers_mut().extend(client.headers(
+            "GET",
+            "/api/ws",
+            b"",
+            offer["nonce"].as_str().unwrap(),
+            "ws",
+            0,
+        ));
+        let result =
+            tokio_tungstenite::client_async(blocked, lan_test::connect(&endpoint).await.unwrap())
+                .await;
+        assert!(
+            matches!(result, Err(tokio_tungstenite::tungstenite::Error::Http(ref response)) if response.status() == StatusCode::TOO_MANY_REQUESTS)
+        );
+        drop(pending);
         let mut sockets = Vec::new();
         for (index, path) in [(172, "/api/ws"), (173, "/api/graphics")] {
             let nonce = json(lan_http(&mut http, get_nonce(index)).await, StatusCode::OK).await;
@@ -3390,7 +3427,8 @@ mod signed_app {
             assert_eq!(result["error"]["code"], "app_body_digest_mismatch");
         }
         api.await.unwrap();
-        change.send(()).unwrap();
+        network.index.store(2, std::sync::atomic::Ordering::Relaxed);
+        network.events.send(lan_test::Event::Notification).unwrap();
         timeout(Duration::from_secs(2), conn)
             .await
             .unwrap()
@@ -3420,6 +3458,102 @@ mod signed_app {
         ));
         app.stop.send_replace(true);
         app.terminals.wait_for_exit().await;
+    }
+
+    #[tokio::test]
+    async fn lan_terminates_websockets_on_disable_monitor_failure_and_panic() {
+        use crate::lan::{self, tests as lan_test};
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path(), dir.path().join("herdr.sock"));
+        let ctl = dir.path().join("ctl.sock");
+        let listener = UnixListener::bind(&ctl).unwrap();
+        let server = tokio::spawn(crate::control(
+            listener,
+            app.clone(),
+            "running fixture".into(),
+        ));
+        for (step, trigger) in [
+            None,
+            Some(lan_test::Event::Failure),
+            Some(lan_test::Event::Panic),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (endpoint, network) = lan_test::fixture(&app).await;
+            let lan = lan_router(app.clone(), &endpoint);
+            let secret = crate::ask_at(
+                &ctl,
+                &format!("lan-qr {} {}", endpoint.origin(), endpoint.spki),
+            )
+            .await
+            .unwrap();
+            let mut client = Client::new();
+            client.at(&endpoint);
+            let index = 10 + (step as u8) * 4;
+            let offer = nonce(&lan, &client, index).await;
+            let payload =
+                serde_json::to_vec(&json!({"secret":secret,"public_key":client.spki})).unwrap();
+            let request = client.request("POST", "/api/app/v1/pair", &payload, &offer, "pair");
+            let registration = json(
+                lan.clone().oneshot(request).await.unwrap(),
+                StatusCode::CREATED,
+            )
+            .await;
+            client.token = Some(registration["token"].as_str().unwrap().into());
+            let mut sockets = Vec::new();
+            for (offset, path) in [(1, "/api/ws"), (2, "/api/graphics")] {
+                let offer = nonce(&lan, &client, index + offset).await;
+                let mut request = format!("wss://{}{}", endpoint.authority(), path)
+                    .into_client_request()
+                    .unwrap();
+                request
+                    .headers_mut()
+                    .extend(client.headers("GET", path, b"", &offer, "ws", 0));
+                sockets.push(
+                    tokio_tungstenite::client_async(
+                        request,
+                        lan_test::connect(&endpoint).await.unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .0,
+                );
+            }
+            if let Some(trigger) = trigger {
+                network.events.send(trigger).unwrap();
+            } else {
+                assert_eq!(crate::ask_at(&ctl, "lan-disable").await.unwrap(), "ok");
+            }
+            for mut socket in sockets {
+                timeout(Duration::from_secs(2), async {
+                    while let Some(Ok(message)) = socket.next().await {
+                        if message.is_close() {
+                            break;
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+            }
+            timeout(Duration::from_secs(2), async {
+                loop {
+                    if let lan::Status::Off(reason) = lan::status_at(&ctl).await.unwrap() {
+                        assert!(match step {
+                            0 => matches!(reason, lan::OffReason::Disabled),
+                            1 => matches!(reason, lan::OffReason::NetworkUnknown),
+                            _ => matches!(reason, lan::OffReason::ListenerFailed),
+                        });
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(TcpStream::connect(endpoint.address).await.is_err());
+        }
+        server.abort();
     }
 
     #[tokio::test]
@@ -3499,7 +3633,24 @@ mod signed_app {
                 .unwrap()
                 .into(),
         );
+        let pairing = &app.lan_app_admission.budgets.pairing;
+        let pairing_load: Vec<_> = (1..=16)
+            .map(|id| {
+                pairing
+                    .admit(
+                        IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, id)),
+                        Instant::now(),
+                    )
+                    .unwrap()
+            })
+            .collect();
+        let mut another = Client::new();
+        another.at(&a);
+        assert_eq!(send(another.challenge(91)).await.unwrap().status(), 429);
+        another.token = Some("04".repeat(32));
+        assert_eq!(send(another.challenge(91)).await.unwrap().status(), 429);
         let stale = nonce(&routes, &client, 91).await;
+        drop(pairing_load);
         client.at(&b);
         let moved = lan_router(app.clone(), &b);
         let build = |nonce: &str| client.request("GET", "/api/build", b"", nonce, "http");
@@ -3648,7 +3799,7 @@ mod signed_app {
         let (client, _) = pair_proxy(&app, &proxy, 30).await;
         let now = Instant::now();
         let anonymous: Vec<_> = (0..16)
-            .map(|_| app.proxy_app_admission.admit(None, now).unwrap())
+            .map(|_| app.proxy_app_admission.admit(None, None, now).unwrap())
             .collect();
         let status = |req: Request<Body>| {
             let proxy = proxy.clone();

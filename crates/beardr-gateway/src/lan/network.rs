@@ -1,140 +1,227 @@
 mod events;
 pub use events::Events;
 
-use std::{collections::BTreeSet, net::Ipv4Addr};
+use std::{collections::BTreeSet, net::Ipv4Addr, time::Duration};
 
+#[cfg(any(test, target_os = "macos"))]
+use anyhow::Context;
 use anyhow::{ensure, Result};
 use nix::{
     ifaddrs::getifaddrs,
     net::if_::{if_nametoindex, InterfaceFlags},
 };
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+use super::OffReason;
+
+const DEBOUNCE: Duration = Duration::from_millis(200);
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(1);
+#[cfg(target_os = "linux")]
+const CHECK_INTERVAL: Duration = Duration::from_secs(1);
+// Routing socket notifications are the primary mechanism. Avoid spawning netstat every second.
+#[cfg(target_os = "macos")]
+const CHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Interface {
     name: String,
     index: u32,
     flags: i64,
-    ip: Ipv4Addr,
     netmask: Option<Ipv4Addr>,
 }
 
-#[derive(PartialEq, Eq)]
-pub struct Interfaces(BTreeSet<Interface>);
-
-impl Interfaces {
-    pub fn private_addresses(&self) -> Vec<Ipv4Addr> {
-        self.0
-            .iter()
-            .filter_map(|entry| {
-                (entry.flags & i64::from(InterfaceFlags::IFF_UP.bits()) != 0
-                    && entry.ip.is_private())
-                .then_some(entry.ip)
-            })
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect()
-    }
-}
-
-pub fn interfaces() -> Result<Interfaces> {
+pub fn private_addresses() -> Result<Vec<Ipv4Addr>> {
     let mut result = BTreeSet::new();
     for entry in getifaddrs()? {
-        let Some(address) = entry
+        if let Some(address) = entry
             .address
-            .and_then(|address| address.as_sockaddr_in().map(|addr| addr.ip()))
-        else {
+            .and_then(|addr| addr.as_sockaddr_in().map(|addr| addr.ip()))
+        {
+            if address.is_private() && entry.flags.contains(InterfaceFlags::IFF_UP) {
+                result.insert(address);
+            }
+        }
+    }
+    Ok(result.into_iter().collect())
+}
+
+fn bound_interface(address: Ipv4Addr) -> Result<Option<Interface>> {
+    let mut found = BTreeSet::new();
+    for entry in getifaddrs()? {
+        if !entry.flags.contains(InterfaceFlags::IFF_UP)
+            || entry
+                .address
+                .and_then(|addr| addr.as_sockaddr_in().map(|addr| addr.ip()))
+                != Some(address)
+        {
             continue;
-        };
-        let netmask = entry
-            .netmask
-            .and_then(|mask| mask.as_sockaddr_in().map(|addr| addr.ip()));
+        }
         let flags = entry.flags
-            & (InterfaceFlags::IFF_UP
-                | InterfaceFlags::IFF_RUNNING
+            & (InterfaceFlags::IFF_RUNNING
                 | InterfaceFlags::IFF_LOOPBACK
                 | InterfaceFlags::IFF_POINTOPOINT);
         let index = if_nametoindex(entry.interface_name.as_str())?;
-        result.insert(Interface {
+        found.insert(Interface {
             name: entry.interface_name,
             index,
             flags: i64::from(flags.bits()),
-            ip: address,
-            netmask,
+            netmask: entry
+                .netmask
+                .and_then(|addr| addr.as_sockaddr_in().map(|addr| addr.ip())),
         });
     }
-    Ok(Interfaces(result))
+    ensure!(
+        found.len() <= 1,
+        "LAN address is assigned to more than one active interface"
+    );
+    Ok(found.pop_first())
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Snapshot {
-    interfaces: Interfaces,
-    default_routes: BTreeSet<String>,
+    interface: Interface,
+    default_routes: BTreeSet<(String, String)>,
 }
 
-impl Snapshot {
-    pub fn private_addresses(&self) -> Vec<Ipv4Addr> {
-        self.interfaces.private_addresses()
-    }
-}
-
-fn parse_routes(table: &str, destination: &str, columns: &[usize]) -> Result<BTreeSet<String>> {
-    let mut defaults = BTreeSet::new();
-    for line in table.lines() {
+#[cfg(any(test, target_os = "linux"))]
+fn linux_routes(table: &str) -> Result<BTreeSet<(String, String)>> {
+    ensure!(
+        table.starts_with("Iface\tDestination"),
+        "unrecognized IPv4 routing table"
+    );
+    let mut best = None;
+    let mut routes = BTreeSet::new();
+    for line in table.lines().skip(1) {
         let fields: Vec<_> = line.split_whitespace().collect();
-        if fields.get(columns[0]).copied() == Some(destination) {
-            ensure!(
-                fields.len() > *columns.iter().max().unwrap(),
-                "incomplete IPv4 default route"
-            );
-            defaults.insert(
-                columns
-                    .iter()
-                    .map(|&index| fields[index])
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            );
+        if fields.get(1).copied() != Some("00000000") {
+            continue;
+        }
+        ensure!(fields.len() >= 8, "incomplete IPv4 default route");
+        let flags = u32::from_str_radix(fields[3], 16)?;
+        if flags & 1 == 0 || fields[7] != "00000000" {
+            continue;
+        }
+        let metric: u32 = fields[6].parse()?;
+        if best.is_some_and(|best| metric > best) {
+            continue;
+        }
+        if best != Some(metric) {
+            best = Some(metric);
+            routes.clear();
+        }
+        routes.insert((fields[0].into(), fields[2].into()));
+    }
+    Ok(routes)
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn mac_routes(table: &str) -> Result<BTreeSet<(String, String)>> {
+    let mut lines = table.lines();
+    let columns = lines
+        .find(|line| line.starts_with("Destination"))
+        .context("unrecognized IPv4 routing table")?;
+    let index = |name| {
+        columns
+            .split_whitespace()
+            .position(|field| field == name)
+            .context("missing IPv4 routing table column")
+    };
+    let (gateway, flags, iface) = (index("Gateway")?, index("Flags")?, index("Netif")?);
+    let mut routes = BTreeSet::new();
+    for line in lines {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        if fields.first().copied() != Some("default") {
+            continue;
+        }
+        ensure!(
+            fields.len() > gateway.max(flags).max(iface),
+            "incomplete IPv4 default route"
+        );
+        // An interface-scoped route is not the system-wide default.
+        if fields[flags].contains('U') && !fields[flags].contains('I') {
+            routes.insert((fields[iface].into(), fields[gateway].into()));
         }
     }
-    Ok(defaults)
+    Ok(routes)
 }
 
-pub async fn snapshot() -> Result<Snapshot> {
-    #[cfg(target_os = "linux")]
-    let default_routes = {
-        let table = tokio::fs::read_to_string("/proc/net/route").await?;
-        ensure!(
-            table.starts_with("Iface\tDestination"),
-            "unrecognized IPv4 routing table"
-        );
-        // Destination, interface, gateway, flags, metric and mask. Exclude usage counters.
-        parse_routes(&table, "00000000", &[1, 0, 2, 3, 6, 7])?
-    };
-    #[cfg(target_os = "macos")]
-    let default_routes = {
-        let reply = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            tokio::process::Command::new("/usr/sbin/netstat")
+pub async fn snapshot(address: Ipv4Addr) -> Result<Option<Snapshot>> {
+    tokio::time::timeout(SNAPSHOT_TIMEOUT, async {
+        let Some(interface) = bound_interface(address)? else {
+            return Ok(None);
+        };
+        #[cfg(target_os = "linux")]
+        let default_routes = linux_routes(&tokio::fs::read_to_string("/proc/net/route").await?)?;
+        #[cfg(target_os = "macos")]
+        let default_routes = {
+            let reply = tokio::process::Command::new("/usr/sbin/netstat")
                 .args(["-rn", "-f", "inet"])
                 .env("LC_ALL", "C")
                 .kill_on_drop(true)
-                .output(),
-        )
-        .await??;
-        let table = std::str::from_utf8(&reply.stdout)?;
-        ensure!(
-            reply.status.success() && table.lines().any(|line| line.starts_with("Destination")),
-            "could not read IPv4 routing table"
-        );
-        // Destination, gateway, flags and interface; ignore expiry counters.
-        parse_routes(table, "default", &[0, 1, 2, 3])?
-    };
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let default_routes =
-        anyhow::bail!("LAN network monitoring is supported on Linux and macOS only");
-    Ok(Snapshot {
-        interfaces: interfaces()?,
-        default_routes,
+                .output()
+                .await?;
+            ensure!(reply.status.success(), "could not read IPv4 routing table");
+            mac_routes(std::str::from_utf8(&reply.stdout)?)?
+        };
+        Ok(Some(Snapshot {
+            interface,
+            default_routes,
+        }))
     })
+    .await?
+}
+
+pub(super) async fn monitor<E, S>(
+    initial: Snapshot,
+    mut event: impl FnMut() -> E,
+    mut snapshot: impl FnMut() -> S,
+) -> OffReason
+where
+    E: std::future::Future<Output = Result<()>>,
+    S: std::future::Future<Output = Result<Option<Snapshot>>>,
+{
+    let mut checks = tokio::time::interval(CHECK_INTERVAL);
+    checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        let recheck = tokio::select! {
+            biased;
+            event = event() => match event {
+                Ok(()) => true,
+                Err(_) => return OffReason::NetworkUnknown,
+            },
+            _ = checks.tick() => false,
+        };
+        if recheck {
+            // Drain bursts without extending the deadline or overlooking a broken event source.
+            let deadline = tokio::time::sleep(DEBOUNCE);
+            tokio::pin!(deadline);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut deadline => break,
+                    event = event() => if event.is_err() { return OffReason::NetworkUnknown; },
+                }
+            }
+            checks.reset();
+        }
+        match snapshot().await {
+            Ok(Some(current)) if current == initial => (),
+            Ok(_) => return OffReason::NetworkChanged,
+            Err(_) => return OffReason::NetworkUnknown,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn test_snapshot(index: u32) -> Snapshot {
+    Snapshot {
+        interface: Interface {
+            name: "fixture".into(),
+            index,
+            flags: 0,
+            netmask: None,
+        },
+        default_routes: BTreeSet::new(),
+    }
 }
 
 #[cfg(test)]
@@ -142,20 +229,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_routes_include_gateway_and_interface_but_not_counters() {
-        let linux = |value| parse_routes(value, "00000000", &[1, 0, 2, 3, 6, 7]).unwrap();
-        let mac = |value| parse_routes(value, "default", &[0, 1, 2, 3]).unwrap();
-        let before = "eth0 00000000 0100000A 0003 1 2 0 00000000";
+    fn compare_active_default_route_identity_not_metadata() {
+        let linux = |rows: &str| linux_routes(&format!("Iface\tDestination\n{rows}")).unwrap();
+        let before = linux("eth0 00000000 0100000A 0003 1 2 0 00000000");
+        assert_eq!(before, linux("eth0 00000000 0100000A 0003 0 0 1 00000000\neth1 00000000 0200000A 0003 0 0 5 00000000"));
+        assert_ne!(before, linux("eth0 00000000 0200000A 0003 0 0 0 00000000"));
+        let mac = |rows: &str| {
+            mac_routes(&format!("Destination Gateway Flags Netif Expire\n{rows}")).unwrap()
+        };
+        let before = mac("default 10.0.0.1 UGScg en0 777");
         assert_eq!(
-            linux(before),
-            linux("eth0 00000000 0100000A 0003 0 0 0 00000000")
+            before,
+            mac("default 10.0.0.1 UGScg en0 776\ndefault 10.0.0.2 UGScIg awdl0 10")
         );
-        assert_ne!(
-            linux(before),
-            linux("eth0 00000000 0200000A 0003 0 0 0 00000000")
-        );
-        let before = "default 10.0.0.1 UGScg en0 777";
-        assert_eq!(mac(before), mac("default 10.0.0.1 UGScg en0 776"));
-        assert_ne!(mac(before), mac("default 10.0.0.1 UGScg en1 777"));
+        assert_ne!(before, mac("default 10.0.0.1 UGScg en1 777"));
     }
 }

@@ -71,6 +71,7 @@ impl Events {
 #[cfg(target_os = "linux")]
 fn relevant(mut messages: &[u8]) -> Result<bool> {
     const HEADER: usize = 16;
+    let mut changed = false;
     while !messages.is_empty() {
         ensure!(messages.len() >= HEADER, "short netlink header");
         let len = u32::from_ne_bytes(messages[..4].try_into().unwrap()) as usize;
@@ -81,13 +82,13 @@ fn relevant(mut messages: &[u8]) -> Result<bool> {
         let kind = u16::from_ne_bytes(messages[4..6].try_into().unwrap());
         match kind {
             libc::RTM_NEWLINK | libc::RTM_DELLINK | libc::RTM_NEWADDR | libc::RTM_DELADDR => {
-                return Ok(true)
+                changed = true;
             }
             libc::RTM_NEWROUTE | libc::RTM_DELROUTE => {
                 // struct rtmsg begins with family and destination prefix length.
                 ensure!(len >= HEADER + 12, "short netlink route");
                 if messages[HEADER] == libc::AF_INET as u8 && messages[HEADER + 1] == 0 {
-                    return Ok(true);
+                    changed = true;
                 }
             }
             kind if i32::from(kind) == libc::NLMSG_OVERRUN
@@ -99,7 +100,7 @@ fn relevant(mut messages: &[u8]) -> Result<bool> {
         }
         messages = &messages[len.next_multiple_of(4).min(messages.len())..];
     }
-    Ok(false)
+    Ok(changed)
 }
 
 #[cfg(target_os = "macos")]

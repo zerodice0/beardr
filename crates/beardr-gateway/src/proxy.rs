@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpSocket, UnixListener},
-    sync::{watch, OwnedSemaphorePermit, Semaphore},
+    sync::{watch, Semaphore},
     task::JoinHandle,
 };
 
@@ -430,14 +430,14 @@ pub(crate) struct Connection {
     stream: Option<Box<dyn Stream>>,
     read_closed: Closed,
     write_closed: Closed,
-    _permit: OwnedSemaphorePermit,
+    _permit: Box<dyn Send>,
 }
 
 impl Connection {
     pub(crate) fn new(
         stream: Box<dyn Stream>,
         stop: &watch::Receiver<()>,
-        permit: OwnedSemaphorePermit,
+        permit: impl Send + 'static,
     ) -> Self {
         fn closed(mut stop: watch::Receiver<()>) -> Closed {
             Some(Box::pin(async move {
@@ -448,7 +448,7 @@ impl Connection {
             stream: Some(stream),
             read_closed: closed(stop.clone()),
             write_closed: closed(stop.clone()),
-            _permit: permit,
+            _permit: Box::new(permit),
         }
     }
 }

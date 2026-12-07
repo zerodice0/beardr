@@ -148,6 +148,8 @@ async fn signed(app: &App, req: Request, next: Next) -> Result<Response, Failure
     let now = Instant::now();
     let mut source_permit = None;
     let mut proxy_permit = None;
+    let mut lan_permit = None;
+    let mut _lan_upgrade = None;
     let binding = match path {
         PathKind::Tailscale => {
             source_permit = Some(
@@ -177,14 +179,32 @@ async fn signed(app: &App, req: Request, next: Next) -> Result<Response, Failure
                 .extensions
                 .get::<crate::lan::Peer>()
                 .ok_or(Failure::Unauthorized)?;
-            source_permit = Some(
+            let binding = Binding::Lan {
+                spki: peer.listener.spki.clone(),
+            };
+            let device = app
+                .app_auth
+                .lock()
+                .unwrap()
+                .admission_device(&signed, &binding);
+            lan_permit = Some(
                 app.lan_app_admission
-                    .admit(peer.ip, now)
+                    .budgets
+                    .admit(device.as_ref().ok().cloned().flatten(), Some(peer.ip), now)
                     .ok_or(Failure::Limited(1))?,
             );
-            Binding::Lan {
-                spki: peer.listener.spki.clone(),
+            let device = device?;
+            if signed.route == Route::Socket {
+                // Only a token matching a LAN registration can spend an upgrade slot.
+                device.ok_or(Failure::Unauthorized)?;
+                _lan_upgrade = Some(
+                    app.lan_app_admission
+                        .upgrades
+                        .try_acquire()
+                        .map_err(|_| Failure::Limited(1))?,
+                );
             }
+            binding
         }
         PathKind::Proxy => {
             let binding = Binding::Proxy {
@@ -197,7 +217,7 @@ async fn signed(app: &App, req: Request, next: Next) -> Result<Response, Failure
                 .admission_device(&signed, &binding)?;
             proxy_permit = Some(
                 app.proxy_app_admission
-                    .admit(device, now)
+                    .admit(device, None, now)
                     .ok_or(Failure::Limited(1))?,
             );
             binding
@@ -254,7 +274,7 @@ async fn signed(app: &App, req: Request, next: Next) -> Result<Response, Failure
     if signed.route != Route::Image {
         signed.verify_digest(&bytes)?;
     }
-    drop((source_permit, proxy_permit));
+    drop((source_permit, proxy_permit, lan_permit));
     match signed.route {
         Route::Challenge => {
             let auth = (scope.device.is_none()).then(|| app.auth.lock().unwrap());

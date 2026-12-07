@@ -51,8 +51,8 @@ use app_dispatch::GatewayAccess;
 pub struct App {
     pub app_auth: Mutex<Apps>,
     pub app_admission: IdentityLimit,
-    pub lan_app_admission: IdentityLimit,
-    pub proxy_app_admission: ProxyAppAdmission,
+    pub lan_app_admission: LanAppAdmission,
+    pub proxy_app_admission: AppAdmission<()>,
     pub auth: Mutex<Auth>,
     pub lan: Mutex<crate::lan::Runtime>,
     pub proxy: Mutex<crate::proxy::Runtime>,
@@ -287,12 +287,12 @@ impl<K: Eq + Hash + Clone> IdentityLimit<K> {
     }
 }
 
-pub struct ProxyAppAdmission {
-    pairing: IdentityLimit<String>,
+pub struct AppAdmission<K> {
+    pairing: IdentityLimit<K>,
     registered: IdentityLimit<String>,
 }
 
-impl Default for ProxyAppAdmission {
+impl<K> Default for AppAdmission<K> {
     fn default() -> Self {
         // Give pairing its own share of the listener's budget. Only a matching
         // registered token can spend the reserved share, not a claimed address.
@@ -307,11 +307,41 @@ impl Default for ProxyAppAdmission {
     }
 }
 
-impl ProxyAppAdmission {
-    fn admit(&self, device: Option<String>, now: Instant) -> Option<IdentityPermit<'_, String>> {
+enum AppAdmissionPermit<'a, K: Eq + Hash> {
+    Registered { _permit: IdentityPermit<'a, String> },
+    Pairing { _permit: IdentityPermit<'a, K> },
+}
+
+impl<K: Eq + Hash + Clone> AppAdmission<K> {
+    fn admit(
+        &self,
+        device: Option<String>,
+        peer: Option<K>,
+        now: Instant,
+    ) -> Option<AppAdmissionPermit<'_, K>> {
         match device {
-            Some(id) => self.registered.admit(id, now),
-            None => self.pairing.admit_with_key(None, now),
+            Some(id) => self
+                .registered
+                .admit(id, now)
+                .map(|_permit| AppAdmissionPermit::Registered { _permit }),
+            None => self
+                .pairing
+                .admit_with_key(peer, now)
+                .map(|_permit| AppAdmissionPermit::Pairing { _permit }),
+        }
+    }
+}
+
+pub struct LanAppAdmission {
+    budgets: AppAdmission<IpAddr>,
+    upgrades: tokio::sync::Semaphore,
+}
+
+impl Default for LanAppAdmission {
+    fn default() -> Self {
+        Self {
+            budgets: AppAdmission::default(),
+            upgrades: tokio::sync::Semaphore::new(crate::proxy::MAX_PENDING_UPGRADES),
         }
     }
 }
