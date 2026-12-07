@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.MotionEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -33,6 +34,8 @@ import io.github.zerodice0.beardr.connection.GatewayFailure
 import io.github.zerodice0.beardr.connection.HostIdentity
 import io.github.zerodice0.beardr.connection.HostRemoval
 import io.github.zerodice0.beardr.connection.Pane
+import io.github.zerodice0.beardr.connection.PaneCatalog
+import io.github.zerodice0.beardr.connection.PaneRefresh
 import io.github.zerodice0.beardr.connection.Pairing
 import io.github.zerodice0.beardr.connection.PairingInput
 import io.github.zerodice0.beardr.connection.QrResult
@@ -45,6 +48,7 @@ import io.github.zerodice0.beardr.diagnostics.Diagnostic
 import io.github.zerodice0.beardr.diagnostics.Diagnostics
 import io.github.zerodice0.beardr.diagnostics.Stage
 import io.github.zerodice0.beardr.push.AndroidPush
+import io.github.zerodice0.beardr.storage.DeferredPaneRestore
 import io.github.zerodice0.beardr.storage.IdentityStore
 import io.github.zerodice0.beardr.storage.LastPane
 import io.github.zerodice0.beardr.storage.launchPaneTarget
@@ -72,6 +76,7 @@ class MainActivity : ComponentActivity() {
     private var manualExternal = false
     private var pairing: PairingInput? = null
     private var pendingLaunch: Intent? = null
+    private var started = false
     private var resumed by mutableStateOf(false)
     private val work = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var terminal: TerminalScreen
@@ -95,7 +100,10 @@ class MainActivity : ComponentActivity() {
     private lateinit var keys: KeyPreferences
     private var gateway: Gateway? = null
     private var currentHost: HostIdentity? = null
-    private var panes by mutableStateOf(emptyList<Pane>())
+    private var catalog by mutableStateOf(PaneCatalog())
+    private var paneRefresh: PaneRefresh? = null
+    private var pendingPush: LastPane? = null
+    private var deferredRestore: DeferredPaneRestore? = null
     private var epoch = 0
     private var addAddress: HostIdentity? = null
     private val steps = mutableStateMapOf<Stage, Diagnostic>()
@@ -139,12 +147,11 @@ class MainActivity : ComponentActivity() {
         launchTask = work.launch {
             savedHosts = withContext(Dispatchers.IO) { store.hosts() }
             if (receiveLink(launch)) return@launch
-            val target = withContext(Dispatchers.IO) {
-                launchPaneTarget(notification = push.tap(launch), remembered = store.rememberedPane())
-            }
-            if (target?.exact == true) setIntent(Intent(Intent.ACTION_MAIN))
+            val (notification, remembered) = withContext(Dispatchers.IO) { push.tap(launch) to store.rememberedPane() }
+            val target = launchPaneTarget(notification, remembered)
+            if (notification != null) setIntent(Intent(Intent.ACTION_MAIN))
             val host = target?.gateway(savedHosts)
-            if (host != null) connect(host, null, target) else showHosts()
+            if (host != null) connect(host, null, restore = remembered, notification = notification) else showHosts()
         }
     }
 
@@ -168,7 +175,14 @@ class MainActivity : ComponentActivity() {
                 if (receiveLink(intent)) return@launch
                 val target = withContext(Dispatchers.IO) { push.tap(intent) } ?: return@launch
                 setIntent(Intent(Intent.ACTION_MAIN))
-                target.gateway(savedHosts)?.let { connect(it, null, target) }
+                val host = target.gateway(savedHosts) ?: return@launch
+                if (route == Route.TERMINAL && host == currentHost) {
+                    pendingPush = target
+                    if (started) {
+                        if (target.find(catalog.panes) != null) applyPendingPush()
+                        else refreshPanes()
+                    }
+                } else connect(host, null, notification = target)
             }
         }
     }
@@ -195,6 +209,7 @@ class MainActivity : ComponentActivity() {
 
     private fun navigate(next: Route) {
         if (route == Route.TERMINAL && next != Route.TERMINAL) {
+            clearPaneRefresh()
             terminal.close(); previous = null; selected = null; drawer = false; agentPicker = false
         }
         if (next != Route.CONFIRM) pairing = null
@@ -207,8 +222,16 @@ class MainActivity : ComponentActivity() {
 
     private fun clearConnection() {
         epoch++
+        clearPaneRefresh()
         gateway?.close(); gateway = null; currentHost = null
-        panes = emptyList()
+        catalog = PaneCatalog()
+    }
+
+    private fun clearPaneRefresh() {
+        paneRefresh?.close()
+        paneRefresh = null
+        pendingPush = null
+        deferredRestore = null
     }
 
     private fun showHosts() {
@@ -408,8 +431,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun connect(host: HostIdentity, input: PairingInput?, restore: LastPane? = null, previousHost: HostIdentity? = null) {
+    private fun connect(host: HostIdentity, input: PairingInput?, restore: LastPane? = null,
+        previousHost: HostIdentity? = null, notification: LastPane? = null) {
         if (!requireLanSupport(host)) return
+        val startedAt = SystemClock.elapsedRealtime()
+        val autoOpen = restore != null || notification != null
         navigate(Route.DIAGNOSIS)
         clearConnection()
         val ticket = epoch
@@ -436,9 +462,9 @@ class MainActivity : ComponentActivity() {
             runOnUiThread {
                 if (ticket != epoch || isDestroyed) return@runOnUiThread
                 running = false; ready = result.isSuccess
-                panes = result.getOrDefault(emptyList())
+                catalog = result.getOrElse { PaneCatalog() }
                 if (ready) push.refresh(host, recentCheckOk = true, connected = true)
-                if (restore == null) {
+                if (!autoOpen) {
                     if (!ready) { client.close(); gateway = null; currentHost = null }
                     if (client.oldRegistrationRevocationUnconfirmed) {
                         setStatus("app_revoke_unconfirmed", "기기 목록에서 이전 등록을 해지하세요")
@@ -449,10 +475,7 @@ class MainActivity : ComponentActivity() {
                     showHosts()
                     if (error != null) setStatus(error.code!!, error.guidance.orEmpty())
                 } else {
-                    val pane = restore.select(panes)
-                    if (pane != null) showTerminal(pane, restoring = true)
-                    else if (restore.exact) { navigate(Route.TERMINAL); drawer = true }
-                    else openWorkbench()
+                    enterWorkbench(restore ?: store.rememberedPane(), notification, startedAt, restoring = true)
                 }
             }
         }
@@ -460,16 +483,49 @@ class MainActivity : ComponentActivity() {
 
     private fun showDiagnosis() { if (route != Route.DIAGNOSIS) navigate(Route.DIAGNOSIS) }
 
-    private fun openWorkbench() {
-        val first = currentHost?.let { host -> store.rememberedPane()?.takeIf { it.gateway(listOf(host)) != null } }
-            ?.select(panes) ?: panes.firstOrNull { it.selectable }
+    private fun openWorkbench() = enterWorkbench(store.rememberedPane(), null, SystemClock.elapsedRealtime(), restoring = false)
+
+    private fun enterWorkbench(remembered: LastPane?, notification: LastPane?, startedAt: Long, restoring: Boolean) {
+        if (route != Route.DIAGNOSIS) return
+        val client = gateway ?: return
+        val host = currentHost ?: return
+        val target = remembered?.takeIf { it.gateway(listOf(host)) != null }
+        val pushed = notification?.find(catalog.panes)
+        pendingPush = notification?.takeIf { pushed == null }
+        deferredRestore = target?.takeIf { pushed == null && it.hostId != "local" && !catalog.allows(it.hostId) }
+            ?.let { DeferredPaneRestore(it, startedAt) }
+        val restored = pushed ?: target?.find(catalog.panes)
+        val first = restored ?: catalog.panes.firstOrNull { it.selectable }
         if (first == null) {
             navigate(Route.TERMINAL)
             drawer = true
-        } else showTerminal(first, openPanel = true)
+        } else showTerminal(first, restoring = restoring && restored != null, openPanel = !restoring || restored == null)
+        if (route != Route.TERMINAL) return
+
+        paneRefresh = PaneRefresh(work, catalog, client::listPanes, client::listHosts) { next, freshPanes ->
+            catalog = next
+            selected = next.updateSelection(selected)
+            if (started) {
+                applyPendingPush()
+                deferredRestore?.take(if (freshPanes) next.panes else emptyList(), SystemClock.elapsedRealtime())
+                    ?.let { showTerminal(it, updatePanels = false) }
+            }
+        }.also { if (started) it.start(refreshNow = pendingPush != null) }
     }
 
-    private fun showTerminal(pane: Pane, restoring: Boolean = false, openPanel: Boolean = false) {
+    private fun choosePane(pane: Pane) {
+        val latest = catalog.find(pane)?.takeIf { it.selectable } ?: return
+        deferredRestore = null
+        showTerminal(latest)
+    }
+
+    private fun applyPendingPush() {
+        val target = pendingPush ?: return
+        pendingPush = null
+        target.find(catalog.panes)?.let(::choosePane)
+    }
+
+    private fun showTerminal(pane: Pane, restoring: Boolean = false, openPanel: Boolean = false, updatePanels: Boolean = true) {
         val client = gateway ?: return
         val host = currentHost ?: return
         if (!pane.selectable) return
@@ -485,8 +541,10 @@ class MainActivity : ComponentActivity() {
                 terminal.open(client, pane, viewed = { store.remember(host, pane.host, pane.id) },
                     initialFailure = if (restoring) ::failure else null)
             }
-            drawer = openPanel
-            agentPicker = false
+            if (updatePanels) {
+                drawer = openPanel
+                agentPicker = false
+            }
         } catch (_: LinkageError) {
             selected = null
             failure("native_link", "네이티브 라이브러리를 불러오지 못했습니다.")
@@ -496,14 +554,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun refreshPanes() {
-        val client = gateway ?: return
-        val ticket = epoch
-        work.launch {
-            val updated = runCatching { client.list(null) {} }.getOrNull() ?: return@launch
-            if (ticket == epoch && route == Route.TERMINAL) panes = updated
-        }
-    }
+    private fun refreshPanes() { paneRefresh?.refresh() }
 
     private fun showSettings() { terminal.closeEditor(); settings = true }
 
@@ -598,8 +649,7 @@ class MainActivity : ComponentActivity() {
         val client = gateway
         val bindingHost = selected?.host
         val bindingScope = currentHost?.let { host -> bindingHost?.let { "${host.origin}:$it" } }
-        val activePane = selected?.let { p -> panes.firstOrNull { it.host == p.host && it.terminal == p.terminal } ?: p }
-        val pi = KeyProfile.forPane(activePane) == KeyProfile.PI
+        val pi = KeyProfile.forPane(selected) == KeyProfile.PI
         var bindingPath by remember(bindingScope) { mutableStateOf(bindingScope?.let(keys::bindingPath).orEmpty()) }
         var refresh by remember(bindingScope) { mutableIntStateOf(0) }
         var handledRefresh by remember(bindingScope) { mutableIntStateOf(0) }
@@ -646,13 +696,13 @@ class MainActivity : ComponentActivity() {
                 Route.CONFIRM -> pairing?.let { input -> ConfirmPair(input, { connect(input.host, input) }, ::back) }
                 Route.HELP -> Install(::back)
                 Route.DIAGNOSIS -> Diagnosis(steps, running, ready, ::openWorkbench, ::share, ::showHosts, showNotice)
-                Route.TERMINAL -> Workbench(terminal, keys, selected, previous, panes, drawer && !settings, agentPicker && !settings,
+                Route.TERMINAL -> Workbench(terminal, keys, selected, previous, catalog.visiblePanes, drawer && !settings, agentPicker && !settings,
                     toggleDrawer = {
                         terminal.closeEditor()
                         drawer = !drawer
                         if (drawer) refreshPanes()
                     }, closeDrawer = { drawer = false }, openAgents = { terminal.closeEditor(); agentPicker = true; refreshPanes() },
-                    closeAgents = { agentPicker = false }, choose = { showTerminal(it) }, settings = ::showSettings, notice = showNotice,
+                    closeAgents = { agentPicker = false }, choose = ::choosePane, settings = ::showSettings, notice = showNotice,
                     bindings = bindings, covered = settings || dialog != null, images = rememberImageAttachment(terminal, selected))
             }
             if (settings) Box(Modifier.fillMaxSize().background(Ink.bezel)) {
@@ -683,8 +733,19 @@ class MainActivity : ComponentActivity() {
         return super.dispatchTouchEvent(event)
     }
 
-    override fun onStart() { super.onStart(); if (route != Route.DEMO) terminal.foreground() }
-    override fun onStop() { if (route != Route.DEMO) terminal.background(); super.onStop() }
+    override fun onStart() {
+        super.onStart()
+        started = true
+        if (route != Route.DEMO) terminal.foreground()
+        paneRefresh?.start()
+    }
+
+    override fun onStop() {
+        started = false
+        paneRefresh?.stop()
+        if (route != Route.DEMO) terminal.background()
+        super.onStop()
+    }
     override fun onPause() { resumed = false; if (route != Route.DEMO) terminal.pause(); super.onPause() }
     override fun onResume() {
         super.onResume()

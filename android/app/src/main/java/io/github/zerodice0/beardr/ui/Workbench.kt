@@ -146,7 +146,11 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
         val wide = maxWidth >= 600.dp
         val drawerWidth = (maxWidth - 48.dp).coerceIn(0.dp, 320.dp)
         val current = pane?.let { p -> panes.firstOrNull { it.identity == p.identity } ?: p }
-        val siblings = if (current == null) emptyList() else panes.filter { it.group == current.group }
+        val reachable = panes.filter { it.selectable }
+        val siblings = if (current != null && reachable.any { it.identity == current.identity }) {
+            reachable.filter { it.group == current.group }
+        } else emptyList()
+        val recent = previous?.let { prior -> reachable.firstOrNull { it.identity == prior.identity && it.identity != current?.identity } }
         val profile = KeyProfile.forPane(current)
         val caps = keys.bars[profile].orEmpty()
         val enabled = pane != null && terminal.inputReady
@@ -179,11 +183,11 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
         }
         Row(Modifier.fillMaxSize()) {
             if (rail) {
-                Panel(264.dp, current, previous, panes, choose, openAgents, settings, demo = exitDemo != null)
+                Panel(264.dp, current, recent, panes, choose, openAgents, settings, demo = exitDemo != null)
                 Box(Modifier.fillMaxHeight().width(1.dp).background(Ink.seam))
             }
             Column(Modifier.weight(1f).fillMaxHeight()) {
-                Header(current, previous, siblings, !rail, toggleDrawer, choose, exitDemo)
+                Header(current, recent, siblings, !rail, toggleDrawer, choose, exitDemo)
                 if (current != null && siblings.size > 1) ChipStrip(siblings, current, choose)
                 Box(Modifier.weight(1f).fillMaxWidth().background(Ink.screen)) {
                     val overlays = remember { TerminalOverlays() }
@@ -268,7 +272,7 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
             Box(Modifier.fillMaxSize().background(Ink.curtain).clickable(remember { MutableInteractionSource() }, null,
                 onClickLabel = "pane 목록 닫기", onClick = closeDrawer))
             Row {
-                Panel(drawerWidth, current, previous, panes, choose, openAgents, settings, closeDrawer, demo = exitDemo != null)
+                Panel(drawerWidth, current, recent, panes, choose, openAgents, settings, closeDrawer, demo = exitDemo != null)
                 Box(Modifier.fillMaxHeight().width(1.dp).background(Ink.edge))
             }
         }
@@ -646,10 +650,18 @@ private fun AgentPicker(panes: List<Pane>, current: Pane?, choose: (Pane) -> Uni
     val allMachine = "모든 머신"; val allProject = "모든 프로젝트"; val allState = "모든 상태"
     val sorts = listOf("주의 필요순", "머신별 최근 상태 변경순")
     var term by remember { mutableStateOf("") }
-    var machine by remember { mutableStateOf(allMachine) }
-    var project by remember { mutableStateOf(allProject) }
+    var machineFilter by remember { mutableStateOf(allMachine) }
+    var projectFilter by remember { mutableStateOf(allProject) }
     var state by remember { mutableStateOf(allState) }
     var sort by remember { mutableStateOf(sorts.first()) }
+    val machines = listOf(allMachine) + agents.map { display(it.machine) }.distinct()
+    val projects = listOf(allProject) + agents.map { display(it.project.ifEmpty { it.place }) }.distinct()
+    val machine = machineFilter.takeIf { it in machines } ?: allMachine
+    val project = projectFilter.takeIf { it in projects } ?: allProject
+    SideEffect {
+        machineFilter = machine
+        projectFilter = project
+    }
     val urgency = listOf("blocked", "working", "done", "idle", "unknown")
     val matches = agents.filter { p -> (machine == allMachine || display(p.machine) == machine) &&
         (project == allProject || display(p.project.ifEmpty { p.place }) == project) &&
@@ -666,8 +678,8 @@ private fun AgentPicker(panes: List<Pane>, current: Pane?, choose: (Pane) -> Uni
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Field("이름 검색", term, { term = it })
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Select("머신", machine, listOf(allMachine) + agents.map { display(it.machine) }.distinct(), Modifier.weight(1f)) { machine = it }
-                Select("프로젝트", project, listOf(allProject) + agents.map { display(it.project.ifEmpty { it.place }) }.distinct(), Modifier.weight(1f)) { project = it }
+                Select("머신", machine, machines, Modifier.weight(1f)) { machineFilter = it }
+                Select("프로젝트", project, projects, Modifier.weight(1f)) { projectFilter = it }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Select("상태", state, listOf(allState) + stateNames.values, Modifier.weight(1f)) { state = it }

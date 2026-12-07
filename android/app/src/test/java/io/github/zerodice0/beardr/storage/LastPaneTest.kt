@@ -32,6 +32,19 @@ class LastPaneTest {
         assertEquals(first, target.select(listOf(exact.copy(selectable = false), first)))
     }
 
+    @Test fun deferredRestoreWaitsForTheExactRemotePaneAndOnlySelectsItOnce() {
+        val remote = target.copy(hostId = wrongHost.host)
+        val restore = DeferredPaneRestore(remote, startedAt = 1_000L)
+        assertNull(restore.take(listOf(first, wrongHost.copy(selectable = false)), now = 5_000L))
+        assertEquals(wrongHost, restore.take(listOf(first, wrongHost), now = 30_999L))
+        assertNull(restore.take(listOf(wrongHost), now = 30_999L))
+    }
+
+    @Test fun deferredRestoreExpiresAtThirtySeconds() {
+        val restore = DeferredPaneRestore(target.copy(hostId = wrongHost.host), startedAt = 1_000L)
+        assertNull(restore.take(listOf(wrongHost), now = 31_000L))
+    }
+
     @Test fun notificationTargetTakesPrecedence() {
         val notification = target.copy(paneId = first.id, exact = true)
         assertEquals(notification, launchPaneTarget(notification, target))

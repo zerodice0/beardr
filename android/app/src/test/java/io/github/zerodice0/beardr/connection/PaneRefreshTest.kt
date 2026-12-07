@@ -1,0 +1,187 @@
+package io.github.zerodice0.beardr.connection
+
+import java.io.IOException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.*
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class PaneRefreshTest {
+    private val local = PaneHost("local", "local", stale = false, platform = "linux")
+    private val remote = PaneHost("ssh:box", "connecting", stale = true, platform = "")
+    private val pane = Pane("local", "term", "First", "wk:p1", agent = "pi", agentStatus = "working")
+
+    @Test fun localOnlyRefreshesEveryTenSeconds() = runTest {
+        var requests = 0
+        PaneRefresh(backgroundScope, PaneCatalog(hosts = listOf(local)), { requests++; emptyList() }, { listOf(local) }, { _, _ -> }).use {
+            it.start(refreshNow = false)
+            advanceTimeBy(9_999)
+            runCurrent()
+            assertEquals(0, requests)
+            advanceTimeBy(1)
+            runCurrent()
+            assertEquals(1, requests)
+            advanceTimeBy(10_000)
+            runCurrent()
+            assertEquals(2, requests)
+        }
+    }
+
+    @Test fun configuredRemoteWithoutAnyPanesRefreshesEveryFiveSecondsAndChangesWhenRemoved() = runTest {
+        var requests = 0
+        var hosts = listOf(local, remote)
+        PaneRefresh(backgroundScope, PaneCatalog(hosts = hosts), { requests++; emptyList() }, { hosts }, { _, _ -> }).use {
+            it.start(refreshNow = false)
+            advanceTimeBy(4_999)
+            runCurrent()
+            assertEquals(0, requests)
+            advanceTimeBy(1)
+            runCurrent()
+            assertEquals(1, requests)
+            hosts = listOf(local)
+            advanceTimeBy(5_000)
+            runCurrent()
+            assertEquals(2, requests)
+            advanceTimeBy(9_999)
+            runCurrent()
+            assertEquals(2, requests)
+            advanceTimeBy(1)
+            runCurrent()
+            assertEquals(3, requests)
+        }
+    }
+
+    @Test fun stoppingDisablesBothTimedAndManualReadsAndStartingReadsImmediately() = runTest {
+        var requests = 0
+        PaneRefresh(backgroundScope, PaneCatalog(hosts = listOf(local)), { requests++; emptyList() }, { listOf(local) }, { _, _ -> }).use {
+            it.start()
+            runCurrent()
+            assertEquals(1, requests)
+            it.stop()
+            it.refresh()
+            advanceTimeBy(60_000)
+            runCurrent()
+            assertEquals(1, requests)
+            it.start()
+            runCurrent()
+            assertEquals(2, requests)
+        }
+    }
+
+    @Test fun timerManualRequestAndForegroundEntryDoNotOverlapAnInFlightRead() = runTest {
+        var paneRequests = 0
+        var hostRequests = 0
+        val releasePanes = CompletableDeferred<Unit>()
+        val releaseHosts = CompletableDeferred<Unit>()
+        val hosts = listOf(local, remote)
+        PaneRefresh(backgroundScope, PaneCatalog(hosts = hosts), {
+            paneRequests++
+            releasePanes.await()
+            emptyList()
+        }, {
+            hostRequests++
+            releaseHosts.await()
+            hosts
+        }, { _, _ -> }).use {
+            it.start()
+            advanceTimeBy(5_000)
+            runCurrent()
+            assertEquals(1, paneRequests)
+            it.refresh()
+            it.stop()
+            it.start()
+            releasePanes.complete(Unit)
+            runCurrent()
+            assertEquals(1, paneRequests)
+            assertEquals(1, hostRequests)
+            it.refresh()
+            advanceTimeBy(5_000)
+            runCurrent()
+            assertEquals(1, paneRequests)
+            releaseHosts.complete(Unit)
+            runCurrent()
+            it.refresh()
+            runCurrent()
+            assertEquals(2, paneRequests)
+            assertEquals(2, hostRequests)
+        }
+    }
+
+    @Test fun closingWorkbenchCancelsTheInFlightReadAndRejectsLaterRefreshes() = runTest {
+        var requests = 0
+        var hostRequests = 0
+        var updates = 0
+        val release = CompletableDeferred<Unit>()
+        val refresh = PaneRefresh(backgroundScope, PaneCatalog(hosts = listOf(local)), {
+            requests++
+            release.await()
+            emptyList()
+        }, { hostRequests++; listOf(local) }, { _, _ -> updates++ })
+        refresh.start()
+        runCurrent()
+        assertEquals(1, requests)
+        refresh.close()
+        release.complete(Unit)
+        refresh.start()
+        refresh.refresh()
+        advanceTimeBy(30_000)
+        runCurrent()
+        assertEquals(1, requests)
+        assertEquals(0, hostRequests)
+        assertEquals(0, updates)
+    }
+
+    @Test fun failedPaneReadRetainsLastListButSuccessfulEmptyReadClearsIt() = runTest {
+        val initial = PaneCatalog(listOf(pane), listOf(local, remote))
+        var result: Pair<PaneCatalog, Boolean>? = null
+        var fail = true
+        PaneRefresh(backgroundScope, initial, {
+            if (fail) throw IOException("list failed")
+            emptyList()
+        }, { listOf(local) }, { list, fresh -> result = list to fresh }).use {
+            it.start()
+            runCurrent()
+            assertEquals(initial.panes, result!!.first.panes)
+            assertFalse(result!!.first.hasRemote)
+            assertFalse(result!!.second)
+            fail = false
+            it.refresh()
+            runCurrent()
+            assertTrue(result!!.first.panes.isEmpty())
+            assertTrue(result!!.second)
+        }
+    }
+
+    @Test fun hostLookupFailureDoesNotDiscardFreshPaneDataOrAllowUnverifiedRemoteSelection() = runTest {
+        val fresh = pane.copy(label = "Renamed")
+        val remotePane = pane.copy(host = remote.id)
+        var result: PaneCatalog? = null
+        PaneRefresh(backgroundScope, PaneCatalog(listOf(pane), listOf(local, remote)), { listOf(fresh, remotePane) },
+            { throw IOException("host lookup failed") }, { list, _ -> result = list }).use {
+            it.start()
+            runCurrent()
+            assertEquals(listOf(fresh.label), result!!.visiblePanes.map { it.label })
+            assertFalse(result!!.allows(remote.id))
+            assertFalse(result!!.hasRemote)
+            assertTrue(result!!.allows(local.id))
+        }
+    }
+
+    @Test fun missingCurrentPaneLeavesLastKnownHeadingAndDoesNotSelectAnyOtherPane() {
+        val fresh = pane.copy(label = "Renamed", agent = "codex", agentStatus = "done")
+        val other = fresh.copy(terminal = "other-term")
+        val refreshed = PaneCatalog(listOf(fresh), listOf(local)).updateSelection(pane)!!
+        assertEquals("Renamed", refreshed.label)
+        assertEquals("codex", refreshed.agent)
+        assertEquals("done", refreshed.agentStatus)
+
+        val afterClose = PaneCatalog(listOf(other), listOf(local))
+        assertNull(afterClose.find(refreshed))
+        assertSame(refreshed, afterClose.updateSelection(refreshed))
+        assertEquals(listOf("other-term"), afterClose.visiblePanes.map { it.terminal })
+    }
+}

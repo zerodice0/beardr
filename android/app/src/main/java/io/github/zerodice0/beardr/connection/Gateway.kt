@@ -118,7 +118,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
 
     private fun Request.Builder.authenticated(): Request = tag(SignedWrite::class.java, SignedWrite()).build()
 
-    suspend fun list(input: PairingInput?, notify: (Diagnostic) -> Unit): List<Pane> = withContext(Dispatchers.IO) {
+    internal suspend fun list(input: PairingInput?, notify: (Diagnostic) -> Unit): PaneCatalog = withContext(Dispatchers.IO) {
         var stage = Stage.DNS
         try {
             val monitor = object : EventListener() {
@@ -160,46 +160,14 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                 if (!HEX.matches(JSONObject(body(it, 4096)).optString("id"))) throw versionFailure()
             }
             notify(Diagnostic(Stage.VERSION)); stage = Stage.HERDR
-            val panes = request("/api/panes").use {
-                expectResponse(it, Stage.HERDR)
-                val entries = JSONArray(body(it, 2 * 1024 * 1024))
-                List(entries.length()) { i ->
-                    val item = entries.getJSONObject(i)
-                    val machine = item.getJSONObject("host")
-                    val workspace = item.optJSONObject("workspace")
-                    val tab = item.optJSONObject("tab")
-                    Pane(machine.getString("id"), item.getString("terminalId"), item.getString("label"),
-                        item.getString("paneId"), machine = machine.optString("label", machine.getString("id")),
-                        workspace = workspace?.optString("label").orEmpty(), workspaceId = workspace?.optString("id").orEmpty(),
-                        tab = tab?.optString("label").orEmpty(), tabId = tab?.optString("id").orEmpty(),
-                        agent = item.optString("agent"), agentStatus = item.optString("agentStatus"),
-                        summary = item.optString("summary"), color = item.optString("color"),
-                        project = workspace?.optString("repoName").orEmpty(),
-                        linkedWorktree = workspace?.optJSONObject("worktree")?.optBoolean("isLinkedWorktree") == true,
-                        stateChange = item.optLong("stateChangeSeq"), fullLabel = item.optString("fullLabel"),
-                        cwdName = item.optString("cwdName"))
-                }
-            }
-            val hosts = request("/api/hosts").use {
-                expectResponse(it, Stage.HERDR)
-                val entries = JSONArray(body(it, 256 * 1024))
-                List(entries.length(), entries::getJSONObject)
-            }
-            val selectableHosts = hosts.mapNotNull { host ->
-                val status = host.optString("status")
-                host.getString("id").takeIf { host.opt("stale") == false && (status == "local" || status == "connected") }
-            }.toSet()
-            val byId = hosts.associateBy { it.getString("id") }
-            val listed = panes.map { pane ->
-                val machine = byId[pane.host]
-                pane.copy(selectable = pane.host in selectableHosts, hostStatus = machine?.optString("status").orEmpty(),
-                    hostPlatform = machine?.optString("platform").orEmpty())
-            }
-            if (listed.none { it.selectable } && hosts.any { it.optString("status") == "local_unavailable" }) {
+            val panes = request("/api/panes").use(::parsePanes)
+            val hosts = request("/api/hosts").use(::parseHosts)
+            val catalog = PaneCatalog(panes, hosts)
+            if (catalog.panes.none { it.selectable } && hosts.any { it.status == "local_unavailable" }) {
                 throw GatewayFailure("herdr_unavailable", "호스트에서 herdr 세션이 실행 중인지 확인하세요.")
             }
             notify(Diagnostic(Stage.HERDR))
-            listed
+            catalog
         } catch (error: Exception) {
             if (error is CancellationException) throw error
             val failure = (if (host.fingerprint != null) lanTransportFailure(error) else null) ?: when (error) {
@@ -222,6 +190,46 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             else if (failure.code in setOf("device_key_unavailable", "credential_store_failed", "app_repair_required")) stage = Stage.AUTH
             notify(Diagnostic(stage, failure.code, failure.guidance, failure.httpStatus))
             throw failure
+        }
+    }
+
+    // A connected client has already checked its session and gateway version. Poll only the list APIs.
+    internal suspend fun listPanes(): List<Pane> = withContext(Dispatchers.IO) {
+        send(http, builder("/api/panes").authenticated()).use(::parsePanes)
+    }
+
+    internal suspend fun listHosts(): List<PaneHost> = withContext(Dispatchers.IO) {
+        send(http, builder("/api/hosts").authenticated()).use(::parseHosts)
+    }
+
+    private fun parsePanes(response: Response): List<Pane> {
+        expectResponse(response, Stage.HERDR)
+        val entries = JSONArray(body(response, 2 * 1024 * 1024))
+        return List(entries.length()) { i ->
+            val item = entries.getJSONObject(i)
+            val machine = item.getJSONObject("host")
+            val workspace = item.optJSONObject("workspace")
+            val tab = item.optJSONObject("tab")
+            Pane(machine.getString("id"), item.getString("terminalId"), item.getString("label"),
+                item.getString("paneId"), machine = machine.optString("label", machine.getString("id")),
+                workspace = workspace?.optString("label").orEmpty(), workspaceId = workspace?.optString("id").orEmpty(),
+                tab = tab?.optString("label").orEmpty(), tabId = tab?.optString("id").orEmpty(),
+                agent = item.optString("agent"), agentStatus = item.optString("agentStatus"),
+                summary = item.optString("summary"), color = item.optString("color"),
+                project = workspace?.optString("repoName").orEmpty(),
+                linkedWorktree = workspace?.optJSONObject("worktree")?.optBoolean("isLinkedWorktree") == true,
+                stateChange = item.optLong("stateChangeSeq"), fullLabel = item.optString("fullLabel"),
+                cwdName = item.optString("cwdName"))
+        }
+    }
+
+    private fun parseHosts(response: Response): List<PaneHost> {
+        expectResponse(response, Stage.HERDR)
+        val entries = JSONArray(body(response, 256 * 1024))
+        return List(entries.length()) { i ->
+            val host = entries.getJSONObject(i)
+            PaneHost(host.getString("id"), host.optString("status"), host.opt("stale") != false,
+                host.optString("platform"))
         }
     }
 

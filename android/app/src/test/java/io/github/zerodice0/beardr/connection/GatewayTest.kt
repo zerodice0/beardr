@@ -155,7 +155,7 @@ class GatewayTest {
             next("""[{"id":"local","status":"local","stale":false}]""")
             val input = if (field == "secret") Pairing.scan("${host.origin}/#pair=$value")!! else Pairing.manual(host.origin, value)!!
             val diagnostics = mutableListOf<Diagnostic>()
-            assertEquals(listOf(Pane("local", "t1", "test", "w1:p1", hostStatus = "local")), gateway.list(input, diagnostics::add))
+            assertEquals(listOf(Pane("local", "t1", "test", "w1:p1", hostStatus = "local")), gateway.list(input, diagnostics::add).panes)
             assertEquals(Stage.entries, diagnostics.map { it.stage })
             val challenge = server.takeRequest(2, SECONDS)!!
             assertEquals(AppSignature.CHALLENGE, challenge.path)
@@ -317,9 +317,26 @@ class GatewayTest {
             {"id":"ssh:first","status":"connected","stale":false},
             {"id":"ssh:second","status":"connected","stale":false}
         ]""")
-        val panes = gateway.list(Pairing.manual(host.origin, "012345")!!) {}
+        val panes = gateway.list(Pairing.manual(host.origin, "012345")!!) {}.panes
         assertEquals(order, panes.map { it.host })
         assertEquals(listOf("ssh:second", "ssh:first"), panes.filter { it.selectable }.map { it.host })
+    }
+
+    @Test fun listRefreshUsesOnlyPaneAndHostEndpointsAfterConnection() = Fixture.run {
+        nextSession()
+        next("""{"id":"${"a".repeat(64)}"}""")
+        next("[]")
+        next("[]")
+        gateway.list(null) {}
+        assertEquals(listOf("/api/session", "/api/build", "/api/panes", "/api/hosts"), List(4) { takeProtected()?.path })
+        next("""[{"host":{"id":"local"},"paneId":"p1","terminalId":"t1","label":"Renamed"}]""")
+        next("""[{"id":"local","status":"local","stale":false},{"id":"ssh:remote","status":"connecting","stale":true}]""")
+        val listing = PaneCatalog(gateway.listPanes(), gateway.listHosts())
+        assertEquals("Renamed", listing.panes.single().label)
+        assertTrue(listing.hasRemote)
+        assertFalse(listing.allows("ssh:remote"))
+        assertEquals("/api/panes", takeProtected()?.path)
+        assertEquals("/api/hosts", takeProtected()?.path)
     }
 
     @Test fun diagnosesUnknownStatusAndKnownCredentialErrorAtAuthentication() {
