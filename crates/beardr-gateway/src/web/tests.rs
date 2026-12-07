@@ -224,17 +224,21 @@ async fn proxy_web_pairing_build_probe_and_cookie_never_need_localapi() {
         .lock()
         .unwrap()
         .issue_qr_for(PathKind::Proxy, now, Some(ORIGIN.into()));
-    let response = router
-        .clone()
-        .oneshot(
+    let post_pair = |payload: Value| {
+        router.clone().oneshot(
             req("POST", "/api/devices/pair", OWNER)
                 .header("origin", ORIGIN)
                 .header("content-type", "application/json")
-                .body(Body::from(json!({"secret":qr}).to_string()))
+                .body(Body::from(payload.to_string()))
                 .unwrap(),
         )
-        .await
-        .unwrap();
+    };
+    let closed = post_pair(json!({"code":"123456"})).await.unwrap();
+    assert_eq!(closed.status(), StatusCode::FORBIDDEN);
+    let closed_body = to_bytes(closed.into_body(), 1024).await.unwrap();
+    let closed: Value = serde_json::from_slice(&closed_body).unwrap();
+    assert_eq!(closed["error"]["code"], "pairing_not_open");
+    let response = post_pair(json!({"secret":qr})).await.unwrap();
     assert_eq!(response.status(), 204);
     let set_cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
     assert!(set_cookie.starts_with("__Host-beardr_device="));
@@ -417,6 +421,42 @@ async fn build_probe_is_bound_to_the_instance_one_use_and_expires() {
             .status(),
         StatusCode::NOT_FOUND
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn unauthenticated_web_json_has_a_body_deadline_on_proxy_and_serve() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(dir.path(), dir.path().join("no-herdr.sock"));
+    for router in [proxy_test_router(app.clone()), tailscale_test_router(app)] {
+        for (method, path) in [
+            ("POST", "/api/devices/pair"),
+            ("POST", "/api/machines/remote/share"),
+            ("POST", "/api/push/subscribe"),
+            ("DELETE", "/api/push/subscribe"),
+        ] {
+            let input =
+                futures_util::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b"{"))])
+                    .chain(futures_util::stream::pending());
+            let started = time::Instant::now();
+            let response = router
+                .clone()
+                .oneshot(
+                    req(method, path, GUEST)
+                        .header("origin", ORIGIN)
+                        .header("content-type", "application/json")
+                        .body(Body::from_stream(input))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(started.elapsed(), Duration::from_secs(2));
+            assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+            assert_eq!(response.headers()[header::CONNECTION], "close");
+            let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
+            let result: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(result["error"]["code"], "request_body_timeout");
+        }
+    }
 }
 
 #[tokio::test]

@@ -16,17 +16,17 @@ use axum::{
     body::{to_bytes, Body, Bytes},
     extract::{
         ws::{CloseFrame, Message, WebSocket},
-        ConnectInfo, DefaultBodyLimit, Extension, FromRequestParts, Path, Query, State,
-        WebSocketUpgrade,
+        ConnectInfo, DefaultBodyLimit, Extension, FromRequest, FromRequestParts, Path, Query,
+        Request, State, WebSocketUpgrade,
     },
-    http::{header, request::Parts, HeaderMap, HeaderValue, StatusCode, Uri},
+    http::{header, request::Parts, HeaderMap, HeaderValue, StatusCode, Uri, Version},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
     Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
-use serde::Deserialize;
+use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 use tokio::{
     sync::watch,
@@ -76,6 +76,35 @@ pub struct App {
 }
 
 type Shared = Arc<App>;
+
+const AUTH_BODY_TIMEOUT: Duration = Duration::from_secs(2);
+
+// Small JSON bodies are extracted before the handler decides whether to trust
+// the caller. Bound the entire read, not the time between individual chunks.
+struct TimedJson<T>(T);
+
+impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for TimedJson<T> {
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let version = req.version();
+        match timeout(AUTH_BODY_TIMEOUT, Json::<T>::from_request(req, state)).await {
+            Ok(result) => result
+                .map(|Json(value)| Self(value))
+                .map_err(IntoResponse::into_response),
+            Err(_) => {
+                let mut response = error(StatusCode::REQUEST_TIMEOUT, "request_body_timeout");
+                // Do not keep an HTTP/1 connection whose body is incomplete.
+                if matches!(version, Version::HTTP_10 | Version::HTTP_11) {
+                    response
+                        .headers_mut()
+                        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+                }
+                Err(response)
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum Ingress {
@@ -705,7 +734,7 @@ struct Pair {
 async fn pair(
     State(app): State<Shared>,
     request: IngressRequest,
-    Json(input): Json<Pair>,
+    TimedJson(input): TimedJson<Pair>,
 ) -> Response {
     if !request.same_origin() {
         return forbidden();
@@ -927,7 +956,7 @@ async fn machine_share(
     State(app): State<Shared>,
     request: IngressRequest,
     Path(id): Path<String>,
-    Json(input): Json<ConfirmShare>,
+    TimedJson(input): TimedJson<ConfirmShare>,
 ) -> Response {
     if !request.same_origin() {
         return forbidden();
@@ -1041,7 +1070,7 @@ struct PushSubscribe {
 async fn push_subscribe(
     State(app): State<Shared>,
     request: IngressRequest,
-    Json(input): Json<PushSubscribe>,
+    TimedJson(input): TimedJson<PushSubscribe>,
 ) -> Response {
     let (device, access) = match push_device(&app, &request).await {
         Ok(result) => result,
@@ -1102,7 +1131,7 @@ struct PushUnsubscribe {
 async fn push_unsubscribe(
     State(app): State<Shared>,
     request: IngressRequest,
-    Json(input): Json<PushUnsubscribe>,
+    TimedJson(input): TimedJson<PushUnsubscribe>,
 ) -> Response {
     let (device, access) = match push_device(&app, &request).await {
         Ok(result) => result,

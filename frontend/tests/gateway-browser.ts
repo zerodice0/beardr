@@ -618,7 +618,14 @@ await withGateway(evidence, async ({ origin, issueCode, issueQr, revokeQr, issue
     assert.equal(new URL(mobile.url()).hash, '');
     assert.equal(await mobile.getByRole('button', { name: '기기 연결' }).isEnabled(), true);
     await mobile.locator('#pair-code').fill(code === '000000' ? '111111' : '000000');
-    await mobile.getByRole('button', { name: '기기 연결' }).click();
+    const pairButton = mobile.getByRole('button', { name: '기기 연결' });
+    await mobile.route(pairEndpoint, route => route.fulfill({
+      status: 403, json: { error: { code: 'pairing_not_open' } },
+    }), { times: 1 });
+    await pairButton.click();
+    await mobile.getByText('호스트에서 새 QR이나 직접 입력 코드를 발급한 뒤 다시 시도하세요.').waitFor();
+    assert.equal(await pairButton.isEnabled(), true);
+    await pairButton.click();
     await mobile.getByText('코드가 틀렸습니다. 4회 더 시도할 수 있습니다.').waitFor();
     await mobile.screenshot({ path: `${evidence}pair-390x844.png` });
     // A QR is not a manual code attempt; do not wait out the manual backoff.

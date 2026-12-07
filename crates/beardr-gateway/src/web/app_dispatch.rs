@@ -202,8 +202,7 @@ async fn signed(app: &App, req: Request, next: Next) -> Result<Response, Failure
         } else {
             0
         };
-        let body_deadline = Duration::from_secs(if path == PathKind::Proxy { 2 } else { 5 });
-        let bytes = timeout(body_deadline, read(body, limit, false))
+        let bytes = timeout(AUTH_BODY_TIMEOUT, read(body, limit, false))
             .await
             .map_err(|_| Failure::Invalid)??;
         (bytes, Body::empty())

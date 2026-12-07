@@ -44,6 +44,13 @@
 
 Serve 적용 뒤 HTTPS 확인만 실패했다면 QR이나 직접 입력 코드는 발급하지 않지만, Tailscale에 적용된 Serve 설정은 그대로 남습니다. 수정한 뒤 **beardr: Phone setup**을 다시 열면 기존 경로를 먼저 검사합니다. 추가한 리스너를 지우려면 `tailscale serve status`로 대상을 확인한 다음 해당 포트에만 `tailscale serve --https=<포트> off`를 실행하세요. 다른 리스너까지 지우는 `reset`은 실행하지 마세요.
 
+## 웹 페어링
+
+| HTTP 상태·코드 | 뜻과 해결 방법 |
+| --- | --- |
+| `403 pairing_not_open` | 이 주소에서 직접 입력 코드가 발급되지 않았거나 만료됐습니다. 호스트에서 새 QR이나 직접 입력 코드를 발급한 뒤 다시 시도하세요. |
+| `408 request_body_timeout` | 게이트웨이가 요청 본문을 2초 내에 받지 못했습니다. 연결 상태를 확인하고 다시 시도하세요. 이 제한은 웹 페어링뿐 아니라 머신 공유 설정, 웹 푸시 구독·해지 요청에도 적용됩니다. |
+
 ## Android 앱
 
 Android는 성공한 단계를 `dns_ok`, `tcp_ok`, `tls_ok`, `auth_ok`, `version_ok`, `herdr_ok`로 기록합니다. 알려지지 않은 응답은 본문을 공유하지 않고 HTTP 상태만 남깁니다. `herdr_unavailable`은 herdr 세션에 연결할 수 없다는 뜻이며, 위의 `herdr_version_unsupported`와 다릅니다.

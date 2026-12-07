@@ -14,7 +14,7 @@ use std::{
 use anyhow::{bail, ensure, Context, Result};
 use axum::{
     extract::{ConnectInfo, Request, State},
-    http::{header, StatusCode},
+    http::{header, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     Extension, Router,
@@ -366,7 +366,10 @@ async fn limit_pending_upgrades(
     req: Request,
     next: Next,
 ) -> Response {
-    if !req.headers().contains_key(header::UPGRADE) {
+    if req.method() != Method::GET
+        || !matches!(req.uri().path(), "/api/ws" | "/api/graphics")
+        || !req.headers().contains_key(header::UPGRADE)
+    {
         return next.run(req).await;
     }
     // Keep upgrades bounded until routing has accepted or rejected authentication.
@@ -780,7 +783,7 @@ mod tests {
     use tokio::{io::AsyncReadExt, net::UnixStream, time::timeout};
 
     use crate::auth::{Credential, WebBinding, COOKIE_NAME};
-    use axum::{body::Body, routing::get};
+    use axum::body::Body;
     use futures_util::StreamExt;
     use tokio::{io::AsyncWriteExt, net::TcpStream};
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -961,10 +964,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn proxy_closes_incomplete_pairing_body_after_deadline() {
+        let (_dir, app, setup) = fixture(false);
+        app.proxy
+            .lock()
+            .unwrap()
+            .apply(&app, Some(setup.clone()))
+            .unwrap();
+        let mut stream = dial(&setup, &app.state_dir).await;
+        stream.write_all(b"POST /api/devices/pair HTTP/1.1\r\nHost: example.test\r\nOrigin: https://example.test\r\nContent-Type: application/json\r\nContent-Length: 18\r\n\r\n{").await.unwrap();
+        let mut response = Vec::new();
+        timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        let response = String::from_utf8(response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 408 "));
+        assert!(response.contains("request_body_timeout"));
+        app.proxy.lock().unwrap().shutdown();
+    }
+
+    #[tokio::test]
     async fn proxy_limits_pending_upgrades_but_not_plain_requests() {
         let permits = Arc::new(Semaphore::new(MAX_PENDING_UPGRADES));
         let router = Router::new()
-            .route("/", get(|| async { StatusCode::NO_CONTENT }))
+            .fallback(|| async { StatusCode::NO_CONTENT })
             .layer(middleware::from_fn_with_state(
                 permits.clone(),
                 limit_pending_upgrades,
@@ -972,16 +996,31 @@ mod tests {
         let pending = permits
             .try_acquire_many(MAX_PENDING_UPGRADES as u32)
             .unwrap();
-        let upgrade = || {
+        let upgrade = |method, path| {
             Request::builder()
+                .method(method)
+                .uri(path)
                 .header(header::UPGRADE, "websocket")
                 .body(Body::empty())
                 .unwrap()
         };
-        assert_eq!(
-            router.clone().oneshot(upgrade()).await.unwrap().status(),
-            429
-        );
+        for (method, path, status) in [
+            (Method::GET, "/api/ws", 429),
+            (Method::GET, "/api/graphics", 429),
+            (Method::POST, "/api/devices/pair", 204),
+            (Method::POST, "/api/ws", 204),
+            (Method::GET, "/", 204),
+        ] {
+            assert_eq!(
+                router
+                    .clone()
+                    .oneshot(upgrade(method, path))
+                    .await
+                    .unwrap()
+                    .status(),
+                status
+            );
+        }
         assert_eq!(
             router
                 .clone()
@@ -992,7 +1031,14 @@ mod tests {
             204
         );
         drop(pending);
-        assert_eq!(router.oneshot(upgrade()).await.unwrap().status(), 204);
+        assert_eq!(
+            router
+                .oneshot(upgrade(Method::GET, "/api/ws"))
+                .await
+                .unwrap()
+                .status(),
+            204
+        );
     }
 
     #[test]
