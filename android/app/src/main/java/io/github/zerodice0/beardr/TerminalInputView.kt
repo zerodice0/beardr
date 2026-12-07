@@ -75,6 +75,8 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
         addView(selection.button, LayoutParams(-2, -2))
     }
     var dismissDpadOnTap: (() -> Boolean)? = null
+    var keyLatches: () -> Set<String> = { emptySet() }
+    var keyNotice: (String?) -> Unit = {}
     fun clearSelection() { removeCallbacks(hold); selection.clear(); tap = null }
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
@@ -231,19 +233,26 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
 
     override fun performClick(): Boolean { super.performClick(); showKeyboard(); return true }
     fun sendKey(key: String, raw: String? = null) {
-        fun send() = if (raw == null) emitKey(key) else onText(raw)
-        connection?.externalInput(::send) ?: send()
+        fun send(action: () -> Unit) { connection?.externalInput(action) ?: action() }
+        when (val input = resolveTerminalKey(key, raw)) {
+            is TerminalKeyInput.Text -> send { emitText(input.value) }
+            is TerminalKeyInput.Chord -> send { emitKey(input.value) }
+            is TerminalKeyInput.Notice -> keyNotice(input.message)
+        }
     }
-    private fun emitKey(key: String) = onKeys(key)
+
+    private fun emitKey(key: String) { keyNotice(null); onKeys(key) }
+    private fun emitText(text: String) { keyNotice(null); onText(text) }
+
     private fun handleKey(event: KeyEvent): Boolean {
         if (event.action == KeyEvent.ACTION_UP) return true
         if (event.action != KeyEvent.ACTION_DOWN) return false
-        val key = when (event.keyCode) {
+        val editor = connection
+        val composing = editor?.isComposing() == true
+        val code = event.keyCode
+        val key = when (code) {
             KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> "enter"
-            KeyEvent.KEYCODE_DEL -> {
-                if (connection?.preedit()?.isNotEmpty() == true) { connection?.deleteSurroundingTextInCodePoints(1, 0); return true }
-                "backspace"
-            }
+            KeyEvent.KEYCODE_DEL -> "backspace"
             KeyEvent.KEYCODE_FORWARD_DEL -> "delete"
             KeyEvent.KEYCODE_TAB -> "tab"
             KeyEvent.KEYCODE_ESCAPE -> "esc"
@@ -251,14 +260,42 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
             KeyEvent.KEYCODE_DPAD_DOWN -> "down"
             KeyEvent.KEYCODE_DPAD_LEFT -> "left"
             KeyEvent.KEYCODE_DPAD_RIGHT -> "right"
-            KeyEvent.KEYCODE_C -> if (event.isCtrlPressed) "ctrl+c" else null
+            KeyEvent.KEYCODE_MOVE_HOME -> "home"
+            KeyEvent.KEYCODE_MOVE_END -> "end"
+            KeyEvent.KEYCODE_PAGE_UP -> "pageup"
+            KeyEvent.KEYCODE_PAGE_DOWN -> "pagedown"
+            KeyEvent.KEYCODE_INSERT -> "insert"
+            KeyEvent.KEYCODE_CLEAR -> "clear"
+            in KeyEvent.KEYCODE_F1..KeyEvent.KEYCODE_F12 -> "f${code - KeyEvent.KEYCODE_F1 + 1}"
             else -> null
         }
-        if (key != null) { sendKey(key); return true }
+        if (key == "backspace" && composing && editor != null) {
+            return editor.deleteSurroundingTextInCodePoints(1, 0)
+        }
+        val native = buildSet {
+            if (event.isCtrlPressed) add("ctrl")
+            if (event.isAltPressed) add("alt")
+            if (event.isShiftPressed) add("shift")
+            if (event.isMetaPressed) add("super")
+        }
+        fun unicode(cp: Int) = if (cp > 0 && Character.isValidCodePoint(cp)) String(Character.toChars(cp)) else null
         val cp = event.unicodeChar
-        if (cp <= 0 || !Character.isValidCodePoint(cp)) return false
-        val text = String(Character.toChars(cp))
-        connection?.commitText(text, 1) ?: onText(text)
+        val text = unicode(cp)
+        val layoutText = unicode(event.getUnicodeChar(event.metaState and
+            (KeyEvent.META_SHIFT_MASK or KeyEvent.META_CAPS_LOCK_ON or KeyEvent.META_NUM_LOCK_ON)))
+        val letter = if (code in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z) ('a' + (code - KeyEvent.KEYCODE_A)).toString() else null
+        // Android has no AltGraph flag. A distinct printable Right Alt mapping
+        // belongs to the hardware layout, not the terminal shortcut handler.
+        val altGraph = event.metaState and KeyEvent.META_ALT_RIGHT_ON != 0 && text != null &&
+            !Character.isISOControl(cp) && text != layoutText
+        val held = keyLatches()
+        val shortcutText = text?.takeUnless { Character.isISOControl(cp) } ?: layoutText
+        if (!composing && physicalClipboardKey(shortcutText, held, native)) return false
+        val chord = physicalInputChord(key, shortcutText, letter, held, native, composing, altGraph)
+        if (chord != null || key != null) { sendKey(chord ?: key.orEmpty()); return true }
+        if (text == null || Character.isISOControl(cp)) return false
+        // This is already a physical key decision, not a new IME commit.
+        editor?.commitHardwareText(text) ?: emitText(text)
         return true
     }
     override fun dispatchKeyEvent(event: KeyEvent): Boolean = handleKey(event) || super.dispatchKeyEvent(event)
@@ -288,6 +325,7 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
         }
         override fun getEditable(): Editable = buffer
         override fun getHandler(): Handler = Handler(Looper.getMainLooper())
+        fun isComposing() = getComposingSpanStart(buffer) >= 0
         fun preedit(): String {
             val start = getComposingSpanStart(buffer)
             return if (start >= 0 && getComposingSpanEnd(buffer) > start) buffer.substring(start, getComposingSpanEnd(buffer)) else ""
@@ -414,13 +452,10 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
             // The physical cursor stays at the end of the known suffix. An edit
             // inside it rewrites only the changed suffix, one BS per codepoint.
             repeat(Character.codePointCount(delivered, common, delivered.length) + unknownBefore) {
-                onKeys("backspace")
+                emitKey("backspace")
             }
-            repeat(unknownAfter) { onKeys("delete") }
-            if (common < target.length) {
-                val suffix = target.substring(common)
-                onText(suffix)
-            }
+            repeat(unknownAfter) { emitKey("delete") }
+            if (common < target.length) emitText(target.substring(common))
             delivered = target
         }
 
@@ -508,13 +543,17 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
 
         override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean = edit {
             val value = text?.toString().orEmpty()
-            if (value == "\n" || value == "\r\n") {
-                if (!duplicate("commit", "\n")) submitLine()
-                return@edit true
+            val enter = value == "\n" || value == "\r\n"
+            if (duplicate("commit", if (enter) "\n" else value)) return@edit true
+            val chord = softTextChord(value, keyLatches(), isComposing())
+            when {
+                chord != null -> { sendKey(chord); true }
+                enter -> { submitLine(); true }
+                else -> commitReplacement(value, newCursorPosition)
             }
-            if (duplicate("commit", value)) return@edit true
-            commitReplacement(value, newCursorPosition)
         }
+
+        fun commitHardwareText(value: String): Boolean = edit { commitReplacement(value, 1) }
 
         private fun submitLine() {
             finishComposingText()
@@ -582,6 +621,13 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
         private fun delete(before: Int, after: Int, points: Boolean): Boolean = edit {
             if (before < 0 || after < 0) return@edit false
             if (before == 0 && after == 0) return@edit true
+            val key = when {
+                before == 1 && after == 0 -> "backspace"
+                before == 0 && after == 1 -> "delete"
+                else -> null
+            }
+            val chord = key?.let { softKeyChord(it, keyLatches(), isComposing()) }
+            if (chord != null) { sendKey(chord); return@edit true }
             val left = minOf(Selection.getSelectionStart(buffer), Selection.getSelectionEnd(buffer))
             val right = maxOf(Selection.getSelectionStart(buffer), Selection.getSelectionEnd(buffer))
             val availableBefore = if (points) Character.codePointCount(buffer, submittedEnd, left) else left - submittedEnd
@@ -602,7 +648,10 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
 
         override fun sendKeyEvent(event: KeyEvent): Boolean = handleKey(event)
         override fun performEditorAction(editorAction: Int): Boolean = edit {
-            if (!duplicate("action", "\n")) submitLine()
+            if (!duplicate("action", "\n")) {
+                val chord = softKeyChord("enter", keyLatches(), isComposing())
+                if (chord != null) sendKey(chord) else submitLine()
+            }
             true
         }
         override fun closeConnection() {

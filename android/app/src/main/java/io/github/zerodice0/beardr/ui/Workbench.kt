@@ -145,12 +145,13 @@ internal fun Workbench(terminal: TerminalScreen, keys: KeyPreferences, pane: Pan
         val caps = keys.bars[profile].orEmpty()
         val enabled = pane != null && terminal.inputReady
         var held by remember(pane?.identity, profile, enabled, keys.collapsed) { mutableStateOf(emptySet<String>()) }
+        var keyNotice by remember(pane?.identity, enabled) { mutableStateOf<String?>(null) }
         LaunchedEffect(caps) { held = retainKeyBarLatches(held, caps) }
         val dpadAvailable = enabled && !keys.collapsed && caps.any { it.isDpad } && !drawer && !picking && !covered
         var dpadOpen by remember(pane?.identity, profile, dpadAvailable) { mutableStateOf(false) }
         val sendChord: (String, Boolean) -> Unit = { chord, action ->
             val actual = keyBarChord(chord, action, held)
-            val raw = rawNavigation(actual) ?: if (action) null else when (actual) {
+            val raw = if (action) null else when (actual) {
                 "space" -> " "
                 "plus" -> "+"
                 else -> actual.takeIf { it.length == 1 }
@@ -187,9 +188,15 @@ internal fun Workbench(terminal: TerminalScreen, keys: KeyPreferences, pane: Pan
                             .padding(start = if (wide) 16.dp else 8.dp, end = if (wide) 12.dp else 4.dp,
                                 top = if (wide) 12.dp else 6.dp, bottom = if (wide) 4.dp else 2.dp),
                             onReset = null,
-                            onRelease = { it.dismissDpadOnTap = null },
+                            onRelease = {
+                                it.dismissDpadOnTap = null
+                                it.keyLatches = { emptySet() }
+                                it.keyNotice = {}
+                            },
                             update = { input ->
                                 terminal.font(keys.font)
+                                input.keyLatches = { held }
+                                input.keyNotice = { keyNotice = it }
                                 input.dismissDpadOnTap = {
                                     val wasOpen = dpadOpen
                                     dpadOpen = false
@@ -232,6 +239,10 @@ internal fun Workbench(terminal: TerminalScreen, keys: KeyPreferences, pane: Pan
                             }
                         }
                     }
+                }
+                keyNotice?.let {
+                    Copy(it, Modifier.fillMaxWidth().background(Ink.bezel).padding(horizontal = 8.dp, vertical = 6.dp)
+                        .semantics { liveRegion = LiveRegionMode.Polite }, color = Ink.amber, size = 12)
                 }
                 if (!keys.collapsed) TerminalBar(terminal, keys, current, wide, images, bindings, caps,
                     held, toggleLatch = { held = if (it in held) held - it else held + it }, sendChord = sendChord,

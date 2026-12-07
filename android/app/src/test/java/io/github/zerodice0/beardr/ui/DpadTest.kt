@@ -1,5 +1,7 @@
 package io.github.zerodice0.beardr.ui
 
+import io.github.zerodice0.beardr.TerminalKeyInput
+import io.github.zerodice0.beardr.resolveTerminalKey
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.yield
@@ -132,6 +134,20 @@ class DpadTest {
         delay(450); yield()
         backspace.finish(released = true)
         assertEquals(listOf("alt+backspace", "alt+backspace"), output)
+    }
+
+    @Test fun unsupportedCornerTapIsNoticeOnlyAndDoesNotRepeat() = runTest {
+        val key = loadDpadCorner(DpadCorner.BOTTOM_RIGHT, "clear")!!
+        val output = mutableListOf<TerminalKeyInput>()
+        val gesture = DpadGesture<String>(this,
+            { fail("Clear cannot repeat") }, { output += resolveTerminalKey(key) })
+        key.takeIf(::keyBarRepeats)?.let(gesture::hold)
+        delay(650)
+        assertTrue(output.isEmpty())
+        gesture.finish(released = true)
+        assertEquals(listOf(TerminalKeyInput.Notice("Clear 키는 herdr 0.9.5에서 보낼 수 없습니다.")), output)
+        assertEquals(TerminalKeyInput.Notice("Ctrl+Clear 키는 herdr 0.9.5에서 보낼 수 없습니다."),
+            resolveTerminalKey(keyBarChord(key, false, setOf("ctrl"))))
     }
 
     @Test fun joystickKeepsModifiersOnEachRepeatUntilToggledOff() = runTest {
