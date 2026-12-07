@@ -168,6 +168,10 @@ class MainActivity : ComponentActivity() {
         dialog = {
             Modal({ if (!removingHost) dialog = null }) {
                 Heading(host.origin, 15)
+                if (host.fingerprint != null) {
+                    Action("LAN 주소 변경", Modifier.fillMaxWidth(), enabled = !removingHost) { changeLanAddress(host) }
+                    Seam()
+                }
                 Copy("호스트에서 이 기기의 등록을 해지하고, 이 앱에 저장한 자격을 삭제합니다.", color = Ink.dim)
                 Seam()
                 Action("삭제하고 다시 페어링", Modifier.fillMaxWidth(), enabled = !removingHost, destructive = true) {
@@ -176,6 +180,29 @@ class MainActivity : ComponentActivity() {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Action("취소", enabled = !removingHost) { dialog = null }
                     Action("삭제", enabled = !removingHost) { forgetHost(host, false) }
+                }
+            }
+        }
+    }
+
+    private fun changeLanAddress(host: HostIdentity) {
+        dialog = {
+            io.github.zerodice0.beardr.ui.LanAddressForm(host, { dialog = null }) { next ->
+                dialog = {
+                    Modal({ dialog = null }) {
+                        Heading("새 LAN 주소 확인", 15)
+                        Copy("${host.origin}\n→ ${next.origin}", size = 12, color = Ink.dim, mono = true)
+                        Copy("Phone setup의 새 주소와 공개키 지문이 모두 일치할 때만 계속하세요.", color = Ink.dim)
+                        Copy(checkNotNull(host.fingerprint), size = 12, color = Ink.dim, mono = true)
+                        Seam()
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Action("취소", Modifier.weight(1f)) { dialog = null }
+                            Action("확인하고 연결", Modifier.weight(1f), primary = true) {
+                                dialog = null
+                                connect(next, null, previousHost = host)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -284,12 +311,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun connect(host: HostIdentity, input: PairingInput?, restore: LastPane? = null) {
+    private fun connect(host: HostIdentity, input: PairingInput?, restore: LastPane? = null, previousHost: HostIdentity? = null) {
         navigate(Route.DIAGNOSIS)
         clearConnection()
         val ticket = epoch
         steps.clear(); running = true; ready = false
-        val client = Gateway(host, SignedGatewayAuth(host, store))
+        val client = Gateway(host, SignedGatewayAuth(host, store, previousHost = previousHost))
         gateway = client
         currentHost = host
         showDiagnosis()

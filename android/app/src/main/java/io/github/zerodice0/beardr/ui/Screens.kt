@@ -115,6 +115,7 @@ internal fun ManualPair(prefill: HostIdentity?, external: Boolean, confirm: (Pai
     notice: @Composable () -> Unit) =
     Page("직접 입력", back) {
         var address by remember(prefill) { mutableStateOf(prefill?.origin.orEmpty()) }
+        var fingerprint by remember(prefill) { mutableStateOf(prefill?.fingerprint.orEmpty()) }
         // Never save the pairing code in Compose's saved-state registry.
         var code by remember { mutableStateOf("") }
         var failed by remember { mutableStateOf(false) }
@@ -123,11 +124,14 @@ internal fun ManualPair(prefill: HostIdentity?, external: Boolean, confirm: (Pai
         if (external) Copy(ExternalWarning, color = Ink.amber)
         Field("HTTPS 게이트웨이 주소", address, { address = it; failed = false }, error = failed,
             keyboard = KeyboardOptions(keyboardType = KeyboardType.Uri))
-        Field("6자리 코드", code, { code = it.take(6); failed = false }, error = failed, mono = true,
+        val lan = HostIdentity.needsLanFingerprint(address)
+        if (lan) Field("TLS 공개키 지문 (LAN만)", fingerprint, { fingerprint = it; failed = false }, error = failed, mono = true,
+            keyboard = KeyboardOptions(keyboardType = KeyboardType.Ascii))
+        Field("6자리 코드", code, { code = it; failed = false }, error = failed, mono = true,
             keyboard = KeyboardOptions(keyboardType = KeyboardType.NumberPassword), transform = PasswordVisualTransformation())
-        if (failed) Notice("pairing_input_invalid", "주소와 6자리 코드를 확인하세요.")
+        if (failed) Notice("pairing_input_invalid", "Phone setup의 HTTPS 주소와 6자리 코드를 확인하세요. LAN은 소문자 16진수 64자로 된 지문도 필요합니다.")
         Action("주소 확인", Modifier.fillMaxWidth(), primary = true) {
-            val input = Pairing.manual(address, code, external)
+            val input = Pairing.manual(address, code, external, fingerprint.takeIf { lan && it.isNotBlank() })
             if (input == null) failed = true
             else { code = ""; focus.clearFocus(force = true); confirm(input) }
         }
@@ -140,12 +144,33 @@ internal fun ConfirmPair(pair: PairingInput, proceed: () -> Unit, back: () -> Un
     Heading(pair.host.name)
     Copy(pair.host.origin, size = 12, color = Ink.dim, mono = true)
     if (pair.external) Copy(ExternalWarning, color = Ink.amber)
-    Copy(if (pin == null) "지문: QR에 없음. 연결할 때 Android에서 HTTPS 인증서를 확인합니다."
-        else "인증서 공개키 지문: ${pin.take(12)}…\nLAN은 아직 연결할 수 없습니다. 이 QR로 네트워크 요청을 보내지 않습니다.",
-        size = 12, color = Ink.dim)
-    if (pair.external && pin == null) CheckLine("Phone setup의 주소와 일치합니다", checked) { checked = it }
-    Action("확인하고 연결", Modifier.fillMaxWidth(), primary = true, enabled = pin == null && (!pair.external || checked), onClick = proceed)
+    if (pin == null) Copy("연결할 때 Android에서 HTTPS 인증서를 확인합니다.", size = 12, color = Ink.dim)
+    else {
+        Copy("LAN TLS 공개키 지문 (SPKI SHA-256). Phone setup에 표시된 지문과 비교하세요.", size = 12, color = Ink.dim)
+        Copy(pin, size = 12, color = Ink.dim, mono = true)
+    }
+    val needsCheck = pair.external || pin != null
+    if (needsCheck) CheckLine(if (pin == null) "Phone setup의 주소와 일치합니다" else "Phone setup의 주소와 지문이 일치합니다", checked) { checked = it }
+    Action("확인하고 연결", Modifier.fillMaxWidth(), primary = true, enabled = !needsCheck || checked, onClick = proceed)
     Action("취소", Modifier.fillMaxWidth(), onClick = back)
+}
+
+@Composable
+internal fun LanAddressForm(host: HostIdentity, cancel: () -> Unit, confirm: (HostIdentity) -> Unit) = Modal(cancel) {
+    var address by remember(host) { mutableStateOf(host.origin) }
+    var failed by remember { mutableStateOf(false) }
+    Heading("LAN 주소 변경", 15)
+    Copy("Phone setup의 새 주소를 입력하세요. 저장한 공개키 지문은 바꾸지 않습니다.", color = Ink.dim)
+    Field("새 HTTPS 게이트웨이 주소", address, { address = it; failed = false }, error = failed,
+        keyboard = KeyboardOptions(keyboardType = KeyboardType.Uri))
+    if (failed) Notice("address_invalid", "기존 주소와 다른 사설 IPv4 HTTPS 주소를 입력하세요.")
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Action("취소", Modifier.weight(1f), onClick = cancel)
+        Action("주소 확인", Modifier.weight(1f), primary = true) {
+            val next = host.lanAddress(address)
+            if (next == null || next == host) failed = true else confirm(next)
+        }
+    }
 }
 
 @Composable

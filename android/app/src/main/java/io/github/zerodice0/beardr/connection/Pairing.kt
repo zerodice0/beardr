@@ -16,6 +16,9 @@ data class HostIdentity private constructor(val origin: String, val fingerprint:
         internal fun isCanonicalOrigin(origin: String): Boolean =
             originUri(origin)?.toASCIIString()?.toHttpUrlOrNull()?.toString()?.removeSuffix("/") == origin
 
+        internal fun needsLanFingerprint(address: String): Boolean =
+            originUri(address.trim())?.host?.let(::isPrivateV4) == true
+
         private fun originUri(address: String): URI? = uri(address)?.takeIf { raw ->
             raw.scheme.equals("https", ignoreCase = true) && raw.host != null &&
                 raw.rawUserInfo == null && raw.rawQuery == null && raw.rawFragment == null &&
