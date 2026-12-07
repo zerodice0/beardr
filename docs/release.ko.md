@@ -2,6 +2,8 @@
 
 공개 저장소의 GitHub Actions 기본 러너와 GitHub Releases를 사용합니다. `vX.Y.Z` 태그를 올리면 Linux x86_64·aarch64와 macOS arm64·x86_64에서 각각 빌드합니다. Linux는 musl로 정적 링크하고 OpenSSL 소스도 함께 빌드하므로, 호스트의 glibc 버전이나 OpenSSL 공유 라이브러리에 의존하지 않습니다. 빌드 잡에서 ELF 인터프리터와 공유 라이브러리 의존성이 없는지 검사합니다. macOS는 13.0을 최소 배포 대상으로 설정하며 OpenSSL도 정적으로 링크합니다.
 
+`v0.1.0` 태그는 macOS 빌드가 실패해 릴리스로 발행되지 않았습니다. 이 태그는 그대로 두며, 첫 배포 대상 버전은 `v0.1.1`입니다.
+
 ## 업데이트 시 인증 변경
 
 새 버전을 시작하면 이전에 자동 인증을 쓰던 설치도 Tailscale 소유자 자동 인증이 기본으로 꺼집니다. 이전 동작을 유지하도록 설정을 자동으로 옮기지 않습니다. 기존 페어링은 유지되며, 자동 인증으로만 쓰던 기기를 연결하려면 [PC의 herdr에서 **beardr: Phone setup**을 열어](../README.md#phone-setup을-여는-방법) QR 또는 코드를 발급받으세요. 예전 동작이 꼭 필요하면 호스트의 `beardr-gateway owner-auth enable`에서 경고를 읽고 `yes`를 입력하세요. 설정은 실행 중인 게이트웨이에 즉시 반영됩니다. 상태는 `beardr-gateway owner-auth status`로 확인합니다.
@@ -25,7 +27,7 @@ CI의 기본 브랜치 검사는 잘못된 커밋에 태그를 다는 실수를 
 ## 첫 태그 전 확인 목록
 
 - [ ] `release` 환경에서 `v*` 태그만 허용하고 서명 비밀이 그 환경에만 있는지 확인합니다. 태그·기본 브랜치 보호와 릴리스 불변 설정이 켜져 있는지도 확인합니다.
-- [ ] 필요하면 별도 포크의 기본 브랜치에 후보 커밋을 넣은 뒤 시험용 태그로 네 GitHub 러너를 확인합니다. 포크에서는 출처 증명과 발행을 건너뛰므로 서명 키가 필요 없습니다. Linux 두 아키텍처에서 정적 실행 파일을 확인하고, 두 macOS 러너에서도 대상 아키텍처와 링크 검사가 통과하는지 봅니다. 산출물에 Rust·npm·Ghostty·OpenSSL 고지와 Linux용 musl 고지가 들어 있는지 확인합니다.
+- [ ] `release-v*` 브랜치에 후보 커밋을 올려 네 GitHub 러너에서 빌드·패키징을 확인합니다. 브랜치 실행은 `release` 환경을 사용하지 않으며 출처 증명과 서명·발행을 건너뜁니다. Linux 두 아키텍처에서 정적 실행 파일을 확인하고, 두 macOS 러너에서도 대상 아키텍처와 링크 검사가 통과하는지 봅니다. 산출물에 Rust·npm·Ghostty·OpenSSL 고지와 Linux용 musl 고지가 들어 있는지 확인합니다.
 - [ ] 실제 macOS에서 `python3 scripts/test-install-plugin.py`로 묶음 교체와 직전 묶음 보존을 확인합니다. [Apple의 `mv` 구현](https://github.com/apple-oss-distributions/file_cmds/blob/659a8a301e2acf0343f8b8673a154a2ca4d07084/mv/mv.c)에서 `-h`는 대상 링크를 따라가지 않고, 같은 파일시스템에서는 `rename`으로 링크 자체를 교체합니다. Linux에서 이 분기를 모의 시험했지만 실제 macOS는 따로 확인해야 합니다.
 - [ ] 최종 키의 공개키가 체크아웃에 들어 있는지 확인합니다. CI가 사용하는 Ubuntu minisign 0.11로 서명하고 설치 호스트의 minisign으로 검증할 수 있어야 합니다. minisign 2.0의 `-E` 키와 0.11에서 만든 키는 임시 시험 키로 두 버전의 교차 서명과 검증을 확인했습니다.
 

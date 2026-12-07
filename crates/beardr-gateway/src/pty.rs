@@ -16,6 +16,8 @@ use tokio::{
     process::{Child, Command},
 };
 
+nix::ioctl_write_int_bad!(set_controlling_tty, libc::TIOCSCTTY);
+
 pub struct Pty(AsyncFd<File>);
 
 impl Pty {
@@ -37,9 +39,7 @@ impl Pty {
         unsafe {
             command.pre_exec(|| {
                 setsid()?;
-                if libc::ioctl(0, libc::TIOCSCTTY, 0) == -1 {
-                    return Err(io::Error::last_os_error());
-                }
+                set_controlling_tty(0, 0)?;
                 Ok(())
             });
         }

@@ -1,4 +1,5 @@
 use std::{
+    ffi::{CStr, CString},
     fs::{self, DirBuilder},
     future::Future,
     io::{self, BufRead, IsTerminal, Write},
@@ -23,7 +24,7 @@ use hyper_util::{
     rt::{TokioIo, TokioTimer},
     service::TowerToHyperService,
 };
-use nix::unistd::{geteuid, Uid, User};
+use nix::unistd::{geteuid, Gid, Uid, User};
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
@@ -222,8 +223,8 @@ impl Setup {
         let groups = user
             .as_ref()
             .map(|user| {
-                let name = std::ffi::CString::new(user.name.as_str())?;
-                nix::unistd::getgrouplist(&name, user.gid).map_err(anyhow::Error::from)
+                let name = CString::new(user.name.as_str())?;
+                user_groups(&name, user.gid)
             })
             .transpose()?
             .unwrap_or_default();
@@ -242,6 +243,47 @@ impl Setup {
             }
         }
         Ok(None)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn user_groups(name: &CStr, primary: Gid) -> Result<Vec<Gid>> {
+    Ok(nix::unistd::getgrouplist(name, primary)?)
+}
+
+#[cfg(target_os = "macos")]
+fn user_groups(name: &CStr, primary: Gid) -> Result<Vec<Gid>> {
+    use nix::libc;
+
+    const MAX_GROUPS: usize = 65_536;
+    let mut groups = vec![0; 16];
+    loop {
+        let mut count = libc::c_int::try_from(groups.len())?;
+        // Darwin takes an int buffer and its element count, not a gid_t buffer.
+        let status = unsafe {
+            libc::getgrouplist(
+                name.as_ptr(),
+                primary.as_raw() as libc::c_int,
+                groups.as_mut_ptr(),
+                &mut count,
+            )
+        };
+        let count = usize::try_from(count)?;
+        if status == 0 {
+            ensure!(count <= groups.len(), "invalid macOS group list size");
+            groups.truncate(count);
+            return Ok(groups
+                .into_iter()
+                .map(|gid| Gid::from_raw(gid as libc::gid_t))
+                .collect());
+        }
+        // Darwin can report only the size of the partial list on failure.
+        let next = (groups.len() * 2).max(count);
+        ensure!(
+            status == -1 && count >= groups.len() && next <= MAX_GROUPS,
+            "could not retrieve a complete macOS group list"
+        );
+        groups.resize(next, 0);
     }
 }
 
@@ -810,6 +852,13 @@ mod tests {
 
     const TEST_ORIGIN: &str = "https://example.test";
     const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n";
+
+    #[test]
+    fn user_groups_include_the_primary_group() {
+        let user = User::from_uid(geteuid()).unwrap().unwrap();
+        let name = CString::new(user.name).unwrap();
+        assert!(user_groups(&name, user.gid).unwrap().contains(&user.gid));
+    }
 
     fn fixture(tcp: bool) -> (tempfile::TempDir, Arc<App>, Setup) {
         let dir = tempfile::tempdir().unwrap();
