@@ -53,15 +53,15 @@ internal fun defaultKeys(profile: KeyProfile): List<KeyCap> {
     }
 }
 
-internal class KeyPreferences(context: Context) {
+internal class KeyPreferences(context: Context) : WorkbenchKeys {
     private val settings = context.getSharedPreferences("workbench", Context.MODE_PRIVATE)
-    val bars = mutableStateMapOf<KeyProfile, List<KeyCap>>()
-    val corners = mutableStateMapOf<KeyProfile, Map<DpadCorner, String?>>()
-    var font by mutableIntStateOf(settings.getInt("font", 15).coerceIn(10, 26))
+    override val bars = mutableStateMapOf<KeyProfile, List<KeyCap>>()
+    override val corners = mutableStateMapOf<KeyProfile, Map<DpadCorner, String?>>()
+    override var font by mutableIntStateOf(settings.getInt("font", 15).coerceIn(10, 26))
         private set
-    var collapsed by mutableStateOf(settings.getBoolean("collapsed", false))
+    override var collapsed by mutableStateOf(settings.getBoolean("collapsed", false))
         private set
-    var damaged by mutableStateOf(false)
+    override var damaged by mutableStateOf(false)
         private set
     init {
         for (profile in KeyProfile.entries) {
@@ -79,7 +79,7 @@ internal class KeyPreferences(context: Context) {
         }
     }
     fun size(size: Int) { font = size.coerceIn(10, 26); settings.edit().putInt("font", font).apply() }
-    fun collapse(value: Boolean) { collapsed = value; settings.edit().putBoolean("collapsed", value).apply() }
+    override fun collapse(value: Boolean) { collapsed = value; settings.edit().putBoolean("collapsed", value).apply() }
     fun save(profile: KeyProfile, entries: List<KeyCap>) {
         bars[profile] = entries
         settings.edit().putString("keys_${profile.name}", encodeKeyBar(entries)).apply()

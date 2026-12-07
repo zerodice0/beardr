@@ -98,7 +98,7 @@ internal fun HostList(hosts: List<HostIdentity>, connect: (HostIdentity) -> Unit
 
 @Composable
 internal fun HostAdd(first: Boolean, prefill: HostIdentity?, scan: () -> Unit, manual: () -> Unit,
-    help: () -> Unit, back: () -> Unit, notice: @Composable () -> Unit) {
+    help: () -> Unit, demo: () -> Unit, back: () -> Unit, notice: @Composable () -> Unit) {
     val body: @Composable ColumnScope.() -> Unit = {
         Copy("호스트의 Phone setup에 표시된 QR을 스캔하거나 주소와 직접 입력 코드를 입력하세요.", color = Ink.dim)
         if (prefill != null) {
@@ -109,6 +109,7 @@ internal fun HostAdd(first: Boolean, prefill: HostIdentity?, scan: () -> Unit, m
         Action("QR 스캔", Modifier.fillMaxWidth(), primary = true, onClick = scan)
         Action("직접 입력", Modifier.fillMaxWidth(), onClick = manual)
         Action("설치 안내", Modifier.fillMaxWidth(), onClick = help)
+        Action("데모 보기", Modifier.fillMaxWidth(), onClick = demo)
     }
     if (first) Entry("호스트 추가", body) else Page("호스트 추가", back, body)
 }

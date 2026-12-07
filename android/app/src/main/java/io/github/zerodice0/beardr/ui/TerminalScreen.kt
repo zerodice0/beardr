@@ -14,13 +14,11 @@ import kotlin.math.roundToInt
 import io.github.zerodice0.beardr.connection.Pane
 import io.github.zerodice0.beardr.connection.TerminalConnection
 
-internal data class TerminalStatus(val code: String, val guidance: String, val retry: Boolean)
-
 /** Owns the native renderer and editor independently of Compose's layout and hierarchy. */
 internal class TerminalScreen(private val activity: Activity, private val record: (String) -> Unit,
-    private val setFont: (Int) -> Unit, private val onLink: (TerminalLink) -> Unit) {
+    private val setFont: (Int) -> Unit, private val onLink: (TerminalLink) -> Unit) : WorkbenchTerminal {
     private lateinit var surface: TerminalSurface
-    lateinit var input: TerminalInputView
+    override lateinit var input: TerminalInputView
         private set
     private var open = false
     private var paused = true
@@ -28,19 +26,19 @@ internal class TerminalScreen(private val activity: Activity, private val record
     class AttachAttempt(val pane: Pane)
     var attachAttempt by mutableStateOf<AttachAttempt?>(null)
         private set
-    var status by mutableStateOf(TerminalStatus("ws_connecting", "연결 중", false))
+    override var status by mutableStateOf(TerminalStatus("ws_connecting", "연결 중", false))
         private set
-    var inputReady by mutableStateOf(false)
+    override var inputReady by mutableStateOf(false)
         private set
     var canAttachImage by mutableStateOf(false)
         private set
-    var grid by mutableStateOf(0 to 0)
+    override var grid by mutableStateOf(0 to 0)
         private set
-    var gridFont by mutableStateOf<Int?>(null)
+    override var gridFont by mutableStateOf<Int?>(null)
         private set
-    var pinchFont by mutableStateOf<Int?>(null)
+    override var pinchFont by mutableStateOf<Int?>(null)
         private set
-    var scrolledBack by mutableStateOf(false)
+    override var scrolledBack by mutableStateOf(false)
         private set
     var graphicsMessage by mutableStateOf(GRAPHICS_IDLE)
         private set
@@ -113,13 +111,13 @@ internal class TerminalScreen(private val activity: Activity, private val record
         if (input.isAttachedToWindow) connection.start()
     }
 
-    fun font(size: Int) { if (::surface.isInitialized) surface.setTerminalFontSize(size) }
+    override fun font(size: Int) { if (::surface.isInitialized) surface.setTerminalFontSize(size) }
     fun graphicsEnabled(enabled: Boolean) = connection.graphicsEnabled(enabled)
     fun closeEditor() { if (open) input.closeEditor() }
-    fun retry() = connection.retry()
-    fun takeOver() = connection.retry(takeOver = true)
+    override fun retry() = connection.retry()
+    override fun takeOver() = connection.retry(takeOver = true)
     fun imageTarget() = connection.imageTarget()
-    fun scrollBottom() = connection.scrollBottom()
+    override fun scrollBottom() = connection.scrollBottom()
     fun foreground() { connection.setForeground(true) }
     fun background() { connection.setForeground(false) }
 

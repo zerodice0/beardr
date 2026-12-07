@@ -40,6 +40,7 @@ import io.github.zerodice0.beardr.connection.SignedGatewayAuth
 import io.github.zerodice0.beardr.connection.removeHostCredentials
 import io.github.zerodice0.beardr.connection.LAN_ANDROID_VERSION_GUIDANCE
 import io.github.zerodice0.beardr.connection.supportsLan
+import io.github.zerodice0.beardr.demo.DemoScreen
 import io.github.zerodice0.beardr.diagnostics.Diagnostic
 import io.github.zerodice0.beardr.diagnostics.Diagnostics
 import io.github.zerodice0.beardr.diagnostics.Stage
@@ -59,7 +60,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
-    private enum class Route { FIRST, LOADING, HOSTS, ADD, SCAN, MANUAL, CONFIRM, HELP, DIAGNOSIS, TERMINAL }
+    private enum class Route { FIRST, LOADING, HOSTS, ADD, SCAN, MANUAL, CONFIRM, HELP, DEMO, DIAGNOSIS, TERMINAL }
     private var route by mutableStateOf(Route.LOADING)
     private var settings by mutableStateOf(false)
     private var licenses by mutableStateOf(false)
@@ -149,6 +150,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (route == Route.DEMO) return // External launches cannot turn demo playback into a real connection.
         if (route == Route.FIRST) pendingLaunch = intent
         else if (route == Route.LOADING) boot(intent)
         else {
@@ -345,6 +347,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun showAdd() { navigate(Route.ADD); clearConnection() }
+
+    private fun showDemo() {
+        launchTask?.cancel()
+        navigate(Route.DEMO)
+    }
 
     private fun requireLanSupport(host: HostIdentity): Boolean {
         if (host.fingerprint == null || supportsLan(Build.VERSION.SDK_INT)) return true
@@ -562,6 +569,10 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun Content() {
+        if (route == Route.DEMO) {
+            DemoScreen(resumed) { navigate(Route.ADD) }
+            return
+        }
         BackHandler(route != Route.HOSTS || settings || dialog != null, ::back)
         val showNotice: @Composable () -> Unit = { notice?.let { Notice(it.first, it.second) } }
         val client = gateway
@@ -607,7 +618,8 @@ class MainActivity : ComponentActivity() {
                 Route.LOADING -> Unit
                 Route.HOSTS -> HostList(savedHosts, { connect(it, null) }, ::manageHost, ::showAdd, ::showSettings, showNotice)
                 Route.ADD -> HostAdd(savedHosts.isEmpty(), addAddress, ::requestScan,
-                    { showManual(addAddress, external = addAddress != null) }, { navigate(Route.HELP) }, ::back, showNotice)
+                    { showManual(addAddress, external = addAddress != null) }, { navigate(Route.HELP) }, ::showDemo, ::back, showNotice)
+                Route.DEMO -> Unit // Handled before constructing the real workbench state.
                 Route.SCAN -> ScanScreen(resumed, ::scanResult, { showAdd(); setStatus("pairing_input_invalid", "카메라를 열 수 없습니다. 직접 입력으로 연결하세요.") }, ::back, showNotice)
                 Route.MANUAL -> ManualPair(manualHost, manualExternal, ::confirm, ::back, showNotice)
                 Route.CONFIRM -> pairing?.let { input -> ConfirmPair(input, { connect(input.host, input) }, ::back) }
@@ -650,13 +662,20 @@ class MainActivity : ComponentActivity() {
         return super.dispatchTouchEvent(event)
     }
 
-    override fun onStart() { super.onStart(); terminal.foreground() }
-    override fun onStop() { terminal.background(); super.onStop() }
-    override fun onPause() { resumed = false; terminal.pause(); super.onPause() }
-    override fun onResume() { super.onResume(); terminal.resume(); resumed = true; pushPermitted = push.permitted() }
+    override fun onStart() { super.onStart(); if (route != Route.DEMO) terminal.foreground() }
+    override fun onStop() { if (route != Route.DEMO) terminal.background(); super.onStop() }
+    override fun onPause() { resumed = false; if (route != Route.DEMO) terminal.pause(); super.onPause() }
+    override fun onResume() {
+        super.onResume()
+        if (route != Route.DEMO) {
+            terminal.resume()
+            pushPermitted = push.permitted()
+        }
+        resumed = true
+    }
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        terminal.configurationChanged()
+        if (route != Route.DEMO) terminal.configurationChanged()
     }
 
     override fun onDestroy() { terminal.destroy(); clearConnection(); work.cancel(); super.onDestroy() }

@@ -131,10 +131,10 @@ private fun StateGlyph(state: String) {
 }
 
 @Composable
-internal fun Workbench(terminal: TerminalScreen, keys: KeyPreferences, pane: Pane?, previous: Pane?, panes: List<Pane>,
+internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: Pane?, previous: Pane?, panes: List<Pane>,
     drawer: Boolean, picking: Boolean, toggleDrawer: () -> Unit, closeDrawer: () -> Unit, openAgents: () -> Unit,
-    closeAgents: () -> Unit, choose: (Pane) -> Unit, settings: () -> Unit, notice: @Composable () -> Unit,
-    bindings: PiBindings, covered: Boolean) {
+    closeAgents: () -> Unit, choose: (Pane) -> Unit, settings: (() -> Unit)?, notice: @Composable () -> Unit,
+    bindings: PiBindings, covered: Boolean, exitDemo: (() -> Unit)? = null) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val rail = maxWidth >= 840.dp
         val wide = maxWidth >= 600.dp
@@ -161,7 +161,7 @@ internal fun Workbench(terminal: TerminalScreen, keys: KeyPreferences, pane: Pan
         val sendDpad: (String) -> Unit = { sendChord(it, false) }
         DpadBackHandler(dpadOpen) { dpadOpen = false }
         var readout by remember { mutableStateOf(false) }
-        val images = rememberImageAttachment(terminal, pane)
+        val images = if (terminal is TerminalScreen) rememberImageAttachment(terminal, pane) else NoImageAttachment
         var lastFont by remember { mutableIntStateOf(keys.font) }
         LaunchedEffect(keys.font, terminal.gridFont) {
             readout = false
@@ -174,11 +174,11 @@ internal fun Workbench(terminal: TerminalScreen, keys: KeyPreferences, pane: Pan
         }
         Row(Modifier.fillMaxSize()) {
             if (rail) {
-                Panel(264.dp, current, previous, panes, choose, openAgents, settings)
+                Panel(264.dp, current, previous, panes, choose, openAgents, settings, demo = exitDemo != null)
                 Box(Modifier.fillMaxHeight().width(1.dp).background(Ink.seam))
             }
             Column(Modifier.weight(1f).fillMaxHeight()) {
-                Header(current, previous, siblings, !rail, toggleDrawer, choose)
+                Header(current, previous, siblings, !rail, toggleDrawer, choose, exitDemo)
                 if (current != null && siblings.size > 1) ChipStrip(siblings, current, choose)
                 Box(Modifier.weight(1f).fillMaxWidth().background(Ink.screen)) {
                     if (pane != null) {
@@ -254,7 +254,7 @@ internal fun Workbench(terminal: TerminalScreen, keys: KeyPreferences, pane: Pan
             Box(Modifier.fillMaxSize().background(Ink.curtain).clickable(remember { MutableInteractionSource() }, null,
                 onClickLabel = "pane 목록 닫기", onClick = closeDrawer))
             Row {
-                Panel(drawerWidth, current, previous, panes, choose, openAgents, settings, closeDrawer)
+                Panel(drawerWidth, current, previous, panes, choose, openAgents, settings, closeDrawer, demo = exitDemo != null)
                 Box(Modifier.fillMaxHeight().width(1.dp).background(Ink.edge))
             }
         }
@@ -283,7 +283,7 @@ private fun GridReadout(visible: Boolean, grid: Pair<Int, Int>, font: Int, previ
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun Header(pane: Pane?, previous: Pane?, peers: List<Pane>, menu: Boolean, openMenu: () -> Unit,
-    choose: (Pane) -> Unit) {
+    choose: (Pane) -> Unit, exitDemo: (() -> Unit)?) {
     val currentOpenMenu by rememberUpdatedState(openMenu)
     val currentChoose by rememberUpdatedState(choose)
     val lastPane = previous?.takeIf { it.selectable }
@@ -344,6 +344,11 @@ private fun Header(pane: Pane?, previous: Pane?, peers: List<Pane>, menu: Boolea
                     color = Ink.dim, size = 12, lines = 1)
             }
         }
+        if (exitDemo != null) {
+            Copy("데모", Modifier.background(Ink.screen, RoundedCornerShape(5.dp)).padding(horizontal = 6.dp, vertical = 3.dp),
+                color = Ink.mint, size = 12, weight = Strong)
+            Action("나가기", Modifier.padding(start = 4.dp), takeFocus = false, onClick = exitDemo)
+        }
     }
     Seam()
 }
@@ -396,7 +401,7 @@ private fun ConnectionBand(status: TerminalStatus, retry: () -> Unit, takeOver: 
 }
 
 @Composable
-private fun TerminalBar(terminal: TerminalScreen, keys: KeyPreferences, pane: Pane?, wide: Boolean, images: ImageAttachment,
+private fun TerminalBar(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: Pane?, wide: Boolean, images: ImageAttachment,
     bindings: PiBindings, caps: List<KeyCap>, held: Set<String>, toggleLatch: (String) -> Unit,
     sendChord: (String, Boolean) -> Unit, dpadOpen: Boolean, dpadAvailable: Boolean, toggleDpad: () -> Unit,
     sendDpad: (String) -> Unit) {
@@ -410,7 +415,7 @@ private fun TerminalBar(terminal: TerminalScreen, keys: KeyPreferences, pane: Pa
     Seam()
     BoxWithConstraints(Modifier.fillMaxWidth().background(Ink.screen)) {
         val gutter = if (wide) 8.dp else 2.dp
-        val attachImage = terminal.canAttachImage || images.busy
+        val attachImage = images.available || images.busy
         val actionCount = 1 + (if (hardware) 0 else 1) + (if (attachImage) 1 else 0)
         val unpagedWidth = with(LocalDensity.current) {
             maxWidth.roundToPx() - 2 * gutter.roundToPx() - actionCount * 48.dp.roundToPx() - 1.dp.roundToPx()
@@ -520,7 +525,8 @@ private fun KeyFace(name: String, wide: Boolean, enabled: Boolean, pressed: Bool
     }
 }
 
-private data class ImageAttachment(val busy: Boolean, val message: String?, val pick: () -> Unit)
+private data class ImageAttachment(val available: Boolean, val busy: Boolean, val message: String?, val pick: () -> Unit)
+private val NoImageAttachment = ImageAttachment(false, false, null) {}
 
 @Composable
 private fun rememberImageAttachment(terminal: TerminalScreen, pane: Pane?): ImageAttachment {
@@ -566,7 +572,7 @@ private fun rememberImageAttachment(terminal: TerminalScreen, pane: Pane?): Imag
     LaunchedEffect(message, workingFor) {
         if (message != null && workingFor == null) { delay(6000); message = null }
     }
-    return ImageAttachment(pickingFor != null || workingFor != null, message) {
+    return ImageAttachment(terminal.canAttachImage, pickingFor != null || workingFor != null, message) {
         if (terminal.canAttachImage && pickingFor == null && workingFor == null) {
             pickingFor = selected
             picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
@@ -596,7 +602,7 @@ private fun Modifier.workbenchTopInset(): Modifier = windowInsetsPadding(
 
 @Composable
 private fun Panel(width: Dp, selected: Pane?, previous: Pane?, panes: List<Pane>, choose: (Pane) -> Unit,
-    openAgents: () -> Unit, settings: () -> Unit, close: (() -> Unit)? = null) {
+    openAgents: () -> Unit, settings: (() -> Unit)?, close: (() -> Unit)? = null, demo: Boolean = false) {
     Column(Modifier.width(width).fillMaxHeight().background(Ink.bezel)
         .then(if (close != null) Modifier.pointerInput(Unit) {
             // Join hit testing behind the controls so blank panel space won't hit the scrim.
@@ -605,6 +611,7 @@ private fun Panel(width: Dp, selected: Pane?, previous: Pane?, panes: List<Pane>
         Row(Modifier.fillMaxWidth().workbenchTopInset().height(48.dp).padding(start = 16.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.weight(1f)) { Mark(size = 16) }
+            if (demo) Copy("데모", Modifier.padding(end = 8.dp), color = Ink.mint, size = 12, weight = Strong)
             if (close != null) IconTap("×", "pane 목록 닫기", action = close)
         }
         Tap(Modifier.fillMaxWidth().padding(horizontal = 8.dp), onClick = openAgents) { pressed ->
@@ -650,7 +657,7 @@ private fun Panel(width: Dp, selected: Pane?, previous: Pane?, panes: List<Pane>
             }
         }
         Seam()
-        Tap(Modifier.fillMaxWidth().padding(horizontal = 8.dp), onClick = settings) { pressed ->
+        if (settings != null) Tap(Modifier.fillMaxWidth().padding(horizontal = 8.dp), onClick = settings) { pressed ->
             Row(Modifier.fillMaxWidth().background(if (pressed) Ink.key else Color.Transparent).padding(horizontal = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                 Canvas(Modifier.size(20.dp)) {

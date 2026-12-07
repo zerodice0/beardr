@@ -93,6 +93,7 @@ android {
         }
     }
     sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/notices"))
+    sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/demo"))
 }
 
 dependencies {
@@ -119,7 +120,15 @@ dependencies {
     testImplementation("com.ibm.icu:icu4j:77.1")
 }
 
+val demoFixture = rootProject.file("../frontend/fixtures/herdr-0.9.5.json")
+val copyDemoFixture by tasks.registering(Sync::class) {
+    from(demoFixture) { rename { "terminal-recording.json" } }
+    into(layout.buildDirectory.dir("generated/demo/demo"))
+}
+
 tasks.withType<Test>().configureEach {
+    inputs.file(demoFixture).withPathSensitivity(PathSensitivity.RELATIVE)
+    systemProperty("beardr.demoFixture", demoFixture.absolutePath)
     val linkCases = rootProject.file("../frontend/tests/fixtures/link-compare-cases.json")
     inputs.file(linkCases).withPathSensitivity(PathSensitivity.RELATIVE)
     systemProperty("beardr.linkCompareCases", linkCases.absolutePath)
@@ -145,7 +154,7 @@ val copyNotices by tasks.registering(Sync::class) {
     into(layout.buildDirectory.dir("generated/notices/licenses"))
     dependsOn(buildNative)
 }
-tasks.named("preBuild") { dependsOn(copyNotices) }
+tasks.named("preBuild") { dependsOn(copyNotices, copyDemoFixture) }
 
 // The Rust target directory contains the unstripped renderer, not cargo-ndk's packaged copy.
 if (firebaseConfigured) {
