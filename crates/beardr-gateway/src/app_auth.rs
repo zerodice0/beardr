@@ -43,6 +43,9 @@ pub enum Failure {
     Limited(u64),
     Unavailable,
     PairingUnavailable,
+    PushRelayUnavailable,
+    PushUnavailable,
+    PushConflict,
     IdentityLimited,
     TooLarge(bool),
     MediaType(bool),
@@ -64,6 +67,9 @@ impl Failure {
             IdentityLimited => (429, "identity_rate_limited"),
             Unavailable => (503, "app_auth_unavailable"),
             PairingUnavailable => (503, "pairing_unavailable"),
+            PushRelayUnavailable => (503, "push_relay_unavailable"),
+            PushUnavailable => (503, "push_registration_unavailable"),
+            PushConflict => (409, "push_registration_conflict"),
             TooLarge(true) => (413, "image_too_large"),
             TooLarge(false) => (413, "invalid_app_request"),
             MediaType(true) => (415, "invalid_image_format"),
@@ -579,6 +585,27 @@ impl Apps {
 
     fn contains(&self, id: &str) -> bool {
         self.records.iter().flatten().any(|row| row.id == id)
+    }
+
+    pub fn push_device(&mut self, id: &str, host: &str) -> Result<u64, Failure> {
+        let now = self.time()?.wall.as_secs();
+        self.check_at(id, now)?;
+        if !self
+            .records
+            .iter()
+            .flatten()
+            .any(|row| row.id == id && row.host == host)
+        {
+            return Err(Failure::Unauthorized);
+        }
+        Ok(now)
+    }
+
+    pub fn reconcile_push(&self, push: &crate::push::relay::PushRelay) -> io::Result<()> {
+        if let Some(rows) = &self.records {
+            push.reconcile(|id| rows.iter().any(|row| row.id == id))?;
+        }
+        Ok(())
     }
 
     pub fn check_active(&mut self, id: &str) -> Result<(), Failure> {

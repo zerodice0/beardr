@@ -19,6 +19,9 @@ use web_push::{
 };
 
 mod panes;
+pub(crate) mod relay;
+pub(crate) mod relay_http;
+mod relay_store;
 #[cfg(test)]
 mod tests;
 
@@ -419,7 +422,7 @@ fn encrypted_message(
     Ok(converted.body(request.into_body())?)
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 struct Payload {
     title: String,
     body: &'static str,
@@ -471,6 +474,7 @@ struct Waiting {
 struct Observation {
     waiting: Vec<Waiting>,
     viewers: HashMap<TerminalKey, usize>,
+    app: relay::Events,
 }
 
 #[derive(Default)]
@@ -510,6 +514,7 @@ impl Notifications {
         let mut state = self.0.lock().unwrap();
         *state.viewers.entry(key.clone()).or_insert(0) += 1;
         state.waiting.retain(|item| item.terminal != key);
+        state.app.cancel(|item| item.terminal == key);
         Viewing {
             notifications: self,
             key,
@@ -532,35 +537,42 @@ impl Notifications {
                 || (item.state != State::Blocked
                     && !matches!(next, State::Working | State::Blocked))
         });
+        state.app.cancel(|item| item.pane == pane);
         let seconds = match next {
             State::Blocked => 10,
             State::Done => 60,
             State::Working | State::Other => return,
         };
         if !state.viewers.contains_key(&terminal) {
+            let deadline = now + Duration::from_secs(seconds);
+            state.app.track(&pane, &terminal, &title, next, deadline);
             state.waiting.push(Waiting {
                 pane,
                 terminal,
                 title,
                 state: next,
-                deadline: now + Duration::from_secs(seconds),
+                deadline,
             });
         }
     }
 
     pub fn forget(&self, machine: &str) {
-        self.0
-            .lock()
-            .unwrap()
-            .waiting
-            .retain(|item| item.pane.machine != machine);
+        let mut state = self.0.lock().unwrap();
+        state.waiting.retain(|item| item.pane.machine != machine);
+        state.app.cancel(|item| item.pane.machine == machine);
     }
 
     pub fn clear_blocked(&self, machine: &str, pane: Option<&str>) {
-        self.0.lock().unwrap().waiting.retain(|item| {
+        let mut state = self.0.lock().unwrap();
+        state.waiting.retain(|item| {
             item.pane.machine != machine
                 || pane.is_some_and(|pane| item.pane.pane != pane)
                 || item.state != State::Blocked
+        });
+        state.app.cancel(|item| {
+            item.pane.machine == machine
+                && pane.is_none_or(|pane| item.pane.pane == pane)
+                && item.state == State::Blocked
         });
     }
 

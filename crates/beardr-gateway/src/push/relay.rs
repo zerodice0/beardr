@@ -1,0 +1,622 @@
+//! Android notifications use the same pane events as Web Push, but never send VAPID requests.
+use super::{
+    relay_http::{Outcome, Relay},
+    relay_store::Store,
+    Notifications, PaneKey, Payload, State, TerminalKey,
+};
+use crate::app_auth::{profile::hex_form, Apps, Failure};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+use futures_util::{stream::FuturesUnordered, StreamExt};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::time::Instant;
+
+const TTL: Duration = Duration::from_secs(300);
+const MAX_EVENTS: usize = 256;
+const MAX_ATTEMPTS: u8 = 4;
+
+pub(super) fn unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Credentials {
+    pub registration_id: String,
+    pub send_token: String,
+    pub p256dh: String,
+    pub auth: String,
+}
+
+impl Credentials {
+    pub fn valid(&self) -> bool {
+        hex_form(&self.registration_id, 32)
+            && hex_form(&self.send_token, 64)
+            && self.p256dh.len() == 87
+            && self.auth.len() == 22
+            && B64.decode(&self.auth).is_ok_and(|auth| auth.len() == 16)
+            && B64.decode(&self.p256dh).is_ok_and(|key| {
+                key.len() == 65 && key[0] == 4 && p256::PublicKey::from_sec1_bytes(&key).is_ok()
+            })
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub(super) struct Link {
+    pub host_id: String,
+    pub credentials: Credentials,
+    pub minute: u64,
+    pub count: u8,
+    pub not_before: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RegistrationState {
+    None,
+    Linked,
+    NeedsRegistration,
+}
+
+pub(crate) struct PushRelay {
+    store: Store,
+    relay: Option<Relay>,
+}
+
+impl PushRelay {
+    pub fn load(directory: &Path) -> Self {
+        Self {
+            store: Store::load(directory),
+            relay: Relay::from_build(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn for_api_test(directory: &Path, configured: bool) -> Self {
+        Self {
+            store: Store::load(directory),
+            relay: configured.then(|| {
+                Relay::local(
+                    "http://127.0.0.1:1".parse().unwrap(),
+                    reqwest::Client::new(),
+                )
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_relay(directory: &Path, relay: Relay) -> Self {
+        Self {
+            store: Store::load(directory),
+            relay: Some(relay),
+        }
+    }
+
+    pub fn available(&self) -> Result<(), Failure> {
+        self.relay
+            .as_ref()
+            .map(|_| ())
+            .ok_or(Failure::PushRelayUnavailable)
+    }
+
+    pub fn link(
+        &self,
+        device: &str,
+        host_id: &str,
+        credentials: Credentials,
+    ) -> Result<(), Failure> {
+        self.available()?;
+        if !credentials.valid() {
+            return Err(Failure::Invalid);
+        }
+        self.store
+            .update(|data| {
+                if data
+                    .links
+                    .get(device)
+                    .is_some_and(|link| link.host_id == host_id && link.credentials == credentials)
+                {
+                    return Ok(());
+                }
+                // The Worker deletes by capability, not ID. Aliasing a capability under two IDs
+                // could delete the live registration when the superseded one is cleaned up.
+                if data.conflict(&credentials) {
+                    return Err(Failure::PushConflict);
+                }
+                data.remove(device);
+                data.links.insert(
+                    device.to_owned(),
+                    Link {
+                        host_id: host_id.to_owned(),
+                        credentials,
+                        minute: 0,
+                        count: 0,
+                        not_before: 0,
+                    },
+                );
+                Ok(())
+            })
+            .map_err(|_| Failure::PushUnavailable)?
+    }
+
+    pub fn state(&self, device: &str) -> Result<RegistrationState, Failure> {
+        self.available()?;
+        self.store
+            .read(|data| {
+                if data.links.contains_key(device) {
+                    RegistrationState::Linked
+                } else if data.needs_registration.contains_key(device) {
+                    RegistrationState::NeedsRegistration
+                } else {
+                    RegistrationState::None
+                }
+            })
+            .map_err(|_| Failure::PushUnavailable)
+    }
+
+    pub fn remove(&self, devices: &[&str]) -> io::Result<()> {
+        self.store.update(|data| {
+            for device in devices {
+                data.remove(device);
+            }
+        })
+    }
+
+    pub fn reconcile(&self, exists: impl Fn(&str) -> bool) -> io::Result<()> {
+        self.store.update(|data| {
+            let inactive: Vec<_> = data
+                .links
+                .keys()
+                .chain(data.needs_registration.keys())
+                .filter(|device| !exists(device))
+                .cloned()
+                .collect();
+            for device in inactive {
+                data.remove(&device);
+            }
+        })
+    }
+
+    fn claim(&self, device: &str, link: &Link, now: u64) -> io::Result<bool> {
+        self.store.update(|data| {
+            if data.paused_until > now {
+                return false;
+            }
+            let Some(current) = data
+                .links
+                .get_mut(device)
+                .filter(|row| row.credentials == link.credentials)
+            else {
+                return false;
+            };
+            if !current.ready(now) {
+                return false;
+            }
+            if current.minute != now / 60 {
+                current.minute = now / 60;
+                current.count = 0;
+            }
+            current.count += 1;
+            true
+        })
+    }
+
+    fn record(&self, device: &str, link: &Link, outcome: Outcome) -> io::Result<()> {
+        self.store.update(|data| {
+            if let Outcome::Pause { until, .. } = outcome {
+                data.paused_until = data.paused_until.max(until);
+            }
+            let Some(current) = data
+                .links
+                .get_mut(device)
+                .filter(|row| row.credentials == link.credentials)
+            else {
+                return;
+            };
+            match outcome {
+                Outcome::Gone => {
+                    data.links.remove(device);
+                    data.needs_registration
+                        .insert(device.to_owned(), link.credentials.registration_id.clone());
+                }
+                Outcome::Retry { not_before, .. } => {
+                    current.not_before = current.not_before.max(not_before)
+                }
+                _ => {}
+            }
+        })
+    }
+
+    pub async fn run(&self, notifications: &Notifications, apps: &Mutex<Apps>) {
+        let Some(relay) = &self.relay else {
+            return;
+        };
+        let mut queues = HashMap::<String, Queue>::new();
+        let mut sends = FuturesUnordered::new();
+        let mut deleting = HashSet::new();
+        let mut deletes = FuturesUnordered::new();
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    let now = unix_seconds();
+                    let instant = Instant::now();
+                    let events = notifications.0.lock().unwrap().app.due(instant);
+                    let Ok((links, cleanup, pause)) = self.store.read(|data| (data.links.clone(), data.cleanup.clone(), data.paused_until)) else { continue; };
+                    queues.retain(|device, queue| links.get(device).is_some_and(|link| link.credentials.registration_id == queue.registration));
+                    for (device, link) in links {
+                        let queue = queues.entry(device.clone()).or_insert_with(|| Queue::new(&link));
+                        queue.add(&events, instant);
+                        if queue.busy || sends.len() >= 16 || pause > now || !link.ready(now) { continue; }
+                        let Some(mut message) = queue.take(instant, now) else { continue; };
+                        queue.busy = true;
+                        sends.push(async move {
+                            if !message.valid(Instant::now()) {
+                                return (device, link, None);
+                            }
+                            if message.ciphertext.is_empty() {
+                                let Ok(content) = message.encrypt(&link, now) else {
+                                    eprintln!("App push encryption failed");
+                                    return (device, link, None);
+                                };
+                                message.ciphertext = content;
+                            }
+                            // Re-check after queueing and encryption. Claiming also compares the
+                            // current capability so revoke or replacement cannot start a stale send.
+                            let claimed = {
+                                let mut apps = apps.lock().unwrap();
+                                let Ok(now) = apps.push_device(&device, &link.host_id) else { return (device, link, None); };
+                                self.claim(&device, &link, now)
+                            };
+                            match claimed {
+                                Ok(true) => {},
+                                Ok(false) => return (device, link, Some((message, None))),
+                                Err(_) => {
+                                    eprintln!("Could not persist app push attempt");
+                                    return (device, link, None);
+                                }
+                            }
+                            message.attempts += 1;
+                            let outcome = relay.request(&link.credentials.send_token, Some(&message.ciphertext)).await;
+                            (device, link, Some((message, Some(outcome))))
+                        });
+                    }
+                    if pause > now { continue; }
+                    for (id, row) in cleanup {
+                        if deletes.len() >= 4 { break; }
+                        if row.not_before > now || !deleting.insert(id.clone()) { continue; }
+                        deletes.push(async move {
+                            let result = relay.request(&row.token, None).await;
+                            (id, result)
+                        });
+                    }
+                }
+                Some((device, link, result)) = sends.next(), if !sends.is_empty() => {
+                    if let Some(queue) = queues.get_mut(&device).filter(|q| q.registration == link.credentials.registration_id) {
+                        queue.busy = false;
+                    }
+                    let Some((mut message, outcome)) = result else { continue; };
+                    if let Some(outcome) = outcome {
+                        if self.record(&device, &link, outcome).is_err() {
+                            // A definite invalid token or platform pause must not resume sends if
+                            // its transition couldn't be saved. Retry persistence before processing.
+                            if matches!(outcome, Outcome::Gone | Outcome::Pause { .. }) {
+                                while self.record(&device, &link, outcome).is_err() {
+                                    eprintln!("Could not persist app push relay decision");
+                                    tokio::time::sleep(Duration::from_secs(30)).await;
+                                }
+                            } else {
+                                eprintln!("Could not persist app push relay delay");
+                            }
+                        }
+                        let now = unix_seconds();
+                        let (time, reason) = match outcome {
+                            Outcome::Accepted => continue,
+                            Outcome::Gone => (None, "needs_registration"),
+                            Outcome::Reject(reason) => (None, reason),
+                            Outcome::Deleted => (None, "unexpected_delete_response"),
+                            Outcome::Pause { until, reason } => (Some(until), reason),
+                            Outcome::Retry { not_before, reason } => (Some(not_before), reason),
+                        };
+                        eprintln!("App push relay: {reason}");
+                        let Some(time) = time else { continue; };
+                        message.not_before = time.max(now.saturating_add(backoff(message.attempts, 30)));
+                    }
+                    if message.attempts < MAX_ATTEMPTS && message.valid(Instant::now()) {
+                        if let Some(queue) = queues.get_mut(&device).filter(|q| q.registration == link.credentials.registration_id) {
+                            queue.retry = Some(message);
+                        }
+                    }
+                }
+                Some((id, outcome)) = deletes.next(), if !deletes.is_empty() => {
+                    deleting.remove(&id);
+                    if self.store.update(|data| {
+                        if let Outcome::Pause { until, .. } = outcome { data.paused_until = data.paused_until.max(until); }
+                        if outcome == Outcome::Deleted {
+                            data.cleanup.remove(&id);
+                        } else if let Some(row) = data.cleanup.get_mut(&id) {
+                            row.attempts = row.attempts.saturating_add(1);
+                            let deadline = unix_seconds().saturating_add(backoff(row.attempts, 3600));
+                            row.not_before = deadline.max(match outcome {
+                                Outcome::Retry { not_before, .. } => not_before,
+                                Outcome::Pause { until, .. } => until,
+                                _ => 0,
+                            });
+                        }
+                    }).is_err() {
+                        eprintln!("Could not persist app push cleanup result");
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn backoff(attempt: u8, cap: u64) -> u64 {
+    (2u64.pow(u32::from(attempt.min(12))) + rand::random::<u64>() % 3).min(cap)
+}
+
+impl Link {
+    fn ready(&self, now: u64) -> bool {
+        now >= self.not_before
+            && (now / 60 > self.minute || (now / 60 == self.minute && self.count < 10))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Events(Vec<(Event, bool)>);
+
+#[derive(Clone)]
+pub(super) struct Event {
+    pub pane: PaneKey,
+    pub terminal: TerminalKey,
+    pub state: State,
+    title: String,
+    due: Instant,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Event {
+    fn valid(&self, now: Instant) -> bool {
+        !self.cancelled.load(Ordering::Acquire) && now < self.due + TTL
+    }
+}
+
+impl Events {
+    pub fn cancel(&mut self, remove: impl Fn(&Event) -> bool) {
+        self.0.retain(|(event, _)| {
+            if !remove(event) {
+                return true;
+            }
+            event.cancelled.store(true, Ordering::Release);
+            false
+        });
+    }
+
+    pub fn track(
+        &mut self,
+        pane: &PaneKey,
+        terminal: &TerminalKey,
+        title: &str,
+        state: State,
+        due: Instant,
+    ) {
+        if self.0.len() >= MAX_EVENTS {
+            // Keep input requests ahead of completions when pane churn fills the queue.
+            let index = self
+                .0
+                .iter()
+                .position(|(event, _)| event.state == State::Done);
+            if index.is_none() && state == State::Done {
+                return;
+            }
+            self.0
+                .remove(index.unwrap_or(0))
+                .0
+                .cancelled
+                .store(true, Ordering::Release);
+        }
+        self.0.push((
+            Event {
+                pane: pane.clone(),
+                terminal: terminal.clone(),
+                state,
+                title: title.into(),
+                due,
+                cancelled: Arc::default(),
+            },
+            false,
+        ));
+    }
+
+    fn due(&mut self, now: Instant) -> Vec<Event> {
+        self.0.retain(|(event, _)| event.valid(now));
+        self.0
+            .iter_mut()
+            .filter_map(|(event, delivered)| {
+                if *delivered || event.due > now {
+                    return None;
+                }
+                *delivered = true;
+                Some(event.clone())
+            })
+            .collect()
+    }
+}
+
+struct Queue {
+    registration: String,
+    busy: bool,
+    pending: HashMap<PaneKey, Event>,
+    retry: Option<Message>,
+}
+
+impl Queue {
+    fn new(link: &Link) -> Self {
+        Self {
+            registration: link.credentials.registration_id.clone(),
+            busy: false,
+            pending: HashMap::new(),
+            retry: None,
+        }
+    }
+
+    fn add(&mut self, events: &[Event], now: Instant) {
+        self.pending.retain(|_, event| event.valid(now));
+        for event in events {
+            self.pending.insert(event.pane.clone(), event.clone());
+        }
+    }
+
+    fn take(&mut self, now: Instant, wall: u64) -> Option<Message> {
+        if let Some(retry) = self.retry.take() {
+            if retry.valid(now) {
+                self.retry = Some(retry);
+            } else {
+                // One pane can disappear from a summary while another still needs delivery.
+                // The remaining panes form a new message; do not reuse the old ciphertext.
+                for event in retry.events.into_iter().filter(|event| event.valid(now)) {
+                    self.pending.entry(event.pane.clone()).or_insert(event);
+                }
+            }
+        }
+        if let Some(retry) = &self.retry {
+            // Let newer blocked panes replace a completion retry: stale retries must not
+            // overwrite a pending input request, and only identical events reuse ciphertext.
+            if retry
+                .events
+                .iter()
+                .all(|event| event.state != State::Blocked)
+                && self
+                    .pending
+                    .values()
+                    .any(|event| event.state == State::Blocked)
+            {
+                self.retry = None;
+            } else {
+                return (retry.not_before <= wall)
+                    .then(|| self.retry.take())
+                    .flatten();
+            }
+        }
+        if self.pending.is_empty() {
+            return None;
+        }
+        let events = self
+            .pending
+            .drain()
+            .map(|(_, event)| event)
+            .filter(|event| event.valid(now))
+            .collect::<Vec<_>>();
+        (!events.is_empty()).then_some(Message {
+            events,
+            ciphertext: String::new(),
+            attempts: 0,
+            not_before: 0,
+        })
+    }
+}
+
+struct Message {
+    events: Vec<Event>,
+    ciphertext: String,
+    attempts: u8,
+    not_before: u64,
+}
+
+impl Message {
+    fn valid(&self, now: Instant) -> bool {
+        self.events.iter().all(|event| event.valid(now))
+    }
+
+    fn payload(&self) -> Payload {
+        let blocked = self
+            .events
+            .iter()
+            .filter(|event| event.state == State::Blocked)
+            .count();
+        if let [event] = &self.events[..] {
+            let PaneKey { machine, pane } = &event.pane;
+            Payload {
+                title: event.title.clone(),
+                body: if blocked > 0 {
+                    "입력을 기다립니다"
+                } else {
+                    "작업이 끝났습니다"
+                },
+                tag: format!("{machine}/{pane}"),
+                machine_id: Some(machine.clone()),
+                pane_id: Some(pane.clone()),
+            }
+        } else {
+            Payload {
+                title: format!(
+                    "beardr · {}개 pane",
+                    if blocked > 0 {
+                        blocked
+                    } else {
+                        self.events.len()
+                    }
+                ),
+                body: if blocked > 0 {
+                    "입력을 기다립니다"
+                } else {
+                    "작업이 끝났습니다"
+                },
+                tag: "beardr-summary".into(),
+                machine_id: None,
+                pane_id: None,
+            }
+        }
+    }
+
+    fn encrypt(&self, link: &Link, now: u64) -> anyhow::Result<String> {
+        let plaintext = Plaintext {
+            alert: self.payload(),
+            host_id: &link.host_id,
+            sent_at: now,
+            nonce: crate::image::random_hex::<16>(),
+        };
+        let raw = encrypt_record(&link.credentials, &serde_json::to_vec(&plaintext)?)?;
+        Ok(B64.encode(raw))
+    }
+}
+
+#[derive(Serialize)]
+struct Plaintext<'a> {
+    #[serde(flatten)]
+    alert: Payload,
+    host_id: &'a str,
+    sent_at: u64,
+    nonce: String,
+}
+
+fn encrypt_record(credentials: &Credentials, plaintext: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let encrypted = ece::encrypt(
+        &B64.decode(&credentials.p256dh)?,
+        &B64.decode(&credentials.auth)?,
+        plaintext,
+    )?;
+    anyhow::ensure!(
+        encrypted.len() <= 3000,
+        "app push ciphertext exceeds Worker limit"
+    );
+    Ok(encrypted)
+}
+
+#[cfg(test)]
+mod tests;

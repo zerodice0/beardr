@@ -55,6 +55,17 @@ Serve 적용 뒤 HTTPS 확인만 실패했다면 QR이나 직접 입력 코드�
 | `403 pairing_not_open` | 이 주소에서 직접 입력 코드가 발급되지 않았거나 만료됐습니다. 호스트에서 새 QR이나 직접 입력 코드를 발급한 뒤 다시 시도하세요. |
 | `408 request_body_timeout` | 게이트웨이가 요청 본문을 2초 내에 받지 못했습니다. 연결 상태를 확인하고 다시 시도하세요. 이 제한은 웹 페어링뿐 아니라 머신 공유 설정, 웹 푸시 구독·해지 요청에도 적용됩니다. |
 
+## Android 푸시 등록 (게이트웨이)
+
+앱 서명 검증이 성공한 뒤의 응답이다. 일반 서명·인증 오류의 형식은 [앱 인증 프로필](app-auth.ko.md#7-오류와-진단)을 따른다. Worker의 오류는 별도의 [중계 오류 표](push-relay.md#오류)를 참고한다.
+
+| HTTP | 코드 | 처리 |
+| --- | --- | --- |
+| `400` | `invalid_app_request` | 요청 필드와 인코딩을 확인한다. 본문에는 `registration_id`, `send_token`, `p256dh`, `auth`만 보낸다. |
+| `409` | `push_registration_conflict` | 중복 사용 중이거나 삭제 대기 중인 등록 또는 발신 권한이다. 다른 기기의 등록을 덮어쓰지 않는다. |
+| `503` | `push_relay_unavailable` | 이 게이트웨이는 유효한 앱 푸시 중계 주소 없이 빌드되었다. 페어링은 유지할 수 있지만 앱 푸시를 켤 수 없다. |
+| `503` | `push_registration_unavailable` | 보호된 로컬 상태를 읽거나 기록할 수 없다. 상태 디렉터리와 `app-push.json`의 소유자 및 권한을 확인한다. |
+
 ## Android 앱
 
 Android는 성공한 단계를 `dns_ok`, `tcp_ok`, `tls_ok`, `auth_ok`, `version_ok`, `herdr_ok`로 기록합니다. 알려지지 않은 응답은 본문을 공유하지 않고 HTTP 상태만 남깁니다. `herdr_unavailable`은 herdr 세션에 연결할 수 없다는 뜻이며, 위의 `herdr_version_unsupported`와 다릅니다.

@@ -302,6 +302,20 @@ pub(crate) async fn doctor_with(
         .await,
         BUILD,
     );
+    if !crate::push::relay_http::configured()
+        || running
+            .as_deref()
+            .is_some_and(|status| status.contains(crate::push::relay_http::ABSENT))
+    {
+        writeln!(
+            checks.output,
+            "app_push_relay: {}",
+            crate::push::relay_http::ABSENT
+        )
+        .unwrap();
+    } else {
+        writeln!(checks.output, "app_push_relay: configured in this build").unwrap();
+    }
     let dist = get("BEARDR_DIST_DIR")
         .map(PathBuf::from)
         .or_else(|| executable.as_deref().and_then(plugin::bundled_dist))

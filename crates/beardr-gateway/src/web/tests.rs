@@ -96,6 +96,7 @@ pub(crate) fn default_app(dir: &Path, socket: PathBuf) -> Arc<App> {
         image_uploads: Default::default(),
         terminals: Terminals::new(rx),
         push: Push::load(dir).unwrap(),
+        app_push: crate::push::relay::PushRelay::load(dir),
         stop,
         sockets: watch::channel(()).0,
         revocations: watch::channel(0).0,
@@ -4164,6 +4165,162 @@ mod signed_app {
             local.abort();
         }
         api.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn signed_push_registration_validates_and_is_idempotent() {
+        const PATH: &str = "/api/app/v1/push-registration";
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let local = fake_local(&dir.join("local.sock")).await;
+        let mut app = app(dir, dir.join("herdr.sock"));
+        Arc::get_mut(&mut app).unwrap().app_push =
+            crate::push::relay::PushRelay::for_api_test(dir, true);
+        let router = tailscale_test_router(app.clone());
+        let (client, id) = pair_by_code(&app, &router, 10).await;
+        let send = |req| router.clone().oneshot(req);
+        assert_eq!(
+            send(req("GET", PATH, OWNER).body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../../frontend/tests/fixtures/push-relay-vectors.json"
+        ))
+        .unwrap();
+        let payload = json!({"registration_id":fixture["registration_id"],"send_token":"2".repeat(64),"p256dh":fixture["p256dh"],"auth":fixture["auth"]});
+        let mut usable = nonce(&router, &client, 12).await;
+        for (method, body, state) in [
+            ("GET", vec![], Some("none")),
+            ("PUT", serde_json::to_vec(&payload).unwrap(), None),
+            ("PUT", serde_json::to_vec(&payload).unwrap(), None),
+            ("GET", vec![], Some("linked")),
+            ("DELETE", vec![], None),
+            ("DELETE", vec![], None),
+            ("GET", vec![], Some("none")),
+        ] {
+            let response = send(client.request(method, PATH, &body, &usable, "http"))
+                .await
+                .unwrap();
+            usable = response.headers()["beardr-next-nonce"]
+                .to_str()
+                .unwrap()
+                .into();
+            if let Some(state) = state {
+                assert_eq!(json(response, StatusCode::OK).await, json!({"state":state}));
+            } else {
+                assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            }
+        }
+        let response = send(client.request(
+            "PUT",
+            PATH,
+            &serde_json::to_vec(&payload).unwrap(),
+            &usable,
+            "http",
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            json(response, StatusCode::CONFLICT).await["error"]["code"],
+            "push_registration_conflict"
+        );
+        let mut forbidden = payload;
+        forbidden["host_id"] = json!("b".repeat(32));
+        let usable = nonce(&router, &client, 13).await;
+        let response = send(client.request(
+            "PUT",
+            PATH,
+            &serde_json::to_vec(&forbidden).unwrap(),
+            &usable,
+            "http",
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            json(response, StatusCode::BAD_REQUEST).await["error"]["code"],
+            "invalid_app_request"
+        );
+        let usable = nonce(&router, &client, 14).await;
+        assert!(app.revoke_app(&id).unwrap());
+        assert_eq!(
+            send(client.request("GET", PATH, &[], &usable, "http"))
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        local.abort();
+    }
+
+    #[tokio::test]
+    async fn signed_push_registration_handles_proxy_lan_and_missing_relay() {
+        const PATH: &str = "/api/app/v1/push-registration";
+        for configured in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+                .unwrap();
+            let mut app = app(dir, dir.join("herdr.sock"));
+            Arc::get_mut(&mut app).unwrap().app_push =
+                crate::push::relay::PushRelay::for_api_test(dir, configured);
+            let proxy = proxy_test_router(app.clone());
+            let (remote, _) = pair_proxy(&app, &proxy, 40).await;
+            let endpoint = crate::lan::Endpoint {
+                address: "192.0.2.3:8443".parse().unwrap(),
+                spki: "a1".repeat(32),
+            };
+            let lan = lan_router(app.clone(), &endpoint);
+            let mut nearby = Client::new();
+            nearby.at(&endpoint);
+            let code = app.auth.lock().unwrap().issue_for(
+                PathKind::Lan,
+                Instant::now(),
+                Some(endpoint.origin()),
+            );
+            let pair_nonce = nonce(&lan, &nearby, 42).await;
+            let payload = json!({"code":code,"public_key":nearby.spki}).to_string();
+            let response = lan
+                .clone()
+                .oneshot(nearby.request(
+                    "POST",
+                    "/api/app/v1/pair",
+                    payload.as_bytes(),
+                    &pair_nonce,
+                    "pair",
+                ))
+                .await
+                .unwrap();
+            nearby.token = Some(
+                json(response, StatusCode::CREATED).await["token"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+            for (index, (router, client)) in
+                [(proxy, remote), (lan, nearby)].into_iter().enumerate()
+            {
+                let nonce = nonce(&router, &client, 44 + index as u8).await;
+                let response = router
+                    .oneshot(client.request("GET", PATH, &[], &nonce, "http"))
+                    .await
+                    .unwrap();
+                if configured {
+                    assert_eq!(
+                        json(response, StatusCode::OK).await,
+                        json!({"state":"none"})
+                    );
+                } else {
+                    assert_eq!(
+                        json(response, StatusCode::SERVICE_UNAVAILABLE).await["error"]["code"],
+                        "push_relay_unavailable"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]

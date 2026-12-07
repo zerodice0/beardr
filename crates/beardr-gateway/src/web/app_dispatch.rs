@@ -231,7 +231,10 @@ async fn signed(app: &App, req: Request, next: Next) -> Result<Response, Failure
     let (bytes, body) = if signed.route == Route::Image {
         (Bytes::new(), body)
     } else {
-        let limit = if matches!(signed.route, Route::Challenge | Route::Pair) {
+        let limit = if matches!(
+            signed.route,
+            Route::Challenge | Route::Pair | Route::PushPut
+        ) {
             profile::BODY_LIMIT
         } else {
             0
@@ -328,6 +331,40 @@ async fn signed(app: &App, req: Request, next: Next) -> Result<Response, Failure
                 return Err(Failure::Unauthorized);
             }
             Ok(StatusCode::NO_CONTENT.into_response())
+        }
+        Route::PushPut | Route::PushGet | Route::PushDelete => {
+            let id = scope.device.as_deref().ok_or(Failure::Unauthorized)?;
+            let mut apps = app.app_auth.lock().unwrap();
+            apps.push_device(id, &scope.host)?;
+            app.app_push.available()?;
+            let credentials = (signed.route == Route::PushPut)
+                .then(|| serde_json::from_slice::<crate::push::relay::Credentials>(&bytes))
+                .transpose()
+                .map_err(|_| Failure::Invalid)?;
+            if credentials.as_ref().is_some_and(|row| !row.valid()) {
+                return Err(Failure::Invalid);
+            }
+            apps.use_device(id)?;
+            let mut response = match signed.route {
+                Route::PushPut => {
+                    app.app_push.link(id, &scope.host, credentials.unwrap())?;
+                    StatusCode::NO_CONTENT.into_response()
+                }
+                Route::PushGet => Json(json!({"state":app.app_push.state(id)?})).into_response(),
+                Route::PushDelete => {
+                    app.app_push
+                        .remove(&[id])
+                        .map_err(|_| Failure::PushUnavailable)?;
+                    StatusCode::NO_CONTENT.into_response()
+                }
+                _ => unreachable!(),
+            };
+            if let Some(nonce) = apps.next(scope) {
+                response
+                    .headers_mut()
+                    .insert("beardr-next-nonce", HeaderValue::from_str(&nonce).unwrap());
+            }
+            Ok(response)
         }
         Route::Read | Route::Socket | Route::Image => {
             let id = scope.device.as_deref().ok_or(Failure::Unauthorized)?;

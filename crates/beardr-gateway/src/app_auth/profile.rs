@@ -23,6 +23,9 @@ pub enum Route {
     Challenge,
     Pair,
     SelfRevoke,
+    PushPut,
+    PushGet,
+    PushDelete,
     Read,
     Socket,
     Image,
@@ -34,6 +37,9 @@ impl Route {
             ("POST", "/api/app/v1/challenge") => (Self::Challenge, &[], &[]),
             ("POST", "/api/app/v1/pair") => (Self::Pair, &[], &[]),
             ("DELETE", "/api/app/v1/device") => (Self::SelfRevoke, &[], &[]),
+            ("PUT", "/api/app/v1/push-registration") => (Self::PushPut, &[], &[]),
+            ("GET", "/api/app/v1/push-registration") => (Self::PushGet, &[], &[]),
+            ("DELETE", "/api/app/v1/push-registration") => (Self::PushDelete, &[], &[]),
             ("GET", "/api/ws" | "/api/graphics") => (Self::Socket, &[], &[]),
             ("GET", "/api/session" | "/api/hosts" | "/api/panes" | "/api/build") => {
                 (Self::Read, &[], &[])
@@ -66,7 +72,7 @@ impl Route {
 
     fn content_type(self) -> Option<&'static str> {
         match self {
-            Self::Pair | Self::Challenge => Some("application/json"),
+            Self::Pair | Self::Challenge | Self::PushPut => Some("application/json"),
             Self::Image => Some("application/octet-stream"),
             _ => None,
         }

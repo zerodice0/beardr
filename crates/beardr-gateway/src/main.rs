@@ -520,6 +520,10 @@ async fn run(config: Config) -> Result<()> {
         status.push(' ');
         status.push_str(&warning);
     }
+    if !push::relay_http::configured() {
+        status.push_str("\napp_push_relay: ");
+        status.push_str(push::relay_http::ABSENT);
+    }
     private_directory(&config.state)?;
     machines::reap_orphans(&config.state, "ssh".as_ref()).await?;
     let device_dir = config
@@ -573,6 +577,7 @@ async fn run(config: Config) -> Result<()> {
         home: config.home,
         pi_dir: config.pi_dir,
         dist: config.dist,
+        app_push: push::relay::PushRelay::load(&config.state),
         state_dir: config.state,
         image_uploads: Default::default(),
         terminals: Terminals::new(shutdown.clone()),
@@ -592,6 +597,7 @@ async fn run(config: Config) -> Result<()> {
             tokio::join!(
                 push::watch_local(&app.herdr, &app.push.notifications),
                 app.push.run(|id| app.push_device_active(id)),
+                app.app_push.run(&app.push.notifications, &app.app_auth),
             );
         })
     };
@@ -605,7 +611,11 @@ async fn run(config: Config) -> Result<()> {
         observations.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             observations.tick().await;
-            app.app_auth.lock().unwrap().observe_clock();
+            let mut apps = app.app_auth.lock().unwrap();
+            apps.observe_clock();
+            if apps.reconcile_push(&app.app_push).is_err() {
+                eprintln!("Could not reconcile app push cleanup");
+            }
         }
     };
     let outcome = tokio::select! {

@@ -57,6 +57,8 @@ Worker는 푸시를 보관하거나 자동 재시도하지 않는다. 타임아�
 5. 신규 푸시 등록에서 `429 registration_limited`를 받아도 앱은 페어링을 완료한다. 푸시 등록만 대기 상태로 저장하고, 사용자에게 푸시가 아직 활성화되지 않았음과 재시도 예정 시각을 표시한다. `Retry-After`가 지난 뒤 자동으로 다시 등록하고, 성공하면 같은 호스트에 발신 권한을 연결하고 활성 상태를 표시한다. 다시 `429`를 받으면 새 `Retry-After`를 따른다. 대기 중 호스트를 제거하면 재시도를 취소한다. 전역 등록 상한이 소진된 상태에서 신규 페어링은 완료되고 기존 등록의 발신·`PATCH`는 계속되는지 확인한다.
 6. 게이트웨이는 암호화 전에 발신 토큰별로 대기 알림을 합친다. 같은 pane의 반복 상태는 최신 상태만 남기고, 여전히 유효한 여러 pane 알림이 한꺼번에 준비되면 요약 알림 한 건으로 묶는다. 사용자 입력이 필요한 상태를 완료 알림보다 우선한다. 재시도를 포함해 토큰당 UTC 분당 최대 10건만 보낸다. `429 rate_limited`가 오면 `Retry-After`까지 추가 발신을 멈추고 그때도 유효한 알림만 보낸다. 이미 보낸 이벤트를 재시도할 때는 같은 암호문을 사용한다. 한 분에 10건이 넘는 이벤트가 들어와도 한도를 지키면서 최신 상태를 전달하는지 확인한다.
 
+게이트웨이 쪽 암호화 시험 자료는 [`frontend/tests/fixtures/push-relay-vectors.json`](../frontend/tests/fixtures/push-relay-vectors.json)에 둔다. 공개 시험용 수신 키만 사용하며, 키와 암호문은 패딩 없는 base64url이다. `private_key`는 32바이트 P-256 스칼라, `p256dh`는 65바이트 비압축 공개점이다. `now`를 수신 검사 시각으로 사용하고 각 `cases`의 `ciphertext`를 복호화한 뒤 `expected`로 판정한다. 변조 사례에는 인증된 `plaintext`가 없으므로 `null`이다. 이 자료는 실제 Android 수신·재생 방지 시험을 대신하지 않는다.
+
 ## 운영 중 등록 한도 조정
 
 1. 정상 사용자의 신규 등록이 거부된다는 신고가 있으면 Workers Logs에서 `event=registration_limited`를 찾아 UTC 날짜별로 `scope`(`prefix`, `asn`, `global`)를 집계한다. 여러 한도가 동시에 찼다면 `global`, `asn`, `prefix` 순으로 하나만 기록한다. 로그에는 IP, ASN 번호, 버킷 식별자를 남기지 않는다. 집계만으로 정상 요청과 남용을 구별할 수 없으므로, 앱의 등록 대기 신고와 대조하고 계정의 요청·D1 사용량도 확인한다.
@@ -81,7 +83,7 @@ Worker는 푸시를 보관하거나 자동 재시도하지 않는다. 타임아�
 
 ## 로컬 확인과 배포 준비
 
-`relay/`에서 Node `>=22.12`를 사용한다. `npm ci`, `npm run typecheck`, `npm test`, `npm run bench:crypto`로 확인한다. 테스트는 workerd와 로컬 D1, 합성 키와 가짜 OAuth·FCM을 사용하므로 계정이나 앱이 필요 없다.
+`relay/`에서 Node `>=22.12`를 사용한다. `npm ci`, `npm run typecheck`, `npm test`, `npm run bench:crypto`로 확인한다. 테스트는 workerd와 로컬 D1, 합성 키와 가짜 OAuth·FCM을 사용하므로 계정이나 앱이 필요 없다. 게이트웨이의 등록 연결, 알림 발신, 복호화, 삭제까지 확인하려면 저장소 루트에서 `node relay/scripts/test-gateway-local.mjs`를 실행한다. 이 시험만 루프백 HTTP를 사용하며 릴리스 게이트웨이는 HTTPS만 사용한다.
 
 승인 뒤 Firebase Spark 프로젝트에서 Android 앱과 Cloud Messaging API를 준비하고 `cloudmessaging.messages.create` 권한을 가진 전용 서비스 계정을 만든다. Workers Free에 신규 `beardr-push-relay` D1 DB를 만들고, `relay/wrangler.jsonc`에서 `database_id`와 `FCM_PROJECT_ID` 자리표시를 바꾼 뒤 `npx wrangler d1 migrations apply DB --remote`를 적용한다. 배포 전이므로 최초 마이그레이션에 변경을 반영했다. 이전 버전을 이미 적용한 로컬 DB 대신 신규 격리 DB를 사용한다.
 

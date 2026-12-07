@@ -71,6 +71,7 @@ pub struct App {
     pub image_uploads: image::Uploads,
     pub terminals: Terminals,
     pub push: Push,
+    pub(crate) app_push: crate::push::relay::PushRelay,
     pub stop: watch::Sender<bool>,
     pub sockets: watch::Sender<()>,
     pub revocations: watch::Sender<u64>,
@@ -512,8 +513,12 @@ impl App {
     }
 
     pub fn revoke_app(&self, id: &str) -> std::io::Result<bool> {
-        let removed = self.app_auth.lock().unwrap().revoke(id)?;
+        let mut apps = self.app_auth.lock().unwrap();
+        let removed = apps.revoke(id)?;
         if removed {
+            if self.app_push.remove(&[id]).is_err() {
+                eprintln!("Could not persist revoked app push cleanup; will reconcile");
+            }
             self.notify_revocation();
         }
         Ok(removed)

@@ -1,0 +1,78 @@
+{
+  "auth": "BTBZMqHH6r4Tts7J_aSIgg",
+  "cases": [
+    {
+      "ciphertext": "EFCZNe5btVQUAm3teowRxQAAEABBBN9gL39dCja0qPW6SDFKMsToCCbule5gIqriwEEVeRO5i0e54BDuuibGtWR9h4960JTuh4bjroS3GR07S7umIf0x1aC0Fwr9WOKFy4J3rcx0Ng9UCKwhkX2pGSpPOsGVjea3BgrVEF0Emp2JM98JM00VZINTsG1MV0xE6R93ii00KaEA8ZbfI9UZCoYVxjBJQBeHhOSyi175nLhKlbeQC2AMDX56AhfXE2-3spZcaCOvH5_QlG12XFg0PZcMYhom-o8c1OMC6I3Bjk38og2AUfVo4peOI5o52lAs8wbqTT785N08QcXZ_7EXQXUALp2ssCD_dP3rKBMAT5L9WxhaMVER01gqXWxrlD0V2clWz1RxC-HfPhSDUAmfN-z8_RkU4a_G67FMcJZK7_hh7O0565Zj-WK2wmEjO7SWkDJRHARFsugHdTf6mm-1rcqTofhbHQ",
+      "expected": "accept",
+      "name": "valid",
+      "plaintext": {
+        "body": "입력을 기다립니다",
+        "host_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "machine_id": "local",
+        "nonce": "00000000000000000000000000000000",
+        "pane_id": "test",
+        "sent_at": 1800000000,
+        "tag": "local/test",
+        "title": "Test pane"
+      }
+    },
+    {
+      "ciphertext": "EFCZNe5btVQUAm3teowRxQAAEABBBN9gL39dCja0qPW6SDFKMsToCCbule5gIqriwEEVeRO5i0e54BDuuibGtWR9h4960JTuh4bjroS3GR07S7umIf0x1aC0Fwr9WOKFy4J3rcx0Ng9UCKwhkX2pGSpPOsGVjea3BgrVEF0Emp2JM98JM00VZINTsG1MV0xE6R93ii00KaEA8ZbfI9UZCoYVxjBJQBeHhOSyi175nLhKlbeQC2AMDX56AhfXE2-3spZcaCOvH5_QlG12XFg0PZcMYhom-o8c1OMC6I3Bjk38og2AUfVo4peOI5o52lAs8wbqTT785N08QcXZ_7EXQXUALp2ssCD_dP3rKBMAT5L9WxhaMVER01gqXWxrlD0V2clWz1RxC-HfPhSDUAmfN-z8_RkU4a_G67FMcJZK7_hh7O0565Zj-WK2wmEjO7SWkDJRHARFsugHdTf6mm-1rcqTofhbHA",
+      "expected": "authentication_failed",
+      "name": "tampered",
+      "plaintext": null
+    },
+    {
+      "ciphertext": "f-wkA-3G3bkaPeGkP8LSPwAAEABBBFUn9T2sx_HbVZJMKVY_M9m0lfEgr2StfqYidGMvQ34R8CDrFBesMb0nK0dhnUwCt_l_9_BJvNa2NVVlgPQZ-_2bMz7mxZcEzu2bEnCqmnK1LjrD5FfxhYaUHexEnQSJ-JTQBJVRPmlbgjDUW8NMXA49RwYi35I6EOnwnVfv3O6bVDSz5JsYWiEpaDeUSBjfonk67se6NySEwUu-0cwoT-5O7iA5j6slEVIpvO9ToDMihxYj_Plg_emxv1t-NTsSars2IBW_CuoQKF-iwGP0jQ8zsiTLkY61OpeTb4SWE-IzFyXxZSFgf85muOyJ5HTvlv-jWuwDRZUDszLiHJRqUyEOIH0HalwjDJacRcHKQs2YatkCjt2N5rOEz0RnCEmKCY6dG2_aWNpcJCZStlq5Ab6T3c-LdpCoXKnKx5XOHd9e8hVy7TyLuZFmPzhcm70MfQ",
+      "expected": "host_mismatch",
+      "name": "wrong_host",
+      "plaintext": {
+        "body": "입력을 기다립니다",
+        "host_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "machine_id": "local",
+        "nonce": "00000000000000000000000000000002",
+        "pane_id": "test",
+        "sent_at": 1800000000,
+        "tag": "local/test",
+        "title": "Test pane"
+      }
+    },
+    {
+      "ciphertext": "xmZU2moUNimaH9g9pssovQAAEABBBEXXC8UFhTXX0slVHR2KHjUHhPxL1z2DqLhevYgzLZAmeNwdPjBPQrrerEtK1sTXG7cs0TqPt8nADnNTTl91qonXHioiZSsznS7R-JJKNx8FdbuQfiBRpk08CGiQY8d4BSRKPlo-NvrOxSPI3Hrofgf0m2I_5uMhZJpYD09a719cKhGSqtsPFGgI7B9i8QZEaB3gD5wgX4rQYMOkpp1vk0sAulS_ZrSk2tA-mnI8RrW7nPTYXzfzco7Ot0OjbqQyaViZ1byI4Ay9HmFCnk-FmI7pycNyqciicLNhm3NgqSe7XW7rIq5uI9L22QjY56CpXdeEmG1xj9abCF5hqoVL0XZQ81ImIBhGdJrpUUSV5JmpKFlfrEWPBLnzlROL95yG9ruX4x1byiGVqiLvoLDA6dbqeGyImXsmVCaPel6hX1O_6FuEa2zIL_h8WQnFGrC7LQ",
+      "expected": "sent_at_out_of_range",
+      "name": "too_old",
+      "plaintext": {
+        "body": "입력을 기다립니다",
+        "host_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "machine_id": "local",
+        "nonce": "00000000000000000000000000000003",
+        "pane_id": "test",
+        "sent_at": 1799999669,
+        "tag": "local/test",
+        "title": "Test pane"
+      }
+    },
+    {
+      "ciphertext": "7bgfVhpDKDhNB6WY0I749AAAEABBBMm0oW6UowNVNo-qpGv_0ObmadT4-vZlWZjFJ7C_1ea9oIwcyKcWEnB2EkbRhr29CwWPQY8H1Hi86rx1S7WCZctkXyhnT9gjYNLr_hTewYg1C_PR11ubQAVxIBPKnR0kMRXJH3VXCpUI9Nx41egUCLOFVJhYjaPt4H-BDc3f88qmQaN7qq4KI7tE1NkHsAJPI41DTAX9mA568TMdYLypXapELg5E0O5kq4rnH3N81rMhlAPCui-i-NuWfnOUi0LKPUtk4v9om1NQZIThcsWmm5PLO2XpqEt2aDa1MZHiaDyGt9ZuFC2EozSg3kIR9FZOFSUl0LLVf8insMNTUB5lsmlnLxesoSnTzLIT1GbZ8Vo-j_4-gXgGXyZrzEIsUxCoWQr-GgggA3rIjOGHBBQy6323gs6sYQOxsGGPUA545SVTkGUdAY-d-G3uvN8WXrF6ug",
+      "expected": "sent_at_out_of_range",
+      "name": "too_new",
+      "plaintext": {
+        "body": "입력을 기다립니다",
+        "host_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "machine_id": "local",
+        "nonce": "00000000000000000000000000000004",
+        "pane_id": "test",
+        "sent_at": 1800000031,
+        "tag": "local/test",
+        "title": "Test pane"
+      }
+    }
+  ],
+  "encoding": "base64url-no-pad",
+  "format": "rfc8291-aes128gcm",
+  "host_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "now": 1800000000,
+  "p256dh": "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4",
+  "private_key": "q1dXpw3UpT5VOmu_cf_v6ih07Aems3njxI-JWgLcM94",
+  "registration_id": "11111111111111111111111111111111"
+}

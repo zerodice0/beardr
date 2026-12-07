@@ -267,6 +267,7 @@ dependencies = [
  "futures-util",
  "hex",
  "http-body-util",
+ "httpdate",
  "hyper",
  "hyper-util",
  "nix",

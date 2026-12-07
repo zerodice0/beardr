@@ -16,6 +16,8 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 hex = "0.4"
 futures-util = "0.3"
 http-body-util = "0.1"
+httpdate = "1"
+ece = "2.3"
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["service", "tokio"] }
 nix = { version = "0.31", features = ["term", "fs", "user", "process", "ioctl", "hostname", "net"] }
@@ -38,7 +40,6 @@ web-push = { version = "0.11", default-features = false }
 
 [dev-dependencies]
 openssl = "0.10"
-ece = "2.3"
 tokio = { version = "1", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
 tokio-tungstenite = "0.29"
