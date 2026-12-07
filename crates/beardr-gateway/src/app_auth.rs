@@ -343,7 +343,7 @@ impl Apps {
     pub const CLOCK_OBSERVE_INTERVAL: Duration = clock::OBSERVE_INTERVAL;
 
     pub fn observe_clock(&mut self) {
-        let _ = self.clock.now();
+        let _ = self.time();
     }
 
     fn time(&mut self) -> Result<Sample, Failure> {
@@ -588,7 +588,8 @@ impl Apps {
     }
 
     pub fn push_device(&mut self, id: &str, host: &str) -> Result<u64, Failure> {
-        let now = self.time()?.wall.as_secs();
+        // An expired record is not usable even before its removal has been persisted.
+        let now = self.clock.now().ok_or(Failure::Unavailable)?.wall.as_secs();
         self.check_at(id, now)?;
         if !self
             .records
@@ -601,11 +602,10 @@ impl Apps {
         Ok(now)
     }
 
-    pub fn reconcile_push(&self, push: &crate::push::relay::PushRelay) -> io::Result<()> {
-        if let Some(rows) = &self.records {
-            push.reconcile(|id| rows.iter().any(|row| row.id == id))?;
-        }
-        Ok(())
+    pub fn push_device_ids(&self) -> Option<HashSet<String>> {
+        self.records
+            .as_ref()
+            .map(|rows| rows.iter().map(|row| row.id.clone()).collect())
     }
 
     pub fn check_active(&mut self, id: &str) -> Result<(), Failure> {

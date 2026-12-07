@@ -57,12 +57,12 @@ Serve·Proxy·LAN의 `PUT`, `GET`, `DELETE /api/app/v1/push-registration`에는 
 | 메서드 | 요청과 성공 응답 |
 | --- | --- |
 | `PUT` | `application/json`으로 `registration_id`, `send_token`, `p256dh`, `auth`만 받는다. 기기와 호스트는 인증 행에서 정한다. 성공 및 동일 본문을 새 nonce로 제출한 경우 모두 204다. |
-| `GET` | 본문 없이 요청한다. `{"state":"none"}`, `{"state":"linked"}`, `{"state":"needs_registration"}` 중 하나를 반환한다. `linked`는 게이트웨이 저장을 뜻하며 중계나 FCM의 전달 성공을 보장하지 않는다. |
+| `GET` | 본문 없이 요청한다. `state`는 `none`, `linked`, `needs_registration` 중 하나다. `linked`는 게이트웨이 저장을 뜻하며 전달 성공을 보장하지 않는다. 중계 응답으로 발신을 멈춘 동안에는 `{"state":"linked","retry_at":1800000060}`처럼 발신을 재개할 수 있는 시각(UTC Unix 초, 정수)을 함께 반환한다. 재등록할 필요는 없으며, 같은 본문으로 다시 `PUT`해도 대기가 풀리지 않는다. |
 | `DELETE` | 본문 없이 요청한다. 발신을 끄고 중계 등록의 삭제를 예약한다. 연결이 없을 때도 204다. |
 
 성공 응답에는 다음 앱 nonce가 포함될 수 있으며 푸시 비밀은 포함하지 않는다. 발신 토큰과 수신 인증 비밀은 계정 소유 `0700` 상태 디렉터리의 `app-push.json`(`0600`)에 보관한다. 연결 교체, 푸시 끄기, 기기 해지·만료로 제거된 등록은 중계가 204를 반환할 때까지 같은 파일의 정리 대기열에 둔다. 이미 시작한 발신은 취소할 수 없다. 예약한 알림과 재시도 암호문은 메모리에만 둔다.
 
-중계 주소는 게이트웨이를 컴파일할 때 `BEARDR_PUSH_RELAY_URL`에 넣는 HTTPS 오리진이다. 런타임 환경 변수나 플러그인 설정으로 바꿀 수 없으며, 리디렉션을 따르지 않는다. 주소가 없거나 유효하지 않은 빌드는 서명 검증 뒤 503 `push_relay_unavailable`을 반환하고 `status`·`doctor`에 중계가 없는 빌드임을 표시한다. 릴리스 워크플로는 같은 이름의 GitHub Actions 저장소 변수에서 값을 주입한다. 소스 빌드에서는 `BEARDR_PUSH_RELAY_URL=<HTTPS 오리진> cargo build --locked --release -p beardr-gateway`로 주입한다. 배포할 중계가 없다면 값을 비워 둔다.
+중계 주소는 빌드할 때 `BEARDR_PUSH_RELAY_ORIGIN`에 넣는 경로 없는 HTTPS 오리진이다. 게이트웨이와 앱은 반드시 같은 Worker 오리진으로 빌드해야 한다. 다르면 재등록이 반복되어 등록 한도를 소진한다. 게이트웨이는 런타임 환경 변수나 플러그인 설정으로 이 주소를 바꿀 수 없으며 리디렉션을 따르지 않는다. 주소가 없거나 유효하지 않은 빌드는 서명 검증 뒤 503 `push_relay_unavailable`을 반환하고 `status`·`doctor`에 중계가 없는 빌드임을 표시한다. 릴리스 워크플로는 같은 이름의 GitHub Actions 저장소 변수에서 값을 주입한다. 소스 빌드에서는 `BEARDR_PUSH_RELAY_ORIGIN=<HTTPS 오리진> cargo build --locked --release -p beardr-gateway`로 주입한다. 배포할 중계가 없다면 값을 비워 둔다.
 
 ### 연결 진단
 

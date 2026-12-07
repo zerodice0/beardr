@@ -3,12 +3,24 @@ use serde::Deserialize;
 use std::time::{Duration, UNIX_EPOCH};
 
 pub(crate) const ABSENT: &str = "This build has no app push relay";
+// The relay's longest quota window resets at the next UTC midnight.
+const MAX_RETRY_AFTER: u64 = 86_400;
 
 pub(crate) fn configured() -> bool {
-    endpoint(option_env!("BEARDR_PUSH_RELAY_URL").unwrap_or_default()).is_some()
+    endpoint(option_env!("BEARDR_PUSH_RELAY_ORIGIN").unwrap_or_default()).is_some()
 }
 
 fn endpoint(base: &str) -> Option<Url> {
+    let (scheme, authority) = base.split_once("://")?;
+    let authority = authority.strip_suffix('/').unwrap_or(authority);
+    if !scheme.eq_ignore_ascii_case("https")
+        || authority.contains(['/', '\\', '@', '?', '#'])
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
     let url = Url::parse(base).ok()?;
     (url.scheme() == "https"
         && url.host_str().is_some()
@@ -50,15 +62,22 @@ struct Reply<'a> {
 
 fn retry_after(headers: &header::HeaderMap, now: u64) -> Option<u64> {
     let value = headers.get(header::RETRY_AFTER)?.to_str().ok()?;
+    let limit = now.saturating_add(MAX_RETRY_AFTER);
     if !value.is_empty() && value.bytes().all(|c| c.is_ascii_digit()) {
-        Some(now.saturating_add(value.parse().ok()?))
+        let delay = value.trim_start_matches('0');
+        let seconds = if delay.is_empty() {
+            0
+        } else {
+            delay.parse().unwrap_or(u64::MAX)
+        };
+        Some(now.saturating_add(seconds).min(limit))
     } else {
         let seconds = httpdate::parse_http_date(value)
             .ok()?
             .duration_since(UNIX_EPOCH)
-            .ok()?
+            .unwrap_or_default()
             .as_secs();
-        Some(seconds.max(now))
+        Some(seconds.clamp(now, limit))
     }
 }
 
@@ -93,12 +112,12 @@ fn classify(
                 return later("rate_limited").at_least(boundary(now, 60))
             }
             (429, Some("registration_limited"), _) => {
-                return later("registration_limited").at_least(boundary(now, 86_400))
+                return later("registration_limited").at_least(boundary(now, MAX_RETRY_AFTER))
             }
             (409, Some("registration_changed"), _) => return later("registration_changed"),
             (503, Some("storage_unavailable"), Some("daily_quota")) => {
                 return later("storage_daily_quota")
-                    .at_least(retry.unwrap_or_else(|| boundary(now, 86_400)))
+                    .at_least(retry.unwrap_or_else(|| boundary(now, MAX_RETRY_AFTER)))
             }
             (503, Some("storage_unavailable"), Some("storage_full")) => {
                 return Reject("storage_full")
@@ -127,7 +146,7 @@ fn classify(
     };
     if has_code("1027") {
         Pause {
-            until: boundary(now, 86_400),
+            until: boundary(now, MAX_RETRY_AFTER),
             reason: "platform_1027",
         }
     } else if has_code("1102") {
@@ -151,7 +170,7 @@ impl Outcome {
 
 impl Relay {
     pub fn from_build() -> Option<Self> {
-        let base = endpoint(option_env!("BEARDR_PUSH_RELAY_URL")?)?;
+        let base = endpoint(option_env!("BEARDR_PUSH_RELAY_ORIGIN")?)?;
         Some(Self {
             base,
             client: Client::builder()
@@ -327,6 +346,11 @@ mod tests {
         for (value, expected) in [
             ("32", Some(93)),
             ("Thu, 01 Jan 1970 00:01:33 GMT", Some(93)),
+            ("Thu, 01 Jan 1970 00:00:30 GMT", Some(61)),
+            ("Fri, 02 Jan 1970 00:02:00 GMT", Some(61 + MAX_RETRY_AFTER)),
+            ("999999999", Some(61 + MAX_RETRY_AFTER)),
+            ("184467440737095516160000", Some(61 + MAX_RETRY_AFTER)),
+            ("00000000000000000000000032", Some(93)),
             ("-1", None),
         ] {
             headers.insert(header::RETRY_AFTER, value.parse().unwrap());
@@ -338,6 +362,9 @@ mod tests {
             "http://relay.example",
             "https://user@relay.example",
             "https://relay.example/path",
+            "https://relay.example/path/..",
+            "https://relay.example\\\\",
+            "https://@relay.example",
             "https://relay.example/?url=a",
         ] {
             assert!(endpoint(invalid).is_none());

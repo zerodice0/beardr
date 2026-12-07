@@ -44,17 +44,28 @@ fn rfc_8291_record_interoperates_with_the_appendix() {
     assert_eq!(decrypt(&encrypted).unwrap(), text);
 }
 
-fn vector_plaintext(host: String, time: u64, index: usize) -> Plaintext<'static> {
+fn vector_plaintext(host: String, time: u64, index: usize, summary: bool) -> Plaintext<'static> {
     const HOST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const OTHER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    Plaintext {
-        alert: Payload {
+    let alert = if summary {
+        let notifications = Notifications::default();
+        let instant = Instant::now();
+        event(&notifications, "first", "First", State::Blocked, instant);
+        event(&notifications, "second", "Second", State::Done, instant);
+        let mut queue = queue();
+        queue.add(&notifications.0.lock().unwrap().app.due(instant), instant);
+        queue.take(instant, time).unwrap().payload()
+    } else {
+        Payload {
             title: "Test pane".into(),
             body: "입력을 기다립니다",
             tag: "local/test".into(),
             machine_id: Some("local".into()),
             pane_id: Some("test".into()),
-        },
+        }
+    };
+    Plaintext {
+        alert,
         host_id: if host == HOST { HOST } else { OTHER },
         sent_at: time,
         nonce: format!("{index:032x}"),
@@ -75,7 +86,9 @@ fn shared_vectors_match_gateway_record_and_plaintext() {
         ("wrong_host", "b".repeat(32), NOW, "host_mismatch"),
         ("too_old", host.clone(), NOW - 331, "sent_at_out_of_range"),
         ("too_new", host.clone(), NOW + 31, "sent_at_out_of_range"),
+        ("summary", host.clone(), NOW, "accept"),
     ];
+    let generate = std::env::var("BEARDR_GENERATE_PUSH_VECTORS").as_deref() == Ok("1");
     let mut fixture = json!({"format":"rfc8291-aes128gcm", "encoding":"base64url-no-pad", "now": NOW,
         "registration_id": registration.registration_id, "host_id": host, "p256dh": registration.p256dh,
         "private_key": B64.encode(hex::decode(PRIVATE).unwrap()), "auth": registration.auth, "cases": []});
@@ -84,16 +97,26 @@ fn shared_vectors_match_gateway_record_and_plaintext() {
         .map(|s| serde_json::from_str::<Value>(&s).unwrap());
     let mut good: Vec<u8> = Vec::new();
     for (index, (name, vector_host, time, expected)) in definitions.into_iter().enumerate() {
-        let plain = vector_plaintext(vector_host, time, if index == 1 { 0 } else { index });
-        let raw = if let Some(existing) = &existing {
-            B64.decode(existing["cases"][index]["ciphertext"].as_str().unwrap())
-                .unwrap()
-        } else if index == 1 {
-            let mut raw = good.clone();
-            *raw.last_mut().unwrap() ^= 1;
-            raw
+        let plain = vector_plaintext(
+            vector_host,
+            time,
+            if index == 1 { 0 } else { index },
+            name == "summary",
+        );
+        let raw = if let Some(ciphertext) = existing
+            .as_ref()
+            .and_then(|value| value["cases"][index]["ciphertext"].as_str())
+        {
+            B64.decode(ciphertext).unwrap()
         } else {
-            encrypt_record(&registration, &serde_json::to_vec(&plain).unwrap()).unwrap()
+            assert!(generate, "missing push relay vector: {name}");
+            if index == 1 {
+                let mut raw = good.clone();
+                *raw.last_mut().unwrap() ^= 1;
+                raw
+            } else {
+                encrypt_record(&registration, &serde_json::to_vec(&plain).unwrap()).unwrap()
+            }
         };
         if index == 0 {
             good = raw.clone();
@@ -123,18 +146,23 @@ fn shared_vectors_match_gateway_record_and_plaintext() {
             .push(json!({"name": name, "expected": expected,
             "ciphertext": B64.encode(raw), "plaintext": plaintext}));
     }
-    if let Some(existing) = existing {
-        assert_eq!(fixture, existing);
-    } else {
-        assert_eq!(
-            std::env::var("BEARDR_GENERATE_PUSH_VECTORS").as_deref(),
-            Ok("1")
-        );
+    if generate {
+        if let Some(mut existing) = existing {
+            let count = existing["cases"].as_array().unwrap().len();
+            assert_eq!(
+                existing["cases"],
+                json!(&fixture["cases"].as_array().unwrap()[..count])
+            );
+            existing["cases"] = fixture["cases"].clone();
+            assert_eq!(fixture, existing);
+        }
         fs::write(
             path,
             format!("{}\n", serde_json::to_string_pretty(&fixture).unwrap()),
         )
         .unwrap();
+    } else {
+        assert_eq!(Some(fixture), existing);
     }
 }
 
@@ -183,10 +211,23 @@ fn credentials_conflicts_idempotence_and_cleanup_are_persistent() {
             ..creds.clone()
         },
     ] {
-        assert_eq!(relay.link(&device, &host, invalid), Err(Failure::Invalid));
+        assert_eq!(
+            relay.link(&device, &host, invalid, || Ok(())),
+            Err(Failure::Invalid)
+        );
     }
-    assert!(matches!(relay.state(&device), Ok(RegistrationState::None)));
-    relay.link(&device, &host, creds.clone()).unwrap();
+    assert!(matches!(
+        relay.state(&device, NOW),
+        Ok(RegistrationState::None)
+    ));
+    assert_eq!(
+        relay.link(&device, &host, creds.clone(), || Err(Failure::Unauthorized)),
+        Err(Failure::Unauthorized)
+    );
+    assert!(!path.exists());
+    relay
+        .link(&device, &host, creds.clone(), || Ok(()))
+        .unwrap();
     assert_eq!(
         fs::metadata(&path).unwrap().permissions().mode() & 0o777,
         0o600
@@ -197,10 +238,12 @@ fn credentials_conflicts_idempotence_and_cleanup_are_persistent() {
         .unwrap();
     assert!(relay.claim(&device, &link, NOW).unwrap());
     let before = fs::read(&path).unwrap();
-    relay.link(&device, &host, creds.clone()).unwrap();
+    relay
+        .link(&device, &host, creds.clone(), || Ok(()))
+        .unwrap();
     assert_eq!(fs::read(&path).unwrap(), before);
     assert_eq!(
-        relay.link(&other, &host, creds.clone()),
+        relay.link(&other, &host, creds.clone(), || Ok(())),
         Err(Failure::PushConflict)
     );
     let modified = Credentials {
@@ -208,18 +251,18 @@ fn credentials_conflicts_idempotence_and_cleanup_are_persistent() {
         ..creds.clone()
     };
     assert_eq!(
-        relay.link(&device, &host, modified),
+        relay.link(&device, &host, modified, || Ok(())),
         Err(Failure::PushConflict)
     );
-    relay.reconcile(|_| false).unwrap();
+    relay.remove(&[&device]).unwrap();
     assert!(!relay.claim(&device, &link, NOW).unwrap());
     assert_eq!(
-        relay.link(&device, &host, creds.clone()),
+        relay.link(&device, &host, creds.clone(), || Ok(())),
         Err(Failure::PushConflict)
     );
     let restarted = PushRelay::with_relay(temp.path(), dummy_relay());
     assert!(matches!(
-        restarted.state(&device),
+        restarted.state(&device, NOW),
         Ok(RegistrationState::None)
     ));
     assert_eq!(
@@ -231,7 +274,7 @@ fn credentials_conflicts_idempotence_and_cleanup_are_persistent() {
     );
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(matches!(
-        PushRelay::with_relay(temp.path(), dummy_relay()).state(&device),
+        PushRelay::with_relay(temp.path(), dummy_relay()).state(&device, NOW),
         Err(Failure::PushUnavailable)
     ));
 }
@@ -243,7 +286,9 @@ fn ten_attempts_per_utc_minute_and_retry_after_survive_restart() {
     let relay = PushRelay::with_relay(temp.path(), dummy_relay());
     let device = "a".repeat(32);
     let host = "b".repeat(32);
-    relay.link(&device, &host, credentials()).unwrap();
+    relay
+        .link(&device, &host, credentials(), || Ok(()))
+        .unwrap();
     let link = relay
         .store
         .read(|data| data.links[&device].clone())
@@ -262,12 +307,37 @@ fn ten_attempts_per_utc_minute_and_retry_after_survive_restart() {
         )
         .unwrap();
     let relay = PushRelay::with_relay(temp.path(), dummy_relay());
+    assert_eq!(
+        serde_json::to_value(relay.state(&device, NOW).unwrap()).unwrap(),
+        json!({"state":"linked", "retry_at": NOW + 75})
+    );
+    relay
+        .link(&device, &host, credentials(), || Ok(()))
+        .unwrap();
     assert!(!relay.claim(&device, &link, NOW + 74).unwrap());
     assert!(relay.claim(&device, &link, NOW + 75).unwrap());
+    assert_eq!(
+        serde_json::to_value(relay.state(&device, NOW + 75).unwrap()).unwrap(),
+        json!({"state":"linked"})
+    );
+    relay
+        .record(
+            &device,
+            &link,
+            Outcome::Pause {
+                until: NOW + 360,
+                reason: "platform_1027",
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(relay.state(&device, NOW + 75).unwrap()).unwrap(),
+        json!({"state":"linked", "retry_at": NOW + 360})
+    );
     relay.record(&device, &link, Outcome::Gone).unwrap();
     let relay = PushRelay::with_relay(temp.path(), dummy_relay());
     assert!(matches!(
-        relay.state(&device),
+        relay.state(&device, NOW),
         Ok(RegistrationState::NeedsRegistration)
     ));
     assert!(
@@ -293,18 +363,21 @@ fn event(notifications: &Notifications, pane: &str, title: &str, state: State, d
     );
 }
 
-#[test]
-fn queue_keeps_latest_pane_and_summarizes_with_blocked_priority() {
-    let link = Link {
+fn queue() -> Queue {
+    Queue::new(&Link {
         host_id: "a".repeat(32),
         credentials: credentials(),
         minute: 0,
         count: 0,
         not_before: 0,
-    };
+    })
+}
+
+#[test]
+fn queue_keeps_latest_pane_and_summarizes_with_blocked_priority() {
     let notifications = Notifications::default();
     let instant = Instant::now();
-    let mut queue = Queue::new(&link);
+    let mut queue = queue();
     event(
         &notifications,
         "first",
@@ -352,6 +425,63 @@ fn queue_keeps_latest_pane_and_summarizes_with_blocked_priority() {
     assert!(remaining.ciphertext.is_empty());
 }
 
+#[test]
+fn a_blocked_event_preempts_completion_retry_without_losing_other_panes() {
+    let notifications = Notifications::default();
+    let now = Instant::now();
+    let mut queue = queue();
+    event(&notifications, "first", "Completion one", State::Done, now);
+    event(&notifications, "second", "Completion two", State::Done, now);
+    queue.add(&notifications.0.lock().unwrap().app.due(now), now);
+    let mut retry = queue.take(now, NOW).unwrap();
+    retry.ciphertext = "old-completion-summary".into();
+    retry.not_before = NOW + 20;
+    queue.requeue(retry, now);
+
+    event(&notifications, "third", "Needs input", State::Blocked, now);
+    queue.add(&notifications.0.lock().unwrap().app.due(now), now);
+    let message = queue.take(now, NOW).unwrap();
+    assert_eq!(message.events.len(), 3);
+    assert_eq!(
+        message
+            .events
+            .iter()
+            .filter(|e| e.state == State::Done)
+            .count(),
+        2
+    );
+    assert_eq!(message.payload().tag, "beardr-summary");
+    assert_eq!(message.payload().body, "입력을 기다립니다");
+    assert!(message.ciphertext.is_empty());
+}
+
+#[test]
+fn partially_cancelled_send_restores_survivors_before_dispatch_or_after_retryable_response() {
+    for attempts in [0, 1, MAX_ATTEMPTS] {
+        let notifications = Notifications::default();
+        let now = Instant::now();
+        let mut queue = queue();
+        event(&notifications, "first", "Stays valid", State::Done, now);
+        event(
+            &notifications,
+            "second",
+            "Gets cancelled",
+            State::Blocked,
+            now,
+        );
+        queue.add(&notifications.0.lock().unwrap().app.due(now), now);
+        let mut message = queue.take(now, NOW).unwrap();
+        message.ciphertext = "old-summary".into();
+        message.attempts = attempts;
+        notifications.clear_blocked("local", Some("second"));
+        queue.requeue(message, now);
+        let remaining = queue.take(now, NOW).unwrap();
+        assert_eq!(remaining.payload().title, "Stays valid");
+        assert!(remaining.ciphertext.is_empty());
+        assert_eq!(remaining.attempts, 0);
+    }
+}
+
 fn app_device(directory: &Path) -> (Mutex<Apps>, String, String) {
     let mut apps = Apps::load(directory);
     let host = "a".repeat(32);
@@ -384,6 +514,65 @@ fn app_device(directory: &Path) -> (Mutex<Apps>, String, String) {
 }
 
 #[tokio::test]
+async fn retryable_response_preserves_other_pane_when_summary_is_cancelled_in_flight() {
+    let (sent, mut requests) = mpsc::unbounded_channel();
+    let worker = Router::new().route(
+        "/v1/send",
+        post(move |axum::Json(value): axum::Json<Value>| {
+            let sent = sent.clone();
+            async move {
+                let (respond, response) = tokio::sync::oneshot::channel();
+                sent.send((value["ciphertext"].as_str().unwrap().to_owned(), respond))
+                    .unwrap();
+                if response.await.unwrap() {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        axum::Json(json!({"error":"fcm_unavailable"})),
+                    )
+                } else {
+                    (
+                        StatusCode::ACCEPTED,
+                        axum::Json(json!({"status":"accepted"})),
+                    )
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let (apps, device, host) = app_device(temp.path());
+    let relay = PushRelay::with_relay(temp.path(), local_relay(base));
+    relay
+        .link(&device, &host, credentials(), || Ok(()))
+        .unwrap();
+    let notifications = Notifications::default();
+    let now = Instant::now();
+    event(&notifications, "first", "Completion", State::Done, now);
+    event(&notifications, "second", "Input", State::Blocked, now);
+    let plain = |ciphertext: &str| -> Value {
+        serde_json::from_slice(&decrypt(&B64.decode(ciphertext).unwrap()).unwrap()).unwrap()
+    };
+    tokio::select! {
+        _ = async { axum::serve(listener, worker).await.unwrap() } => panic!(),
+        _ = relay.run(&notifications, &apps) => panic!(),
+        result = tokio::time::timeout(Duration::from_secs(5), async {
+            let (summary, respond) = requests.recv().await.unwrap();
+            assert_eq!(plain(&summary)["machine_id"], Value::Null);
+            notifications.clear_blocked("local", Some("second"));
+            respond.send(true).unwrap();
+            let (remaining, respond) = requests.recv().await.unwrap();
+            respond.send(false).unwrap();
+            assert_eq!(plain(&remaining)["pane_id"], "first");
+            assert_ne!(plain(&remaining)["nonce"], plain(&summary)["nonce"]);
+        }) => result.unwrap(),
+    }
+}
+
+#[tokio::test]
 async fn local_http_relay_sees_only_ciphertext_retries_and_durable_cleanup() {
     let (sent, mut requests) = mpsc::unbounded_channel();
     let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -391,6 +580,7 @@ async fn local_http_relay_sees_only_ciphertext_retries_and_durable_cleanup() {
     let expected = format!("Bearer {}", creds.send_token);
     let send_token = expected.clone();
     let deletion = sent.clone();
+    let delete_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let worker = Router::new()
         .route(
             "/v1/send",
@@ -430,7 +620,16 @@ async fn local_http_relay_sees_only_ciphertext_retries_and_durable_cleanup() {
             delete(move |headers: HeaderMap| async move {
                 assert_eq!(headers["authorization"], expected);
                 deletion.send(None).unwrap();
-                StatusCode::NO_CONTENT
+                if delete_count.fetch_add(1, Ordering::Relaxed) == 0 {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        [("retry-after", "999999999999999999999999")],
+                        axum::Json(json!({"error":"storage_unavailable"})),
+                    )
+                        .into_response()
+                } else {
+                    StatusCode::NO_CONTENT.into_response()
+                }
             }),
         )
         .with_state(received);
@@ -443,7 +642,7 @@ async fn local_http_relay_sees_only_ciphertext_retries_and_durable_cleanup() {
     let (apps, device, host) = app_device(temp.path());
     let notifications = Notifications::default();
     let relay = PushRelay::with_relay(temp.path(), local_relay(base.clone()));
-    relay.link(&device, &host, creds).unwrap();
+    relay.link(&device, &host, creds, || Ok(())).unwrap();
     event(
         &notifications,
         "test",
@@ -463,7 +662,7 @@ async fn local_http_relay_sees_only_ciphertext_retries_and_durable_cleanup() {
         apps.lock().unwrap().force_expiry(&device);
         assert_eq!(
             apps.lock().unwrap().push_device(&device, &host),
-            Err(Failure::Unauthorized)
+            Err(Failure::Unavailable)
         );
         event(
             &notifications,
@@ -477,7 +676,8 @@ async fn local_http_relay_sees_only_ciphertext_retries_and_durable_cleanup() {
                 .await
                 .is_err()
         );
-        apps.lock().unwrap().reconcile_push(&relay).unwrap();
+        apps.lock().unwrap().observe_clock();
+        relay.reconcile(&apps).unwrap();
     };
     let server = async { axum::serve(listener, worker).await.unwrap() };
     tokio::pin!(server);
@@ -487,7 +687,34 @@ async fn local_http_relay_sees_only_ciphertext_retries_and_durable_cleanup() {
         result = tokio::time::timeout(Duration::from_secs(10), client) => result.unwrap(),
     }
     drop(relay);
+    let restarted = PushRelay::with_relay(temp.path(), local_relay(base.clone()));
+    let min_deadline = unix_seconds() + 86_400;
+    let registration = credentials().registration_id;
+    let scheduled = tokio::select! {
+        _ = &mut server => panic!(),
+        _ = restarted.run(&notifications, &apps) => panic!(),
+        result = tokio::time::timeout(Duration::from_secs(3), async {
+            assert_eq!(requests.recv().await.unwrap(), None);
+            loop {
+                let not_before = restarted.store.read(|data| data.cleanup[&registration].not_before).unwrap();
+                if not_before != 0 {
+                    assert!((min_deadline..=unix_seconds() + 86_400).contains(&not_before));
+                    break not_before;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }) => result.unwrap(),
+    };
+    drop(restarted);
     let restarted = PushRelay::with_relay(temp.path(), local_relay(base));
+    restarted
+        .store
+        .update(|data| {
+            let row = data.cleanup.get_mut(&registration).unwrap();
+            assert_eq!(row.not_before, scheduled);
+            row.not_before = 0;
+        })
+        .unwrap();
     tokio::select! {
         _ = &mut server => panic!(),
         _ = restarted.run(&notifications, &apps) => panic!(),
@@ -536,7 +763,9 @@ async fn local_worker_relay_registration_send_and_delete() {
     let (apps, device, host) = app_device(temp.path());
     let relay = PushRelay::with_relay(temp.path(), local_relay(base.clone()));
     let notifications = Notifications::default();
-    relay.link(&device, &host, creds.clone()).unwrap();
+    relay
+        .link(&device, &host, creds.clone(), || Ok(()))
+        .unwrap();
     event(
         &notifications,
         "test",

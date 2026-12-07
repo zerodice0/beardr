@@ -104,8 +104,10 @@ jobs:
         shell: bash
         env:
           MACOSX_DEPLOYMENT_TARGET: '13.0'
-          # Leave unset until the production relay is available. This is a public HTTPS origin.
-          BEARDR_PUSH_RELAY_URL: ${{ vars.BEARDR_PUSH_RELAY_URL }}
+          # Public HTTPS origin, without a path. Leave unset if no relay is deployed.
+          # The app and gateway must use the same Worker origin; otherwise repeated
+          # re-registration may exhaust the registration limit.
+          BEARDR_PUSH_RELAY_ORIGIN: ${{ vars.BEARDR_PUSH_RELAY_ORIGIN }}
         run: |
           rustup target add "$RUST_TARGET"
           binary="target/$RUST_TARGET/release/beardr-gateway"

@@ -335,7 +335,7 @@ async fn signed(app: &App, req: Request, next: Next) -> Result<Response, Failure
         Route::PushPut | Route::PushGet | Route::PushDelete => {
             let id = scope.device.as_deref().ok_or(Failure::Unauthorized)?;
             let mut apps = app.app_auth.lock().unwrap();
-            apps.push_device(id, &scope.host)?;
+            let now = apps.push_device(id, &scope.host)?;
             app.app_push.available()?;
             let credentials = (signed.route == Route::PushPut)
                 .then(|| serde_json::from_slice::<crate::push::relay::Credentials>(&bytes))
@@ -345,12 +345,20 @@ async fn signed(app: &App, req: Request, next: Next) -> Result<Response, Failure
                 return Err(Failure::Invalid);
             }
             apps.use_device(id)?;
+            drop(apps);
             let mut response = match signed.route {
                 Route::PushPut => {
-                    app.app_push.link(id, &scope.host, credentials.unwrap())?;
+                    app.app_push
+                        .link(id, &scope.host, credentials.unwrap(), || {
+                            app.app_auth
+                                .lock()
+                                .unwrap()
+                                .push_device(id, &scope.host)
+                                .map(|_| ())
+                        })?;
                     StatusCode::NO_CONTENT.into_response()
                 }
-                Route::PushGet => Json(json!({"state":app.app_push.state(id)?})).into_response(),
+                Route::PushGet => Json(app.app_push.state(id, now)?).into_response(),
                 Route::PushDelete => {
                     app.app_push
                         .remove(&[id])
@@ -359,7 +367,7 @@ async fn signed(app: &App, req: Request, next: Next) -> Result<Response, Failure
                 }
                 _ => unreachable!(),
             };
-            if let Some(nonce) = apps.next(scope) {
+            if let Some(nonce) = app.app_auth.lock().unwrap().next(scope) {
                 response
                     .headers_mut()
                     .insert("beardr-next-nonce", HeaderValue::from_str(&nonce).unwrap());

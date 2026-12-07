@@ -63,10 +63,13 @@ pub(super) struct Link {
 }
 
 #[derive(Serialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(tag = "state", rename_all = "snake_case")]
 pub(crate) enum RegistrationState {
     None,
-    Linked,
+    Linked {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        retry_at: Option<u64>,
+    },
     NeedsRegistration,
 }
 
@@ -116,6 +119,7 @@ impl PushRelay {
         device: &str,
         host_id: &str,
         credentials: Credentials,
+        authorize: impl FnOnce() -> Result<(), Failure>,
     ) -> Result<(), Failure> {
         self.available()?;
         if !credentials.valid() {
@@ -123,6 +127,9 @@ impl PushRelay {
         }
         self.store
             .update(|data| {
+                // Check while holding the push store lock so a revoke cannot finish cleanup
+                // ahead of this PUT. The auth lock is released before writing the file.
+                authorize()?;
                 if data
                     .links
                     .get(device)
@@ -151,12 +158,15 @@ impl PushRelay {
             .map_err(|_| Failure::PushUnavailable)?
     }
 
-    pub fn state(&self, device: &str) -> Result<RegistrationState, Failure> {
+    pub fn state(&self, device: &str, now: u64) -> Result<RegistrationState, Failure> {
         self.available()?;
         self.store
             .read(|data| {
-                if data.links.contains_key(device) {
-                    RegistrationState::Linked
+                if let Some(link) = data.links.get(device) {
+                    let deadline = link.not_before.max(data.paused_until);
+                    RegistrationState::Linked {
+                        retry_at: (deadline > now).then_some(deadline),
+                    }
                 } else if data.needs_registration.contains_key(device) {
                     RegistrationState::NeedsRegistration
                 } else {
@@ -174,13 +184,16 @@ impl PushRelay {
         })
     }
 
-    pub fn reconcile(&self, exists: impl Fn(&str) -> bool) -> io::Result<()> {
+    pub fn reconcile(&self, apps: &Mutex<Apps>) -> io::Result<()> {
         self.store.update(|data| {
+            let Some(active) = apps.lock().unwrap().push_device_ids() else {
+                return;
+            };
             let inactive: Vec<_> = data
                 .links
                 .keys()
                 .chain(data.needs_registration.keys())
-                .filter(|device| !exists(device))
+                .filter(|device| !active.contains(*device))
                 .cloned()
                 .collect();
             for device in inactive {
@@ -210,6 +223,19 @@ impl PushRelay {
             }
             current.count += 1;
             true
+        })
+    }
+
+    fn may_send(&self, apps: &Mutex<Apps>, device: &str, link: &Link) -> io::Result<bool> {
+        self.store.read(|data| {
+            data.links
+                .get(device)
+                .is_some_and(|current| current.credentials == link.credentials)
+                && apps
+                    .lock()
+                    .unwrap()
+                    .push_device(device, &link.host_id)
+                    .is_ok()
         })
     }
 
@@ -265,7 +291,7 @@ impl PushRelay {
                         queue.busy = true;
                         sends.push(async move {
                             if !message.valid(Instant::now()) {
-                                return (device, link, None);
+                                return (device, link, Some((message, None)));
                             }
                             if message.ciphertext.is_empty() {
                                 let Ok(content) = message.encrypt(&link, now) else {
@@ -274,20 +300,24 @@ impl PushRelay {
                                 };
                                 message.ciphertext = content;
                             }
-                            // Re-check after queueing and encryption. Claiming also compares the
-                            // current capability so revoke or replacement cannot start a stale send.
-                            let claimed = {
-                                let mut apps = apps.lock().unwrap();
-                                let Ok(now) = apps.push_device(&device, &link.host_id) else { return (device, link, None); };
-                                self.claim(&device, &link, now)
-                            };
-                            match claimed {
+                            let active = apps.lock().unwrap().push_device(&device, &link.host_id);
+                            let Ok(now) = active else { return (device, link, None); };
+                            // Keep the durable quota claim separate from app authentication.
+                            match self.claim(&device, &link, now) {
                                 Ok(true) => {},
                                 Ok(false) => return (device, link, Some((message, None))),
                                 Err(_) => {
                                     eprintln!("Could not persist app push attempt");
                                     return (device, link, None);
                                 }
+                            }
+                            // Re-check after fsync, before polling the request. A revoke or
+                            // replacement during the claim must not start a stale send.
+                            if !self.may_send(apps, &device, &link).unwrap_or(false) {
+                                return (device, link, None);
+                            }
+                            if !message.valid(Instant::now()) {
+                                return (device, link, Some((message, None)));
                             }
                             message.attempts += 1;
                             let outcome = relay.request(&link.credentials.send_token, Some(&message.ciphertext)).await;
@@ -335,10 +365,8 @@ impl PushRelay {
                         let Some(time) = time else { continue; };
                         message.not_before = time.max(now.saturating_add(backoff(message.attempts, 30)));
                     }
-                    if message.attempts < MAX_ATTEMPTS && message.valid(Instant::now()) {
-                        if let Some(queue) = queues.get_mut(&device).filter(|q| q.registration == link.credentials.registration_id) {
-                            queue.retry = Some(message);
-                        }
+                    if let Some(queue) = queues.get_mut(&device).filter(|q| q.registration == link.credentials.registration_id) {
+                        queue.requeue(message, Instant::now());
                     }
                 }
                 Some((id, outcome)) = deletes.next(), if !deletes.is_empty() => {
@@ -482,35 +510,38 @@ impl Queue {
         }
     }
 
+    fn restore(&mut self, message: Message, now: Instant) {
+        // Retain the newest pending event for each pane. A new summary needs new ciphertext.
+        for event in message.events.into_iter().filter(|event| event.valid(now)) {
+            self.pending.entry(event.pane.clone()).or_insert(event);
+        }
+    }
+
+    fn requeue(&mut self, message: Message, now: Instant) {
+        if !message.valid(now) {
+            self.restore(message, now);
+        } else if message.attempts < MAX_ATTEMPTS {
+            self.retry = Some(message);
+        }
+    }
+
     fn take(&mut self, now: Instant, wall: u64) -> Option<Message> {
         if let Some(retry) = self.retry.take() {
-            if retry.valid(now) {
-                self.retry = Some(retry);
-            } else {
-                // One pane can disappear from a summary while another still needs delivery.
-                // The remaining panes form a new message; do not reuse the old ciphertext.
-                for event in retry.events.into_iter().filter(|event| event.valid(now)) {
-                    self.pending.entry(event.pane.clone()).or_insert(event);
-                }
-            }
-        }
-        if let Some(retry) = &self.retry {
-            // Let newer blocked panes replace a completion retry: stale retries must not
-            // overwrite a pending input request, and only identical events reuse ciphertext.
-            if retry
+            let preempt = retry
                 .events
                 .iter()
                 .all(|event| event.state != State::Blocked)
                 && self
                     .pending
                     .values()
-                    .any(|event| event.state == State::Blocked)
-            {
-                self.retry = None;
+                    .any(|event| event.valid(now) && event.state == State::Blocked);
+            if !retry.valid(now) || preempt {
+                self.restore(retry, now);
+            } else if retry.not_before <= wall {
+                return Some(retry);
             } else {
-                return (retry.not_before <= wall)
-                    .then(|| self.retry.take())
-                    .flatten();
+                self.retry = Some(retry);
+                return None;
             }
         }
         if self.pending.is_empty() {

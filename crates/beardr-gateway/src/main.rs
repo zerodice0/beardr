@@ -611,9 +611,8 @@ async fn run(config: Config) -> Result<()> {
         observations.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             observations.tick().await;
-            let mut apps = app.app_auth.lock().unwrap();
-            apps.observe_clock();
-            if apps.reconcile_push(&app.app_push).is_err() {
+            app.app_auth.lock().unwrap().observe_clock();
+            if app.app_push.reconcile(&app.app_auth).is_err() {
                 eprintln!("Could not reconcile app push cleanup");
             }
         }

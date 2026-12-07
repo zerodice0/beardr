@@ -66,6 +66,21 @@
         "tag": "local/test",
         "title": "Test pane"
       }
+    },
+    {
+      "ciphertext": "hU2DZ3M1pXXSkPXBhF7DNAAAEABBBAQcCcha6X-8NKYMUyVl-CPxLYvJVHcJTuMuTPrFsJ3Okz8VGECnakKmiF3re7ktE0-NjiD4q4BqCZgMFcewOuAOjYfa8Qm3ST3M_LS-Mg-wBlEU6xnp7RC-2e2xcKS1JIXbAlZMiUwQGP7dGmopZMZnTWcolQp4Cxe3hHNp_lKjnYFxrOh_m_0wwJx0Kwjs0RYJrihB4H-7GeNnaUAVkciiUKG1hK1N1DE5Lq0IDxR1DGCIbFWwMohYSebK9HvP_yvzeK3EklWBT4Vw8KM47eUAljW13TQmfFU5NgfCqEqWnEITDEjpssAwB1RAb6wWS8Dq0QBIuFg1sbAPCyEpyqWuvWjtSi8YMJPDjkuN-GrfYjDKkvwi0JJS7rHNijX33cxNaUf1_axUuvqGaXlNUV_s9RjudHzgJM6b1kRoaYFOk7ad3XZxH84j2JkWO9Gygg",
+      "expected": "accept",
+      "name": "summary",
+      "plaintext": {
+        "body": "입력을 기다립니다",
+        "host_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "machine_id": null,
+        "nonce": "00000000000000000000000000000005",
+        "pane_id": null,
+        "sent_at": 1800000000,
+        "tag": "beardr-summary",
+        "title": "beardr · 1개 pane"
+      }
     }
   ],
   "encoding": "base64url-no-pad",

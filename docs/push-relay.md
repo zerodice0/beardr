@@ -1,10 +1,10 @@
 # Android 푸시 중계 프로토콜 (v1)
 
-앱은 FCM 등록 토큰을 Cloudflare Worker에 보낸다. Worker는 앱에 발신 토큰, 관리 토큰, 공개 등록 식별자를 발급한다. 앱은 인증된 페어링 경로로 발신 토큰을 게이트웨이에 넘긴다. 게이트웨이는 앱이 같은 경로에서 제공한 `p256dh`·`auth`로 메시지를 암호화한다. Worker는 암호문을 FCM 데이터 메시지로 전달한다. 이 변경에는 Android 앱과 Rust 게이트웨이 연동이 포함되지 않는다.
+앱은 FCM 등록 토큰을 Cloudflare Worker에 보낸다. Worker는 앱에 발신 토큰, 관리 토큰, 공개 등록 식별자를 발급한다. 앱은 인증된 페어링 경로로 발신 토큰을 게이트웨이에 넘긴다. 게이트웨이는 앱이 같은 경로에서 제공한 `p256dh`·`auth`로 메시지를 암호화한다. Worker는 암호문을 FCM 데이터 메시지로 전달한다.
 
 ## HTTP API
 
-앱과 게이트웨이는 빌드에 고정한 HTTPS 주소만 사용한다. 기기가 보낸 주소나 리디렉션을 따르지 않는다. 권한 토큰은 각각 독립적으로 생성한 256비트 난수를 소문자 16진수 64자로 인코딩한 것이다. 인증에는 `Authorization: Bearer <token>`을 사용한다. 토큰을 URL, 로그, 오류 보고에 넣지 않는다. 본문이 필요한 요청에는 `Content-Type: application/json`과 표에 적힌 필드만 담은 UTF-8 JSON 객체를 보낸다. Worker는 본문을 8,192바이트로 제한하고 응답에 `Cache-Control: no-store`를 보낸다.
+게이트웨이와 앱은 반드시 `BEARDR_PUSH_RELAY_ORIGIN`에 같은 Worker 오리진을 넣어 빌드해야 한다. 다르면 재등록이 반복되어 등록 한도를 소진한다. 오리진은 경로 없는 HTTPS 주소다. 기기가 보낸 주소나 리디렉션을 따르지 않는다. 권한 토큰은 각각 독립적으로 생성한 256비트 난수를 소문자 16진수 64자로 인코딩한 것이다. 인증에는 `Authorization: Bearer <token>`을 사용한다. 토큰을 URL, 로그, 오류 보고에 넣지 않는다. 본문이 필요한 요청에는 `Content-Type: application/json`과 표에 적힌 필드만 담은 UTF-8 JSON 객체를 보낸다. Worker는 본문을 8,192바이트로 제한하고 응답에 `Cache-Control: no-store`를 보낸다.
 
 | 요청 | 인증 | JSON 본문 | 성공 응답 |
 |---|---|---|---|
@@ -15,7 +15,7 @@
 
 - `fcm_token`은 공백 없는 출력 가능 ASCII 1~512자로 받는다. FCM은 [Android `getToken()`](https://firebase.google.com/docs/cloud-messaging/android/first-message)의 길이 상한을 보장하지 않는다. [공개 사용 사례](https://stackoverflow.com/questions/39959417/what-is-the-maximum-length-of-an-fcm-registration-id-token)에는 152자와 163자가 보고되었다. 512자는 이보다 세 배 이상 여유를 둔 중계 자체 한도다. 앱을 연동할 때 실제 기기의 토큰 **길이만** 확인한다. Worker는 등록 시 FCM에 검증 요청을 보내지 않는다.
 - `registration_id`는 Worker가 무작위로 생성한 128비트 값(소문자 16진수 32자)이다. 비밀이나 권한 토큰이 아니다. Worker는 권한 토큰으로 행을 고르고, 그 행의 `registration_id`를 FCM의 `message.data`에 넣는다. 게이트웨이가 이 값을 지정할 수 없다.
-- `ciphertext`는 [RFC 8291](https://www.rfc-editor.org/rfc/rfc8291.html) `aes128gcm` 헤더와 암호문 전체를 패딩 없는 base64url로 인코딩한 값이다. 최대 4,000자(원본 최대 3,000바이트)를 받는다. FCM에는 `notification` 없이 `message.data.ciphertext`와 `message.data.registration_id`만 보내고 Android TTL을 `300s`로 지정한다. 두 데이터 항목의 키와 값은 최대 `10 + 4000 + 15 + 32 = 4057`바이트로 [4,096바이트 한도](https://firebase.google.com/docs/cloud-messaging/error-codes) 이하다.
+- `ciphertext`는 [RFC 8291](https://www.rfc-editor.org/rfc/rfc8291.html) `aes128gcm` 헤더와 암호문 전체를 패딩 없는 base64url로 인코딩한 값이다. 최대 4,000자(원본 최대 3,000바이트)를 받는다. FCM에는 `notification` 없이 `message.data.ciphertext`와 `message.data.registration_id`만 보내고 Android TTL을 `300s`, `android.priority`를 `high`로 지정한다. 앱이 복호화 직후 사용자에게 보이는 알림을 띄우므로, Doze에서도 제때 전달할 수 있도록 [FCM의 고우선순위 지침](https://firebase.google.com/docs/cloud-messaging/android/message-priority)을 따른다. FCM은 알림이 반복해서 표시되지 않으면 우선순위를 낮출 수 있다. 두 데이터 항목의 키와 값은 최대 `10 + 4000 + 15 + 32 = 4057`바이트로 [4,096바이트 한도](https://firebase.google.com/docs/cloud-messaging/error-codes) 이하다.
 - 발신 토큰 하나당 UTC 분마다 10회까지 시도한다. D1에서 원자적으로 횟수를 늘린 뒤 FCM 토큰을 복호화하므로, 그 이후의 복호화·OAuth·FCM 실패도 슬롯을 사용한다. 형식 오류와 기본 FCM 설정 누락은 슬롯을 사용하지 않는다. 분 경계 직전과 직후에는 두 분의 허용량을 연달아 쓸 수 있다.
 
 ### 등록 제한과 만료
@@ -44,7 +44,7 @@
 | `503` | `storage_unavailable` | 공식 오류 문구가 일치하면 `detail: daily_quota` 또는 `storage_full`, 그 외에는 `other`다. `daily_quota`는 `Retry-After`만큼 기다리고, `storage_full`은 운영자가 정리한다. `other`는 잠재적인 일시 오류로 간주해 제한적으로 재시도한다. |
 | `503` | `fcm_unavailable` | OAuth 일시 오류, FCM `401`·`429`·`5xx`, 타임아웃이나 네트워크 장애다. FCM `429`에는 올바른 `Retry-After`(초 또는 HTTP 날짜)를 전달한다. 이 헤더가 없으면 지수 백오프와 지터를 적용해 제한적으로 재시도한다. |
 
-Cloudflare는 Worker가 실행되기 전에 오류를 내거나 CPU 초과로 실행을 끊을 수 있다. 게이트웨이는 `.error` 값이 있는 정해진 JSON 응답과 플랫폼의 HTML·비JSON 응답을 구분한다. 플랫폼 `1027`을 식별할 수 있으면 UTC 자정까지 발신을 중단한다. `1102` 또는 원인 불명의 비JSON 응답은 전달 여부를 알 수 없는 장애로 기록한다. `Retry-After`가 있으면 따르고, 없으면 제한적인 백오프를 적용한다. 플랫폼 오류만으로 권한을 삭제하지 않고 응답 원문도 로그에 넣지 않는다.
+Cloudflare는 Worker가 실행되기 전에 오류를 내거나 CPU 초과로 실행을 끊을 수 있다. 게이트웨이는 `.error` 값이 있는 정해진 JSON 응답과 플랫폼의 HTML·비JSON 응답을 구분한다. 플랫폼 `1027`을 식별할 수 있으면 UTC 자정까지 발신을 중단한다. `1102` 또는 원인 불명의 비JSON 응답은 전달 여부를 알 수 없는 장애로 기록한다. `Retry-After`가 있으면 따르고, 없으면 제한적인 백오프를 적용한다. 게이트웨이는 발신과 삭제 정리에서 모두 `Retry-After`를 최대 86,400초(1일)로 제한한다. 중계의 가장 긴 할당량 주기가 다음 UTC 자정에 끝나므로 하루면 그 주기를 넘길 수 있고, 잘못된 헤더가 재시도를 기한 없이 막는 일도 방지한다. 게이트웨이 등록 조회의 `retry_at`은 이 발신 대기를 앱에 알리며, 같은 본문으로 다시 등록해도 대기는 해제되지 않는다. 플랫폼 오류만으로 권한을 삭제하지 않고 응답 원문도 로그에 넣지 않는다.
 
 Worker는 푸시를 보관하거나 자동 재시도하지 않는다. 타임아웃 뒤에도 FCM이 받은 메시지가 도착할 수 있다. 같은 이벤트만 재시도할 때는 새 발신 시각과 nonce를 만들지 않고 같은 암호문을 보낸다. 유효 시간 내에 재시도할 수 없으면 해당 메시지는 버린다. 갱신·해지 전 이미 FCM 토큰을 조회한 발신과 FCM이 수락한 메시지는 취소할 수 없다.
 
@@ -57,7 +57,7 @@ Worker는 푸시를 보관하거나 자동 재시도하지 않는다. 타임아�
 5. 신규 푸시 등록에서 `429 registration_limited`를 받아도 앱은 페어링을 완료한다. 푸시 등록만 대기 상태로 저장하고, 사용자에게 푸시가 아직 활성화되지 않았음과 재시도 예정 시각을 표시한다. `Retry-After`가 지난 뒤 자동으로 다시 등록하고, 성공하면 같은 호스트에 발신 권한을 연결하고 활성 상태를 표시한다. 다시 `429`를 받으면 새 `Retry-After`를 따른다. 대기 중 호스트를 제거하면 재시도를 취소한다. 전역 등록 상한이 소진된 상태에서 신규 페어링은 완료되고 기존 등록의 발신·`PATCH`는 계속되는지 확인한다.
 6. 게이트웨이는 암호화 전에 발신 토큰별로 대기 알림을 합친다. 같은 pane의 반복 상태는 최신 상태만 남기고, 여전히 유효한 여러 pane 알림이 한꺼번에 준비되면 요약 알림 한 건으로 묶는다. 사용자 입력이 필요한 상태를 완료 알림보다 우선한다. 재시도를 포함해 토큰당 UTC 분당 최대 10건만 보낸다. `429 rate_limited`가 오면 `Retry-After`까지 추가 발신을 멈추고 그때도 유효한 알림만 보낸다. 이미 보낸 이벤트를 재시도할 때는 같은 암호문을 사용한다. 한 분에 10건이 넘는 이벤트가 들어와도 한도를 지키면서 최신 상태를 전달하는지 확인한다.
 
-게이트웨이 쪽 암호화 시험 자료는 [`frontend/tests/fixtures/push-relay-vectors.json`](../frontend/tests/fixtures/push-relay-vectors.json)에 둔다. 공개 시험용 수신 키만 사용하며, 키와 암호문은 패딩 없는 base64url이다. `private_key`는 32바이트 P-256 스칼라, `p256dh`는 65바이트 비압축 공개점이다. `now`를 수신 검사 시각으로 사용하고 각 `cases`의 `ciphertext`를 복호화한 뒤 `expected`로 판정한다. 변조 사례에는 인증된 `plaintext`가 없으므로 `null`이다. 이 자료는 실제 Android 수신·재생 방지 시험을 대신하지 않는다.
+게이트웨이 쪽 암호화 시험 자료는 [`frontend/tests/fixtures/push-relay-vectors.json`](../frontend/tests/fixtures/push-relay-vectors.json)에 둔다. 공개 시험용 수신 키만 사용하며, 키와 암호문은 패딩 없는 base64url이다. `private_key`는 32바이트 P-256 스칼라, `p256dh`는 65바이트 비압축 공개점이다. `now`를 수신 검사 시각으로 사용하고 각 `cases`의 `ciphertext`를 복호화한 뒤 `expected`로 판정한다. 변조 사례에는 인증된 `plaintext`가 없으므로 `null`이다. 요약 알림의 `machine_id`와 `pane_id`도 `null`이며, 특정 pane이 아니라 호스트를 가리킨다. 이 자료는 실제 Android 수신·재생 방지 시험을 대신하지 않는다.
 
 ## 운영 중 등록 한도 조정
 

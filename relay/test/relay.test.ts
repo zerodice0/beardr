@@ -142,7 +142,7 @@ describe("push relay", () => {
     expect(await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key.publicKey, decodeBase64(signature), utf8.encode(`${header}.${claims}`))).toBe(true);
     const outbound = fetch.mock.calls[1][1];
     expect(new Headers(outbound.headers).get("Authorization")).toBe("Bearer fake-google-access-token");
-    expect(JSON.parse(String(outbound.body))).toEqual({ message: { token: fcmToken, data: { ...message, registration_id }, android: { ttl: "300s" } } });
+    expect(JSON.parse(String(outbound.body))).toEqual({ message: { token: fcmToken, data: { ...message, registration_id }, android: { ttl: "300s", priority: "high" } } });
   });
 
   it("requires the app credential for refresh and allows both parties to revoke their grant", async () => {

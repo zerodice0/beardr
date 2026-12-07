@@ -95,7 +95,7 @@ export async function deliverFcm(env: Env, token: string, ciphertext: string, re
     const response = await fetch(`https://fcm.googleapis.com/v1/projects/${env.FCM_PROJECT_ID}/messages:send`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${accessToken}` },
-      body: JSON.stringify({ message: { token, data: { ciphertext, registration_id: registrationId }, android: { ttl: "300s" } } }),
+      body: JSON.stringify({ message: { token, data: { ciphertext, registration_id: registrationId }, android: { ttl: "300s", priority: "high" } } }),
       redirect: "error",
       signal,
     });

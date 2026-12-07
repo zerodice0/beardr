@@ -513,8 +513,7 @@ impl App {
     }
 
     pub fn revoke_app(&self, id: &str) -> std::io::Result<bool> {
-        let mut apps = self.app_auth.lock().unwrap();
-        let removed = apps.revoke(id)?;
+        let removed = self.app_auth.lock().unwrap().revoke(id)?;
         if removed {
             if self.app_push.remove(&[id]).is_err() {
                 eprintln!("Could not persist revoked app push cleanup; will reconcile");
