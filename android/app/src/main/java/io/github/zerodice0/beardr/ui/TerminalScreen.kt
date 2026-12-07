@@ -51,7 +51,9 @@ internal class TerminalScreen(private val activity: Activity, private val record
             surface.receive(generation, bytes, snapshot, consume)
 
         override fun status(code: String, guidance: String, retry: Boolean) {
-            if (retry) { inputReady = false; canAttachImage = false }
+            if (retry || code in setOf("unauthenticated", "device_key_unavailable")) {
+                inputReady = false; canAttachImage = false
+            }
             this@TerminalScreen.status = TerminalStatus(code.lowercase(), guidance, retry)
             record(code)
         }

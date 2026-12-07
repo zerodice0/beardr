@@ -9,8 +9,8 @@ import io.github.zerodice0.beardr.diagnostics.Diagnostic
 import io.github.zerodice0.beardr.diagnostics.Stage
 import okhttp3.Call
 import okhttp3.Callback
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Authenticator
+import okhttp3.CookieJar
 import okhttp3.EventListener
 import okhttp3.Handshake
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -21,6 +21,7 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
+import okio.ByteString.Companion.toByteString
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
@@ -37,7 +38,8 @@ import javax.net.ssl.SSLException
 private val HEX = Regex("[a-f0-9]{64}")
 private fun json(vararg values: Pair<String, Any>) = JSONObject(mapOf(*values))
 
-class GatewayFailure(val code: String, val guidance: String, val httpStatus: Int? = null) : IOException()
+class GatewayFailure(val code: String, val guidance: String, val httpStatus: Int? = null,
+    val retryAfterSeconds: Long? = null) : IOException()
 data class Pane(val host: String, val terminal: String, val label: String, val id: String,
     val selectable: Boolean = true, val machine: String = host, val workspace: String = "", val workspaceId: String = "",
     val tab: String = "", val tabId: String = "", val agent: String = "", val agentStatus: String = "",
@@ -45,11 +47,55 @@ data class Pane(val host: String, val terminal: String, val label: String, val i
     val stateChange: Long = 0, val fullLabel: String = "", val cwdName: String = "", val hostStatus: String = "",
     val hostPlatform: String = "")
 
-class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, transport: OkHttpClient = OkHttpClient()) : AutoCloseable {
+class Gateway internal constructor(private val host: HostIdentity, private val auth: GatewayAuth,
+    transport: OkHttpClient = OkHttpClient()) : AutoCloseable {
     private val base = host.origin.toHttpUrl()
-    private val http = transport.newBuilder().followRedirects(false).followSslRedirects(false)
-        .retryOnConnectionFailure(false).callTimeout(10, TimeUnit.SECONDS).pingInterval(15, TimeUnit.SECONDS).build()
+    private val policy = transport.newBuilder().followRedirects(false).followSslRedirects(false)
+        .retryOnConnectionFailure(false).authenticator(Authenticator.NONE).proxyAuthenticator(Authenticator.NONE)
+        .cookieJar(CookieJar.NO_COOKIES).cache(null).callTimeout(10, TimeUnit.SECONDS).pingInterval(15, TimeUnit.SECONDS)
+        .addNetworkInterceptor { chain ->
+            val response = chain.proceed(chain.request())
+            // Surface the hold to the caller instead of letting OkHttp replay a signed GET on 503.
+            if (response.code == 503 && response.header("Retry-After")?.toIntOrNull() == 0 &&
+                chain.request().tag(SignedWrite::class.java) != null) {
+                response.newBuilder().removeHeader("Retry-After").build()
+            } else response
+        }.build()
     private val closed = AtomicBoolean()
+    private val http = client()
+
+    private fun client(listener: EventListener? = null): OkHttpClient {
+        // The challenge uses a plain call with the same TLS and redirect policy as the outer call.
+        val checked = policy.newBuilder().eventListener(object : EventListener() {
+            override fun dnsEnd(call: Call, domainName: String, inetAddressList: List<InetAddress>) {
+                listener?.dnsEnd(call, domainName, inetAddressList)
+            }
+            override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) {
+                listener?.connectStart(call, inetSocketAddress, proxy)
+            }
+            override fun secureConnectStart(call: Call) { listener?.secureConnectStart(call) }
+            override fun secureConnectEnd(call: Call, handshake: Handshake?) { listener?.secureConnectEnd(call, handshake) }
+            override fun connectEnd(call: Call, address: InetSocketAddress, proxy: Proxy, protocol: Protocol?) {
+                listener?.connectEnd(call, address, proxy, protocol)
+            }
+            override fun requestHeadersStart(call: Call) {
+                call.request().tag(SignedWrite::class.java)?.beforeHeaders()
+                listener?.requestHeadersStart(call)
+            }
+        }).build()
+        return checked.newBuilder().addInterceptor { chain ->
+            val request = chain.request()
+            if (request.tag(SignedWrite::class.java) == null || request.header("Signature") != null) chain.proceed(request)
+            else auth.execute(request, { challenge -> send(checked, challenge) }, chain::proceed)
+        }.build()
+    }
+
+    private fun send(client: OkHttpClient, request: Request): Response = client.newCall(request).let { call ->
+        if (closed.get()) call.cancel()
+        call.execute()
+    }
+
+    private fun Request.Builder.authenticated(): Request = tag(SignedWrite::class.java, SignedWrite()).build()
 
     suspend fun list(input: PairingInput?, notify: (Diagnostic) -> Unit): List<Pane> = withContext(Dispatchers.IO) {
         var stage = Stage.DNS
@@ -69,14 +115,11 @@ class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, tra
                     if (handshake != null) advance(Stage.AUTH)
                 }
                 override fun connectEnd(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy, protocol: Protocol?) = advance(Stage.AUTH)
+                override fun requestHeadersStart(call: Call) = advance(Stage.AUTH)
             }
-            val checked = http.newBuilder().eventListener(monitor).build()
-            fun send(request: Request): Response {
-                val call = checked.newCall(request)
-                if (closed.get()) call.cancel()
-                return call.execute().also { monitor.advance(Stage.AUTH) }
-            }
-            suspend fun request(path: String): Response = send(auth.authorize(builder(path)))
+            val checked = client(monitor)
+            fun send(request: Request): Response = send(checked, request).also { monitor.advance(Stage.AUTH) }
+            fun request(path: String): Response = send(builder(path).authenticated())
             if (input != null) {
                 auth.pair(input, ::send)
             } else {
@@ -88,8 +131,8 @@ class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, tra
             }
             request("/api/session").use {
                 expectResponse(it, Stage.AUTH)
-                val role = JSONObject(body(it, 4096)).optString("role")
-                if (role !in setOf("owner", "device")) throw versionFailure()
+                val data = try { JSONObject(body(it, 4096)) } catch (_: JSONException) { throw appUnsupported(it.code) }
+                auth.checkSession(data)
             }
             notify(Diagnostic(Stage.AUTH)); stage = Stage.VERSION
             request("/api/build").use {
@@ -152,6 +195,8 @@ class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, tra
                 }
                 else -> GatewayFailure("connection_failed", "연결 정보를 확인하고 다시 시도하세요.")
             }
+            if (failure.code == "app_auth_unsupported") stage = Stage.VERSION
+            else if (failure.code in setOf("device_key_unavailable", "credential_store_failed", "app_repair_required")) stage = Stage.AUTH
             notify(Diagnostic(stage, failure.code, failure.guidance, failure.httpStatus))
             throw failure
         }
@@ -168,33 +213,40 @@ class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, tra
     internal suspend fun readKeybindings(hostId: String, path: String?): String? = withContext(Dispatchers.IO) {
         val url = base.resolve("/api/keybindings")!!.newBuilder().addQueryParameter("hostId", hostId)
         path?.let { url.addQueryParameter("path", it) }
-        val call = http.newCall(auth.authorize(Request.Builder().url(url.build())))
-        if (closed.get()) call.cancel()
-        call.execute().use { response ->
+        send(http, Request.Builder().url(url.build()).authenticated()).use { response ->
             expectResponse(response, Stage.HERDR)
             val text = JSONObject(body(response, 2 * 1024 * 1024)).get("text")
             when (text) { JSONObject.NULL -> null; is String -> text; else -> throw versionFailure() }
         }
     }
 
-    suspend fun attach(pane: Pane, cols: Int, rows: Int, callbacks: Session.Callbacks, takeOver: Boolean = false): Session =
-        withContext(Dispatchers.IO) { auth.authorize(builder("/api/ws")) }.let { request ->
-            check(!closed.get())
-            Session(pane, cols, rows, callbacks, takeOver).also { it.start(http, request) }
+    suspend fun attach(pane: Pane, cols: Int, rows: Int, callbacks: Session.Callbacks, takeOver: Boolean = false): Session {
+        check(!closed.get())
+        return Session(pane, cols, rows, callbacks, takeOver).also { it.start(http, builder("/api/ws").authenticated()) }
+    }
+
+    internal suspend fun graphics(listener: WebSocketListener): WebSocket {
+        check(!closed.get())
+        return http.newWebSocket(builder("/api/graphics").authenticated(), listener)
+    }
+
+    internal suspend fun revokeDevice() = withContext(Dispatchers.IO) {
+        auth.restore()
+        send(http, builder(AppSignature.DEVICE).delete(SignedRequestBody(okio.ByteString.EMPTY, null)).authenticated()).use {
+            expectResponse(it, Stage.AUTH)
+            if (it.code != 204) throw appUnsupported(it.code)
         }
-    internal suspend fun graphics(listener: WebSocketListener): WebSocket =
-        withContext(Dispatchers.IO) { auth.authorize(builder("/api/graphics")) }.let { request ->
-            check(!closed.get())
-            http.newWebSocket(request, listener)
-        }
+    }
 
     internal suspend fun attachImage(pane: Pane, session: Session, bytes: ByteArray): Boolean {
         val token = session.imageToken() ?: throw GatewayFailure("input_not_ready", "터미널에 연결된 뒤 이미지를 첨부하세요.")
         if (bytes.size > MAX_IMAGE_BYTES) throw GatewayFailure("image_too_large", "이미지는 32 MiB 이하만 보낼 수 있습니다.")
         val url = base.resolve("/api/pane/image")!!.newBuilder().addQueryParameter("hostId", pane.host)
             .addQueryParameter("terminalId", pane.terminal).build()
-        val request = auth.authorize(Request.Builder().url(url).header("X-Beardr-Image-Token", token)
-            .post(bytes.toRequestBody("application/octet-stream".toMediaType())))
+        val payload = bytes.toByteString()
+        val request = Request.Builder().url(url).header(AppSignature.IMAGE_TOKEN, token)
+            .post(SignedRequestBody(payload, AppSignature.OCTETS))
+            .tag(AppPayload::class.java, AppPayload(payload, AppSignature.OCTETS)).authenticated()
         return session.enqueueImage(http.newCall(request)).await()
     }
 
@@ -367,18 +419,22 @@ class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, tra
                         override fun onFailure(call: Call, e: IOException) = finishImage(next, Result.failure(e))
                         override fun onResponse(call: Call, response: Response) = finishImage(next, runCatching {
                             response.use {
+                                if (!it.isSuccessful && gatewayError(it) != null) expectResponse(it, Stage.AUTH)
                                 val source = it.body?.source() ?: throw IOException()
                                 if (source.request(8193)) throw IOException()
                                 val body = JSONObject(source.readUtf8())
                                 if (!it.isSuccessful) {
-                                    val code = body.optString("error").ifEmpty { body.optString("code") }
+                                    val code = when (val value = body.optString("error").ifEmpty { body.optString("code") }) {
+                                        "image_too_large", "invalid_image_format", "image_prefix_pending" -> value
+                                        else -> "image_attach_failed"
+                                    }
                                     val guidance = when (code) {
                                         "image_too_large" -> "이미지는 32 MiB 이하만 보낼 수 있습니다."
                                         "invalid_image_format" -> "지원하지 않는 이미지 형식입니다."
                                         "image_prefix_pending" -> "터미널 입력을 마친 뒤 이미지를 다시 첨부하세요."
                                         else -> "이미지를 첨부하지 못했습니다. 연결 상태를 확인하세요."
                                     }
-                                    throw GatewayFailure(code, guidance)
+                                    throw GatewayFailure(code, guidance, it.code)
                                 }
                                 body.optBoolean("usedFallback")
                             }
@@ -409,15 +465,14 @@ class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, tra
         }
         @Synchronized override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
             when {
-                code == 1008 && reason == "unauthenticated" -> finishStreamError(reason)
+                socketAuthFailure(code, reason) != null -> finishStreamError(reason)
                 code == 1011 && reason in streamErrorHelp -> finishStreamError(reason)
                 else -> endReason(reason)
             }
         }
         @Synchronized override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-            if (t is SSLException) finish("TLS_WS", "웹소켓의 HTTPS 인증서를 확인하세요.")
-            else if (response?.code == 401 || response?.code == 403) finish("AUTH_WS", REPAIR_GUIDANCE)
-            else finish("WS_CONNECT", "웹소켓에 연결하지 못했습니다.")
+            val failure = socketHandshakeFailure(t, response)
+            finish(failure.code, failure.guidance)
         }
         private fun endReason(reason: String, exitCode: Int? = null) = when (reason) {
             "pty-exit" -> finish("WS_ENDED", "터미널 종료" + (exitCode?.let { " ($it)" } ?: ""))
@@ -456,9 +511,11 @@ class Gateway(private val host: HostIdentity, private val auth: GatewayAuth, tra
     }
 }
 
-private const val REPAIR_GUIDANCE = "터미널 접근이 거부되었습니다. 호스트 목록에서 이 호스트를 삭제하고 다시 페어링하세요."
+internal const val REPAIR_GUIDANCE = "기기 인증이 만료되었거나 해지되었을 수 있습니다. 호스트 주소를 확인하고 다시 페어링하세요."
+private const val AUTH_UNAVAILABLE = "앱 인증을 일시적으로 확인할 수 없습니다. 호스트의 시간과 저장 상태를 확인한 뒤 다시 시도하세요."
 internal val streamErrorHelp = mapOf(
     "unauthenticated" to REPAIR_GUIDANCE,
+    "app_auth_unavailable" to AUTH_UNAVAILABLE,
     "attach_busy" to "다른 곳에서 사용 중입니다. 그 클라이언트의 연결을 끊은 뒤 다시 연결하세요.",
     "pane_not_found" to "pane을 찾을 수 없습니다. 호스트에 다시 연결해 pane 목록을 갱신하세요.",
     "unknown_host" to "게이트웨이에서 이 호스트를 찾을 수 없습니다. 호스트 목록을 확인하세요.",
@@ -474,12 +531,36 @@ internal val streamErrorHelp = mapOf(
 
 internal fun versionFailure() = GatewayFailure("gateway_version_unsupported", "지원하는 beardr 게이트웨이인지 확인하세요.")
 
+internal fun appUnsupported(status: Int? = null) = GatewayFailure("app_auth_unsupported",
+    "이 게이트웨이는 앱 인증을 지원하지 않습니다. 호스트의 게이트웨이와 앱 버전을 확인하세요.", status)
+
+internal fun socketAuthFailure(code: Int, reason: String): GatewayFailure? = when {
+    code == 1008 && reason == "unauthenticated" -> GatewayFailure(reason, REPAIR_GUIDANCE)
+    code == 1013 && reason == "app_auth_unavailable" -> GatewayFailure(reason, AUTH_UNAVAILABLE)
+    else -> null
+}
+
+internal fun socketHandshakeFailure(error: Throwable, response: Response?): GatewayFailure = when {
+    error is GatewayFailure -> error
+    error is SSLException -> GatewayFailure("TLS_WS", "웹소켓의 HTTPS 인증서를 확인하세요.")
+    response != null && !response.isSuccessful -> responseFailure(response, Stage.AUTH)
+    else -> GatewayFailure("WS_CONNECT", "웹소켓에 연결하지 못했습니다.")
+}
+
+internal fun gatewayError(response: Response): JSONObject? = runCatching {
+    JSONObject(response.peekBody(4097).string().takeIf { it.encodeToByteArray().size <= 4096 } ?: return null)
+        .getJSONObject("error")
+}.getOrNull()
+
 internal fun expectResponse(response: Response, stage: Stage) {
-    if (response.isSuccessful) return
-    val error = runCatching { JSONObject(response.peekBody(4096).string()).getJSONObject("error") }.getOrNull()
+    if (!response.isSuccessful) throw responseFailure(response, stage)
+}
+
+private fun responseFailure(response: Response, stage: Stage): GatewayFailure {
+    val error = gatewayError(response)
     val code = error?.optString("code")
     fun failure(code: String, help: String) = GatewayFailure(code, help, response.code)
-    throw when (code) {
+    return when (code) {
         "invalid_qr_secret" -> failure(code, "QR이 만료되었거나 이미 사용되었습니다. 호스트에서 새 QR을 발급하세요.")
         "invalid_code" -> {
             val attempts = (error.opt("attemptsRemaining") as? Int)?.takeIf { it >= 0 }
@@ -487,12 +568,22 @@ internal fun expectResponse(response: Response, stage: Stage) {
             failure(code, "코드가 맞지 않거나 만료되었습니다. 호스트에서 직접 입력 코드를 다시 확인하세요.$remaining")
         }
         "invalid_pairing_credential" -> failure(code, "호스트와 앱을 업데이트한 뒤 새 QR이나 코드를 발급하세요.")
-        "unauthenticated", "invalid_origin" -> failure(code, "게이트웨이 주소와 페어링을 확인하세요.")
-        "rate_limited", "identity_rate_limited" -> {
-            val seconds = response.header("Retry-After")?.toLongOrNull()?.takeIf { it > 0 }
-            failure(code, "요청이 너무 많습니다. ${seconds?.let { "${it}초" } ?: "잠시"} 뒤 다시 시도하세요.")
+        "unauthenticated" -> failure(code, REPAIR_GUIDANCE)
+        "invalid_origin", "owner_required" -> failure(code, "게이트웨이 주소와 접속 경로를 확인하세요.")
+        "pairing_not_open" -> failure(code, "호스트에서 새 QR이나 코드를 발급한 뒤 다시 시도하세요.")
+        "invalid_app_request", "invalid_device_key", "app_body_digest_mismatch" -> failure(code,
+            "앱과 게이트웨이 버전을 확인하고 프록시가 요청을 바꾸지 않는지 확인하세요.")
+        "app_nonce_invalid" -> failure(code, "인증 요청이 만료되었습니다. 다시 연결하세요.")
+        "app_clock_skew" -> failure(code, "기기와 호스트의 시간을 확인한 뒤 다시 연결하세요.")
+        "app_auth_unavailable" -> failure(code, AUTH_UNAVAILABLE)
+        "image_too_large" -> failure(code, "이미지는 32 MiB 이하만 보낼 수 있습니다.")
+        "invalid_image_format" -> failure(code, "지원하지 않는 이미지 형식입니다.")
+        "app_rate_limited", "rate_limited", "identity_rate_limited" -> {
+            val seconds = response.headers("Retry-After").singleOrNull()?.toLongOrNull()?.takeIf { it > 0 }
+            GatewayFailure(code, "요청이 너무 많습니다. ${seconds?.let { "${it}초" } ?: "잠시"} 뒤 다시 시도하세요.",
+                response.code, retryAfterSeconds = seconds)
         }
-        "pairing_unavailable" -> failure(code, "호스트에서 게이트웨이의 상태 디렉터리와 권한을 확인하세요.")
+        "pairing_unavailable" -> failure(code, "호스트의 시간과 게이트웨이 상태 디렉터리의 권한을 확인하세요.")
         "herdr_unavailable" -> failure(code, "호스트에서 herdr 세션이 실행 중인지 확인하세요.")
         "build_unavailable" -> failure("frontend_build_missing", "호스트에서 게이트웨이 프런트엔드를 빌드하세요.")
         "remote_keybindings_unsupported" -> failure(code, "저장 머신의 키 설정 파일은 읽을 수 없습니다.")
@@ -500,7 +591,8 @@ internal fun expectResponse(response: Response, stage: Stage) {
         "keybindings_read_failed" -> failure(code, "호스트에서 파일의 형식과 권한을 확인하세요.")
         else -> when {
             response.code in 300..399 -> failure("gateway_http_error", "리디렉션을 따르지 않습니다. 최종 HTTPS 주소를 입력하세요.")
-            response.code == 401 || response.code == 403 -> failure("unauthenticated", "게이트웨이 주소와 페어링을 확인하세요.")
+            response.code == 401 -> failure("unauthenticated", REPAIR_GUIDANCE)
+            response.code == 503 && stage == Stage.AUTH -> failure("app_auth_unavailable", AUTH_UNAVAILABLE)
             stage == Stage.VERSION && response.code == 404 -> failure("gateway_version_unsupported", "게이트웨이를 업데이트하세요.")
             else -> failure("gateway_http_error", "게이트웨이 주소와 호스트의 실행 상태를 확인하세요.")
         }

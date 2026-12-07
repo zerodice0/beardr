@@ -15,20 +15,28 @@ interface DeviceSigner {
     fun publicKey(): ByteArray
     /** Signs caller-defined bytes with SHA-256/ECDSA; gateway canonicalization is not defined here. */
     fun sign(message: ByteArray): ByteArray
+    fun delete() = Unit
 }
 
-class DeviceSigningKey : DeviceSigner {
-    private val alias = "beardr-device-ec-v1"
+internal class DeviceSigningKey(hostId: String, private val allowCreate: Boolean) : DeviceSigner {
+    private val alias = "beardr-device-ec-v2-$hostId"
+
+    init { require(hostId.matches(Regex("[a-f0-9]{32}"))) }
+
+    private fun keyStore() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+
+    @Synchronized override fun delete() { keyStore().deleteEntry(alias) }
 
     @Synchronized override fun publicKey(): ByteArray = entry().certificate.publicKey.encoded
 
     @Synchronized override fun sign(message: ByteArray): ByteArray = signDeviceMessage(entry().privateKey, message)
 
     private fun entry(): KeyStore.PrivateKeyEntry {
-        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        val store = keyStore()
         (store.getEntry(alias, null) as? KeyStore.PrivateKeyEntry)?.let { return it }
+        check(allowCreate)
         generateWithStrongBoxFallback(Build.VERSION.SDK_INT >= 28, ::generate)
-        return store.getEntry(alias, null) as KeyStore.PrivateKeyEntry
+        return keyStore().getEntry(alias, null) as KeyStore.PrivateKeyEntry
     }
 
     private fun generate(strongBox: Boolean) {

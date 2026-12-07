@@ -31,6 +31,7 @@ internal class TerminalConnection(private val listener: Listener) {
     private val graphics = GraphicsConnection(scope, listener::clearGraphics, listener::renderGraphics, listener::graphicsStatus)
     private var target: Target? = null
     private var restorePending = false
+    private var rePairRequired = false
     private var attaching: Job? = null
     private var resizing: Job? = null
     private var readingScroll: Job? = null
@@ -46,6 +47,7 @@ internal class TerminalConnection(private val listener: Listener) {
         if (target != null) detach()
         target = Target(gateway, pane, viewed, restoreFailed)
         graphics.select(gateway, pane)
+        rePairRequired = false
         restorePending = restoreFailed != null
     }
 
@@ -116,7 +118,7 @@ internal class TerminalConnection(private val listener: Listener) {
     }
 
     fun start(takeOver: Boolean = false): Boolean {
-        if (!visible || !rendererReady || session != null || attaching?.isActive == true) return false
+        if (!visible || !rendererReady || rePairRequired || session != null || attaching?.isActive == true) return false
         val (cols, rows) = size ?: return false
         val selection = target ?: return false
         val ticket = generation
@@ -163,6 +165,8 @@ internal class TerminalConnection(private val listener: Listener) {
                 size?.let { (w, h) -> session?.resize(w, h) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (failure: GatewayFailure) {
+                failed(failure.code, failure.guidance)
             } catch (_: Exception) {
                 failed("ws_connect", "웹소켓에 연결하지 못했습니다.")
             }
@@ -174,8 +178,9 @@ internal class TerminalConnection(private val listener: Listener) {
         graphics.detach()
         val fallback = target?.restoreFailed.takeIf { restorePending }
         restorePending = false
-        if (fallback != null && code != "attach_busy") fallback(code, guidance)
-        else listener.status(code, guidance, true)
+        rePairRequired = code == "unauthenticated" || code == "device_key_unavailable"
+        if (fallback != null && code != "attach_busy" && code != "app_auth_unavailable") fallback(code, guidance)
+        else listener.status(code, guidance, !rePairRequired)
     }
 
     private fun detach() {

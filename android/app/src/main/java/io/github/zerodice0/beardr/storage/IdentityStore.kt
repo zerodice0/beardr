@@ -12,9 +12,21 @@ import java.util.Base64
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 
+sealed interface StoredCredential {
+    data object Legacy : StoredCredential
+
+    // A generated toString() must not expose the token.
+    class App(val hostId: String, val deviceId: String, val keyId: String, val token: String) : StoredCredential {
+        init {
+            require(hostId.matches(Regex("[a-f0-9]{32}")) && deviceId.matches(Regex("[a-f0-9]{32}")))
+            require(keyId.matches(Regex("[a-f0-9]{64}")) && token.matches(Regex("[a-f0-9]{64}")))
+        }
+    }
+}
+
 interface CredentialStore {
-    fun save(host: HostIdentity, value: String)
-    fun load(host: HostIdentity): String?
+    fun save(host: HostIdentity, credential: StoredCredential.App)
+    fun load(host: HostIdentity): StoredCredential?
 }
 
 class IdentityStore(context: Context) : CredentialStore {
@@ -40,12 +52,14 @@ class IdentityStore(context: Context) : CredentialStore {
     private fun file(host: HostIdentity) = AtomicFile(File(directory, "${CredentialCipher.id(host)}.json"))
     private fun read(file: AtomicFile) = JSONObject(file.readFully().toString(Charsets.UTF_8))
 
-    @Synchronized override fun save(host: HostIdentity, value: String) {
-        val plaintext = value.toByteArray()
-        val (iv, encrypted) = try { CredentialCipher.seal(encryptionKey(true), host, plaintext) }
+    @Synchronized override fun save(host: HostIdentity, credential: StoredCredential.App) {
+        val plaintext = JSONObject().put("deviceId", credential.deviceId).put("keyId", credential.keyId)
+            .put("token", credential.token).toString().encodeToByteArray()
+        val (iv, encrypted) = try { CredentialCipher.seal(encryptionKey(true), host, credential.hostId, plaintext) }
             finally { plaintext.fill(0) }
         val base64 = Base64.getEncoder()
         val saved = JSONObject().put("origin", host.origin).put("fingerprint", host.fingerprint)
+            .put("version", "app-v1").put("hostId", credential.hostId)
             .put("iv", base64.encodeToString(iv)).put("ciphertext", base64.encodeToString(encrypted))
         val target = file(host)
         val stream = target.startWrite()
@@ -58,20 +72,31 @@ class IdentityStore(context: Context) : CredentialStore {
         }
     }
 
-    @Synchronized override fun load(host: HostIdentity): String? {
+    @Synchronized override fun load(host: HostIdentity): StoredCredential? {
         val target = file(host)
         if (!target.baseFile.exists()) return null
         val saved = read(target)
+        check(saved.getString("origin") == host.origin && saved.optString("fingerprint").ifEmpty { null } == host.fingerprint)
+        if (!saved.has("version")) return StoredCredential.Legacy
+        check(saved.getString("version") == "app-v1")
+        val hostId = saved.getString("hostId")
+        check(hostId.matches(Regex("[a-f0-9]{32}")))
         val base64 = Base64.getDecoder()
-        val plaintext = CredentialCipher.open(encryptionKey(false), host, base64.decode(saved.getString("iv")),
+        val plaintext = CredentialCipher.open(encryptionKey(false), host, hostId, base64.decode(saved.getString("iv")),
             base64.decode(saved.getString("ciphertext")))
-        return try { plaintext.toString(Charsets.UTF_8) } finally { plaintext.fill(0) }
+        return try {
+            val app = JSONObject(plaintext.decodeToString())
+            StoredCredential.App(hostId, app.getString("deviceId"), app.getString("keyId"), app.getString("token"))
+        } finally { plaintext.fill(0) }
     }
 
     @Synchronized fun remove(host: HostIdentity) {
+        val credential = runCatching { load(host) }.getOrNull() as? StoredCredential.App
         val file = file(host)
         file.delete()
         check(!file.baseFile.exists())
+        // A damaged record must still be removable; never delete a key using unauthenticated metadata.
+        credential?.let { runCatching { DeviceSigningKey(it.hostId, allowCreate = false).delete() } }
         if (lastPane.getString("gateway", null) == CredentialCipher.id(host)) lastPane.edit().clear().apply()
     }
 

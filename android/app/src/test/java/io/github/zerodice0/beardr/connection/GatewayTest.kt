@@ -2,8 +2,10 @@ package io.github.zerodice0.beardr.connection
 
 import io.github.zerodice0.beardr.diagnostics.Diagnostic
 import io.github.zerodice0.beardr.diagnostics.Stage
-import io.github.zerodice0.beardr.storage.CredentialStore
+import java.io.IOException
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeUnit.SECONDS
 import kotlinx.coroutines.CoroutineStart
@@ -16,6 +18,9 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.QueueDispatcher
+import okhttp3.mockwebserver.RecordedRequest
+import okhttp3.mockwebserver.SocketPolicy
 import okhttp3.tls.HandshakeCertificates
 import okhttp3.tls.HeldCertificate
 import org.json.JSONObject
@@ -25,20 +30,36 @@ import org.junit.Test
 class GatewayTest {
     private class Fixture(val server: MockWebServer, cert: HeldCertificate) {
         val host = HostIdentity.parse(server.url("/").toString().trimEnd('/').replace("http:", "https:"))!!
-        private var saved: String? = null
-        private val store = object : CredentialStore {
-            override fun save(host: HostIdentity, value: String) { saved = value }
-            override fun load(host: HostIdentity) = saved
-        }
-        private val auth = WebCookieAuth(host, store)
+        private val keys = TestDeviceKeys()
+        private val store = TestCredentialStore(keys)
+        val auth = SignedGatewayAuth(host, store, keys::signer, elapsed = { 0 }, wallSeconds = { 1_700_000_000 })
         private val trusted = HandshakeCertificates.Builder().addTrustedCertificate(cert.certificate).build()
         val gateway = Gateway(host, auth, OkHttpClient.Builder()
             .sslSocketFactory(trusted.sslSocketFactory(), trusted.trustManager).build())
+        private val count = AtomicInteger()
+        val challengeOverrides = LinkedBlockingQueue<MockResponse>()
+
+        init {
+            server.dispatcher = object : QueueDispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.path != AppSignature.CHALLENGE) return super.dispatch(request)
+                    val index = count.incrementAndGet()
+                    val nonce = AppSignature.b64url(ByteArray(24) { (index + it).toByte() })
+                    return challengeOverrides.poll() ?: MockResponse().setBody(
+                        """{"nonce":"$nonce","expires_in":60,"server_time":1700000000}""")
+                }
+            }
+            auth.restore()
+        }
 
         fun next(body: String, status: Int = 200) { server.enqueue(MockResponse().setResponseCode(status).setBody(body)) }
-        suspend fun saveCookie(value: String) {
-            store.save(host, value)
-            auth.restore()
+        fun nextPair() = next("""{"device_id":"$TEST_DEVICE","token":"$TEST_TOKEN","idle_timeout_seconds":7776000}""", 201)
+        fun nextSession() = next("""{"role":"app_device","deviceId":"$TEST_DEVICE"}""")
+        fun takeProtected(): RecordedRequest? {
+            while (true) {
+                val request = server.takeRequest(2, SECONDS) ?: return null
+                if (request.path != AppSignature.CHALLENGE) return request
+            }
         }
 
         companion object {
@@ -53,9 +74,9 @@ class GatewayTest {
     }
 
     @Test fun pairingKeepsQrAndManualCredentialsSeparate() {
-        for ((field, value) in listOf("secret" to "AAECAwQFBgcICQoLDA0ODw", "code" to "012345")) Fixture.run {
-            server.enqueue(MockResponse().setHeader("Set-Cookie", "__Host-beardr_device=${"T".repeat(43)}; Secure"))
-            next("""{"role":"device"}""")
+        for ((field, value) in listOf("secret" to "AAECAwQFBgcICQoLDA0ODxAREhMUFRYX", "code" to "012345")) Fixture.run {
+            nextPair()
+            nextSession()
             next("""{"id":"${"a".repeat(64)}"}""")
             next("""[{"host":{"id":"local"},"paneId":"w1:p1","terminalId":"t1","label":"test"}]""")
             next("""[{"id":"local","status":"local","stale":false}]""")
@@ -63,39 +84,43 @@ class GatewayTest {
             val diagnostics = mutableListOf<Diagnostic>()
             assertEquals(listOf(Pane("local", "t1", "test", "w1:p1", hostStatus = "local")), gateway.list(input, diagnostics::add))
             assertEquals(Stage.entries, diagnostics.map { it.stage })
-            val request = server.takeRequest(2, SECONDS)!!
-            assertEquals("/api/devices/pair", request.path)
+            val challenge = server.takeRequest(2, SECONDS)!!
+            assertEquals(AppSignature.CHALLENGE, challenge.path)
+            assertEquals("pair", JSONObject(challenge.body.readUtf8()).getString("purpose"))
+            val request = takeProtected()!!
+            assertEquals(AppSignature.PAIR, request.path)
             assertNull(request.getHeader("Cookie"))
             val body = JSONObject(request.body.readUtf8())
             assertEquals(value, body.getString(field))
             assertFalse(body.has(if (field == "code") "secret" else "code"))
-            assertTrue(server.takeRequest(2, SECONDS)!!.getHeader("Cookie")!!.startsWith("__Host-beardr_device="))
+            assertEquals("Beardr $TEST_TOKEN", takeProtected()!!.getHeader("Authorization"))
         }
     }
 
     @Test fun keybindingsReusePairedOriginAndPreserveRemoteError() = Fixture.run {
         val path = "~/.pi/agent/team keys/keybindings.json"
-        saveCookie("T".repeat(43))
         next("""{"text":"{}"}""")
         assertEquals("{}", gateway.readKeybindings("local", path))
-        val request = server.takeRequest(2, SECONDS)!!
+        val request = takeProtected()!!
         assertEquals("/api/keybindings", request.requestUrl!!.encodedPath)
         assertEquals("local", request.requestUrl!!.queryParameter("hostId"))
         assertEquals(path, request.requestUrl!!.queryParameter("path"))
-        assertEquals(host.origin, request.getHeader("Origin"))
-        assertEquals("__Host-beardr_device=${"T".repeat(43)}", request.getHeader("Cookie"))
+        assertEquals(host.origin, request.getHeader("Beardr-Origin"))
+        assertNull(request.getHeader("Origin"))
+        assertNull(request.getHeader("Cookie"))
+        assertEquals("Beardr $TEST_TOKEN", request.getHeader("Authorization"))
 
         next("""{"text":null}""")
         assertNull(gateway.readKeybindings("ssh:test", null))
-        assertNull(server.takeRequest(2, SECONDS)!!.requestUrl!!.queryParameter("path"))
+        assertNull(takeProtected()!!.requestUrl!!.queryParameter("path"))
         next("""{"error":{"code":"remote_keybindings_unsupported"}}""", 403)
         val error = runCatching { gateway.readKeybindings("ssh:test", path) }.exceptionOrNull() as GatewayFailure
         assertEquals("remote_keybindings_unsupported", error.code)
     }
 
     @Test fun marksOnlyConfirmedHostsSelectableWithoutReorderingPanes() = Fixture.run {
-        server.enqueue(MockResponse().setHeader("Set-Cookie", "__Host-beardr_device=${"T".repeat(43)}; Secure"))
-        next("""{"role":"device"}""")
+        nextPair()
+        nextSession()
         next("""{"id":"${"a".repeat(64)}"}""")
         val order = listOf("local", "ssh:stale", "ssh:unknown", "ssh:offline", "ssh:second", "ssh:first")
         next(order.joinToString(prefix = "[", postfix = "]") { hostId ->
@@ -237,11 +262,14 @@ class GatewayTest {
     }
 
     @Test fun reportsSafeGatewayStreamErrorsAndRevokedSession() = Fixture.run {
-        for (code in listOf("attach_busy", "pane_not_found", "machine_auth_required", "unauthenticated", "unknown-secret")) {
+        for (code in listOf("attach_busy", "pane_not_found", "machine_auth_required", "unauthenticated", "app_auth_unavailable", "unknown-secret")) {
             server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
                 override fun onMessage(webSocket: WebSocket, text: String) {
-                    if (code == "unauthenticated") webSocket.close(1008, code)
-                    else webSocket.send("""{"type":"error","code":"$code"}""")
+                    when (code) {
+                        "unauthenticated" -> webSocket.close(1008, code)
+                        "app_auth_unavailable" -> webSocket.close(1013, code)
+                        else -> webSocket.send("""{"type":"error","code":"$code"}""")
+                    }
                 }
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
             }))
@@ -261,9 +289,7 @@ class GatewayTest {
     }
 
     @Test fun uploadsAnImageForTheAttachedPaneBeforeSendingNewInput() = Fixture.run {
-        val cookie = "T".repeat(43)
-        val token = "I".repeat(32)
-        saveCookie(cookie)
+        val token = "c".repeat(32)
         val ready = LinkedBlockingQueue<Boolean>()
         val frames = LinkedBlockingQueue<JSONObject>()
         server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
@@ -285,17 +311,18 @@ class GatewayTest {
             override fun status(code: String, guidance: String) = Unit
             override fun inputReady(canAttachImage: Boolean) { ready.add(canAttachImage) }
         }).use { session ->
-            assertEquals("/api/ws", server.takeRequest(2, SECONDS)?.path)
+            assertEquals("/api/ws", takeProtected()?.path)
             assertEquals(true, ready.poll(2, SECONDS))
             assertEquals("attach", frames.poll(2, SECONDS)?.getString("type"))
             assertEquals("pty-ack", frames.poll(2, SECONDS)?.getString("type"))
             assertEquals("resize", frames.poll(2, SECONDS)?.getString("type"))
             coroutineScope {
                 val upload = async(start = CoroutineStart.UNDISPATCHED) { gateway.attachImage(pane, session, bytes) }
-                val request = requireNotNull(server.takeRequest(2, SECONDS))
+                val request = requireNotNull(takeProtected())
                 assertEquals("POST", request.method)
                 assertEquals("/api/pane/image?hostId=local&terminalId=t1", request.path)
-                assertEquals("__Host-beardr_device=$cookie", request.getHeader("Cookie"))
+                assertEquals("Beardr $TEST_TOKEN", request.getHeader("Authorization"))
+                assertNull(request.getHeader("Cookie"))
                 assertEquals(token, request.getHeader("X-Beardr-Image-Token"))
                 assertArrayEquals(bytes, request.body.readByteArray())
                 session.text("next")
@@ -305,6 +332,145 @@ class GatewayTest {
             }
         }
     }
+
+    @Test fun usesResponseNonceOnceAndRefillsAfterExplicitRejection() = Fixture.run {
+        val nextNonce = AppSignature.b64url(ByteArray(24) { 42 })
+        server.enqueue(MockResponse().setBody("""{"text":"{}"}""").setHeader(AppSignature.NEXT_NONCE, nextNonce))
+        assertEquals("{}", gateway.readKeybindings("local", null))
+        assertEquals(AppSignature.CHALLENGE, server.takeRequest(2, SECONDS)?.path)
+        assertEquals("/api/keybindings?hostId=local", server.takeRequest(2, SECONDS)?.path)
+        server.enqueue(appError(401, "app_nonce_invalid"))
+        next("""{"text":"{}"}""")
+        assertEquals("{}", gateway.readKeybindings("local", null))
+        assertTrue(server.takeRequest(2, SECONDS)!!.getHeader("Signature-Input")!!.contains("nonce=\"$nextNonce\""))
+        assertEquals(AppSignature.CHALLENGE, server.takeRequest(2, SECONDS)?.path)
+        assertFalse(server.takeRequest(2, SECONDS)!!.getHeader("Signature-Input")!!.contains("nonce=\"$nextNonce\""))
+    }
+
+    @Test fun parallelRequestsConsumeDifferentResponseNonces() = Fixture.run {
+        val issued = AppSignature.b64url(ByteArray(24) { 42 })
+        server.enqueue(MockResponse().setBody("""{"text":"{}"}""").setHeader(AppSignature.NEXT_NONCE, issued))
+        gateway.readKeybindings("local", null)
+        takeProtected()
+        repeat(2) { next("""{"text":"{}"}""") }
+        coroutineScope {
+            val a = async { gateway.readKeybindings("local", null) }
+            val b = async { gateway.readKeybindings("local", null) }
+            assertEquals("{}", a.await())
+            assertEquals("{}", b.await())
+        }
+        val requests = List(2) { takeProtected()!!.getHeader("Signature-Input")!! }
+        assertEquals(1, requests.count { it.contains("nonce=\"$issued\"") })
+        assertNotEquals(requests[0], requests[1])
+    }
+
+    @Test fun correctsChallengeClockAndDistinguishesHoldFromRevocation() = Fixture.run {
+        challengeOverrides.add(appError(401, "app_clock_skew", 1_700_000_100))
+        next("""{"text":"{}"}""")
+        assertEquals("{}", gateway.readKeybindings("local", null))
+        val first = server.takeRequest(2, SECONDS)!!
+        val retry = server.takeRequest(2, SECONDS)!!
+        assertTrue(first.getHeader("Signature-Input")!!.contains("created=1700000000;"))
+        assertTrue(retry.getHeader("Signature-Input")!!.contains("created=1700000100;"))
+        assertNotEquals(first.getHeader("Signature-Input"), retry.getHeader("Signature-Input"))
+        takeProtected()
+        for ((status, code) in listOf(503 to "app_auth_unavailable", 401 to "unauthenticated")) {
+            challengeOverrides.add(appError(status, code))
+            val failure = runCatching { gateway.readKeybindings("local", null) }.exceptionOrNull() as GatewayFailure
+            assertEquals(code, failure.code)
+        }
+        challengeOverrides.add(appError(429, "app_rate_limited").setHeader("Retry-After", "61"))
+        val failures = LinkedBlockingQueue<GatewayFailure>()
+        gateway.graphics(object : WebSocketListener() {
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                failures.add(socketHandshakeFailure(t, response))
+            }
+        })
+        val limited = failures.poll(2, SECONDS)!!
+        assertEquals("app_rate_limited", limited.code)
+        assertEquals(61L, limited.retryAfterSeconds)
+    }
+
+    @Test fun signsSelfRevocationAndDoesNotReplayAfterResponseLoss() = Fixture.run {
+        next("", 204)
+        gateway.revokeDevice()
+        val request = takeProtected()!!
+        assertEquals("DELETE", request.method)
+        assertEquals(AppSignature.DEVICE, request.path)
+        assertEquals("Beardr $TEST_TOKEN", request.getHeader("Authorization"))
+        assertNotNull(request.getHeader("Signature"))
+        assertEquals(0L, request.bodySize)
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
+        assertTrue(runCatching { gateway.revokeDevice() }.exceptionOrNull() is IOException)
+        assertEquals(AppSignature.DEVICE, takeProtected()?.path)
+        assertNull(server.takeRequest(200, TimeUnit.MILLISECONDS))
+    }
+
+    @Test fun neverFollowsRedirectOrRetriesBodyless503() = Fixture.run {
+        server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", "/api/build"))
+        assertNotNull(runCatching { gateway.readKeybindings("local", null) }.exceptionOrNull())
+        assertEquals("/api/keybindings?hostId=local", takeProtected()?.path)
+        server.enqueue(appError(503, "app_auth_unavailable").setHeader("Retry-After", "0"))
+        val hold = runCatching { gateway.readKeybindings("local", null) }.exceptionOrNull() as GatewayFailure
+        assertEquals("app_auth_unavailable", hold.code)
+        assertEquals("/api/keybindings?hostId=local", takeProtected()?.path)
+        assertNull(server.takeRequest(200, TimeUnit.MILLISECONDS))
+    }
+
+    @Test fun socketsUseFreshChallengesEvenWithAResponseNonceAvailable() = Fixture.run {
+        val httpNonce = AppSignature.b64url(ByteArray(24) { 72 })
+        server.enqueue(MockResponse().setBody("""{"text":"{}"}""").setHeader(AppSignature.NEXT_NONCE, httpNonce))
+        gateway.readKeybindings("local", null)
+        takeProtected()
+        val inputs = mutableSetOf<String>()
+        for (path in listOf("/api/graphics", "/api/ws", "/api/graphics")) {
+            val peerClosed = CountDownLatch(1)
+            server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { peerClosed.countDown() }
+            }))
+            val stop: () -> Unit = if (path == "/api/graphics") {
+                val ws = gateway.graphics(object : WebSocketListener() {})
+                fun close() { ws.close(1000, null) }
+                ::close
+            } else {
+                val session = gateway.attach(Pane("local", "t1", "test", "w1:p1"), 80, 24, object : Gateway.Session.Callbacks {
+                    override fun output(bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) = consume()
+                    override fun status(code: String, guidance: String) = Unit
+                })
+                session::close
+            }
+            try {
+                assertEquals(AppSignature.CHALLENGE, server.takeRequest(2, SECONDS)?.path)
+                val request = server.takeRequest(2, SECONDS)!!
+                assertEquals(path, request.path)
+                val input = request.getHeader("Signature-Input")!!
+                assertTrue(input.endsWith("tag=\"beardr-app-ws-v1\""))
+                assertFalse(input.contains(httpNonce))
+                assertTrue(inputs.add(input))
+            } finally { stop() }
+            assertTrue(peerClosed.await(2, SECONDS))
+        }
+        next("""{"text":"{}"}""")
+        gateway.readKeybindings("local", null)
+        assertTrue(server.takeRequest(2, SECONDS)!!.getHeader("Signature-Input")!!.contains(httpNonce))
+    }
+
+    @Test fun reportsUnsupportedChallengeAndLostPairingResponseWithoutResending() = Fixture.run {
+        val input = Pairing.manual(host.origin, "012345")!!
+        challengeOverrides.add(MockResponse().setResponseCode(404))
+        val unsupported = runCatching { gateway.list(input) {} }.exceptionOrNull() as GatewayFailure
+        assertEquals("app_auth_unsupported", unsupported.code)
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
+        val lost = runCatching { gateway.list(input) {} }.exceptionOrNull() as GatewayFailure
+        assertEquals("pairing_result_unknown", lost.code)
+        assertEquals(AppSignature.PAIR, takeProtected()?.path)
+        assertNull(server.takeRequest(200, TimeUnit.MILLISECONDS))
+    }
+
+    private fun appError(status: Int, code: String, time: Long? = null): MockResponse = MockResponse()
+        .setResponseCode(status).setHeader("WWW-Authenticate", "Beardr")
+        .setBody(JSONObject().put("error", JSONObject().put("code", code).put("server_time", time)).toString())
 
     @Test fun reportsRemainingAttemptsAndNumericRetryAfter() = Fixture.run {
         next("""{"error":{"code":"invalid_code","attemptsRemaining":2}}""", 401)

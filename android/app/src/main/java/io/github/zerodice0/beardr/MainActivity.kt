@@ -33,7 +33,7 @@ import io.github.zerodice0.beardr.connection.Pane
 import io.github.zerodice0.beardr.connection.Pairing
 import io.github.zerodice0.beardr.connection.PairingInput
 import io.github.zerodice0.beardr.connection.QrResult
-import io.github.zerodice0.beardr.connection.WebCookieAuth
+import io.github.zerodice0.beardr.connection.SignedGatewayAuth
 import io.github.zerodice0.beardr.diagnostics.Diagnostic
 import io.github.zerodice0.beardr.diagnostics.Diagnostics
 import io.github.zerodice0.beardr.diagnostics.Stage
@@ -268,7 +268,7 @@ class MainActivity : ComponentActivity() {
         clearConnection()
         val ticket = epoch
         steps.clear(); running = true; ready = false
-        val client = Gateway(host, WebCookieAuth(host, store))
+        val client = Gateway(host, SignedGatewayAuth(host, store))
         gateway = client
         currentHost = host
         showDiagnosis()

@@ -105,15 +105,21 @@ internal class GraphicsConnection(private val scope: CoroutineScope, private val
         clear(epoch)
     }
 
-    private fun reopen(code: Int? = null) {
+    private fun reopen(code: Int? = null, failure: GatewayFailure? = null) {
         stop(clearRetryHistory = false)
         if (code == 4001) {
             replaced = true
             status("다른 창이나 기기에서 인라인 이미지를 사용 중입니다. 이 창을 다시 보거나 터미널을 조작하면 자동으로 가져옵니다.")
             return
         }
-        status("인라인 이미지에 다시 연결하는 중입니다. 화면 글자는 계속 볼 수 있습니다.")
-        open(backoff)
+        if (failure?.code in setOf("unauthenticated", "device_key_unavailable", "app_auth_unsupported")) {
+            attached = false
+            status(requireNotNull(failure).guidance)
+            return
+        }
+        status(failure?.guidance ?: "인라인 이미지에 다시 연결하는 중입니다. 화면 글자는 계속 볼 수 있습니다.")
+        val retryAfter = failure?.retryAfterSeconds?.coerceAtMost(Long.MAX_VALUE / 1_000)?.times(1_000) ?: 0L
+        open(maxOf(backoff, retryAfter))
         backoff = (backoff * 2).coerceAtMost(8000)
     }
 
@@ -161,12 +167,13 @@ internal class GraphicsConnection(private val scope: CoroutineScope, private val
                     }
 
                     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { scope.launch {
-                        if (ticket == epoch && socket === webSocket) reopen(code)
+                        if (ticket == epoch && socket === webSocket) reopen(code, socketAuthFailure(code, reason))
                     } }
 
-                    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) { scope.launch {
-                        if (ticket == epoch && socket === webSocket) reopen()
-                    } }
+                    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                        val failure = socketHandshakeFailure(t, response)
+                        scope.launch { if (ticket == epoch && socket === webSocket) reopen(failure = failure) }
+                    }
                 })
             } catch (cancelled: CancellationException) {
                 throw cancelled

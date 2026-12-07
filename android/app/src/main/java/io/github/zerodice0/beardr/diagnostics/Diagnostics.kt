@@ -23,8 +23,10 @@ internal object DiagnosticReport {
         "dns_ok", "tcp_ok", "tls_ok", "auth_ok", "version_ok", "herdr_ok",
         "address_invalid", "pairing_input_invalid", "pairing_qr_legacy", "crash_reporting_failed", "lan_not_supported", "dns_failed", "tcp_failed", "tls_failed",
         "gateway_not_running", "frontend_build_missing", "gateway_version_unsupported", "gateway_request_failed",
-        "invalid_code", "invalid_qr_secret", "invalid_pairing_credential", "pairing_cookie_missing", "gateway_http_error", "unauthenticated", "invalid_origin", "identity_rate_limited", "rate_limited",
-        "pairing_unavailable", "credential_store_failed", "herdr_unavailable", "connection_failed",
+        "invalid_code", "invalid_qr_secret", "invalid_pairing_credential", "gateway_http_error", "unauthenticated", "invalid_origin", "identity_rate_limited", "rate_limited",
+        "pairing_unavailable", "pairing_not_open", "pairing_result_unknown", "credential_store_failed", "device_key_unavailable",
+        "app_auth_unsupported", "app_repair_required", "invalid_app_request", "invalid_device_key", "app_body_digest_mismatch",
+        "app_nonce_invalid", "app_clock_skew", "app_auth_unavailable", "app_rate_limited", "owner_required", "herdr_unavailable", "connection_failed",
         "ws_ready", "ws_observer", "ws_protocol", "ws_gateway_error", "ws_input_rejected", "ws_ended",
         "ws_input_timeout", "ws_input_limit", "ws_send", "ws_closed", "tls_ws", "auth_ws", "ws_connect",
         "native_render_error", "native_link", "native_init", "native_started"
