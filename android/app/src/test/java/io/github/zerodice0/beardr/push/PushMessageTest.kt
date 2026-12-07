@@ -106,6 +106,7 @@ internal class PushMessageTest {
                 val accepted = runCatching { PushMessage.parse(plaintext, fixture.getString("host_id"), fixture.getLong("now")) }.isSuccess
                 assertEquals(item.getString("name"), item.getString("expected") == "accept", accepted)
             }
+            println("Shared push vector passed: ${item.getString("name")}")
         }
     }
 

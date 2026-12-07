@@ -167,7 +167,8 @@ internal class SignedGatewayAuth(
         proceed: (Request) -> Response,
     ): Response {
         for (attempt in 0..1) {
-            val nonce = (if (!fresh && attempt == 0) takeNonce() else null) ?: challenge(identity, token, send)
+            val nonce = (if (!fresh && attempt == 0) takeNonce() else null)
+                ?: challenge(identity, token, send, pushRequest = request.url.encodedPath == AppSignature.PUSH)
             val start = elapsed()
             val signed = sign(request, identity, token, nonce)
             val response = proceed(signed)
@@ -188,7 +189,7 @@ internal class SignedGatewayAuth(
         error("Unreachable authentication attempt")
     }
 
-    private fun challenge(identity: Identity, token: String?, send: (Request) -> Response): String {
+    private fun challenge(identity: Identity, token: String?, send: (Request) -> Response, pushRequest: Boolean): String {
         val body = if (token == null) JSONObject(mapOf("purpose" to "pair", "public_key" to identity.spki))
             else JSONObject(mapOf("purpose" to "request"))
         val request = jsonRequest(AppSignature.CHALLENGE, body)
@@ -197,10 +198,10 @@ internal class SignedGatewayAuth(
             val nonce = send(sign(request, identity, token, AppSignature.b64url(randomBytes(16)))).use { response ->
                 if (attempt == 0 && recover(response, start, allowNonce = false)) return@use null
                 if (response.code == 404 || response.code == 405 ||
-                    (response.code == 401 && response.headers("WWW-Authenticate") != listOf("Beardr"))) {
+                    (!pushRequest && response.code == 401 && response.headers("WWW-Authenticate") != listOf("Beardr"))) {
                     throw appUnsupported(response.code)
                 }
-                expectResponse(response, Stage.AUTH)
+                expectResponse(response, Stage.AUTH, requireBeardrUnauthorized = pushRequest)
                 if (response.code != 200) throw appUnsupported(response.code)
                 val json = authJson(response)
                 val value = json.opt("nonce") as? String ?: throw appUnsupported(response.code)

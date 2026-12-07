@@ -138,9 +138,9 @@ internal class AndroidPush private constructor(private val context: Context) {
         }
     }
 
-    fun refresh(host: HostIdentity, recentCheckOk: Boolean = false) {
+    fun refresh(host: HostIdentity, recentCheckOk: Boolean = false, connected: Boolean = false) {
         if (!available) return
-        scope.launch { safely { sync(host, recentCheckOk); afterChange() } }
+        scope.launch { safely { sync(host, recentCheckOk, connected); afterChange() } }
     }
 
     fun refreshAll() {
@@ -152,13 +152,13 @@ internal class AndroidPush private constructor(private val context: Context) {
         if (state.snapshot().slots.values.none { it.block == null }) try { tokens?.stop() } catch (_: IOException) { }
     }
 
-    private suspend fun sync(host: HostIdentity, recentCheckOk: Boolean = false) {
+    private suspend fun sync(host: HostIdentity, recentCheckOk: Boolean = false, connected: Boolean = false) {
         val id = CredentialCipher.id(host)
         val slot = state.snapshot().slots[id] ?: return
         val credential = identity.load(host) as? StoredCredential.App
         if (slot.hostId != credential?.hostId) { state.disable(id); return }
         Gateway(host, SignedGatewayAuth(host, identity)).use { client ->
-            lifecycle?.sync(id, credential.hostId, GatewayPushTransport(client), recentCheckOk = recentCheckOk) {
+            lifecycle?.sync(id, credential.hostId, GatewayPushTransport(client), recentCheckOk = recentCheckOk, connected = connected) {
                 tokenMutex.withLock {
                     if (state.snapshot().slots[id]?.epoch != slot.epoch) throw IOException("Push was disabled")
                     try { checkNotNull(tokens).token() }

@@ -8,7 +8,10 @@ import io.github.zerodice0.beardr.storage.signDeviceMessage
 import java.security.KeyPair
 import java.security.KeyPairGenerator
 import java.security.spec.ECGenParameterSpec
+import okhttp3.Protocol
 import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -87,6 +90,25 @@ class GatewayAuthTest {
         assertEquals("unauthenticated", assertThrows(GatewayFailure::class.java) { restored.checkSession(wrongId) }.code)
         assertEquals("app_auth_unsupported", assertThrows(GatewayFailure::class.java) { restored.checkSession(owner) }.code)
         assertEquals(0, keys.newKeys)
+    }
+
+    @Test fun pushChallengeDistinguishesProxyUnauthorizedFromDeviceRejection() {
+        val request = Request.Builder().url(host.origin + AppSignature.PUSH).build()
+        for ((structured, expected) in listOf(false to "gateway_http_error", true to "unauthenticated")) {
+            val restored = SignedGatewayAuth(host, store, keys::signer, elapsed = { 0L }).apply { restore() }
+            val failure = assertThrows(GatewayFailure::class.java) {
+                restored.execute(request, { challenge ->
+                    Response.Builder().request(challenge).protocol(Protocol.HTTP_1_1)
+                        .code(401).message("Unauthorized").apply {
+                            if (structured) {
+                                header("WWW-Authenticate", "Beardr")
+                                body("""{"error":{"code":"unauthenticated"}}""".toResponseBody())
+                            }
+                        }.build()
+                }, { error("A failed challenge must not send the signed push request") })
+            }
+            assertEquals(expected, failure.code)
+        }
     }
 
     @Test fun refusesToSendOutsideThePairedScope() {

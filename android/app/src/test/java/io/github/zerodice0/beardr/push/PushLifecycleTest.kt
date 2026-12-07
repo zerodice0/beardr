@@ -2,10 +2,12 @@ package io.github.zerodice0.beardr.push
 
 import io.github.zerodice0.beardr.connection.*
 import java.net.InetAddress
+import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -30,14 +32,14 @@ internal class PushLifecycleTest {
     @Test fun gatewayMustSupportPushBeforeRequestingFcmOrPostingToRelay() = fixture {
         val causes = listOf(
             Triple(503, "push_relay_unavailable", PushBlock.RELAY_UNAVAILABLE),
-            Triple(503, "push_registration_unavailable", PushBlock.REGISTRATION_UNAVAILABLE),
             Triple(401, "unauthenticated", PushBlock.DEVICE_REVOKED),
             Triple(404, "", PushBlock.UNSUPPORTED),
+            Triple(405, "", PushBlock.UNSUPPORTED),
         )
         for ((code, reason, expected) in causes) {
             state.disable("host")
             state.enable("host", seedId)
-            gatewayServer.enqueue(response(code, """{"error":{"code":"$reason"}}"""))
+            gatewayServer.enqueue(errorResponse(code, reason))
             lifecycle.sync("host", seedId, gateway) { error("Token requested for an unavailable gateway") }
             assertEquals("GET", request(gatewayServer).method)
             restart()
@@ -65,6 +67,67 @@ internal class PushLifecycleTest {
         assertEquals(0, relayServer.requestCount)
     }
 
+    @Test fun uncertainGatewayAuthAndStorageFailuresRemainRetryable() = fixture {
+        val errors = listOf(errorResponse(401, "app_nonce_invalid"), errorResponse(401, "app_clock_skew"),
+            errorResponse(503, "push_registration_unavailable"), response(401),
+            response(401).setHeader("WWW-Authenticate", "Beardr"), response(401, """{"error":{"code":"unauthenticated"}}"""))
+        for ((index, failure) in errors.withIndex()) {
+            gatewayServer.enqueue(failure)
+            lifecycle.sync("host", seedId, gateway) { error("Token requested for an unavailable gateway") }
+            restart()
+            assertNull(slot?.block)
+            val due = now + (60L shl index)
+            assertEquals(due, slot?.jobDueAt())
+            now = due
+        }
+        assertEquals(0, relayServer.requestCount)
+    }
+
+    @Test fun dnsFailureBeforePostUsesOrdinaryBackoffAndReconnectReleasesIt() = fixture {
+        val noDns = client.newBuilder().dns(object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> = throw UnknownHostException(hostname)
+        }).build()
+        val offline = PushLifecycle(state, HttpPushRelay(relayServer.url("/"), noDns), { now }, jitter = { it })
+        queueStatus()
+        offline.sync("host", seedId, gateway) { "initial" }
+        restart()
+        assertEquals(1060L, slot?.retryAt)
+        assertFalse(slot?.postUncertain == true)
+        assertEquals(0, relayServer.requestCount)
+        queueRegistration("b")
+        sync(recentCheckOk = true, connected = true)
+        assertTrue(slot?.linked == true)
+        assertEquals(1, relayServer.requestCount)
+    }
+
+    @Test fun structuredWorkerErrorUsesOrdinaryBackoffButIncompleteReceiptKeepsTheHold() = fixture {
+        queueStatus()
+        relayServer.enqueue(response(503, """{"error":"storage_unavailable"}"""))
+        sync()
+        restart()
+        assertEquals(1060L, slot?.retryAt)
+        assertFalse(slot?.postUncertain == true)
+        queueStatus()
+        relayServer.enqueue(response(201, "{}"))
+        sync(connected = true)
+        restart()
+        assertEquals(87_400L, slot?.retryAt)
+        assertTrue(slot?.postUncertain == true)
+    }
+
+    @Test fun successfulConnectionSkipsOrdinaryBackoffEvenAfterRecentLinkedCheck() = fixture {
+        queueRegistration("b")
+        sync()
+        gatewayServer.enqueue(response(502))
+        sync()
+        restart()
+        queueStatus("linked")
+        sync(recentCheckOk = true, connected = true)
+        assertEquals(4, gatewayServer.requestCount)
+        assertEquals(1, relayServer.requestCount)
+        assertEquals(0L, slot?.retryAt)
+    }
+
     @Test fun lostPostResponseDoesNotConsumeAnotherRegistrationUntilTheNextDay() = fixture {
         queueStatus()
         relayServer.enqueue(receipt("b").setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
@@ -72,8 +135,10 @@ internal class PushLifecycleTest {
         assertEquals("POST", request(relayServer).method)
         restart()
         assertEquals(87400L, slot?.retryAt)
+        assertTrue(slot?.postUncertain == true)
         now += 3600
-        sync()
+        sync(connected = true)
+        assertEquals(1, gatewayServer.requestCount)
         assertEquals(1, relayServer.requestCount)
         now = 87400
         queueRegistration("e")
@@ -92,7 +157,8 @@ internal class PushLifecycleTest {
         assertEquals(1073L, slot?.retryAt)
         assertTrue(slot?.limited == true)
         now = 1072
-        sync()
+        sync(connected = true)
+        assertEquals(1, gatewayServer.requestCount)
         assertEquals(1, relayServer.requestCount)
         now = 1073
         queueRegistration("b")
@@ -232,7 +298,7 @@ internal class PushLifecycleTest {
         private val cert = HeldCertificate.Builder().addSubjectAlternativeName("localhost").build()
         private val tls = HandshakeCertificates.Builder().heldCertificate(cert).build()
         private val trust = HandshakeCertificates.Builder().addTrustedCertificate(cert.certificate).build()
-        private val client = OkHttpClient.Builder().sslSocketFactory(trust.sslSocketFactory(), trust.trustManager).build()
+        val client = OkHttpClient.Builder().sslSocketFactory(trust.sslSocketFactory(), trust.trustManager).build()
         private val relay: HttpPushRelay
         private val host: HostIdentity
         private val gatewayClient: Gateway
@@ -260,12 +326,14 @@ internal class PushLifecycleTest {
             lifecycle = PushLifecycle(state, relay, { now }, jitter = { it })
             state.enable("host", seedId)
         }
-        suspend fun sync(token: String = "initial", recentCheckOk: Boolean = false) =
-            lifecycle.sync("host", seedId, gateway, recentCheckOk) { token }
+        suspend fun sync(token: String = "initial", recentCheckOk: Boolean = false, connected: Boolean = false) =
+            lifecycle.sync("host", seedId, gateway, recentCheckOk, connected) { token }
         fun restart() { book = PushBookCodec.decode(JSONObject(PushBookCodec.encode(book).toString())) }
         fun launchSync() = scope.launch(Dispatchers.IO) { sync() }
         fun request(server: MockWebServer): RecordedRequest = checkNotNull(server.takeRequest(5, TimeUnit.SECONDS))
         fun response(code: Int, value: String = "") = MockResponse().setResponseCode(code).setBody(value)
+        fun errorResponse(status: Int, code: String) = response(status, """{"error":{"code":"$code"}}""")
+            .apply { if (status == 401) setHeader("WWW-Authenticate", "Beardr") }
         fun receipt(id: String) = response(201, JSONObject().put("registration_id", id.repeat(32))
             .put("send_token", "c".repeat(64)).put("manage_token", "d".repeat(64)).toString())
         fun queueStatus(state: String = "none", retryAt: String? = null) {

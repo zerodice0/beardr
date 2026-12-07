@@ -58,8 +58,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
-    private enum class Route { FIRST, HOSTS, ADD, SCAN, MANUAL, CONFIRM, HELP, DIAGNOSIS, TERMINAL }
-    private var route by mutableStateOf(Route.HOSTS)
+    private enum class Route { FIRST, LOADING, HOSTS, ADD, SCAN, MANUAL, CONFIRM, HELP, DIAGNOSIS, TERMINAL }
+    private var route by mutableStateOf(Route.LOADING)
     private var settings by mutableStateOf(false)
     private var licenses by mutableStateOf(false)
     private var inlineImages by mutableStateOf(true)
@@ -130,6 +130,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun boot(launch: Intent) {
+        navigate(Route.LOADING)
         launchTask?.cancel()
         launchTask = work.launch {
             savedHosts = withContext(Dispatchers.IO) { store.hosts() }
@@ -146,6 +147,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         if (route == Route.FIRST) pendingLaunch = intent
+        else if (route == Route.LOADING) boot(intent)
         else {
             launchTask?.cancel()
             launchTask = work.launch {
@@ -165,7 +167,7 @@ class MainActivity : ComponentActivity() {
         val address = intent.dataString?.let(Pairing::addLink)
         if (address == null) {
             if (route != Route.TERMINAL) {
-                if (savedHosts.isEmpty() && route == Route.HOSTS) showAdd()
+                if (route == Route.LOADING || (savedHosts.isEmpty() && route == Route.HOSTS)) showHosts()
                 setStatus("address_invalid", "호스트 추가 링크가 올바르지 않습니다.")
             }
             return true
@@ -396,7 +398,7 @@ class MainActivity : ComponentActivity() {
                 if (ticket != epoch || isDestroyed) return@runOnUiThread
                 running = false; ready = result.isSuccess
                 panes = result.getOrDefault(emptyList())
-                if (ready) push.refresh(host, recentCheckOk = true)
+                if (ready) push.refresh(host, recentCheckOk = true, connected = true)
                 if (restore == null) {
                     if (!ready) { client.close(); gateway = null; currentHost = null }
                     if (client.oldRegistrationRevocationUnconfirmed) {
@@ -540,7 +542,7 @@ class MainActivity : ComponentActivity() {
             route in setOf(Route.MANUAL, Route.CONFIRM, Route.HELP, Route.SCAN) -> showAdd()
             route == Route.FIRST -> firstConsent(CrashConsent.OFF)
             route == Route.ADD && savedHosts.isEmpty() -> finish()
-            route == Route.HOSTS -> finish()
+            route == Route.HOSTS || route == Route.LOADING -> finish()
             else -> showHosts()
         }
     }
@@ -589,6 +591,7 @@ class MainActivity : ComponentActivity() {
         Box(Modifier.fillMaxSize().windowInsetsPadding(outerInsets).imePadding()) {
             when (route) {
                 Route.FIRST -> FirstConsent(reporting.available, ::firstConsent)
+                Route.LOADING -> Unit
                 Route.HOSTS -> HostList(savedHosts, { connect(it, null) }, ::manageHost, ::showAdd, ::showSettings, showNotice)
                 Route.ADD -> HostAdd(savedHosts.isEmpty(), addAddress, ::requestScan,
                     { showManual(addAddress, external = addAddress != null) }, { navigate(Route.HELP) }, ::back, showNotice)

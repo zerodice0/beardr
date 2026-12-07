@@ -296,7 +296,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                             if (it.code == 409 && gatewayError(it)?.optString("code") == "push_registration_conflict") {
                                 throw io.github.zerodice0.beardr.push.PushConflict()
                             }
-                            expectResponse(it, Stage.AUTH)
+                            expectResponse(it, Stage.AUTH, requireBeardrUnauthorized = true)
                             if (method == "GET" && it.code == 200) {
                                 val json = JSONObject(it.peekBody(4097).string().takeIf { text -> text.length <= 4096 }
                                     ?: throw IOException("Invalid push status"))
@@ -653,8 +653,15 @@ internal fun gatewayError(response: Response): JSONObject? = runCatching {
         .getJSONObject("error")
 }.getOrNull()
 
-internal fun expectResponse(response: Response, stage: Stage) {
-    if (!response.isSuccessful) throw responseFailure(response, stage)
+internal fun expectResponse(response: Response, stage: Stage, requireBeardrUnauthorized: Boolean = false) {
+    if (response.isSuccessful) return
+    // A proxy 401 is not proof that the gateway revoked this app device.
+    if (requireBeardrUnauthorized && response.code == 401 &&
+        (response.headers("WWW-Authenticate") != listOf("Beardr") ||
+            gatewayError(response)?.optString("code") !in setOf("unauthenticated", "app_nonce_invalid", "app_clock_skew"))) {
+        throw GatewayFailure("gateway_http_error", "게이트웨이 주소와 호스트의 실행 상태를 확인하세요.", response.code)
+    }
+    throw responseFailure(response, stage)
 }
 
 private fun responseFailure(response: Response, stage: Stage): GatewayFailure {

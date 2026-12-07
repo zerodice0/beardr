@@ -19,16 +19,14 @@ internal class RelayRegistration(val id: String, val send: String, val manage: S
 
 internal class PushRegistration(val relay: RelayRegistration, val keys: PushKeys, val tokenHash: String)
 internal enum class PushBlock {
-    RELAY_UNAVAILABLE, REGISTRATION_UNAVAILABLE, DEVICE_REVOKED, UNSUPPORTED, AUTH_FAILED;
+    RELAY_UNAVAILABLE, DEVICE_REVOKED, UNSUPPORTED;
 
     companion object {
         fun from(failure: GatewayFailure): PushBlock? = when (failure.code) {
             "push_relay_unavailable" -> RELAY_UNAVAILABLE
-            "push_registration_unavailable" -> REGISTRATION_UNAVAILABLE
             "app_auth_unsupported", "push_unsupported" -> UNSUPPORTED
-            "app_clock_skew", "app_nonce_invalid", "invalid_app_request", "app_body_digest_mismatch" -> AUTH_FAILED
-            "unauthenticated", "app_repair_required", "invalid_device_key", "device_key_unavailable" -> DEVICE_REVOKED
-            else -> if (failure.httpStatus == 401) DEVICE_REVOKED else null
+            "unauthenticated", "app_repair_required", "device_key_unavailable" -> DEVICE_REVOKED
+            else -> null
         }
     }
 }
@@ -45,6 +43,7 @@ internal data class PushSlot(
     val failures: Int = 0,
     val checkedAt: Long? = null,
     val sendRetryAt: Long? = null,
+    val postUncertain: Boolean = false,
 ) {
     fun jobDueAt() = retryAt.takeIf { block == null && (!linked || retryAt > 0) }
 }
@@ -110,6 +109,7 @@ internal fun receivePush(state: PushState, id: String, ciphertext: String, now: 
 }
 
 internal class RegistrationLimited(val seconds: Long) : IOException()
+internal class RelayPostUncertain(cause: IOException? = null) : IOException("Relay registration outcome unknown", cause)
 internal class RelayRemoved : IOException()
 internal class PushConflict : IOException()
 
@@ -141,10 +141,12 @@ internal class PushLifecycle(
     suspend fun <T> serialized(localId: String, operation: suspend () -> T): T = lock(localId).withLock { operation() }
 
     suspend fun sync(localId: String, hostId: String, gateway: PushGateway, recentCheckOk: Boolean = false,
-        token: suspend () -> String) = serialized(localId) {
+        connected: Boolean = false, token: suspend () -> String) = serialized(localId) {
         val slot = state.snapshot().slots[localId] ?: return@serialized
         val started = now()
-        if (slot.hostId != hostId || slot.block != null || slot.retryAt > started) return@serialized
+        if (slot.hostId != hostId || slot.block != null) return@serialized
+        val retryAfterConnection = connected && !slot.limited && !slot.postUncertain
+        if (slot.retryAt > started && !retryAfterConnection) return@serialized
         if (recentCheckOk && slot.linked && slot.retryAt == 0L &&
             slot.checkedAt?.let { started - it in 0 until 900 } == true) return@serialized
         val epoch = slot.epoch
@@ -153,13 +155,11 @@ internal class PushLifecycle(
         fun nextFailure(it: PushSlot): PushSlot {
             val failures = (it.failures + 1).coerceAtMost(7)
             val ceiling = (60L shl (failures - 1)).coerceAtMost(3600)
-            return it.copy(retryAt = now() + ceiling / 2 + jitter(ceiling / 2), limited = false, failures = failures)
+            return it.copy(retryAt = now() + ceiling / 2 + jitter(ceiling / 2), limited = false,
+                failures = failures, postUncertain = false)
         }
         fun success(it: PushSlot, sendRetryAt: Long? = null) = it.copy(linked = true, retryAt = 0, limited = false,
-            failures = 0, checkedAt = now(), sendRetryAt = sendRetryAt?.takeIf { retry -> retry > now() })
-        // A lost POST response may already have consumed a slot in the Worker's daily budget.
-        // Save the quiet period before sending so a crash cannot turn it into an immediate new POST.
-        var posting = false
+            failures = 0, checkedAt = now(), sendRetryAt = sendRetryAt?.takeIf { retry -> retry > now() }, postUncertain = false)
         try {
             val remote = gateway.state()
             if (slot.linked && remote.state != "linked" &&
@@ -184,15 +184,16 @@ internal class PushLifecycle(
             }
             if (registration == null) {
                 val newKeys = keys()
-                if (!update { it.copy(retryAt = now() + 86_400, limited = false) }) return@serialized
-                posting = true
+                // Persist the hold before sending: a crash could lose the response to a committed POST.
+                if (!update { it.copy(retryAt = now() + 86_400, limited = false, postUncertain = true) }) return@serialized
                 registration = withContext(NonCancellable) {
                     // Durably keep either the link candidate or its cleanup token.
                     val newRelay = relay.register(fcmToken)
                     val created = PushRegistration(newRelay, newKeys, hash)
-                    if (state.update(localId, epoch, newRelay.manage) { it.copy(registration = created, retryAt = 0) }) created else null
+                    if (state.update(localId, epoch, newRelay.manage) {
+                            it.copy(registration = created, retryAt = 0, postUncertain = false)
+                        }) created else null
                 } ?: return@serialized
-                posting = false
             }
             if (current() == null) return@serialized
             gateway.put(registration)
@@ -200,16 +201,16 @@ internal class PushLifecycle(
         } catch (error: CancellationException) {
             throw error
         } catch (limit: RegistrationLimited) {
-            update { it.copy(retryAt = now() + limit.seconds.coerceIn(1, 86_400), limited = true) }
+            update { it.copy(retryAt = now() + limit.seconds.coerceIn(1, 86_400), limited = true, postUncertain = false) }
+        } catch (_: RelayPostUncertain) {
+            // The Worker may have consumed a daily registration. Leave the persisted hold in place.
         } catch (_: PushConflict) {
             update { nextFailure(it.copy(registration = null, linked = false, nonces = emptyMap())) }
         } catch (error: IOException) {
             val block = (error as? GatewayFailure)?.let(PushBlock::from)
-            when {
-                block != null -> update { it.copy(registration = null, linked = false, nonces = emptyMap(),
-                    retryAt = 0, limited = false, block = block) }
-                !posting -> update(::nextFailure)
-            }
+            if (block != null) update { it.copy(registration = null, linked = false, nonces = emptyMap(),
+                retryAt = 0, limited = false, block = block, postUncertain = false) }
+            else update(::nextFailure)
         }
     }
 

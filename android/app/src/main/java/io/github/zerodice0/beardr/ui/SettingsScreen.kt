@@ -271,10 +271,8 @@ internal fun SettingsScreen(keys: KeyPreferences, pane: Pane?, available: Boolea
 
 private fun PushBlock.guidance() = when (this) {
     PushBlock.RELAY_UNAVAILABLE -> "게이트웨이에 푸시 중계가 설정되지 않았습니다. 호스트 설정을 확인하세요."
-    PushBlock.REGISTRATION_UNAVAILABLE -> "게이트웨이가 알림 등록을 처리할 수 없습니다. 호스트 상태를 확인하세요."
     PushBlock.DEVICE_REVOKED -> "기기 등록이 해지되었거나 만료되었습니다. 호스트와 다시 페어링하세요."
     PushBlock.UNSUPPORTED -> "이 게이트웨이는 앱 알림을 지원하지 않습니다. 게이트웨이와 앱을 업데이트하세요."
-    PushBlock.AUTH_FAILED -> "앱 인증에 실패했습니다. 앱과 게이트웨이 버전, 기기와 호스트의 시간을 확인하세요."
 } + if (this == PushBlock.DEVICE_REVOKED) "" else " 문제를 해결한 뒤 알림을 껐다가 켜세요."
 
 private fun pushRetryTime(seconds: Long) = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(seconds * 1000))
