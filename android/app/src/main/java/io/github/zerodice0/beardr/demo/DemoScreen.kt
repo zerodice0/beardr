@@ -108,7 +108,7 @@ private class DemoTerminal(context: Context, keys: DemoKeys) : WorkbenchTerminal
         surface.receive(surface.generation, bytes, snapshot) {}
     }
     override val input = TerminalInputView(context, surface, playback::text, playback::key, { _, _, _ -> },
-        { pinchFont = it }, { keys.font = it.coerceIn(10, 26) }, {}, {}).apply { piPane = pane.agent == "pi" }
+        { pinchFont = it }, { keys.font = it.coerceIn(10, 26) }, {}, {})
 
     private fun resize(result: IntArray, font: Int) {
         if (closed) return
@@ -143,7 +143,6 @@ private class DemoTerminal(context: Context, keys: DemoKeys) : WorkbenchTerminal
         surface.generation++
         playback.close()
         pane = value
-        input.piPane = value.agent == "pi"
         if (inputReady) playback.select(value)
     }
 

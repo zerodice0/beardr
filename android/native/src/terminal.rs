@@ -392,6 +392,20 @@ mod tests {
     }
 
     #[test]
+    fn text_grid_serializes_caret_after_the_cursor_is_hidden_and_moved() {
+        let mut terminal = terminal(12, 5);
+        terminal.consume(b"\x1b[2;3H\x1b[?25h");
+        let visible = terminal.text_grid().unwrap();
+        assert!(terminal.frame.cursor.is_some());
+        assert_eq!(&visible[..8], &[12, 0, 5, 0, 2, 0, 1, 0]);
+
+        terminal.consume(b"\x1b[?25l\x1b[3;5H");
+        let hidden = terminal.text_grid().unwrap();
+        assert!(terminal.frame.cursor.is_none());
+        assert_eq!(&hidden[..8], &[12, 0, 5, 0, 4, 0, 2, 0]);
+    }
+
+    #[test]
     fn osc_label_reads_wide_cells_and_taps_on_their_spacer() {
         let mut terminal = terminal(12, 2);
         write_link(&mut terminal, "a한b");

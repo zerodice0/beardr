@@ -1,5 +1,7 @@
 package io.github.zerodice0.beardr
 
+import kotlin.math.floor
+
 private val editorRule = Regex("[─━═]+")
 private val editorAbove = Regex("─+ ↑ [0-9]+ more ─*")
 private val editorBelow = Regex("─+ ↓ [0-9]+ more ─*")
@@ -16,4 +18,32 @@ internal fun piEditorRows(cursorRow: Int, cols: Int, rows: Int, lineAt: (Int) ->
     while (top >= 0 && cursorRow - top <= maxLines && !border(top, editorAbove)) top--
     while (bottom < rows && bottom - cursorRow <= maxLines && !border(bottom, editorBelow)) bottom++
     return if (top >= 0 && bottom < rows && bottom - top <= maxLines + 1) (top + 1) until bottom else null
+}
+
+internal data class TerminalTapTarget(val link: TerminalLink?, val keyboardHit: Boolean, val caretRow: Int? = null)
+
+internal inline fun terminalTapTarget(col: Int, row: Int, pi: Boolean, cursorHit: Boolean, atBottom: Boolean,
+    link: TerminalLink?, snapshotText: () -> TerminalTextGrid?): TerminalTapTarget {
+    if (link != null || !atBottom) return TerminalTapTarget(link, false)
+    if (pi) {
+        val grid = snapshotText()
+        val editorHit = grid?.piEditorHit(col, row)
+        if (grid != null && editorHit != null) {
+            return TerminalTapTarget(null, editorHit, grid.caretRow)
+        }
+    }
+    return TerminalTapTarget(null, cursorHit)
+}
+
+/** Converts view coordinates before reading the terminal, then checks caret visibility back on the UI thread. */
+internal class TerminalTapTargets(private val lookup: (Int, Int, Boolean, Boolean, (TerminalTapTarget) -> Unit) -> Unit) {
+    var paneAgent: String? = null
+
+    fun readTapTarget(x: Float, y: Float, cellWidth: Int, cellHeight: Int, cursorHit: Boolean,
+        caretVisible: (Float, Float) -> Boolean, result: (TerminalLink?, Boolean) -> Unit) {
+        lookup(floor(x / cellWidth).toInt(), floor(y / cellHeight).toInt(), paneAgent == "pi", cursorHit) { target ->
+            val hit = target.keyboardHit && (target.caretRow?.let { caretVisible(x, (it + .5f) * cellHeight) } ?: true)
+            result(target.link, hit)
+        }
+    }
 }

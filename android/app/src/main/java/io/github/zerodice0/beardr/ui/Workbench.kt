@@ -47,6 +47,9 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
@@ -121,6 +124,18 @@ private fun StateGlyph(state: String) {
 internal data class ImageAttachment(val available: Boolean, val busy: Boolean, val message: String?, val pick: () -> Unit)
 internal val NoImageAttachment = ImageAttachment(false, false, null) {}
 
+private class TerminalOverlays {
+    var banner: LayoutCoordinates? = null
+    var expandHandle: LayoutCoordinates? = null
+
+    fun covers(x: Float, y: Float): Boolean {
+        val point = Offset(x, y)
+        fun hit(coordinates: LayoutCoordinates?) =
+            coordinates?.takeIf { it.isAttached }?.boundsInWindow()?.contains(point) == true
+        return hit(banner) || hit(expandHandle)
+    }
+}
+
 @Composable
 internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: Pane?, previous: Pane?, panes: List<Pane>,
     drawer: Boolean, picking: Boolean, toggleDrawer: () -> Unit, closeDrawer: () -> Unit, openAgents: () -> Unit,
@@ -171,6 +186,7 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
                 Header(current, previous, siblings, !rail, toggleDrawer, choose, exitDemo)
                 if (current != null && siblings.size > 1) ChipStrip(siblings, current, choose)
                 Box(Modifier.weight(1f).fillMaxWidth().background(Ink.screen)) {
+                    val overlays = remember { TerminalOverlays() }
                     if (pane != null) {
                         AndroidView(factory = {
                             terminal.input.also { (it.parent as? ViewGroup)?.removeView(it) }
@@ -179,12 +195,19 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
                                 top = if (wide) 12.dp else 6.dp, bottom = if (wide) 4.dp else 2.dp),
                             onReset = null,
                             onRelease = {
+                                it.paneAgent = null
+                                it.caretCoveredInWindow = null
                                 it.dismissDpadOnTap = null
                                 it.keyLatches = { emptySet() }
                                 it.keyNotice = {}
                             },
                             update = { input ->
                                 terminal.font(keys.font)
+                                input.paneAgent = current?.agent
+                                // D-pad dismissal already consumes the first tap outside its buttons.
+                                input.caretCoveredInWindow = { x, y ->
+                                    covered || picking || (!rail && drawer) || overlays.covers(x, y)
+                                }
                                 input.keyLatches = { held }
                                 input.keyNotice = { keyNotice = it }
                                 input.dismissDpadOnTap = {
@@ -194,7 +217,7 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
                                 }
                             })
                     }
-                    Column(Modifier.align(Alignment.TopCenter)) {
+                    Column(Modifier.align(Alignment.TopCenter).onGloballyPositioned { overlays.banner = it }) {
                         if (pane == null) ConnectionBand(TerminalStatus("empty", "선택할 pane이 없습니다.", false), terminal::retry, terminal::takeOver)
                         else ConnectionBand(terminal.status, terminal::retry, terminal::takeOver)
                         Box(Modifier.padding(horizontal = 8.dp)) { notice() }
@@ -219,7 +242,8 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
                         if (dpadOpen) Box(Modifier.padding(end = 8.dp, bottom = 6.dp)) {
                             DpadOverlay(keys.corners[profile].orEmpty(), sendDpad)
                         }
-                        if (keys.collapsed) Tap(Modifier.size(48.dp), label = "키 바 펼치기", takeFocus = false,
+                        if (keys.collapsed) Tap(Modifier.size(48.dp).onGloballyPositioned { overlays.expandHandle = it },
+                            label = "키 바 펼치기", takeFocus = false,
                             onClick = { keys.collapse(false) }) { pressed ->
                             val shape = RoundedCornerShape(6.dp)
                             Box(Modifier.size(width = 32.dp, height = 22.dp)

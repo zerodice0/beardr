@@ -12,7 +12,9 @@ fn main() {
     println!("cargo:rerun-if-changed={}", lib.join("libghostty-vt.so").display());
     println!("cargo:rustc-link-search=native={}", lib.display());
     println!("cargo:rustc-link-lib=dylib=ghostty-vt");
-    println!("cargo:rustc-link-lib=dylib=EGL");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android") {
+        println!("cargo:rustc-link-lib=dylib=EGL");
+    }
     bindgen::Builder::default()
         .header_contents("wrapper.h", "#include <ghostty/vt.h>")
         .clang_arg(format!("-I{}", include.display()))

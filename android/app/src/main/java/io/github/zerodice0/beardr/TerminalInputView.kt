@@ -2,6 +2,7 @@ package io.github.zerodice0.beardr
 
 import android.content.Context
 import android.graphics.Color
+import android.graphics.Rect
 import android.os.Handler
 import android.os.Looper
 import android.text.Editable
@@ -24,7 +25,6 @@ import android.view.inputmethod.TextAttribute
 import android.widget.FrameLayout
 import android.widget.TextView
 import kotlin.math.abs
-import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
@@ -59,7 +59,11 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
     private var dragging = false
     private var dismissSelection = false
     private var downTime = 0L
-    var piPane = false
+    private val tapTargets = TerminalTapTargets(surface::readTapTarget)
+    var paneAgent: String?
+        get() = tapTargets.paneAgent
+        set(value) { tapTargets.paneAgent = value }
+    var caretCoveredInWindow: ((Float, Float) -> Boolean)? = null
     private data class Tap(var firstKeyboardHit: Boolean = false, var firstLink: TerminalLink? = null)
     private var tap: Tap? = null
     private val hold = Runnable { if (!dragging && pinch == null) { tap = null; selection.start(lastX, lastY) } }
@@ -117,8 +121,17 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
         y >= cursor[1] && y <= cursor[1] + cursor[3]
 
     private fun readTapTarget(x: Float, y: Float, result: (TerminalLink?, Boolean) -> Unit) =
-        surface.readTapTarget(floor(x / cellSize[0]).toInt(), floor(y / cellSize[1]).toInt(),
-            piPane, insideCursor(x, y), result)
+        tapTargets.readTapTarget(x, y, cellSize[0], cellSize[1], insideCursor(x, y), ::caretVisibleAt, result)
+
+    private fun caretVisibleAt(x: Float, y: Float): Boolean {
+        val visible = Rect()
+        if (!getLocalVisibleRect(visible) || x < visible.left || x >= visible.right || y < visible.top || y >= visible.bottom) return false
+        // Android view clipping does not include Compose siblings drawn over the terminal.
+        val covered = caretCoveredInWindow ?: return true
+        val origin = IntArray(2)
+        getLocationInWindow(origin)
+        return !covered(origin[0] + x, origin[1] + y)
+    }
 
     override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
         if (ev.actionMasked != MotionEvent.ACTION_DOWN) return false

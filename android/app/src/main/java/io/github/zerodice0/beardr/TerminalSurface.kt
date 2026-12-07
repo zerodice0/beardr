@@ -83,17 +83,13 @@ internal class TerminalSurface(context: Context, private val onSize: (IntArray, 
 
     private fun snapshotText() = runCatching { TerminalTextGrid.parse(NativeBridge.textGrid()) }.getOrNull()
 
-    fun readTapTarget(col: Int, row: Int, pi: Boolean, cursorHit: Boolean, result: (TerminalLink?, Boolean) -> Unit) {
+    fun readTapTarget(col: Int, row: Int, pi: Boolean, cursorHit: Boolean, result: (TerminalTapTarget) -> Unit) {
         val epoch = generation
         queueEvent {
             if (epoch != generation || failed) return@queueEvent
             val link = TerminalLinks.decode(NativeBridge.linkGrid(col, row), col)
-            val keyboardHit = when {
-                !pi -> cursorHit
-                graphicsScroll != 0L -> false
-                else -> snapshotText()?.piEditorHit(col, row) ?: cursorHit
-            }
-            post { if (epoch == generation) result(link, keyboardHit) }
+            val target = terminalTapTarget(col, row, pi, cursorHit, graphicsScroll == 0L, link, ::snapshotText)
+            post { if (epoch == generation) result(target) }
         }
     }
 
