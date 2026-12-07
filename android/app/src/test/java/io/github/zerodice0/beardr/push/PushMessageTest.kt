@@ -75,8 +75,19 @@ internal class PushMessageTest {
         assertEquals(2, count.get())
     }
 
+    @Test fun summaryWithoutMachineOrPaneIsAcceptedWithoutAPaneTarget() {
+        val store = fileState(tmp.newFile())
+        seed(store)
+        val summary = payload().put("machine_id", JSONObject.NULL).put("pane_id", JSONObject.NULL)
+        var accepted: PushMessage? = null
+        receivePush(store, id, encrypt(summary), now) { _, _, message -> accepted = message }
+        assertNotNull(accepted)
+        assertNull(accepted?.machine)
+        assertNull(accepted?.pane)
+    }
+
     @Test fun sharedGatewayVectorsWhenPresent() {
-        val file = File(System.getProperty("beardr.pushRelayCases", "../frontend/tests/fixtures/push-relay-vectors.json"))
+        val file = File(System.getProperty("beardr.pushRelayCases") ?: "../frontend/tests/fixtures/push-relay-vectors.json")
         org.junit.Assume.assumeTrue("Gateway vector fixture not present", file.isFile)
         val fixture = JSONObject(file.readText())
         val secret = KeyFactory.getInstance("EC").generatePrivate(ECPrivateKeySpec(

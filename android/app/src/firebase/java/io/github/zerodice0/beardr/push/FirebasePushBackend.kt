@@ -2,6 +2,7 @@ package io.github.zerodice0.beardr.push
 
 import android.content.Context
 import com.google.android.gms.tasks.Task
+import com.google.firebase.installations.FirebaseInstallations
 import com.google.firebase.messaging.FirebaseMessaging
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
@@ -34,8 +35,14 @@ internal fun pushTokenSource(context: Context): PushTokenSource? = object : Push
         if (!prefs.getBoolean("token_requested", false)) return
         val messaging = messaging()
         messaging.isAutoInitEnabled = false
-        val deleted = withTimeoutOrNull(12_000) { messaging.deleteToken().awaitPushTask(); true } ?: false
-        if (deleted) check(prefs.edit().remove("token_requested").commit())
+        val tokenDeleted = try {
+            withTimeoutOrNull(12_000) { messaging.deleteToken().awaitPushTask(); true } == true
+        } catch (_: IOException) { false }
+        val installationDeleted = withTimeoutOrNull(12_000) {
+            FirebaseInstallations.getInstance().delete().awaitPushTask()
+            true
+        } == true
+        if (tokenDeleted && installationDeleted) check(prefs.edit().remove("token_requested").commit())
     }
 }
 

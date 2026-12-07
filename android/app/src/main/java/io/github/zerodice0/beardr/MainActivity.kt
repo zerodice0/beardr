@@ -53,6 +53,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -74,6 +75,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var terminal: TerminalScreen
     private lateinit var diagnostics: Diagnostics
     private lateinit var reporting: CrashReporting
+    private var savedHosts by mutableStateOf(emptyList<HostIdentity>())
+    private var launchTask: Job? = null
     private lateinit var store: IdentityStore
     private lateinit var push: AndroidPush
     private var pushPermissionHost: HostIdentity? = null
@@ -127,21 +130,31 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun boot(launch: Intent) {
-        if (receiveLink(launch)) return
-        val hosts = store.hosts()
-        val notification = push.tap(launch)
-        if (notification != null) setIntent(Intent(Intent.ACTION_MAIN))
-        val target = launchPaneTarget(notification = notification, remembered = store.rememberedPane())
-        val host = target?.gateway(hosts)
-        if (host != null) connect(host, null, target) else showHosts()
+        launchTask?.cancel()
+        launchTask = work.launch {
+            savedHosts = withContext(Dispatchers.IO) { store.hosts() }
+            if (receiveLink(launch)) return@launch
+            val target = withContext(Dispatchers.IO) {
+                launchPaneTarget(notification = push.tap(launch), remembered = store.rememberedPane())
+            }
+            if (target?.exact == true) setIntent(Intent(Intent.ACTION_MAIN))
+            val host = target?.gateway(savedHosts)
+            if (host != null) connect(host, null, target) else showHosts()
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         if (route == Route.FIRST) pendingLaunch = intent
-        else if (!receiveLink(intent)) push.tap(intent)?.let { target ->
-            setIntent(Intent(Intent.ACTION_MAIN))
-            target.gateway(store.hosts())?.let { connect(it, null, target) }
+        else {
+            launchTask?.cancel()
+            launchTask = work.launch {
+                savedHosts = withContext(Dispatchers.IO) { store.hosts() }
+                if (receiveLink(intent)) return@launch
+                val target = withContext(Dispatchers.IO) { push.tap(intent) } ?: return@launch
+                setIntent(Intent(Intent.ACTION_MAIN))
+                target.gateway(savedHosts)?.let { connect(it, null, target) }
+            }
         }
     }
 
@@ -152,7 +165,7 @@ class MainActivity : ComponentActivity() {
         val address = intent.dataString?.let(Pairing::addLink)
         if (address == null) {
             if (route != Route.TERMINAL) {
-                if (store.hosts().isEmpty() && route == Route.HOSTS) showAdd()
+                if (savedHosts.isEmpty() && route == Route.HOSTS) showAdd()
                 setStatus("address_invalid", "호스트 추가 링크가 올바르지 않습니다.")
             }
             return true
@@ -185,7 +198,7 @@ class MainActivity : ComponentActivity() {
 
     private fun showHosts() {
         addAddress = null
-        if (store.hosts().isEmpty()) showAdd() else { navigate(Route.HOSTS); clearConnection() }
+        if (savedHosts.isEmpty()) showAdd() else { navigate(Route.HOSTS); clearConnection() }
     }
 
     private fun manageHost(host: HostIdentity) {
@@ -305,6 +318,7 @@ class MainActivity : ComponentActivity() {
                 setStatus("credential_store_failed", "기기 인증 정보를 삭제하지 못했습니다.")
                 return@launch
             }
+            savedHosts = withContext(Dispatchers.IO) { store.hosts() }
             if (pairAgain) showManual(host, external = false) else showHosts()
             if (result == HostRemoval.UNCONFIRMED) setStatus("app_revoke_unconfirmed",
                 "호스트에 연결하지 못해 등록 해지를 확인하지 못했습니다. 앱의 자격은 삭제했습니다. 호스트의 기기 목록에서 이 기기를 해지하세요.")
@@ -376,11 +390,13 @@ class MainActivity : ComponentActivity() {
                     }
                 } }
             }
+            val updatedHosts = if (input != null || previousHost != null) withContext(Dispatchers.IO) { store.hosts() } else null
+            if (updatedHosts != null) savedHosts = updatedHosts
             runOnUiThread {
                 if (ticket != epoch || isDestroyed) return@runOnUiThread
                 running = false; ready = result.isSuccess
                 panes = result.getOrDefault(emptyList())
-                if (ready) push.refresh(host)
+                if (ready) push.refresh(host, recentCheckOk = true)
                 if (restore == null) {
                     if (!ready) { client.close(); gateway = null; currentHost = null }
                     if (client.oldRegistrationRevocationUnconfirmed) {
@@ -523,7 +539,7 @@ class MainActivity : ComponentActivity() {
             drawer -> drawer = false
             route in setOf(Route.MANUAL, Route.CONFIRM, Route.HELP, Route.SCAN) -> showAdd()
             route == Route.FIRST -> firstConsent(CrashConsent.OFF)
-            route == Route.ADD && store.hosts().isEmpty() -> finish()
+            route == Route.ADD && savedHosts.isEmpty() -> finish()
             route == Route.HOSTS -> finish()
             else -> showHosts()
         }
@@ -573,8 +589,8 @@ class MainActivity : ComponentActivity() {
         Box(Modifier.fillMaxSize().windowInsetsPadding(outerInsets).imePadding()) {
             when (route) {
                 Route.FIRST -> FirstConsent(reporting.available, ::firstConsent)
-                Route.HOSTS -> HostList(store.hosts(), { connect(it, null) }, ::manageHost, ::showAdd, ::showSettings, showNotice)
-                Route.ADD -> HostAdd(store.hosts().isEmpty(), addAddress, ::requestScan,
+                Route.HOSTS -> HostList(savedHosts, { connect(it, null) }, ::manageHost, ::showAdd, ::showSettings, showNotice)
+                Route.ADD -> HostAdd(savedHosts.isEmpty(), addAddress, ::requestScan,
                     { showManual(addAddress, external = addAddress != null) }, { navigate(Route.HELP) }, ::back, showNotice)
                 Route.SCAN -> ScanScreen(resumed, ::scanResult, { showAdd(); setStatus("pairing_input_invalid", "카메라를 열 수 없습니다. 직접 입력으로 연결하세요.") }, ::back, showNotice)
                 Route.MANUAL -> ManualPair(manualHost, manualExternal, ::confirm, ::back, showNotice)
@@ -601,8 +617,8 @@ class MainActivity : ComponentActivity() {
                     if (licenses) LicenseScreen { licenses = false }
                     else SettingsScreen(keys, selected, reporting.available, consent, ::changeCrashConsent,
                         { licenses = true }, ::share, ::back, showNotice, inlineImages, terminal.graphicsMessage, ::changeInlineImages,
-                        bindings, bindingPath, reloadBindings, push.compiled, push.available, pushPermitted,
-                        push.status.collectAsState().value, store.hosts(), pushBusy, ::changePush)
+                        bindings, bindingPath, reloadBindings, push.available, pushPermitted,
+                        push.status.collectAsState().value, savedHosts, pushBusy, ::changePush)
                 }
             }
             dialog?.invoke()

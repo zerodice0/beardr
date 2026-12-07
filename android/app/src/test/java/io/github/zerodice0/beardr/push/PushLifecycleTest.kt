@@ -12,6 +12,7 @@ import okhttp3.Response
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
+import okhttp3.mockwebserver.SocketPolicy
 import okhttp3.tls.HandshakeCertificates
 import okhttp3.tls.HeldCertificate
 import org.json.JSONObject
@@ -26,13 +27,68 @@ internal class PushLifecycleTest {
         assertEquals(0, gatewayServer.requestCount)
     }
 
+    @Test fun gatewayMustSupportPushBeforeRequestingFcmOrPostingToRelay() = fixture {
+        val causes = listOf(
+            Triple(503, "push_relay_unavailable", PushBlock.RELAY_UNAVAILABLE),
+            Triple(503, "push_registration_unavailable", PushBlock.REGISTRATION_UNAVAILABLE),
+            Triple(401, "unauthenticated", PushBlock.DEVICE_REVOKED),
+            Triple(404, "", PushBlock.UNSUPPORTED),
+        )
+        for ((code, reason, expected) in causes) {
+            state.disable("host")
+            state.enable("host", seedId)
+            gatewayServer.enqueue(response(code, """{"error":{"code":"$reason"}}"""))
+            lifecycle.sync("host", seedId, gateway) { error("Token requested for an unavailable gateway") }
+            assertEquals("GET", request(gatewayServer).method)
+            restart()
+            assertEquals(expected, slot?.block)
+            assertNull(slot?.jobDueAt())
+            now += 86_400
+            sync()
+            assertNull(gatewayServer.takeRequest(10, TimeUnit.MILLISECONDS))
+        }
+        assertEquals(0, relayServer.requestCount)
+    }
+
+    @Test fun temporaryGatewayErrorsUsePersistedBoundedExponentialBackoff() = fixture {
+        for (delay in listOf(60L, 120L, 240L, 480L, 960L, 1920L, 3600L, 3600L)) {
+            gatewayServer.enqueue(response(502))
+            sync()
+            restart()
+            assertEquals(now + delay, slot?.retryAt)
+            assertNull(slot?.block)
+            now += delay - 1
+            sync()
+            now++
+        }
+        assertEquals(8, gatewayServer.requestCount)
+        assertEquals(0, relayServer.requestCount)
+    }
+
+    @Test fun lostPostResponseDoesNotConsumeAnotherRegistrationUntilTheNextDay() = fixture {
+        queueStatus()
+        relayServer.enqueue(receipt("b").setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
+        sync()
+        assertEquals("POST", request(relayServer).method)
+        restart()
+        assertEquals(87400L, slot?.retryAt)
+        now += 3600
+        sync()
+        assertEquals(1, relayServer.requestCount)
+        now = 87400
+        queueRegistration("e")
+        sync()
+        assertEquals(2, relayServer.requestCount)
+        assertTrue(slot?.linked == true)
+    }
+
     @Test fun rateLimitPersistsAndOnlyRetriesAnEnabledHostAfterRetryAfter() = fixture {
+        queueStatus()
         relayServer.enqueue(response(429, """{"error":"registration_limited"}""").setHeader("Retry-After", "73"))
         sync()
         assertEquals(1, relayServer.requestCount)
-        assertEquals(0, gatewayServer.requestCount)
-        // Reload the serialized book before retrying.
-        book = PushBookCodec.decode(JSONObject(PushBookCodec.encode(book).toString()))
+        assertEquals("GET", request(gatewayServer).method)
+        restart()
         assertEquals(1073L, slot?.retryAt)
         assertTrue(slot?.limited == true)
         now = 1072
@@ -43,6 +99,7 @@ internal class PushLifecycleTest {
         sync()
         assertEquals("POST", request(relayServer).method)
         assertEquals("POST", request(relayServer).method)
+        assertEquals("GET", request(gatewayServer).method)
         assertEquals("PUT", request(gatewayServer).method)
         assertTrue(slot?.linked == true)
         state.disable("host")
@@ -50,20 +107,19 @@ internal class PushLifecycleTest {
         assertEquals(2, relayServer.requestCount)
     }
 
-    @Test fun tokenChangePatchesThenGatewayNeedsRegistrationReplacesOnlyThatHost() = fixture {
+    @Test fun tokenChangePatchesAndGatewayNeedsRegistrationReplacesOnlyThatHost() = fixture {
         queueRegistration("b")
         sync()
-        request(relayServer); request(gatewayServer)
+        request(relayServer); request(gatewayServer); request(gatewayServer)
         relayServer.enqueue(response(204))
-        gatewayServer.enqueue(response(200, """{"state":"linked"}"""))
+        queueStatus("linked")
         sync("rotated")
         val patch = request(relayServer)
         assertEquals("PATCH", patch.method)
         assertEquals("Bearer ${"d".repeat(64)}", patch.getHeader("Authorization"))
         assertEquals("rotated", JSONObject(patch.body.readUtf8()).getString("fcm_token"))
         assertEquals("GET", request(gatewayServer).method)
-        gatewayServer.enqueue(response(200, """{"state":"needs_registration"}"""))
-        queueRegistration("e")
+        queueRegistration("e", "needs_registration")
         sync("rotated")
         assertEquals("GET", request(gatewayServer).method)
         val put = request(gatewayServer)
@@ -74,17 +130,51 @@ internal class PushLifecycleTest {
         assertEquals("e".repeat(32), body.getString("registration_id"))
     }
 
+    @Test fun linkedSendRetryTimeDoesNotReregisterAndIgnoresPastOrInvalidValues() = fixture {
+        queueRegistration("b")
+        sync()
+        for ((value, expected) in listOf("1200" to 1200L, "1000" to null, "999" to null, "\"1200\"" to null,
+            "1200.5" to null, "{}" to null, "null" to null)) {
+            queueStatus("linked", value)
+            sync()
+            restart()
+            assertTrue(slot?.linked == true)
+            assertEquals(expected, slot?.sendRetryAt)
+            assertNull(slot?.jobDueAt())
+        }
+        assertEquals(1, relayServer.requestCount)
+    }
+
+    @Test fun reconnectUsesRecentStatusButTokenRotationStillSynchronizes() = fixture {
+        queueRegistration("b")
+        sync()
+        restart()
+        now += 899
+        sync(recentCheckOk = true)
+        assertEquals(2, gatewayServer.requestCount)
+        relayServer.enqueue(response(204))
+        queueStatus("linked")
+        sync("rotated")
+        assertEquals(3, gatewayServer.requestCount)
+        assertEquals(2, relayServer.requestCount)
+        now += 900
+        queueStatus("linked")
+        sync("rotated", recentCheckOk = true)
+        assertEquals(4, gatewayServer.requestCount)
+    }
+
     @Test fun structuredRelayRemovalReregistersButAnOrdinaryUnauthorizedResponseDoesNot() = fixture {
         queueRegistration("b")
         sync()
-        request(relayServer); request(gatewayServer)
+        request(relayServer)
+        queueStatus("linked")
         relayServer.enqueue(response(401, """{"error":"invalid_token"}"""))
         sync("new")
         assertEquals("PATCH", request(relayServer).method)
         assertEquals("b".repeat(32), slot?.registration?.relay?.id)
         now += 60
         relayServer.enqueue(response(401, """{"error":"invalid_token"}""").setHeader("WWW-Authenticate", "Bearer"))
-        queueRegistration("e")
+        queueRegistration("e", "linked")
         sync("new")
         assertEquals("PATCH", request(relayServer).method)
         assertEquals("POST", request(relayServer).method)
@@ -92,13 +182,14 @@ internal class PushLifecycleTest {
     }
 
     @Test fun disablingDuringRelayPostNeverLinksAndKeepsOnlyManagementTokenOnFailedCleanup() = fixture {
+        queueStatus()
         relayServer.enqueue(receipt("b").setBodyDelay(500, TimeUnit.MILLISECONDS))
         val work = launchSync()
         assertEquals("POST", request(relayServer).method)
         state.disable("host")
         work.join()
         assertNull(slot)
-        assertEquals(0, gatewayServer.requestCount)
+        assertEquals(1, gatewayServer.requestCount)
         relayServer.enqueue(response(503))
         lifecycle.cleanup()
         assertEquals("DELETE", request(relayServer).method)
@@ -111,9 +202,11 @@ internal class PushLifecycleTest {
     }
 
     @Test fun removalDuringGatewayPutCannotPublishAStaleRegistration() = fixture {
+        queueStatus()
         relayServer.enqueue(receipt("b"))
         gatewayServer.enqueue(response(204).setHeadersDelay(500, TimeUnit.MILLISECONDS))
         val work = launchSync()
+        assertEquals("GET", request(gatewayServer).method)
         assertEquals("PUT", request(gatewayServer).method)
         state.disable("host")
         gatewayServer.enqueue(response(204))
@@ -134,7 +227,7 @@ internal class PushLifecycleTest {
         var now = 1000L
         var book = PushBook()
         val state = PushState({ book }, { book = it })
-        private val seedId = "a".repeat(32)
+        val seedId = "a".repeat(32)
         val slot get() = state.snapshot().slots["host"]
         private val cert = HeldCertificate.Builder().addSubjectAlternativeName("localhost").build()
         private val tls = HandshakeCertificates.Builder().heldCertificate(cert).build()
@@ -164,15 +257,24 @@ internal class PushLifecycleTest {
             }
             gatewayClient = Gateway(host, auth, client)
             gateway = GatewayPushTransport(gatewayClient)
-            lifecycle = PushLifecycle(state, relay, { now })
+            lifecycle = PushLifecycle(state, relay, { now }, jitter = { it })
             state.enable("host", seedId)
         }
-        suspend fun sync(token: String = "initial") = lifecycle.sync("host", seedId, gateway) { token }
+        suspend fun sync(token: String = "initial", recentCheckOk: Boolean = false) =
+            lifecycle.sync("host", seedId, gateway, recentCheckOk) { token }
+        fun restart() { book = PushBookCodec.decode(JSONObject(PushBookCodec.encode(book).toString())) }
         fun launchSync() = scope.launch(Dispatchers.IO) { sync() }
         fun request(server: MockWebServer): RecordedRequest = checkNotNull(server.takeRequest(5, TimeUnit.SECONDS))
         fun response(code: Int, value: String = "") = MockResponse().setResponseCode(code).setBody(value)
         fun receipt(id: String) = response(201, JSONObject().put("registration_id", id.repeat(32))
             .put("send_token", "c".repeat(64)).put("manage_token", "d".repeat(64)).toString())
-        fun queueRegistration(id: String) { relayServer.enqueue(receipt(id)); gatewayServer.enqueue(response(204)) }
+        fun queueStatus(state: String = "none", retryAt: String? = null) {
+            gatewayServer.enqueue(response(200, """{"state":"$state"${retryAt?.let { """, "retry_at":$it""" }.orEmpty()}}"""))
+        }
+        fun queueRegistration(id: String, previousState: String = "none") {
+            queueStatus(previousState)
+            relayServer.enqueue(receipt(id))
+            gatewayServer.enqueue(response(204))
+        }
     }
 }

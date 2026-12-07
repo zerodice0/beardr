@@ -31,7 +31,7 @@ Firebase 프로젝트가 있는 빌드에서 배포용 AAB를 만든 뒤 같은 
 
 ## 앱 알림
 
-FCM을 연결하려면 `app/google-services.json`과 `-PbeardrPushRelayOrigin`(또는 `BEARDR_PUSH_RELAY_ORIGIN`)에 HTTPS 중계 주소를 설정한다. 기본 중계 주소는 없다. 둘 중 하나라도 없으면 앱에서 알림을 켤 수 없다. 설정에서 호스트별로 알림을 켤 때에만 FCM 토큰을 요청한다.
+FCM을 연결하려면 `app/google-services.json`과 `-PbeardrPushRelayOrigin`(또는 `BEARDR_PUSH_RELAY_ORIGIN`)에 HTTPS 중계 주소를 설정한다. 게이트웨이와 앱은 `BEARDR_PUSH_RELAY_ORIGIN`에 반드시 같은 Worker origin을 지정해 빌드한다. 기본 중계 주소는 없다. 둘 중 하나라도 없으면 앱에서 알림을 켤 수 없다. 설정에서 호스트별로 알림을 켤 때에만 FCM 토큰을 요청한다.
 
 ## 게이트웨이 앱 인증
 
@@ -39,6 +39,6 @@ FCM을 연결하려면 `app/google-services.json`과 `-PbeardrPushRelayOrigin`(�
 
 ## Android 설정 변경과 자격 보호
 
-회전, 창·화면 크기, 다크 모드 및 물리 키보드 변경은 Activity가 직접 처리한다. 이 변경에 따른 별도 리소스가 없는 고정 다크 화면이며, 진행 중인 터미널의 네이티브 렌더러와 IME 조합을 화면에서 떼지 않는 것이 목적이다. 화면이 다시 배치되면 새 크기를 터미널에 전달한다. 백그라운드에 들어가면 터미널 연결을 닫고 복귀할 때 새로 연결한다. 앱을 새로 열면 이 기기에 저장한 마지막 호스트와 pane을 연다. 저장한 pane을 열 수 없으면 머신을 구분하지 않고 같은 게이트웨이에서 열 수 있는 첫 pane을 목록 순서대로 선택한다. 연결에 실패하면 호스트 목록을 표시한다. herdr가 닫힌 pane의 식별자를 재사용하면 다른 pane이 열릴 수 있다. 저장하는 값은 식별자뿐이며, 화면이나 입력은 저장하거나 다시 보내지 않는다.
+회전, 창·화면 크기, 다크 모드 및 물리 키보드 변경은 Activity가 직접 처리한다. 이 변경에 따른 별도 리소스가 없는 고정 다크 화면이며, 진행 중인 터미널의 네이티브 렌더러와 IME 조합을 화면에서 떼지 않는 것이 목적이다. 화면이 다시 배치되면 새 크기를 터미널에 전달한다. 백그라운드에 들어가면 터미널 연결을 닫고 복귀할 때 새로 연결한다. 앱을 새로 열면 이 기기에 저장한 마지막 호스트와 pane을 연다. 저장한 pane을 열 수 없으면 머신을 구분하지 않고 같은 게이트웨이에서 열 수 있는 첫 pane을 목록 순서대로 선택한다. 연결에 실패하면 호스트 목록을 표시한다. 알림으로 들어왔는데 그 pane이 없으면 사이드바를 연다. herdr가 닫힌 pane의 식별자를 재사용하면 다른 pane이 열릴 수 있다. 저장하는 값은 식별자뿐이며, 화면이나 입력은 저장하거나 다시 보내지 않는다.
 
 `setUnlockedDeviceRequired`는 아직 적용하지 않았다. Android 12~14의 키 동작 관련 알려진 문제를 피하고, 앱 푸시 수신 키와 대화형 앱 인증 키는 분리한다. 푸시 수신 키와 중계 관리 토큰은 Android Keystore로 암호화해 백업에서 제외하고, 알림에 터미널 자격을 담지 않는다. [Android 키 설정 제약](https://developer.android.com/reference/android/security/keystore/KeyGenParameterSpec.Builder#setUnlockedDeviceRequired(boolean))을 참고한다.

@@ -47,7 +47,7 @@ internal interface PushTokenSource {
     suspend fun stop()
 }
 
-internal data class PushStatus(val linked: Boolean, val retryAt: Long, val limited: Boolean)
+internal data class PushStatus(val linked: Boolean, val retryAt: Long, val limited: Boolean, val block: PushBlock?, val sendRetryAt: Long?)
 
 internal class AndroidPush private constructor(private val context: Context) {
     private val identity = IdentityStore(context)
@@ -59,8 +59,7 @@ internal class AndroidPush private constructor(private val context: Context) {
     private val tokens = pushTokenSource(context)
     private val relay = BuildConfig.PUSH_RELAY_ORIGIN.toHttpUrlOrNull()?.let(::HttpPushRelay)
     private val lifecycle = relay?.let { PushLifecycle(state, it, ::now) }
-    val compiled = tokens != null
-    val available = compiled && lifecycle != null
+    val available = tokens != null && lifecycle != null
     private val notifications = context.getSystemService(NotificationManager::class.java)
     private val jobs = context.getSystemService(JobScheduler::class.java)
     private val tokenMutex = Mutex()
@@ -72,7 +71,7 @@ internal class AndroidPush private constructor(private val context: Context) {
         notifications.getNotificationChannel(CHANNEL)?.importance != NotificationManager.IMPORTANCE_NONE
 
     private fun publish(book: PushBook) {
-        mutableStatus.value = book.slots.mapValues { (_, slot) -> PushStatus(slot.linked, slot.retryAt, slot.limited) }
+        mutableStatus.value = book.slots.mapValues { (_, slot) -> PushStatus(slot.linked, slot.retryAt, slot.limited, slot.block, slot.sendRetryAt) }
     }
 
     fun start() {
@@ -80,10 +79,10 @@ internal class AndroidPush private constructor(private val context: Context) {
         scope.launch {
             safely {
                 publish(state.snapshot())
+                schedule()
                 // Read the current FCM token for every opted-in host on a cold start as well.
-                identity.hosts().forEach { sync(it) }
+                identity.hosts().forEach { sync(it, recentCheckOk = true) }
                 afterChange()
-                stopIfDisabled()
             }
         }
     }
@@ -92,7 +91,8 @@ internal class AndroidPush private constructor(private val context: Context) {
         if (!available || !permitted()) return
         val credential = identity.load(host) as? StoredCredential.App ?: throw IOException("Host is not paired")
         state.enable(CredentialCipher.id(host), credential.hostId)
-        refresh(host)
+        schedule()
+        refresh(host, recentCheckOk = true)
     }
 
     suspend fun disable(host: HostIdentity) {
@@ -138,9 +138,9 @@ internal class AndroidPush private constructor(private val context: Context) {
         }
     }
 
-    fun refresh(host: HostIdentity) {
+    fun refresh(host: HostIdentity, recentCheckOk: Boolean = false) {
         if (!available) return
-        scope.launch { safely { sync(host); afterChange() } }
+        scope.launch { safely { sync(host, recentCheckOk); afterChange() } }
     }
 
     fun refreshAll() {
@@ -149,16 +149,16 @@ internal class AndroidPush private constructor(private val context: Context) {
     }
 
     private suspend fun stopIfDisabled() = tokenMutex.withLock {
-        if (state.snapshot().slots.isEmpty()) try { tokens?.stop() } catch (_: IOException) { }
+        if (state.snapshot().slots.values.none { it.block == null }) try { tokens?.stop() } catch (_: IOException) { }
     }
 
-    private suspend fun sync(host: HostIdentity) {
+    private suspend fun sync(host: HostIdentity, recentCheckOk: Boolean = false) {
         val id = CredentialCipher.id(host)
         val slot = state.snapshot().slots[id] ?: return
         val credential = identity.load(host) as? StoredCredential.App
         if (slot.hostId != credential?.hostId) { state.disable(id); return }
         Gateway(host, SignedGatewayAuth(host, identity)).use { client ->
-            lifecycle?.sync(id, credential.hostId, GatewayPushTransport(client)) {
+            lifecycle?.sync(id, credential.hostId, GatewayPushTransport(client), recentCheckOk = recentCheckOk) {
                 tokenMutex.withLock {
                     if (state.snapshot().slots[id]?.epoch != slot.epoch) throw IOException("Push was disabled")
                     try { checkNotNull(tokens).token() }
@@ -172,6 +172,7 @@ internal class AndroidPush private constructor(private val context: Context) {
     private suspend fun afterChange() {
         schedule()
         lifecycle?.cleanup()
+        stopIfDisabled()
         schedule()
     }
 
@@ -180,7 +181,7 @@ internal class AndroidPush private constructor(private val context: Context) {
     @Synchronized private fun schedule() {
         if (!available || runningJob) return
         val book = state.snapshot()
-        val due = (book.slots.values.filter { !it.linked || it.retryAt > 0 }.map { it.retryAt } + book.cleanup.values).minOrNull()
+        val due = (book.slots.values.mapNotNull(PushSlot::jobDueAt) + book.cleanup.values).minOrNull()
         if (due == null) { jobs.cancel(JOB); scheduledAt = null; return }
         if (due == scheduledAt && jobs.getPendingJob(JOB) != null) return
         val info = JobInfo.Builder(JOB, ComponentName(context, PushRetryJob::class.java))
@@ -195,10 +196,10 @@ internal class AndroidPush private constructor(private val context: Context) {
         return scope.launch {
             safely {
                 val book = state.snapshot()
-                identity.hosts().filter { host -> book.slots[CredentialCipher.id(host)]?.let {
-                    it.retryAt <= now() && (!it.linked || it.retryAt > 0)
-                } == true }.forEach { sync(it) }
-                val ids = identity.hosts().map(CredentialCipher::id).toSet()
+                val hosts = identity.hosts()
+                hosts.filter { host -> book.slots[CredentialCipher.id(host)]?.jobDueAt()?.let { it <= now() } == true }
+                    .forEach { sync(it, recentCheckOk = true) }
+                val ids = hosts.map(CredentialCipher::id).toSet()
                 (book.slots.keys - ids).forEach(state::disable)
                 lifecycle?.cleanup()
                 stopIfDisabled()
@@ -218,14 +219,14 @@ internal class AndroidPush private constructor(private val context: Context) {
         runCatching {
             receivePush(state, id, ciphertext, now()) { localId, slot, message ->
                 val host = identity.hosts().firstOrNull { CredentialCipher.id(it) == localId } ?: return@receivePush
-                if ((identity.load(host) as? StoredCredential.App)?.hostId == slot.hostId) show(localId, slot, message)
+                if ((identity.load(host) as? StoredCredential.App)?.hostId == slot.hostId) show(localId, host.origin, slot, message)
             }
         }
     }
 
     // POST_NOTIFICATIONS is declared only in the Firebase overlay; receive() also checks availability.
     @SuppressLint("NotificationPermission")
-    private fun show(localId: String, slot: PushSlot, message: PushMessage) {
+    private fun show(localId: String, hostLabel: String, slot: PushSlot, message: PushMessage) {
         notifications.createNotificationChannel(NotificationChannel(CHANNEL, "pane 알림", NotificationManager.IMPORTANCE_DEFAULT))
         if (!permitted()) return
         val tag = "$localId:${pushB64(MessageDigest.getInstance("SHA-256").digest(message.tag.encodeToByteArray()))}"
@@ -234,8 +235,12 @@ internal class AndroidPush private constructor(private val context: Context) {
         val launch = Intent(context, MainActivity::class.java).setAction(TAP).setData(Uri.parse("beardr-push:$tag"))
             .putExtra("target", disk.seal("tap", target).toString()).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         val pending = PendingIntent.getActivity(context, 0, launch, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val publicVersion = Notification.Builder(context, CHANNEL).setSmallIcon(R.drawable.ic_push)
+            .setContentTitle("beardr · 알림").setContentIntent(pending).setAutoCancel(true)
+            .setVisibility(Notification.VISIBILITY_PUBLIC).build()
         val notification = Notification.Builder(context, CHANNEL).setSmallIcon(R.drawable.ic_push)
-            .setContentTitle(message.title).setContentText(message.body).setContentIntent(pending).setAutoCancel(true)
+            .setContentTitle(message.title).setContentText(message.body).setSubText(hostLabel)
+            .setContentIntent(pending).setAutoCancel(true).setPublicVersion(publicVersion)
             .setVisibility(Notification.VISIBILITY_PRIVATE).build()
         if (Build.VERSION.SDK_INT < 33 || context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
             PackageManager.PERMISSION_GRANTED) notifications.notify(tag, 1, notification)

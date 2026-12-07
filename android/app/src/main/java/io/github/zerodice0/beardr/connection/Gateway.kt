@@ -27,6 +27,7 @@ import okio.ByteString.Companion.toByteString
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
+import io.github.zerodice0.beardr.push.RemotePushStatus
 import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -268,7 +269,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
         }
     }
 
-    internal suspend fun pushRegistration(method: String, payload: JSONObject? = null): String? =
+    internal suspend fun pushRegistration(method: String, payload: JSONObject? = null): RemotePushStatus? =
         suspendCancellableCoroutine { continuation ->
             val request = builder(AppSignature.PUSH).apply {
                 when (method) {
@@ -290,6 +291,8 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                 override fun onResponse(call: Call, response: Response) {
                     val result = runCatching {
                         response.use {
+                            if (it.code == 404 || it.code == 405) throw GatewayFailure("push_unsupported",
+                                "이 게이트웨이는 앱 알림을 지원하지 않습니다.", it.code)
                             if (it.code == 409 && gatewayError(it)?.optString("code") == "push_registration_conflict") {
                                 throw io.github.zerodice0.beardr.push.PushConflict()
                             }
@@ -297,8 +300,14 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                             if (method == "GET" && it.code == 200) {
                                 val json = JSONObject(it.peekBody(4097).string().takeIf { text -> text.length <= 4096 }
                                     ?: throw IOException("Invalid push status"))
-                                json.getString("state").takeIf { value -> value in setOf("none", "linked", "needs_registration") }
+                                val state = json.getString("state").takeIf { value -> value in setOf("none", "linked", "needs_registration") }
                                     ?: throw IOException("Invalid push status")
+                                val retryAt = if (state == "linked") when (val value = json.opt("retry_at")) {
+                                    is Int -> value.toLong()
+                                    is Long -> value
+                                    else -> null
+                                } else null
+                                RemotePushStatus(state, retryAt?.takeIf { it in 0..(Long.MAX_VALUE / 1000) })
                             } else if (method != "GET" && it.code == 204) null
                             else throw appUnsupported(it.code)
                         }
@@ -670,6 +679,8 @@ private fun responseFailure(response: Response, stage: Stage): GatewayFailure {
         "app_nonce_invalid" -> failure(code, "인증 요청이 만료되었습니다. 다시 연결하세요.")
         "app_clock_skew" -> failure(code, "기기와 호스트의 시간을 확인한 뒤 다시 연결하세요.")
         "app_auth_unavailable" -> failure(code, AUTH_UNAVAILABLE)
+        "push_relay_unavailable" -> failure(code, "게이트웨이에 푸시 중계가 설정되지 않았습니다.")
+        "push_registration_unavailable" -> failure(code, "게이트웨이가 알림 등록을 처리할 수 없습니다.")
         "image_too_large" -> failure(code, "이미지는 32 MiB 이하만 보낼 수 있습니다.")
         "invalid_image_format" -> failure(code, "지원하지 않는 이미지 형식입니다.")
         "image_prefix_pending" -> failure(code, "터미널 입력을 마친 뒤 이미지를 다시 첨부하세요.")

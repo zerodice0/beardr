@@ -13,7 +13,10 @@ internal object PushBookCodec {
                     it.getString("tokenHash"))
             }
             PushSlot(slot.getString("hostId"), slot.getString("epoch"), registration, slot.getBoolean("linked"),
-                slot.getLong("retryAt"), slot.getBoolean("limited"), slot.getJSONObject("nonces").longs())
+                slot.getLong("retryAt"), slot.getBoolean("limited"), slot.getJSONObject("nonces").longs(),
+                slot.optString("block").takeIf(String::isNotEmpty)?.let(PushBlock::valueOf),
+                slot.optInt("failures").coerceIn(0, 7), slot.optLong("checkedAt").takeIf { slot.has("checkedAt") },
+                slot.optLong("sendRetryAt").takeIf { slot.has("sendRetryAt") })
         }, json.getJSONObject("cleanup").longs())
     }
 
@@ -28,7 +31,8 @@ internal object PushBookCodec {
                     .put("auth", pushB64(it.keys.auth)).put("tokenHash", it.tokenHash)
             }
             slots.put(localId, JSONObject().put("hostId", slot.hostId).put("epoch", slot.epoch).put("registration", registration)
-                .put("linked", slot.linked).put("retryAt", slot.retryAt).put("limited", slot.limited).put("nonces", JSONObject(slot.nonces)))
+                .put("linked", slot.linked).put("retryAt", slot.retryAt).put("limited", slot.limited).put("nonces", JSONObject(slot.nonces))
+                .put("block", slot.block?.name).put("failures", slot.failures).put("checkedAt", slot.checkedAt).put("sendRetryAt", slot.sendRetryAt))
         }
         return JSONObject().put("slots", slots).put("cleanup", JSONObject(book.cleanup))
     }

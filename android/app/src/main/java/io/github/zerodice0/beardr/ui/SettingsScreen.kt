@@ -20,6 +20,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import io.github.zerodice0.beardr.connection.HostIdentity
 import io.github.zerodice0.beardr.connection.Pane
+import io.github.zerodice0.beardr.push.PushBlock
 import io.github.zerodice0.beardr.push.PushStatus
 import io.github.zerodice0.beardr.storage.CredentialCipher
 import java.text.DateFormat
@@ -185,7 +186,7 @@ internal fun chordCaption(chord: String): String {
 internal fun SettingsScreen(keys: KeyPreferences, pane: Pane?, available: Boolean, consent: CrashConsent,
     changeConsent: (CrashConsent) -> Unit, licenses: () -> Unit, share: () -> Unit, back: () -> Unit,
     notice: @Composable () -> Unit, inlineImages: Boolean, graphicsMessage: String, changeImages: (Boolean) -> Unit,
-    bindings: PiBindings, bindingPath: String, reloadBindings: ((String) -> Unit)?, pushCompiled: Boolean, pushAvailable: Boolean,
+    bindings: PiBindings, bindingPath: String, reloadBindings: ((String) -> Unit)?, pushAvailable: Boolean,
     pushPermitted: Boolean, pushStatus: Map<String, PushStatus>, pushHosts: List<HostIdentity>, pushBusy: Boolean,
     changePush: (HostIdentity, Boolean) -> Unit) {
     var imageDetails by remember { mutableStateOf(false) }
@@ -224,8 +225,7 @@ internal fun SettingsScreen(keys: KeyPreferences, pane: Pane?, available: Boolea
         Seam()
         Section("알림") {
             when {
-                !pushCompiled -> Copy("이 빌드에는 푸시가 없음", size = 12, color = Ink.dim)
-                !pushAvailable -> Copy("푸시 중계 주소가 설정되지 않았습니다.", size = 12, color = Ink.dim)
+                !pushAvailable -> Copy("이 빌드에는 푸시가 없습니다.", size = 12, color = Ink.dim)
                 pushHosts.isEmpty() -> Copy("호스트를 먼저 연결하세요.", size = 12, color = Ink.dim)
                 else -> for (host in pushHosts) {
                     val status = pushStatus[CredentialCipher.id(host)]
@@ -234,11 +234,14 @@ internal fun SettingsScreen(keys: KeyPreferences, pane: Pane?, available: Boolea
                         changePush(host, status == null)
                     }
                     val message = when {
+                        status?.block != null -> status.block.guidance()
                         !pushPermitted -> "알림을 받으려면 Android 설정에서 beardr 알림을 허용하세요."
                         status == null -> "이 앱에서 알림을 껐습니다."
                         status.limited -> "중계 등록 한도에 도달했습니다. ${pushRetryTime(status.retryAt)} 이후 다시 시도합니다."
+                        status.retryAt > 0 -> "알림 상태를 확인하지 못했습니다. ${pushRetryTime(status.retryAt)} 이후 다시 시도합니다."
+                        status.linked && status.sendRetryAt?.let { it > System.currentTimeMillis() / 1000 } == true ->
+                            "알림 발신이 잠시 멈췄습니다. ${pushRetryTime(status.sendRetryAt)} 이후 다시 보냅니다."
                         status.linked -> "알림을 켰습니다."
-                        status.retryAt > 0 -> "알림 설정을 바꾸지 못했습니다. ${pushRetryTime(status.retryAt)} 이후 다시 시도합니다."
                         else -> "알림을 준비하고 있습니다."
                     }
                     Copy(message, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, size = 12, color = Ink.dim)
@@ -265,6 +268,14 @@ internal fun SettingsScreen(keys: KeyPreferences, pane: Pane?, available: Boolea
     }
     if (editor) EditKeys(keys, profile, bindingPath, bindings, reloadBindings) { editor = false }
 }
+
+private fun PushBlock.guidance() = when (this) {
+    PushBlock.RELAY_UNAVAILABLE -> "게이트웨이에 푸시 중계가 설정되지 않았습니다. 호스트 설정을 확인하세요."
+    PushBlock.REGISTRATION_UNAVAILABLE -> "게이트웨이가 알림 등록을 처리할 수 없습니다. 호스트 상태를 확인하세요."
+    PushBlock.DEVICE_REVOKED -> "기기 등록이 해지되었거나 만료되었습니다. 호스트와 다시 페어링하세요."
+    PushBlock.UNSUPPORTED -> "이 게이트웨이는 앱 알림을 지원하지 않습니다. 게이트웨이와 앱을 업데이트하세요."
+    PushBlock.AUTH_FAILED -> "앱 인증에 실패했습니다. 앱과 게이트웨이 버전, 기기와 호스트의 시간을 확인하세요."
+} + if (this == PushBlock.DEVICE_REVOKED) "" else " 문제를 해결한 뒤 알림을 껐다가 켜세요."
 
 private fun pushRetryTime(seconds: Long) = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(seconds * 1000))
 
