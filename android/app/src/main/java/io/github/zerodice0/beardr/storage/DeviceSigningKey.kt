@@ -18,6 +18,8 @@ interface DeviceSigner {
     fun delete() = Unit
 }
 
+internal class DeviceKeyAliasExists : IllegalStateException()
+
 internal class DeviceSigningKey(hostId: String) : DeviceSigner {
     private val alias = "beardr-device-ec-v2-$hostId"
 
@@ -35,9 +37,9 @@ internal class DeviceSigningKey(hostId: String) : DeviceSigner {
         checkNotNull(keyStore().getEntry(alias, null) as? KeyStore.PrivateKeyEntry)
 
     companion object {
-        fun create(hostId: String): DeviceSigningKey {
+        @Synchronized fun create(hostId: String): DeviceSigningKey {
             val key = DeviceSigningKey(hostId)
-            check(!key.keyStore().containsAlias(key.alias))
+            if (key.keyStore().containsAlias(key.alias)) throw DeviceKeyAliasExists()
             try {
                 generateWithStrongBoxFallback(Build.VERSION.SDK_INT >= 28, key::generate)
             } catch (error: Exception) {

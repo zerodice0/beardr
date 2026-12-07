@@ -98,12 +98,11 @@ class IdentityStore(context: Context) : CredentialStore {
 
     @Synchronized fun remove(host: HostIdentity) {
         val credential = runCatching { load(host) }.getOrNull() as? StoredCredential.App
-        // A damaged record must still be removable; never delete a key using unauthenticated metadata.
-        // Keep a verified record available for another deletion attempt if Keystore rejects the key deletion.
-        credential?.let { DeviceSigningKey(it.hostId).delete() }
         val file = file(host)
-        file.delete()
-        check(!file.baseFile.exists())
+        removeStoredCredential(credential, deleteKey = { DeviceSigningKey(it).delete() }) {
+            file.delete()
+            check(!file.baseFile.exists())
+        }
         if (lastPane.getString("gateway", null) == CredentialCipher.id(host)) lastPane.edit().clear().apply()
     }
 
@@ -133,6 +132,23 @@ class IdentityStore(context: Context) : CredentialStore {
     }
 
     @Synchronized fun hosts(): List<HostIdentity> = storedHosts(directory) { read(AtomicFile(it)) }
+}
+
+internal fun removeStoredCredential(
+    credential: StoredCredential.App?,
+    deleteKey: (String) -> Unit,
+    deleteFile: () -> Unit,
+) {
+    // Never delete a key inferred from unauthenticated metadata. A persistent Keystore failure must not retain the token.
+    if (credential != null) {
+        for (attempt in 1..2) {
+            try {
+                deleteKey(credential.hostId)
+                break
+            } catch (_: Exception) { /* The file must still be deleted. */ }
+        }
+    }
+    deleteFile()
 }
 
 private const val LEGACY_REMOVED = "legacy-removed"

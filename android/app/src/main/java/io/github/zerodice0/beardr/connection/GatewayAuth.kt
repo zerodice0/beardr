@@ -3,6 +3,7 @@ package io.github.zerodice0.beardr.connection
 import android.os.SystemClock
 import io.github.zerodice0.beardr.diagnostics.Stage
 import io.github.zerodice0.beardr.storage.CredentialStore
+import io.github.zerodice0.beardr.storage.DeviceKeyAliasExists
 import io.github.zerodice0.beardr.storage.DeviceSigner
 import io.github.zerodice0.beardr.storage.DeviceSigningKey
 import io.github.zerodice0.beardr.storage.StoredCredential
@@ -55,6 +56,7 @@ internal class SignedGatewayAuth(
     },
     private val elapsed: () -> Long = SystemClock::elapsedRealtime,
     private val wallSeconds: () -> Long = { System.currentTimeMillis() / 1000 },
+    private val random: SecureRandom = SecureRandom(),
 ) : GatewayAuth {
     private class Identity(val hostId: String, val signer: DeviceSigner, val spki: String, val keyId: String)
     private class Registration(val identity: Identity, val credential: StoredCredential.App)
@@ -62,7 +64,6 @@ internal class SignedGatewayAuth(
     private data class Time(val seconds: Long, val received: Long, val sent: Long)
 
     private val base = host.origin.toHttpUrl()
-    private val random = SecureRandom()
     private val lock = Any()
     private val nonces = ArrayDeque<Nonce>()
     private var correction: Time? = null
@@ -76,7 +77,7 @@ internal class SignedGatewayAuth(
                 "앱 인증 방식이 바뀌었습니다. 호스트를 업데이트한 뒤 새 QR이나 코드로 다시 페어링하세요. 사용하지 않는 이전 등록은 호스트의 기기 목록에서 해지할 수 있습니다.")
             null -> throw GatewayFailure("unauthenticated", REPAIR_GUIDANCE)
         }
-        val identity = loadIdentity(credential.hostId, create = false)
+        val identity = keyOperation { loadIdentity(credential.hostId, create = false) }
         if (identity.keyId != credential.keyId) throw keyFailure()
         registration = Registration(identity, credential)
     }
@@ -97,7 +98,7 @@ internal class SignedGatewayAuth(
             PairingKind.LAN_QR -> error("LAN transport is not enabled")
         }
         val old = runCatching { store.load(host) as? StoredCredential.App }.getOrNull()
-        val identity = loadIdentity(randomBytes(16).toHex(), create = true)
+        val identity = newIdentity()
         var saved = false
         try {
             val payload = JSONObject(mapOf(field to input.secret, "label" to "beardr Android", "public_key" to identity.spki))
@@ -269,9 +270,18 @@ internal class SignedGatewayAuth(
         else -> null
     }?.takeIf { it in 0..999_999_999_999_999L }
 
-    private fun loadIdentity(hostId: String, create: Boolean): Identity = keyOperation {
+    private fun newIdentity(): Identity = keyOperation {
+        repeat(3) {
+            try {
+                return@keyOperation loadIdentity(randomBytes(16).toHex(), create = true)
+            } catch (_: DeviceKeyAliasExists) { /* Leave the existing alias untouched and draw another host ID. */ }
+        }
+        error("No unused device key alias")
+    }
+
+    private fun loadIdentity(hostId: String, create: Boolean): Identity {
         val key = signer(hostId, create)
-        try {
+        return try {
             val spki = key.publicKey()
             Identity(hostId, key, AppSignature.b64url(spki), AppSignature.keyId(spki))
         } catch (failure: Exception) {

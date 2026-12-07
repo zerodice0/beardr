@@ -1,8 +1,10 @@
 package io.github.zerodice0.beardr.storage
 
 import io.github.zerodice0.beardr.connection.HostIdentity
+import java.security.KeyStoreException
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Rule
@@ -24,6 +26,25 @@ class IdentityStoreTest {
         assertNull(legacyMarker(host, marker))
         assertNull(legacyMarker(host, saved.put("version", "app-v1")))
         assertThrows(IllegalStateException::class.java) { legacyMarker(HostIdentity.parse("https://other.test")!!, marker) }
+    }
+
+    @Test fun retriesKeyDeletionOnceAndStillDeletesCredentialFileOnPersistentFailure() {
+        val credential = StoredCredential.App("ab".repeat(16), "cd".repeat(16), "ef".repeat(32), "01".repeat(32))
+        for (failures in 0..2) {
+            val file = folder.newFile("credential-$failures.json")
+            var attempts = 0
+            var keyExists = true
+            removeStoredCredential(credential, deleteKey = { hostId ->
+                assertEquals(credential.hostId, hostId)
+                if (++attempts <= failures) throw KeyStoreException("fixture delete failure")
+                keyExists = false
+            }) {
+                assertEquals(if (failures == 0) 1 else 2, attempts)
+                check(file.delete())
+            }
+            assertEquals(failures == 2, keyExists)
+            assertFalse(file.exists())
+        }
     }
 
     @Test fun listsOnlyHostIdentitiesWithMatchingFileNames() {

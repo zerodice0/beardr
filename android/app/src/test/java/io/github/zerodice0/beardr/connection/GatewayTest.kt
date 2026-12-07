@@ -2,7 +2,9 @@ package io.github.zerodice0.beardr.connection
 
 import io.github.zerodice0.beardr.diagnostics.Diagnostic
 import io.github.zerodice0.beardr.diagnostics.Stage
+import io.github.zerodice0.beardr.storage.StoredCredential
 import java.io.IOException
+import java.security.SecureRandom
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicInteger
@@ -98,6 +100,36 @@ class GatewayTest {
             assertFalse(body.has(if (field == "code") "secret" else "code"))
             assertEquals("Beardr $TEST_TOKEN", takeProtected()!!.getHeader("Authorization"))
         }
+    }
+
+    @Test fun pairingAgainSkipsAnOrphanedAliasWithoutOverwritingItsKey() = Fixture.run {
+        val oldPublicKey = keys.signer(TEST_HOST_ID, false).publicKey()
+        store.credential = null
+        val random = object : SecureRandom() {
+            private var draw = 0
+            override fun nextBytes(bytes: ByteArray) {
+                when (draw++) {
+                    0 -> bytes.fill(0xab.toByte()) // Existing alias left behind after deletion.
+                    1 -> bytes.fill(0x12)
+                    else -> super.nextBytes(bytes)
+                }
+            }
+        }
+        val freshAuth = SignedGatewayAuth(host, store, keys::signer, elapsed = { 0 }, wallSeconds = { 1_700_000_000 },
+            random = random)
+        nextPair()
+        nextSession()
+        next("""{"id":"${"a".repeat(64)}"}""")
+        next("[]")
+        next("[]")
+        gatewayWith(freshAuth).use { client -> client.list(Pairing.manual(host.origin, "012345")!!) {} }
+        val newHostId = "12".repeat(16)
+        assertEquals(newHostId, (store.credential as StoredCredential.App).hostId)
+        val request = requireNotNull(takeProtected())
+        assertEquals(AppSignature.PAIR, request.path)
+        assertEquals(newHostId, request.getHeader("Beardr-Host-Id"))
+        assertArrayEquals(oldPublicKey, keys.signer(TEST_HOST_ID, false).publicKey())
+        assertEquals(1, keys.newKeys)
     }
 
     @Test fun unusablePairingReceiptWarnsThatDeviceMayStillBeRegistered() = Fixture.run {
@@ -517,6 +549,34 @@ class GatewayTest {
         assertTrue(removed)
         assertEquals(AppSignature.CHALLENGE, server.takeRequest(2, SECONDS)?.path)
         assertNull(server.takeRequest(200, TimeUnit.MILLISECONDS))
+    }
+
+    @Test fun hostRemovalIsUnconfirmedForLegacyOrMissingCredentialsWithoutSendingARequest() = Fixture.run {
+        for ((credential, code) in listOf(StoredCredential.Legacy to "app_repair_required", null to "unauthenticated")) {
+            store.credential = credential
+            val freshAuth = SignedGatewayAuth(host, store, keys::signer)
+            var removeCalls = 0
+            val outcome = gatewayWith(freshAuth).use { client ->
+                removeHostCredentials(revoke = {
+                    try {
+                        client.revokeDevice()
+                        fail("Expected a local credential failure")
+                    } catch (failure: GatewayFailure) {
+                        assertEquals(code, failure.code)
+                        assertNull(failure.httpStatus)
+                        throw failure
+                    }
+                }, remove = {
+                    removeCalls++
+                    assertSame(credential, store.credential)
+                    store.credential = null
+                })
+            }
+            assertEquals(HostRemoval.UNCONFIRMED, outcome)
+            assertEquals(1, removeCalls)
+            assertNull(store.credential)
+            assertEquals(0, server.requestCount)
+        }
     }
 
     @Test fun hostRemovalTimesOutAndStillRemovesLocalCredentials() = runBlocking {

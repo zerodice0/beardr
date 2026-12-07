@@ -1,6 +1,7 @@
 package io.github.zerodice0.beardr.connection
 
 import io.github.zerodice0.beardr.storage.CredentialStore
+import io.github.zerodice0.beardr.storage.DeviceKeyAliasExists
 import io.github.zerodice0.beardr.storage.DeviceSigner
 import io.github.zerodice0.beardr.storage.StoredCredential
 import io.github.zerodice0.beardr.storage.signDeviceMessage
@@ -24,6 +25,7 @@ internal class TestDeviceKeys {
     @Synchronized fun contains(hostId: String) = identities.containsKey(hostId)
 
     @Synchronized fun signer(hostId: String, create: Boolean): DeviceSigner {
+        if (create && identities.containsKey(hostId)) throw DeviceKeyAliasExists()
         val key = identities[hostId] ?: run {
             check(create)
             generate().also { identities[hostId] = it; newKeys++ }

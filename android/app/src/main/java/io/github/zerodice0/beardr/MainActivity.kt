@@ -246,7 +246,7 @@ class MainActivity : ComponentActivity() {
             }
             if (pairAgain) showManual(host, external = false) else showHosts()
             if (result == HostRemoval.UNCONFIRMED) setStatus("app_revoke_unconfirmed",
-                "호스트에서 등록 해지를 확인하지 못했습니다. 앱에 저장한 자격은 삭제했습니다. 호스트의 기기 목록에서 이 기기를 해지하세요.")
+                "호스트에 연결하지 못해 등록 해지를 확인하지 못했습니다. 앱의 자격은 삭제했습니다. 호스트의 기기 목록에서 이 기기를 해지하세요.")
         }
     }
 
