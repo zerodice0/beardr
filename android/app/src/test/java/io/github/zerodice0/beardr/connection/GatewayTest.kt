@@ -127,7 +127,7 @@ class GatewayTest {
         Fixture.run(pin = "ab".repeat(32), previousAddress = "https://192.168.1.1:8443") {
             val diagnostics = mutableListOf<Diagnostic>()
             val error = runCatching { gateway.list(null, diagnostics::add) }.exceptionOrNull() as GatewayFailure
-            assertEquals("lan_spki_mismatch", error.code)
+            assertEquals("tls_pin_mismatch", error.code)
             assertEquals(Stage.TLS, diagnostics.last().stage)
             assertNull(store.moved)
             assertEquals(0, server.requestCount)
@@ -167,6 +167,36 @@ class GatewayTest {
             assertEquals(value, body.getString(field))
             assertFalse(body.has(if (field == "code") "secret" else "code"))
             assertEquals("Beardr $TEST_TOKEN", takeProtected()!!.getHeader("Authorization"))
+        }
+    }
+
+    @Test fun lanRePairingRevokesOnlyThePreviousRegistrationAndReportsFailure() {
+        val cert = HeldCertificate.Builder().build()
+        val pin = MessageDigest.getInstance("SHA-256").digest(cert.keyPair.public.encoded).toHex()
+        for (status in listOf(204, 503)) Fixture.run(pin, cert) {
+            val nextDevice = "12".repeat(16)
+            val nextToken = "34".repeat(32)
+            next("""{"device_id":"$nextDevice","token":"$nextToken","idle_timeout_seconds":7776000}""", 201)
+            next("", status)
+            next("""{"role":"app_device","deviceId":"$nextDevice"}""")
+            next("""{"id":"${"a".repeat(64)}"}""")
+            next("[]")
+            next("[]")
+            gateway.list(Pairing.manual(host.origin, "012345", fingerprint = pin)!!) {}
+            val pair = requireNotNull(takeProtected())
+            val delete = requireNotNull(takeProtected())
+            val session = requireNotNull(takeProtected())
+            assertEquals(AppSignature.PAIR, pair.path)
+            assertEquals("DELETE", delete.method)
+            assertEquals(AppSignature.DEVICE, delete.path)
+            assertEquals(host.origin, delete.getHeader("Beardr-Origin"))
+            assertEquals(TEST_HOST_ID, delete.getHeader("Beardr-Host-Id"))
+            assertEquals("Beardr $TEST_TOKEN", delete.getHeader("Authorization"))
+            assertEquals(TlsVersion.TLS_1_3, delete.handshake?.tlsVersion)
+            assertEquals("Beardr $nextToken", session.getHeader("Authorization"))
+            assertEquals(status != 204, gateway.oldRegistrationRevocationUnconfirmed)
+            assertFalse(keys.contains(TEST_HOST_ID))
+            assertEquals(nextDevice, (store.credential as StoredCredential.App).deviceId)
         }
     }
 
@@ -766,7 +796,7 @@ class GatewayTest {
     }
 
     @Test fun publicOriginPreservesPairingAndProxyErrorCodes() = Fixture.run {
-        for ((status, code) in listOf(409 to "pairing_not_open", 403 to "invalid_origin", 408 to "request_body_timeout")) {
+        for ((status, code) in listOf(403 to "pairing_not_open", 403 to "invalid_origin", 408 to "request_body_timeout")) {
             next("""{"error":{"code":"$code"}}""", status)
             val input = Pairing.manual(host.origin, "012345")!!
             val failure = runCatching { gateway.list(input) {} }.exceptionOrNull() as GatewayFailure

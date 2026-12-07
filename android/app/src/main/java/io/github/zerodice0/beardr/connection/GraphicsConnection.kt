@@ -105,15 +105,20 @@ internal class GraphicsConnection(private val scope: CoroutineScope, private val
         clear(epoch)
     }
 
-    private fun reopen(code: Int? = null, failure: GatewayFailure? = null) {
+    private fun reopen(code: Int? = null, failure: GatewayFailure? = null, reason: String? = null) {
         stop(clearRetryHistory = false)
         if (code == 4001) {
             replaced = true
             status("다른 창이나 기기에서 인라인 이미지를 사용 중입니다. 이 창을 다시 보거나 터미널을 조작하면 자동으로 가져옵니다.")
             return
         }
+        if (target?.gateway?.isLan == true && code == 1001 && reason == "gateway-stopping") {
+            attached = false
+            status("LAN 연결이 종료됐습니다. Phone setup에서 LAN을 다시 켜세요.")
+            return
+        }
         if (failure?.code in setOf("unauthenticated", "device_key_unavailable", "app_auth_unsupported",
-                "lan_spki_mismatch", "lan_tls_failed", "lan_connection_failed")) {
+                "tls_pin_mismatch", "lan_tls_failed")) {
             attached = false
             status(requireNotNull(failure).guidance)
             return
@@ -171,7 +176,7 @@ internal class GraphicsConnection(private val scope: CoroutineScope, private val
                     }
 
                     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { scope.launch {
-                        if (ticket == epoch && socket === webSocket) reopen(code, socketAuthFailure(code, reason))
+                        if (ticket == epoch && socket === webSocket) reopen(code, socketAuthFailure(code, reason), reason)
                     } }
 
                     override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {

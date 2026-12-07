@@ -21,7 +21,7 @@ internal data class DiagnosticEvent(val code: String, val httpStatus: Int? = nul
 internal object DiagnosticReport {
     private val safeEvents = setOf(
         "dns_ok", "tcp_ok", "tls_ok", "auth_ok", "version_ok", "herdr_ok",
-        "address_invalid", "pairing_input_invalid", "pairing_qr_legacy", "crash_reporting_failed", "lan_spki_mismatch", "lan_tls_failed", "lan_connection_failed", "dns_failed", "tcp_failed", "tls_failed",
+        "address_invalid", "pairing_input_invalid", "pairing_qr_legacy", "crash_reporting_failed", "tls_pin_mismatch", "lan_tls_failed", "lan_connection_failed", "lan_android_version_unsupported", "dns_failed", "tcp_failed", "tls_failed",
         "gateway_not_running", "frontend_build_missing", "gateway_version_unsupported", "gateway_request_failed",
         "invalid_code", "invalid_qr_secret", "invalid_pairing_credential", "gateway_http_error", "unauthenticated", "invalid_origin", "identity_rate_limited", "rate_limited",
         "pairing_unavailable", "pairing_not_open", "request_body_timeout", "pairing_result_unknown", "credential_store_failed", "device_key_unavailable",

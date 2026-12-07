@@ -64,7 +64,9 @@ Android는 성공한 단계를 `dns_ok`, `tcp_ok`, `tls_ok`, `auth_ok`, `version
 | `address_invalid` | 호스트 추가 링크의 HTTPS 주소가 잘못되었습니다. Phone setup에 표시된 주소와 비교하세요. |
 | `pairing_input_invalid` | 지원하지 않는 QR이거나 카메라를 사용할 수 없습니다. 새 QR 또는 직접 입력 코드를 사용하세요. |
 | `pairing_qr_legacy` | 웹 QR에 구형 6자리 코드가 들어 있습니다. 게이트웨이를 업데이트한 뒤 새 QR을 발급하세요. |
-| `lan_not_supported` | LAN QR의 형식은 확인했지만 앱에서 LAN 연결을 지원하지 않습니다. 웹 QR을 사용하세요. |
+| `lan_android_version_unsupported` | LAN에는 TLS 1.3을 지원하는 Android 10 이상이 필요합니다. Tailscale이나 사용자 도메인 경로를 쓰세요. |
+| `lan_tls_failed` | LAN의 TLS 1.3 연결을 열지 못했습니다. Phone setup의 주소와 게이트웨이 상태를 확인하세요. |
+| `lan_connection_failed` | LAN 연결이 끊겼거나 열리지 않았습니다. 같은 네트워크인지 확인하고, 게이트웨이를 재시작했거나 네트워크가 바뀌었다면 Phone setup에서 LAN을 다시 켜세요. |
 | `dns_failed`, `tcp_failed`, `tls_failed` | 각각 주소 해석, 접속, 인증서 확인에 실패했습니다. 주소와 네트워크, 방화벽, 인증서와 기기 시간을 차례로 확인하세요. |
 | `gateway_version_unsupported` | 앱이 기대하는 게이트웨이 응답 형식과 다릅니다. 앱과 게이트웨이 버전을 확인하세요. |
 | `gateway_request_failed`, `connection_failed` | HTTP 교환이 중단되었거나 예상하지 못한 연결 오류가 발생했습니다. 호스트 상태를 확인한 뒤 다시 시도하세요. |
@@ -83,7 +85,8 @@ Android는 성공한 단계를 `dns_ok`, `tcp_ok`, `tls_ok`, `auth_ok`, `version
 | `pairing_not_open` | 해당 주소에서 요청에 필요한 페어링 방법이 열려 있지 않습니다. 호스트에서 새 QR이나 직접 입력 코드를 발급하세요. |
 | `app_rate_limited` | 앱 인증 요청, 일회용 값 또는 등록 수가 상한에 도달했습니다. `Retry-After` 이후에 다시 시도하세요. 등록 한도가 찼다면 쓰지 않는 기기를 해지하세요. |
 | `app_auth_unavailable` | 게이트웨이 시계 또는 앱 기기 저장소를 사용할 수 없습니다. 호스트에서 UTC, 상태 디렉터리와 쓰기 권한을 확인하세요. |
-| `tls_pin_mismatch` | LAN TLS 지문이 저장한 값과 다릅니다. 주소와 지문을 호스트에서 직접 확인하세요. |
+| `request_body_timeout` | 게이트웨이가 제한 시간 안에 요청 본문을 받지 못했습니다. 네트워크와 프록시가 요청을 전달하는지 확인하세요. |
+| `tls_pin_mismatch` | LAN TLS 지문이 저장한 값과 다릅니다. Phone setup에서 주소와 지문을 대조하세요. 호스트 키가 바뀌었다면 새 QR로 페어링하세요. |
 | `pairing_cookie_missing` | 페어링 응답에 사용할 수 있는 기기 인증 쿠키가 없습니다. 호스트 설정을 확인하세요. |
 | `credential_store_failed` | 기기 저장소에서 자격을 읽거나 쓰거나 삭제할 수 없습니다. 호스트를 다시 페어링하세요. |
 | `herdr_unavailable` | 게이트웨이가 herdr 세션에 연결할 수 없습니다. 호스트에서 herdr가 실행 중인지 확인하세요. |

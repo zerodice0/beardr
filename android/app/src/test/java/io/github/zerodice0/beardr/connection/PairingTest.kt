@@ -13,6 +13,21 @@ class PairingTest {
     private fun lan(address: String, value: String = lanSecret, fp: String = pin) =
         lanPayload(JSONObject(mapOf("u" to address, "c" to value, "fp" to fp)).toString())
 
+    @Test fun acceptsGatewayVectorAndNormalizesOnlyTypedLanAddresses() {
+        val vector = JSONObject(java.io.File(checkNotNull(System.getProperty("beardr.lanQr"))).readText())
+        val address = vector.getString("u")
+        val fingerprint = vector.getString("fp")
+        val qr = Pairing.scan(vector.getString("qr"))!!
+        assertEquals(address, qr.host.origin)
+        assertEquals(fingerprint, qr.host.fingerprint)
+        assertEquals(vector.getString("c"), qr.secret)
+        assertEquals(qr.host, Pairing.manual(" $address/ ", "012345", fingerprint = fingerprint)?.host)
+        assertEquals(qr.host, qr.host.lanAddress(" $address/ "))
+        assertNull(Pairing.scan(lan("$address/")))
+        assertNull(Pairing.manual("$address//", "012345", fingerprint = fingerprint))
+        assertFalse(supportsLan(26)); assertFalse(supportsLan(28)); assertTrue(supportsLan(29))
+    }
+
     @Test fun scansWebAndCanonicalizesOrigin() {
         val scan = Pairing.scan("https://Example.test:443/#pair=$secret")!!
         assertEquals("https://example.test", scan.host.origin)

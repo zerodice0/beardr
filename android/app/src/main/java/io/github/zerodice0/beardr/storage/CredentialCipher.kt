@@ -12,7 +12,7 @@ internal object CredentialCipher {
         .digest((host.fingerprint?.let { "beardr:lan\u0000$it" }
             ?: "beardr:v2\u0000${host.origin}\u0000").encodeToByteArray()).toHex()
 
-    private fun scope(host: HostIdentity, hostId: String): ByteArray {
+    internal fun scope(host: HostIdentity, hostId: String): ByteArray {
         val peer = host.fingerprint?.let { "lan\u0000$it" } ?: "tailscale\u0000${host.origin}\u0000"
         return "beardr:app-v1\u0000$hostId\u0000$peer".encodeToByteArray()
     }

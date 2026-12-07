@@ -7,6 +7,13 @@ import javax.crypto.AEADBadTagException
 import javax.crypto.spec.SecretKeySpec
 
 class CredentialCipherTest {
+    @Test fun publicOriginKeepsExistingFileIdAndAssociatedData() {
+        val host = HostIdentity.parse("https://example.test/")!!
+        assertEquals("cdc401d3f7f5859bdb34926ef62cfe7a12a16a90f57a479e6e8a3c792f7abb95", CredentialCipher.id(host))
+        assertArrayEquals("beardr:app-v1\u000001010101010101010101010101010101\u0000tailscale\u0000https://example.test\u0000".encodeToByteArray(),
+            CredentialCipher.scope(host, "01".repeat(16)))
+    }
+
     @Test fun lanAddressCanMoveButHostIdAndPinCannot() {
         val pin = "ab".repeat(32)
         val host = HostIdentity.parse("https://10.0.0.1", pin)!!

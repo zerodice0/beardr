@@ -51,6 +51,9 @@ data class Pane(val host: String, val terminal: String, val label: String, val i
 
 class Gateway internal constructor(private val host: HostIdentity, private val auth: GatewayAuth,
     transport: OkHttpClient = OkHttpClient()) : AutoCloseable {
+    internal val isLan get() = host.fingerprint != null
+    @Volatile internal var oldRegistrationRevocationUnconfirmed = false
+        private set
     private val base = host.origin.toHttpUrl()
     private val policy = transport.newBuilder().apply { if (host.fingerprint != null) lanTls(host) }
         .followRedirects(false).followSslRedirects(false)
@@ -136,7 +139,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             fun send(request: Request): Response = send(checked, request).also { monitor.advance(Stage.AUTH) }
             fun request(path: String): Response = send(builder(path).authenticated())
             if (input != null) {
-                auth.pair(input, ::send)
+                oldRegistrationRevocationUnconfirmed = !auth.pair(input, ::send)
             } else {
                 // A local Keystore failure belongs to authentication, not the DNS stage.
                 try { auth.restore() } catch (failure: GatewayFailure) {
@@ -212,7 +215,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                 }
                 else -> GatewayFailure("connection_failed", "연결 정보를 확인하고 다시 시도하세요.")
             }
-            if (failure.code in setOf("lan_spki_mismatch", "lan_tls_failed")) stage = Stage.TLS
+            if (failure.code in setOf("tls_pin_mismatch", "lan_tls_failed")) stage = Stage.TLS
             else if (failure.code == "app_auth_unsupported") stage = Stage.VERSION
             else if (failure.code in setOf("device_key_unavailable", "credential_store_failed", "app_repair_required")) stage = Stage.AUTH
             notify(Diagnostic(stage, failure.code, failure.guidance, failure.httpStatus))

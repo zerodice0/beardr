@@ -6,6 +6,7 @@ import android.content.res.Configuration
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.view.MotionEvent
 import androidx.activity.ComponentActivity
@@ -36,6 +37,8 @@ import io.github.zerodice0.beardr.connection.PairingInput
 import io.github.zerodice0.beardr.connection.QrResult
 import io.github.zerodice0.beardr.connection.SignedGatewayAuth
 import io.github.zerodice0.beardr.connection.removeHostCredentials
+import io.github.zerodice0.beardr.connection.LAN_ANDROID_VERSION_GUIDANCE
+import io.github.zerodice0.beardr.connection.supportsLan
 import io.github.zerodice0.beardr.diagnostics.Diagnostic
 import io.github.zerodice0.beardr.diagnostics.Diagnostics
 import io.github.zerodice0.beardr.diagnostics.Stage
@@ -190,14 +193,16 @@ class MainActivity : ComponentActivity() {
             io.github.zerodice0.beardr.ui.LanAddressForm(host, { dialog = null }) { next ->
                 dialog = {
                     Modal({ dialog = null }) {
+                        var checked by remember(next) { mutableStateOf(false) }
                         Heading("새 LAN 주소 확인", 15)
                         Copy("${host.origin}\n→ ${next.origin}", size = 12, color = Ink.dim, mono = true)
                         Copy("Phone setup의 새 주소와 공개키 지문이 모두 일치할 때만 계속하세요.", color = Ink.dim)
                         Copy(checkNotNull(host.fingerprint), size = 12, color = Ink.dim, mono = true)
+                        CheckLine("Phone setup의 주소와 지문이 일치합니다", checked) { checked = it }
                         Seam()
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Action("취소", Modifier.weight(1f)) { dialog = null }
-                            Action("확인하고 연결", Modifier.weight(1f), primary = true) {
+                            Action("확인하고 연결", Modifier.weight(1f), primary = true, enabled = checked) {
                                 dialog = null
                                 connect(next, null, previousHost = host)
                             }
@@ -286,7 +291,17 @@ class MainActivity : ComponentActivity() {
 
     private fun showAdd() { navigate(Route.ADD); clearConnection() }
 
-    private fun confirm(input: PairingInput) { pairing = input; navigate(Route.CONFIRM) }
+    private fun requireLanSupport(host: HostIdentity): Boolean {
+        if (host.fingerprint == null || supportsLan(Build.VERSION.SDK_INT)) return true
+        setStatus("lan_android_version_unsupported", LAN_ANDROID_VERSION_GUIDANCE)
+        return false
+    }
+
+    private fun confirm(input: PairingInput) {
+        if (!requireLanSupport(input.host)) return
+        pairing = input
+        navigate(Route.CONFIRM)
+    }
 
     private fun requestScan() {
         if (!packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
@@ -312,6 +327,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun connect(host: HostIdentity, input: PairingInput?, restore: LastPane? = null, previousHost: HostIdentity? = null) {
+        if (!requireLanSupport(host)) return
         navigate(Route.DIAGNOSIS)
         clearConnection()
         val ticket = epoch
@@ -339,6 +355,9 @@ class MainActivity : ComponentActivity() {
                 panes = result.getOrDefault(emptyList())
                 if (restore == null) {
                     if (!ready) { client.close(); gateway = null; currentHost = null }
+                    if (client.oldRegistrationRevocationUnconfirmed) {
+                        setStatus("app_revoke_unconfirmed", "기기 목록에서 이전 등록을 해지하세요")
+                    }
                     showDiagnosis()
                 } else if (!ready) {
                     val error = steps.values.lastOrNull { it.code != null }
@@ -511,7 +530,7 @@ class MainActivity : ComponentActivity() {
                 Route.MANUAL -> ManualPair(manualHost, manualExternal, ::confirm, ::back, showNotice)
                 Route.CONFIRM -> pairing?.let { input -> ConfirmPair(input, { connect(input.host, input) }, ::back) }
                 Route.HELP -> Install(::back)
-                Route.DIAGNOSIS -> Diagnosis(steps, running, ready, ::openWorkbench, ::share, ::showHosts)
+                Route.DIAGNOSIS -> Diagnosis(steps, running, ready, ::openWorkbench, ::share, ::showHosts, showNotice)
                 Route.TERMINAL -> Workbench(terminal, keys, selected, previous, panes, drawer && !settings, agentPicker && !settings,
                     toggleDrawer = {
                         terminal.closeEditor()

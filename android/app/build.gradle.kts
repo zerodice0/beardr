@@ -76,6 +76,9 @@ tasks.withType<Test>().configureEach {
     val appAuthCases = rootProject.file("../crates/beardr-gateway/tests/fixtures/app-auth-vectors.json")
     inputs.file(appAuthCases).withPathSensitivity(PathSensitivity.RELATIVE)
     systemProperty("beardr.appAuthCases", appAuthCases.absolutePath)
+    val lanQr = rootProject.file("../frontend/tests/fixtures/lan-qr.json")
+    inputs.file(lanQr).withPathSensitivity(PathSensitivity.RELATIVE)
+    systemProperty("beardr.lanQr", lanQr.absolutePath)
 }
 
 val buildNative by tasks.registering(Exec::class) {

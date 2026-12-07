@@ -235,6 +235,23 @@ fn connection_limits_hold_until_the_connection_is_dropped() {
 }
 
 #[test]
+fn android_lan_qr_vector_matches_gateway_output() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../frontend/tests/fixtures/lan-qr.json"
+    ))
+    .unwrap();
+    let endpoint = Endpoint {
+        address: private_address("192.168.1.2", DEFAULT_PORT).unwrap(),
+        spki: fixture["fp"].as_str().unwrap().to_owned(),
+    };
+    assert_eq!(endpoint.origin(), fixture["u"].as_str().unwrap());
+    assert_eq!(
+        endpoint.qr(fixture["c"].as_str().unwrap()),
+        fixture["qr"].as_str().unwrap()
+    );
+}
+
+#[test]
 fn key_persists_across_renewal_and_qr_has_only_wire_fields() {
     use std::os::unix::fs::{symlink, PermissionsExt};
     let dir = tempfile::tempdir().unwrap();

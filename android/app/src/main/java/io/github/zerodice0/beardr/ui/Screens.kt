@@ -3,6 +3,7 @@ package io.github.zerodice0.beardr.ui
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -28,6 +29,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import io.github.zerodice0.beardr.R
+import io.github.zerodice0.beardr.connection.LAN_ANDROID_VERSION_GUIDANCE
+import io.github.zerodice0.beardr.connection.supportsLan
 import io.github.zerodice0.beardr.connection.HostIdentity
 import io.github.zerodice0.beardr.connection.Pairing
 import io.github.zerodice0.beardr.connection.PairingInput
@@ -125,6 +128,10 @@ internal fun ManualPair(prefill: HostIdentity?, external: Boolean, confirm: (Pai
         Field("HTTPS 게이트웨이 주소", address, { address = it; failed = false }, error = failed,
             keyboard = KeyboardOptions(keyboardType = KeyboardType.Uri))
         val lan = HostIdentity.needsLanFingerprint(address)
+        if (lan && !supportsLan(Build.VERSION.SDK_INT)) {
+            Notice("lan_android_version_unsupported", LAN_ANDROID_VERSION_GUIDANCE)
+            return@Page
+        }
         if (lan) Field("TLS 공개키 지문 (LAN만)", fingerprint, { fingerprint = it; failed = false }, error = failed, mono = true,
             keyboard = KeyboardOptions(keyboardType = KeyboardType.Ascii))
         Field("6자리 코드", code, { code = it; failed = false }, error = failed, mono = true,
@@ -201,7 +208,8 @@ internal fun Install(back: () -> Unit) = Page("설치 안내", back) {
 
 @Composable
 internal fun Diagnosis(steps: Map<Stage, Diagnostic>, running: Boolean, ready: Boolean, next: () -> Unit,
-    share: () -> Unit, back: () -> Unit) = Page("연결 진단", back) {
+    share: () -> Unit, back: () -> Unit, notice: @Composable () -> Unit = {}) = Page("연결 진단", back) {
+    notice()
     Stage.entries.forEach { stage ->
         val entry = steps[stage]
         val error = entry?.code

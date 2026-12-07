@@ -45,7 +45,7 @@ internal fun OkHttpClient.Builder.lanTls(host: HostIdentity): OkHttpClient.Build
 
 internal fun lanTransportFailure(error: Throwable): GatewayFailure? {
     if (generateSequence(error) { it.cause?.takeUnless { cause -> cause === it } }.any { it is LanPinMismatch }) {
-        return GatewayFailure("lan_spki_mismatch", "저장한 지문과 호스트의 TLS 공개키가 일치하지 않습니다. Phone setup의 주소와 지문을 확인하세요. 호스트 키가 바뀌었다면 새 QR로 페어링하세요.")
+        return GatewayFailure("tls_pin_mismatch", "저장한 지문과 호스트의 TLS 공개키가 일치하지 않습니다. Phone setup의 주소와 지문을 확인하세요. 호스트 키가 바뀌었다면 새 QR로 페어링하세요.")
     }
     if (error is SSLException || error is UnknownServiceException) return GatewayFailure("lan_tls_failed",
         "LAN TLS 1.3 연결을 확인하지 못했습니다. 호스트의 LAN 상태와 기기의 Android 버전을 확인하세요.")

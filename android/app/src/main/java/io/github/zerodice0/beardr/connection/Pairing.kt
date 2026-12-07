@@ -10,7 +10,7 @@ import java.util.Base64
 data class HostIdentity private constructor(val origin: String, val fingerprint: String?) {
     val name: String get() = origin.toHttpUrlOrNull()!!.host
 
-    fun lanAddress(address: String): HostIdentity? = fingerprint?.let { parse(address, it) }
+    fun lanAddress(address: String): HostIdentity? = fingerprint?.let { parse(address.trim().removeSuffix("/"), it) }
 
     companion object {
         internal fun isCanonicalOrigin(origin: String): Boolean =
@@ -36,8 +36,12 @@ data class HostIdentity private constructor(val origin: String, val fingerprint:
     }
 }
 
-// Never include the submitted secret in a generated toString().
+private const val MIN_LAN_API = 29
+internal const val LAN_ANDROID_VERSION_GUIDANCE = "LAN 연결은 Android 10 이상에서 쓸 수 있습니다. Tailscale이나 사용자 도메인 경로를 쓰세요"
+internal fun supportsLan(sdk: Int) = sdk >= MIN_LAN_API
+
 enum class PairingKind { CODE, WEB_QR, LAN_QR }
+// Never include the submitted secret in a generated toString().
 class PairingInput(val host: HostIdentity, val secret: String, val kind: PairingKind, val external: Boolean)
 sealed interface QrResult {
     class Accepted(val input: PairingInput) : QrResult
@@ -47,7 +51,7 @@ sealed interface QrResult {
 
 object Pairing {
     fun manual(address: String, code: String, external: Boolean = false, fingerprint: String? = null): PairingInput? {
-        val host = HostIdentity.parse(address, fingerprint?.trim()) ?: return null
+        val host = HostIdentity.parse(address.trim().removeSuffix("/"), fingerprint?.trim()) ?: return null
         return code.trim().takeIf { it.matches(Regex("[0-9]{6}")) }?.let { PairingInput(host, it, PairingKind.CODE, external) }
     }
 

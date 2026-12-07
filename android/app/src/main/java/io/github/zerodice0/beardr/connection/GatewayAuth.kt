@@ -24,7 +24,7 @@ import org.json.JSONObject
 /** Credentials, request signatures and nonce acquisition share one verified HTTPS transport. */
 internal interface GatewayAuth {
     fun restore()
-    fun pair(input: PairingInput, send: (Request) -> Response)
+    fun pair(input: PairingInput, send: (Request) -> Response): Boolean
     fun checkSession(body: JSONObject)
     fun execute(request: Request, send: (Request) -> Response, proceed: (Request) -> Response): Response
 }
@@ -93,7 +93,7 @@ internal class SignedGatewayAuth(
         if (previousHost != null && previousHost != host) storage { store.moveLanAddress(previousHost, host, current) }
     }
 
-    override fun pair(input: PairingInput, send: (Request) -> Response) {
+    override fun pair(input: PairingInput, send: (Request) -> Response): Boolean {
         check(input.host == host && previousHost == null)
         val field = when (input.kind) {
             PairingKind.CODE -> "code"
@@ -109,7 +109,7 @@ internal class SignedGatewayAuth(
             val result = withNonce(identity, null, request, send, fresh = true) { signed ->
                 try { send(signed) } catch (error: IOException) {
                     if (host.fingerprint != null) lanTransportFailure(error)
-                        ?.takeIf { it.code == "lan_spki_mismatch" || it.code == "lan_tls_failed" }?.let { throw it }
+                        ?.takeIf { it.code == "tls_pin_mismatch" || it.code == "lan_tls_failed" }?.let { throw it }
                     throw pairingUnknown()
                 }
             }
@@ -132,7 +132,27 @@ internal class SignedGatewayAuth(
         } finally {
             if (!saved) runCatching { identity.signer.delete() }
         }
-        if (old != null && old.hostId != identity.hostId) runCatching { signer(old.hostId, false).delete() }
+        if (old == null || old.hostId == identity.hostId) return true
+        // The new address already proved the saved SPKI. Use it for the old registration too;
+        // the old address may no longer be reachable. Never sign this request with the new key.
+        val revoked = try {
+            if (host.fingerprint == null) true else {
+                val previous = loadIdentity(old.hostId, create = false)
+                check(previous.keyId == old.keyId)
+                val request = Request.Builder().url(base.resolve(AppSignature.DEVICE)!!)
+                    .delete(SignedRequestBody(ByteString.EMPTY, null)).build()
+                withNonce(previous, old.token, request, send, fresh = true, proceed = send).use {
+                    verifiedTls(it) && it.code == 204
+                }
+            }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            false
+        } finally {
+            runCatching { signer(old.hostId, false).delete() }
+        }
+        return revoked
     }
 
     override fun execute(request: Request, send: (Request) -> Response, proceed: (Request) -> Response): Response {
