@@ -60,7 +60,7 @@ internal fun ScanScreen(resumed: Boolean, result: (String) -> Unit, failed: () -
         }
         IconTap("←", "QR 스캔에서 돌아가기", action = back)
         Column(Modifier.align(Alignment.BottomCenter).padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Copy("Phone setup의 QR을 스캔하세요.", weight = Strong)
+            Copy("PC의 herdr에서 beardr: Phone setup에 표시된 QR을 스캔하세요.", weight = Strong)
             notice()
         }
     }

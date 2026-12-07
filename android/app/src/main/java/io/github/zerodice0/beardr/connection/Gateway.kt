@@ -204,7 +204,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             if (error is CancellationException) throw error
             val failure = (if (host.fingerprint != null) lanTransportFailure(error) else null) ?: when (error) {
                 is GatewayFailure -> if (host.fingerprint != null && error.code == "unauthenticated")
-                    GatewayFailure(error.code, "이 호스트에서 기존 기기 등록을 확인하지 못했습니다. Phone setup에서 새 QR로 페어링하세요.", error.httpStatus)
+                    GatewayFailure(error.code, "이 호스트에서 기존 기기 등록을 확인하지 못했습니다. PC의 herdr에서 beardr: Phone setup을 열어 새 QR로 페어링하세요.", error.httpStatus)
                 else error
                 is UnknownHostException -> GatewayFailure("dns_failed", "주소를 확인하세요. Tailscale 주소라면 기기가 같은 tailnet에 연결되어 있는지 확인하세요.")
                 is SSLException -> GatewayFailure("tls_failed", "인증서가 주소와 일치하는지, 기기 시간이 맞는지 확인하세요.")
@@ -677,9 +677,9 @@ private fun responseFailure(response: Response, stage: Stage): GatewayFailure {
         }
         "invalid_pairing_credential" -> failure(code, "호스트와 앱을 업데이트한 뒤 새 QR이나 코드를 발급하세요.")
         "unauthenticated" -> failure(code, REPAIR_GUIDANCE)
-        "invalid_origin" -> failure(code, "Phone setup의 HTTPS 주소와 포트를 확인하세요. 리버스 프록시를 사용한다면 설정한 공개 주소와 Host 전달을 확인하세요.")
+        "invalid_origin" -> failure(code, "PC의 herdr에서 beardr: Phone setup에 표시된 HTTPS 주소와 포트를 확인하세요. 리버스 프록시를 사용한다면 설정한 공개 주소와 Host 전달을 확인하세요.")
         "owner_required" -> failure(code, "게이트웨이 주소와 소유자 권한을 확인하세요.")
-        "pairing_not_open" -> failure(code, "이 주소에서 페어링을 시작하지 않았거나 시간이 지났습니다. Phone setup에서 같은 접속 경로의 새 QR이나 코드를 발급하세요.")
+        "pairing_not_open" -> failure(code, "이 주소에서 페어링을 시작하지 않았거나 시간이 지났습니다. PC의 herdr에서 beardr: Phone setup을 열어 같은 접속 경로의 새 QR이나 코드를 발급하세요.")
         "request_body_timeout" -> failure(code, "게이트웨이가 제한 시간 안에 요청을 받지 못했습니다. 네트워크와 프록시의 요청 전달 상태를 확인하세요.")
         "invalid_app_request", "invalid_device_key", "app_body_digest_mismatch" -> failure(code,
             "앱과 게이트웨이 버전을 확인하고 프록시가 요청을 바꾸지 않는지 확인하세요.")

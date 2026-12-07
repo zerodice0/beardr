@@ -623,7 +623,7 @@ await withGateway(evidence, async ({ origin, issueCode, issueQr, revokeQr, issue
       status: 403, json: { error: { code: 'pairing_not_open' } },
     }), { times: 1 });
     await pairButton.click();
-    await mobile.getByText('호스트에서 새 QR이나 직접 입력 코드를 발급한 뒤 다시 시도하세요.').waitFor();
+    await mobile.getByText('PC의 herdr에서 beardr: Phone setup을 열어 새 QR이나 직접 입력 코드를 발급한 뒤 다시 시도하세요.').waitFor();
     assert.equal(await pairButton.isEnabled(), true);
     await pairButton.click();
     await mobile.getByText('코드가 틀렸습니다. 4회 더 시도할 수 있습니다.').waitFor();

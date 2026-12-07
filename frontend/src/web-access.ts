@@ -114,7 +114,7 @@ export function waitForPairing(initialSecret?: string): Promise<Access> {
             : left === undefined ? '코드가 틀렸거나 만료되었습니다. PC에서 코드를 확인하세요.'
               : `코드가 틀렸습니다. ${left}회 더 시도할 수 있습니다.`;
         } else if (error instanceof GatewayError && error.code === 'pairing_not_open') {
-          problem = '호스트에서 새 QR이나 직접 입력 코드를 발급한 뒤 다시 시도하세요.';
+          problem = 'PC의 herdr에서 beardr: Phone setup을 열어 새 QR이나 직접 입력 코드를 발급한 뒤 다시 시도하세요.';
         } else if (error instanceof GatewayError && error.code === 'invalid_qr_secret') {
           problem = 'QR을 더 이상 사용할 수 없습니다. PC의 herdr에서 beardr: Phone setup을 열어 새 QR을 스캔하세요.';
         } else if (error instanceof GatewayError && error.status === 429 && secret) {

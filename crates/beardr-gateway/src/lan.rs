@@ -661,7 +661,7 @@ pub async fn control(app: &Arc<App>, command: &str) -> Option<String> {
                     let endpoint = status.endpoint().context("LAN is disabled")?;
                     ensure!(
                         argument == format!("{} {}", endpoint.origin(), endpoint.spki),
-                        "LAN endpoint changed; reopen Phone setup"
+                        "LAN endpoint changed; reopen beardr: Phone setup in herdr on your PC"
                     );
                     let mut auth = app.auth.lock().unwrap();
                     let now = Instant::now();
@@ -756,7 +756,7 @@ pub async fn cli(config: &Config, args: impl Iterator<Item = String>) -> Result<
             }
             let endpoint = enable(config, address).await?;
             println!(
-                "LAN: {}\nRun beardr-gateway phone --path lan to pair an app.",
+                "LAN: {}\nOpen beardr: Phone setup in herdr on your PC and select Same LAN (app only) to pair the app.",
                 Status::On(endpoint)
             );
         }

@@ -4,7 +4,7 @@
 
 ## 업데이트 시 인증 변경
 
-새 버전을 시작하면 이전에 자동 인증을 쓰던 설치도 Tailscale 소유자 자동 인증이 기본으로 꺼집니다. 이전 동작을 유지하도록 설정을 자동으로 옮기지 않습니다. 기존 페어링은 유지되며, 자동 인증으로만 쓰던 기기는 **beardr: Phone setup**에서 QR 또는 코드를 발급받아 페어링하세요. 예전 동작이 꼭 필요하면 호스트의 `beardr-gateway owner-auth enable`에서 경고를 읽고 `yes`를 입력하세요. 설정은 실행 중인 게이트웨이에 즉시 반영됩니다. 상태는 `beardr-gateway owner-auth status`로 확인합니다.
+새 버전을 시작하면 이전에 자동 인증을 쓰던 설치도 Tailscale 소유자 자동 인증이 기본으로 꺼집니다. 이전 동작을 유지하도록 설정을 자동으로 옮기지 않습니다. 기존 페어링은 유지되며, 자동 인증으로만 쓰던 기기를 연결하려면 [PC의 herdr에서 **beardr: Phone setup**을 열어](../README.md#phone-setup을-여는-방법) QR 또는 코드를 발급받으세요. 예전 동작이 꼭 필요하면 호스트의 `beardr-gateway owner-auth enable`에서 경고를 읽고 `yes`를 입력하세요. 설정은 실행 중인 게이트웨이에 즉시 반영됩니다. 상태는 `beardr-gateway owner-auth status`로 확인합니다.
 
 ## 첫 릴리스 전
 

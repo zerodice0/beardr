@@ -187,7 +187,7 @@ class MainActivity : ComponentActivity() {
         }
         val go = { addAddress = address; showAdd() }
         if (route == Route.TERMINAL) {
-            ask("외부에서 받은 주소", "${address.origin}\nPhone setup에 표시된 주소와 같을 때만 계속하세요. 계속하면 현재 터미널을 닫습니다.",
+            ask("외부에서 받은 주소", "${address.origin}\nPC의 herdr에서 beardr: Phone setup에 표시된 주소와 같을 때만 계속하세요. 계속하면 현재 터미널을 닫습니다.",
                 "현재 터미널 유지", "호스트 추가", go)
         } else go()
         return true
@@ -245,7 +245,7 @@ class MainActivity : ComponentActivity() {
                         var checked by remember(next) { mutableStateOf(false) }
                         Heading("새 LAN 주소 확인", 15)
                         Copy("${host.origin}\n→ ${next.origin}", size = 12, color = Ink.dim, mono = true)
-                        Copy("Phone setup의 새 주소와 공개키 지문이 모두 일치할 때만 계속하세요.", color = Ink.dim)
+                        Copy("PC의 herdr에서 beardr: Phone setup에 표시된 새 주소와 공개키 지문이 모두 일치할 때만 계속하세요.", color = Ink.dim)
                         Copy(checkNotNull(host.fingerprint), size = 12, color = Ink.dim, mono = true)
                         CheckLine("Phone setup의 주소와 지문이 일치합니다", checked) { checked = it }
                         Seam()
@@ -404,7 +404,7 @@ class MainActivity : ComponentActivity() {
         when (val result = Pairing.classifyQr(text)) {
             is QrResult.Accepted -> confirm(result.input)
             QrResult.Legacy -> setStatus("pairing_qr_legacy", "이 QR 형식은 더 이상 지원하지 않습니다. 게이트웨이를 업데이트하세요.")
-            QrResult.Invalid -> setStatus("pairing_input_invalid", "지원하지 않는 QR입니다. 호스트의 Phone setup에서 새 QR을 발급하세요.")
+            QrResult.Invalid -> setStatus("pairing_input_invalid", "지원하지 않는 QR입니다. PC의 herdr에서 beardr: Phone setup을 열어 새 QR을 발급하세요.")
         }
     }
 

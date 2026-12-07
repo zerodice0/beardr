@@ -34,22 +34,30 @@ npm run dev
 ## 게이트웨이 연결
 
 1. [위 설치 절차](#게이트웨이-설치)에 따라 herdr 플러그인을 설치하고, PC에서 Tailscale에 로그인하세요. Tailscale 관리 콘솔에서 MagicDNS와 HTTPS 인증서를 사용하도록 설정해야 합니다.
-2. PC의 herdr에서 **beardr: Phone setup**을 열거나 PC 터미널에서 `beardr-gateway phone`을 실행하세요. herdr 시작 시 활성 pane이 있고 현재 게이트웨이의 연결 경로가 확인되지 않으면 **beardr: Phone setup**이 한 번 자동으로 열립니다. Tailscale에 연결되지 않았거나 Serve 설정을 읽을 수 없으면 마법사가 원인과 해결 방법을 안내합니다. 새 Serve 경로가 필요하면 마법사가 주소와 대상을 먼저 보여 줍니다. `yes`로 확인하기 전에는 설정을 바꾸지 않습니다.
-3. 휴대전화도 Tailscale에 연결한 뒤 QR을 스캔하세요. PC와 같은 Tailscale 계정의 기기도 기본적으로 페어링해야 합니다. QR을 스캔할 수 없다면 **beardr: Phone setup**에서 `code`를 입력하거나 `beardr-gateway phone --code`를 실행해 직접 입력 코드를 발급하세요.
+2. PC에서 herdr를 실행하고, PC 터미널에서 다음 명령을 실행하세요. PC의 herdr 안에 [**beardr: Phone setup**](#phone-setup을-여는-방법)이라는 플러그인 pane이 열립니다. 페어링 QR은 이 pane에 표시되며, 휴대전화 앱이나 웹에는 이 pane이 나오지 않습니다.
+
+   ```sh
+   herdr plugin action invoke phone --plugin io.github.zerodice0.beardr
+   ```
+
+   Tailscale에 연결되지 않았거나 Serve 설정을 읽을 수 없으면 pane에 원인과 해결 방법이 표시됩니다. 새 Serve 경로가 필요하면 추가할 주소와 대상을 먼저 보여 줍니다. `yes`로 확인하기 전에는 설정을 바꾸지 않습니다.
+3. 휴대전화도 Tailscale에 연결한 뒤 PC에 표시된 QR을 스캔하세요. PC와 같은 Tailscale 계정의 기기도 기본적으로 페어링해야 합니다. QR을 스캔할 수 없다면 PC의 **beardr: Phone setup**에서 `code`를 입력해 6자리 코드를 발급받으세요.
 
 **기기 관리:** 호스트에서 `beardr-gateway devices list`로 기기를 확인하고 `beardr-gateway devices revoke <기기 ID>`로 해지할 수 있습니다. 페어링된 기기에 `beardr-gateway devices promote <기기 ID>`로 관리자 표시를 붙이면 그 기기의 웹 **설정 → 페어링된 기기**에서도 목록을 보고 해지할 수 있습니다. Tailscale 소유자 자동 인증만으로는 이 메뉴를 쓸 수 없습니다.
 
 **업데이트 안내:** 기존 설치에서도 Tailscale 소유자 자동 인증을 자동으로 유지하지 않습니다. 새 버전으로 게이트웨이를 시작하면 이전에 자동 인증만 사용하던 기기는 QR 또는 코드로 페어링해야 합니다. 기존 페어링은 유지됩니다. 예전 동작이 꼭 필요하다면 호스트 터미널에서 `beardr-gateway owner-auth enable`을 실행하고 위험을 읽은 뒤 `yes`를 입력하세요. 자동 인증이 허용되는 기기에서는 브라우저 외의 앱도 페어링 없이 셸에 접근할 수 있습니다. `beardr-gateway owner-auth status`로 확인하고 `beardr-gateway owner-auth disable`로 끌 수 있습니다. 변경은 재시작 없이 반영되며, 끄면 자동 인증으로 열린 연결만 끊습니다.
 
-### 연결 설정 다시 열기
+### Phone setup을 여는 방법
 
-herdr의 명령 팔레트에서 **beardr: Phone setup**을 선택하거나 다음 명령을 실행하세요.
+herdr가 실행 중인 PC에서 다음 명령을 실행하면 **beardr: Phone setup**이 herdr 안에 열립니다. `beardr-gateway`를 `PATH`에 추가할 필요는 없습니다.
 
 ```sh
 herdr plugin action invoke phone --plugin io.github.zerodice0.beardr
 ```
 
-단축키로 열려면 `~/.config/herdr/config.toml`에 다음 항목을 추가하고 herdr의 설정을 다시 불러오세요. `prefix+ctrl+p`는 예시입니다. 이미 쓰고 있다면 다른 키를 지정하세요.
+herdr를 시작할 때 활성 pane이 있고 게이트웨이의 연결 경로가 아직 확인되지 않으면 **beardr: Phone setup**이 한 번 자동으로 열립니다.
+
+원한다면 [herdr의 플러그인 키 설정](https://herdr.dev/docs/plugins/#keybindings)에 따라 `~/.config/herdr/config.toml`에 다음 항목을 추가하고 설정을 다시 불러오세요. `prefix+ctrl+p`는 사용자 지정 키의 예시입니다.
 
 ```toml
 [[keys.command]]
@@ -58,25 +66,27 @@ type = "plugin_action"
 command = "io.github.zerodice0.beardr.phone"
 ```
 
-연결되지 않으면 PC 터미널에서 `beardr-gateway doctor`를 실행하세요. 실패한 점검마다 [오류 코드와 해결 방법](docs/error-codes.md)을 보여 줍니다. 이미 설정된 접속 주소와 `phone` 명령의 전체 경로는 herdr의 **beardr: Gateway status** 동작 또는 `beardr-gateway status`에서 확인할 수 있습니다. 실행 파일이 `PATH`에 없다면 `status`가 안내하는 전체 경로를 사용하세요. herdr 0.9.5의 설치 명령은 성공한 빌드의 출력을 표시하지 않습니다.
+이 문서에서 `beardr-gateway`를 직접 실행하는 명령은 실행 파일이 `PATH`에 없다면 전체 경로를 사용하세요. 플러그인으로 설치했다면 `herdr plugin list --plugin io.github.zerodice0.beardr --json`이 표시하는 `plugin_root` 폴더에 `target/beardr-install/current/beardr-gateway`가 있습니다.
+
+연결되지 않으면 PC 터미널에서 `beardr-gateway doctor`를 실행하세요. 실패한 점검마다 [오류 코드와 해결 방법](docs/error-codes.md)을 보여 줍니다. 연결 주소는 `beardr-gateway status`로 확인할 수 있습니다.
 
 ### 같은 LAN에서 앱으로 연결
 
 게이트웨이는 같은 LAN에 있는 기기용 접속 경로를 제공합니다. Android 앱은 Android 10 이상에서 이 경로로 연결할 수 있으며, QR을 스캔하거나 주소, TLS 공개키 지문, 6자리 코드를 직접 입력해 페어링합니다. 브라우저는 이 주소를 사용할 수 없습니다.
 
-호스트의 **beardr: Phone setup**에서 `Same LAN (app only)`을 선택하고 표시된 사설 IPv4 주소 중 하나를 고르세요. 호스트 터미널에서는 실행 중인 게이트웨이에 `beardr-gateway lan enable <사설 IPv4> [--port <포트>]`로 적용할 수 있습니다. 기본 포트는 `8443`이며 두 방식 모두 `yes`로 확인해야 합니다. 같은 LAN의 다른 기기도 포트에 접근할 수 있습니다. 여러 IP에서 접속해 연결 한도를 채우면 휴대전화가 새로 연결하거나 재접속하지 못할 수 있습니다. 방화벽이나 Wi-Fi 단말 간 연결 차단도 연결을 막을 수 있습니다.
+PC의 herdr에서 **beardr: Phone setup**을 열고 `Same LAN (app only)`을 선택한 뒤 표시된 사설 IPv4 주소 중 하나를 고르세요. 호스트 터미널에서는 실행 중인 게이트웨이에 `beardr-gateway lan enable <사설 IPv4> [--port <포트>]`로 적용할 수 있습니다. 기본 포트는 `8443`이며 두 방식 모두 `yes`로 확인해야 합니다. 같은 LAN의 다른 기기도 포트에 접근할 수 있습니다. 여러 IP에서 접속해 연결 한도를 채우면 휴대전화가 새로 연결하거나 재접속하지 못할 수 있습니다. 방화벽이나 Wi-Fi 단말 간 연결 차단도 연결을 막을 수 있습니다.
 
 게이트웨이를 다시 시작하면 저장된 사설 IPv4를 같은 인터페이스에서 사용하고, 넷마스크와 기본 게이트웨이의 IPv4·MAC 주소가 모두 같을 때만 기존 포트에서 LAN을 자동으로 다시 켭니다. 네트워크가 다르거나 확인할 수 없으면 꺼진 채로 두고, `lan status`, `doctor`, **Phone setup**의 LAN 화면에서 이유를 보여 줍니다.
 
 `beardr-gateway lan disable`은 LAN 연결을 즉시 끊고 재시작 때 쓸 설정도 지웁니다. 실행 중 네트워크 변경을 감지해 LAN을 끈 경우에도 다시 `yes`로 확인해야 합니다. 링크나 주소가 그대로인 Wi-Fi 로밍은 감지하지 못할 수 있으므로, 다른 네트워크로 옮기기 전에 LAN을 직접 끄세요. macOS에서 LAN을 끈 직후 같은 포트를 열지 못하면 잠시 기다렸다가 다시 시도하세요.
 
-앱 페어링 정보는 `beardr-gateway phone --path lan`으로 발급받으세요. QR을 찍을 수 없다면 `--code`를 붙여 주소, TLS 공개키 지문, 6자리 코드를 표시하세요.
+PC의 herdr에서 **beardr: Phone setup**을 열고 `Same LAN (app only)`을 고르면 앱용 QR을 표시할 수 있습니다. QR을 스캔할 수 없다면 그 pane에 `code`를 입력해 주소, TLS 공개키 지문, 6자리 코드를 확인하세요.
 
 ### 원격 머신 공유
 
 호스트에서 `beardr-gateway machines list`를 실행하면 herdr에 저장한 머신의 공유 상태, 공유 출처와 SSH 준비 조건을 확인할 수 있습니다. `beardr-gateway machines share <이름 또는 ID>`와 `beardr-gateway machines unshare <이름 또는 ID>`로 공유를 켜고 끄세요. 공유를 켜면 **페어링된 모든 기기가 해당 머신의 셸에 접근할 수 있습니다.** 이전 `BEARDR_ALLOWED_MACHINES`로 허용한 머신을 다시 승인해도 상태 파일에 공유를 추가하지 않습니다. 이 허용을 끄려면 이전 설정에서 ID를 빼세요. 공유한 SSH 대상이나 이름 있는 세션이 바뀌면 새 대상을 확인한 뒤 공유를 다시 켜야 합니다.
 
-웹의 **설정 → 원격 머신**에서도 준비 조건을 점검하고 공유를 바꿀 수 있습니다. 공유를 바꾸려면 해당 브라우저에서 Phone setup의 QR을 열어 페어링한 뒤, 호스트에서 `beardr-gateway devices list`로 ID를 찾아 `beardr-gateway devices promote <기기 ID>`를 실행하세요. `demote`는 관리자 표시만 뗍니다. 이 표시는 실수로 설정을 바꾸지 않도록 하는 장치이며 셸 접근을 제한하지 않습니다. [자세한 준비 조건과 이전 설정을 옮기는 방법](docs/gateway-protocol.md#저장-머신-공유)도 확인하세요.
+웹의 **설정 → 원격 머신**에서도 준비 조건을 점검하고 공유를 바꿀 수 있습니다. 공유를 바꾸려면 PC의 herdr에서 **beardr: Phone setup**을 열고, 표시된 QR로 해당 브라우저를 페어링한 뒤, 호스트에서 `beardr-gateway devices list`로 ID를 찾아 `beardr-gateway devices promote <기기 ID>`를 실행하세요. `demote`는 관리자 표시만 뗍니다. 이 표시는 실수로 설정을 바꾸지 않도록 하는 장치이며 셸 접근을 제한하지 않습니다. [자세한 준비 조건과 이전 설정을 옮기는 방법](docs/gateway-protocol.md#저장-머신-공유)도 확인하세요.
 
 연결된 pane에 PNG, JPEG, GIF, WebP 이미지를 첨부하거나 붙여넣을 수 있습니다(최대 32 MiB). 허용된 SSH 머신에서는 원격 pane의 작업 폴더 아래 `.beardr/`에 저장하며, 그곳에 안전하게 저장할 수 없으면 경로를 입력하지 않습니다. 원격 머신의 비대화형 SSH 세션에서 `python3`를 실행할 수 있어야 합니다.
 

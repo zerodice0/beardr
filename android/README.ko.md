@@ -27,7 +27,15 @@ Gradle은 `build-native.sh`를 실행한다. 이 스크립트는 고정 커밋�
 
 ## 호스트 연결과 진단
 
-호스트의 Phone setup에서 QR을 표시하고 앱으로 스캔한다. 호스트에서 발급한 6자리 코드와 경로 없는 HTTPS 주소를 직접 입력해도 연결할 수 있다. 게이트웨이가 앱 인증을 지원해야 한다. 이전 버전에서 연결한 호스트는 게이트웨이를 업데이트한 뒤 새 QR이나 코드로 한 번 다시 페어링한다. 이전 등록이 필요 없으면 호스트의 기기 목록에서 해지한다. 같은 LAN의 호스트는 Android 10 이상에서 연결할 수 있다. LAN용 QR을 스캔하거나, `beardr-gateway phone --path lan --code`가 표시하는 주소, TLS 공개키 지문, 6자리 코드를 직접 입력한다. 게이트웨이를 다시 시작했을 때 같은 네트워크라고 확인되면 LAN이 자동으로 다시 켜지며, 같은 TLS 키를 쓰므로 다시 페어링하지 않아도 된다.
+PC에서 herdr를 실행하고, PC 터미널에서 다음 명령을 실행한다.
+
+```sh
+herdr plugin action invoke phone --plugin io.github.zerodice0.beardr
+```
+
+PC의 herdr 안에 **beardr: Phone setup** 플러그인 pane이 열린다. 이 pane은 앱이나 웹에는 표시되지 않는다. PC에 표시된 QR을 앱으로 스캔한다. QR을 스캔할 수 없다면 pane에 `code`를 입력해 발급받은 6자리 코드와 경로 없는 HTTPS 주소를 앱에 직접 입력한다. 게이트웨이가 앱 인증을 지원해야 한다. 이전 버전에서 연결한 호스트는 게이트웨이를 업데이트한 뒤 새 QR이나 코드로 한 번 다시 페어링한다. 이전 등록이 필요 없으면 호스트의 기기 목록에서 해지한다.
+
+같은 LAN의 호스트는 Android 10 이상에서 연결할 수 있다. **beardr: Phone setup**에서 `Same LAN (app only)`을 고르고 LAN용 QR을 스캔한다. 직접 입력할 때는 pane에 `code`를 입력해 표시된 주소, TLS 공개키 지문, 6자리 코드를 앱에 입력한다. 게이트웨이를 다시 시작했을 때 같은 네트워크라고 확인되면 LAN이 자동으로 다시 켜진다. 같은 TLS 키를 쓰므로 다시 페어링하지 않아도 된다.
 
 ZXing Android Embedded를 선택한 이유는 스캔이 무료이며 기기 안에서 끝나고, Google Play Services나 네트워크가 필요하지 않기 때문이다. Apache-2.0 고지는 APK에 함께 들어간다. 앱은 QR 스캔을 선택했을 때만 카메라 권한을 요청한다.
 

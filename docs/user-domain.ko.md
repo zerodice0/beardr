@@ -2,7 +2,7 @@
 
 사용자 도메인은 기본으로 꺼져 있습니다. 연결을 공개 인터넷에 열면 누구나 인증 엔드포인트에 접근할 수 있습니다. **TLS를 종료하는 프록시는 터미널 출력과 키 입력을 평문으로 읽거나 수정할 수 있습니다.** 신뢰하는 프록시에서만 이 경로를 켜세요.
 
-호스트에서 **Phone setup → Custom domain (advanced)**을 열거나 다음 명령을 실행합니다. 예시의 `example.com`, 소켓 경로와 프록시 계정은 실제 값으로 바꾸세요. 게이트웨이와 프록시는 같은 호스트에서 실행합니다.
+[PC의 herdr에서 **beardr: Phone setup**을 열고](../README.md#phone-setup을-여는-방법) **Custom domain (advanced)**을 고르세요. 터미널에서 설정하려면 다음 명령을 실행하세요. `beardr-gateway`가 `PATH`에 없다면 [플러그인 폴더의 실행 파일 경로](../README.md#phone-setup을-여는-방법)를 사용하세요. 예시의 `example.com`, 소켓 경로와 프록시 계정은 실제 값으로 바꾸세요. 게이트웨이와 프록시는 같은 호스트에서 실행합니다.
 
 ```sh
 beardr-gateway proxy enable https://example.com --proxy-user caddy
@@ -69,7 +69,7 @@ TCP 업스트림을 켰다면 `service: http://127.0.0.1:8080`으로 바꾸세�
 
 ## 연결 확인
 
-프록시를 시작한 뒤 `beardr-gateway doctor`로 설정한 HTTPS 주소를 확인하고, `beardr-gateway phone --path proxy`로 그 경로에 맞는 페어링 QR을 만드세요. 브라우저와 앱 모두 이 주소를 사용합니다. Serve에서 발급받은 쿠키나 앱 토큰은 Proxy에서 사용할 수 없습니다. 이 경로를 끄려면 호스트에서 `beardr-gateway proxy disable`을 실행하세요.
+프록시를 시작한 뒤 `beardr-gateway doctor`로 설정한 HTTPS 주소를 확인하세요. PC의 herdr에서 **beardr: Phone setup**을 열고 **Custom domain (advanced)**을 고르면 그 경로에 맞는 페어링 QR을 표시할 수 있습니다. 브라우저와 앱 모두 이 주소를 사용합니다. Serve에서 발급받은 쿠키나 앱 토큰은 Proxy에서 사용할 수 없습니다. 이 경로를 끄려면 호스트에서 `beardr-gateway proxy disable`을 실행하세요.
 
 공개 경로에서는 직접 입력 코드보다 QR을 먼저 사용하세요. 코드가 열려 있는 동안에는 다른 사람의 실패한 시도도 같은 한도에 포함되므로 코드를 쓰지 못할 수 있습니다. QR에는 이 실패 한도를 적용하지 않습니다.
 

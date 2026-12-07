@@ -1276,9 +1276,9 @@ async fn phone_lan(
     writeln!(output, "LAN: {status}")?;
     let endpoint = match status {
         Status::On(endpoint) | Status::Restored(endpoint) => endpoint,
-        Status::Off(_) if !setup_pane => bail!(
-            "Open Phone setup or run beardr-gateway lan enable <private IPv4> [--port <port>]."
-        ),
+        Status::Off(_) if !setup_pane => {
+            bail!("Open beardr: Phone setup in herdr on your PC and select Same LAN (app only).")
+        }
         Status::Off(_) => {
             let addresses = lan::addresses().context(crate::diagnostic::LAN_NETWORK)?;
             ensure!(!addresses.is_empty(), crate::diagnostic::LAN_ADDRESS);
@@ -1376,7 +1376,7 @@ async fn phone_proxy(
     let setup = match configured {
         Some(setup) => setup,
         None if !setup_pane => bail!(
-            "No proxy path is configured. Open Phone setup or run beardr-gateway proxy enable."
+            "No proxy path is configured. Open beardr: Phone setup in herdr on your PC and select Custom domain (advanced)."
         ),
         None => {
             writeln!(output, "Warning: {}", proxy::RISKS)?;

@@ -14,7 +14,7 @@
 | `proxy_settings_invalid` | 비공개 상태 디렉터리의 권한과 설정을 확인한 뒤 `beardr-gateway proxy enable`로 다시 설정하세요. |
 | `proxy_listener_unavailable` | `beardr-gateway proxy status`와 `gateway.log`에서 업스트림 소켓이나 포트를 열지 못한 원인을 확인하세요. |
 | `proxy_https_probe_failed` | 공개 DNS와 HTTPS 인증서를 확인하세요. 프록시의 업스트림, 실행 UID, 상위 디렉터리 탐색 권한과 `Host`·쿼리 전달을 확인하세요. |
-| `lan_address_unavailable` | 호스트에서 사용할 수 있는 사설 IPv4 주소가 없거나 리스너가 해당 주소를 더는 사용할 수 없습니다. 휴대전화와 같은 LAN에 연결한 뒤 **Phone setup**에 표시된 주소를 선택하세요. |
+| `lan_address_unavailable` | 호스트에서 사용할 수 있는 사설 IPv4 주소가 없거나 리스너가 해당 주소를 더는 사용할 수 없습니다. 휴대전화와 같은 LAN에 연결한 뒤 PC의 herdr에서 **beardr: Phone setup**에 표시된 주소를 선택하세요. |
 | `lan_network_unavailable` | 호스트의 네트워크 인터페이스 또는 IPv4 기본 경로를 읽거나 감시할 수 없습니다. 호스트의 네트워크 상태를 확인한 뒤 LAN을 다시 켜세요. |
 | `lan_listener_unavailable` | 실행 중인 게이트웨이에서 LAN 리스너를 확인할 수 없습니다. `beardr-gateway lan status`를 실행하고 LAN을 지원하는 게이트웨이 버전인지 확인하세요. |
 | `lan_tls_probe_failed` | 호스트에서 리스너에 접속하지 못했거나 TLS 공개키 지문이 맞지 않습니다. `lan status`에서 주소, 포트, 지문을 확인하세요. 호스트에서 접속되더라도 방화벽이나 Wi-Fi 단말 간 연결 차단 때문에 휴대전화에서 연결되지 않을 수 있습니다. |
@@ -41,12 +41,12 @@
 | `tailscale_serve_permission` | 현재 사용자로 Serve를 변경할 수 없습니다. 기존 경로가 HTTPS 확인에 통과하면 경고만 표시합니다. 새 경로가 필요하면 관리자에게 Unix 소켓을 대상으로 Serve를 설정할 권한을 요청하세요. |
 | `tailscale_serve_port_unavailable` | 지정 포트나 기본 후보가 이미 사용 중입니다. 기존 Serve 설정을 확인하거나 `BEARDR_HTTPS_PORT`에 빈 포트를 지정하세요. |
 | `tailscale_funnel_enabled` | 이 게이트웨이를 Funnel로 공개하는 설정이 있습니다. Funnel을 끄고 Tailscale 네트워크 내부에서만 접근할 수 있는 Serve를 사용하세요. |
-| `tailscale_serve_not_configured` | 이 게이트웨이 소켓을 가리키는 Serve 경로가 없습니다. **beardr: Phone setup**에서 경로를 설정하세요. |
-| `tailscale_serve_changed` | 확인하는 동안 Serve 설정이 바뀌었습니다. 현재 설정을 다시 검토한 뒤 **beardr: Phone setup**을 실행하세요. |
-| `tailscale_serve_apply_failed` | Tailscale이 Serve 변경을 적용하지 못했습니다. Serve 설정을 점검한 뒤 **beardr: Phone setup**을 다시 실행하세요. |
+| `tailscale_serve_not_configured` | 이 게이트웨이 소켓을 가리키는 Serve 경로가 없습니다. PC의 herdr에서 **beardr: Phone setup**을 열어 경로를 설정하세요. |
+| `tailscale_serve_changed` | 확인하는 동안 Serve 설정이 바뀌었습니다. 현재 설정을 다시 검토한 뒤 PC의 herdr에서 **beardr: Phone setup**을 다시 여세요. |
+| `tailscale_serve_apply_failed` | Tailscale이 Serve 변경을 적용하지 못했습니다. Serve 설정을 점검한 뒤 PC의 herdr에서 **beardr: Phone setup**을 다시 여세요. |
 | `tailscale_https_probe_failed` | 이 노드의 IP로 보낸 HTTPS 요청이 실패했거나, 응답이 실행 중인 게이트웨이에서 왔는지 확인하지 못했습니다. 출력에 표시된 원인에 따라 Tailscale 연결·접근 규칙, 인증서 또는 Serve 대상을 확인하세요. Tailscale을 사용자 공간 네트워킹(userspace-networking) 모드로 실행하면 호스트가 자기 Tailscale IP에 접속하지 못할 수 있습니다. 처음 설정할 때는 인증서 발급을 기다린 뒤 다시 시도하세요. |
 
-Serve 적용 뒤 HTTPS 확인만 실패했다면 QR이나 직접 입력 코드는 발급하지 않지만, Tailscale에 적용된 Serve 설정은 그대로 남습니다. 수정한 뒤 **beardr: Phone setup**을 다시 열면 기존 경로를 먼저 검사합니다. 추가한 리스너를 지우려면 `tailscale serve status`로 대상을 확인한 다음 해당 포트에만 `tailscale serve --https=<포트> off`를 실행하세요. 다른 리스너까지 지우는 `reset`은 실행하지 마세요.
+Serve 적용 뒤 HTTPS 확인만 실패했다면 QR이나 직접 입력 코드는 발급하지 않지만, Tailscale에 적용된 Serve 설정은 그대로 남습니다. 수정한 뒤 [PC의 herdr에서 **beardr: Phone setup**을 다시 열면](../README.md#phone-setup을-여는-방법) 기존 경로를 먼저 검사합니다. 추가한 리스너를 지우려면 `tailscale serve status`로 대상을 확인한 다음 해당 포트에만 `tailscale serve --https=<포트> off`를 실행하세요. 다른 리스너까지 지우는 `reset`은 실행하지 마세요.
 
 ## 웹 페어링
 
@@ -72,12 +72,12 @@ Android는 성공한 단계를 `dns_ok`, `tcp_ok`, `tls_ok`, `auth_ok`, `version
 
 | 코드 | 뜻과 해결 방법 |
 | --- | --- |
-| `address_invalid` | 호스트 추가 링크의 HTTPS 주소가 잘못되었습니다. Phone setup에 표시된 주소와 비교하세요. |
+| `address_invalid` | 호스트 추가 링크의 HTTPS 주소가 잘못되었습니다. PC의 herdr에서 **beardr: Phone setup**에 표시된 주소와 비교하세요. |
 | `pairing_input_invalid` | 지원하지 않는 QR이거나 카메라를 사용할 수 없습니다. 새 QR 또는 직접 입력 코드를 사용하세요. |
 | `pairing_qr_legacy` | 웹 QR에 구형 6자리 코드가 들어 있습니다. 게이트웨이를 업데이트한 뒤 새 QR을 발급하세요. |
 | `lan_android_version_unsupported` | LAN에는 TLS 1.3을 지원하는 Android 10 이상이 필요합니다. Tailscale이나 사용자 도메인 경로를 쓰세요. |
-| `lan_tls_failed` | LAN의 TLS 1.3 연결을 열지 못했습니다. Phone setup의 주소와 게이트웨이 상태를 확인하세요. |
-| `lan_connection_failed` | LAN 연결이 끊겼거나 열리지 않았습니다. 게이트웨이를 다시 시작해도 같은 네트워크로 확인되면 LAN이 자동으로 다시 켜집니다. 연결되지 않으면 기기와 호스트가 같은 네트워크에 있는지 확인하고, Phone setup에서 LAN 상태를 확인하세요. |
+| `lan_tls_failed` | LAN의 TLS 1.3 연결을 열지 못했습니다. PC의 herdr에서 **beardr: Phone setup**에 표시된 주소와 게이트웨이 상태를 확인하세요. |
+| `lan_connection_failed` | LAN 연결이 끊겼거나 열리지 않았습니다. 게이트웨이를 다시 시작해도 같은 네트워크로 확인되면 LAN이 자동으로 다시 켜집니다. 연결되지 않으면 기기와 호스트가 같은 네트워크에 있는지 확인하고, PC의 herdr에서 **beardr: Phone setup**을 열어 LAN 상태를 확인하세요. |
 | `dns_failed`, `tcp_failed`, `tls_failed` | 각각 주소 해석, 접속, 인증서 확인에 실패했습니다. 주소와 네트워크, 방화벽, 인증서와 기기 시간을 차례로 확인하세요. |
 | `gateway_version_unsupported` | 앱이 기대하는 게이트웨이 응답 형식과 다릅니다. 앱과 게이트웨이 버전을 확인하세요. |
 | `gateway_request_failed`, `connection_failed` | HTTP 교환이 중단되었거나 예상하지 못한 연결 오류가 발생했습니다. 호스트 상태를 확인한 뒤 다시 시도하세요. |
@@ -97,7 +97,7 @@ Android는 성공한 단계를 `dns_ok`, `tcp_ok`, `tls_ok`, `auth_ok`, `version
 | `app_rate_limited` | 앱 인증 요청, 일회용 값 또는 등록 수가 상한에 도달했습니다. `Retry-After` 이후에 다시 시도하세요. 등록 한도가 찼다면 쓰지 않는 기기를 해지하세요. |
 | `app_auth_unavailable` | 게이트웨이 시계 또는 앱 기기 저장소를 사용할 수 없습니다. 호스트에서 UTC, 상태 디렉터리와 쓰기 권한을 확인하세요. |
 | `request_body_timeout` | 게이트웨이가 제한 시간 안에 요청 본문을 받지 못했습니다. 네트워크와 프록시가 요청을 전달하는지 확인하세요. |
-| `tls_pin_mismatch` | LAN TLS 지문이 저장한 값과 다릅니다. Phone setup에서 주소와 지문을 대조하세요. 호스트 키가 바뀌었다면 새 QR로 페어링하세요. |
+| `tls_pin_mismatch` | LAN TLS 지문이 저장한 값과 다릅니다. PC의 herdr에서 **beardr: Phone setup**을 열어 주소와 지문을 대조하세요. 호스트 키가 바뀌었다면 새 QR로 페어링하세요. |
 | `pairing_cookie_missing` | 페어링 응답에 사용할 수 있는 기기 인증 쿠키가 없습니다. 호스트 설정을 확인하세요. |
 | `credential_store_failed` | 기기 저장소에서 자격을 읽거나 쓰거나 삭제할 수 없습니다. 호스트를 다시 페어링하세요. |
 | `herdr_unavailable` | 게이트웨이가 herdr 세션에 연결할 수 없습니다. 호스트에서 herdr가 실행 중인지 확인하세요. |

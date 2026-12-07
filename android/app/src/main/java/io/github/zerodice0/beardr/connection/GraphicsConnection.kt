@@ -114,7 +114,7 @@ internal class GraphicsConnection(private val scope: CoroutineScope, private val
         }
         if (target?.gateway?.isLan == true && code == 1001 && reason == "gateway-stopping") {
             attached = false
-            status("LAN 연결이 종료됐습니다. Phone setup에서 LAN을 다시 켜세요.")
+            status("LAN 연결이 종료됐습니다. PC의 herdr에서 beardr: Phone setup을 열어 LAN을 다시 켜세요.")
             return
         }
         if (failure?.code in setOf("unauthenticated", "device_key_unavailable", "app_auth_unsupported",

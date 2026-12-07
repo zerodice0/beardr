@@ -12,6 +12,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -39,7 +40,7 @@ import io.github.zerodice0.beardr.connection.PairingInput
 import io.github.zerodice0.beardr.diagnostics.Diagnostic
 import io.github.zerodice0.beardr.diagnostics.Stage
 
-internal const val ExternalWarning = "외부에서 받은 주소입니다. 호스트의 Phone setup에 표시된 주소와 같을 때만 계속하세요."
+internal const val ExternalWarning = "외부에서 받은 주소입니다. PC의 herdr에서 beardr: Phone setup에 표시된 주소와 같을 때만 계속하세요."
 
 @Composable
 internal fun Entry(title: String, content: @Composable ColumnScope.() -> Unit) {
@@ -102,7 +103,7 @@ internal fun HostList(hosts: List<HostIdentity>, connect: (HostIdentity) -> Unit
 internal fun HostAdd(first: Boolean, prefill: HostIdentity?, scan: () -> Unit, manual: () -> Unit,
     help: () -> Unit, demo: () -> Unit, back: () -> Unit, privacyPolicy: (() -> Unit)?, notice: @Composable () -> Unit) {
     val body: @Composable ColumnScope.() -> Unit = {
-        Copy("호스트의 Phone setup에 표시된 QR을 스캔하거나 주소와 직접 입력 코드를 입력하세요.", color = Ink.dim)
+        Copy("PC의 herdr에서 beardr: Phone setup을 열어 QR을 표시하세요. QR을 스캔하거나 주소와 직접 입력 코드를 입력하세요.", color = Ink.dim)
         if (prefill != null) {
             Copy(ExternalWarning, color = Ink.amber)
             Copy(prefill.origin, size = 12, mono = true)
@@ -146,7 +147,7 @@ internal fun ManualPair(prefill: HostIdentity?, external: Boolean, confirm: (Pai
             keyboard = KeyboardOptions(keyboardType = KeyboardType.Ascii))
         Field("6자리 코드", code, { code = it; failed = false }, error = failed, mono = true,
             keyboard = KeyboardOptions(keyboardType = KeyboardType.NumberPassword), transform = PasswordVisualTransformation())
-        if (failed) Notice("pairing_input_invalid", "Phone setup의 HTTPS 주소와 6자리 코드를 확인하세요. LAN은 소문자 16진수 64자로 된 지문도 필요합니다.")
+        if (failed) Notice("pairing_input_invalid", "PC의 herdr에서 beardr: Phone setup에 표시된 HTTPS 주소와 6자리 코드를 확인하세요. LAN은 소문자 16진수 64자로 된 지문도 필요합니다.")
         Action("주소 확인", Modifier.fillMaxWidth(), primary = true) {
             val input = Pairing.manual(address, code, external, fingerprint.takeIf { lan && it.isNotBlank() })
             if (input == null) failed = true
@@ -163,7 +164,7 @@ internal fun ConfirmPair(pair: PairingInput, proceed: () -> Unit, back: () -> Un
     if (pair.external) Copy(ExternalWarning, color = Ink.amber)
     if (pin == null) Copy("연결할 때 Android에서 HTTPS 인증서를 확인합니다.", size = 12, color = Ink.dim)
     else {
-        Copy("LAN TLS 공개키 지문 (SPKI SHA-256). Phone setup에 표시된 지문과 비교하세요.", size = 12, color = Ink.dim)
+        Copy("LAN TLS 공개키 지문 (SPKI SHA-256). PC의 herdr에서 beardr: Phone setup에 표시된 지문과 비교하세요.", size = 12, color = Ink.dim)
         Copy(pin, size = 12, color = Ink.dim, mono = true)
     }
     val needsCheck = pair.external || pin != null
@@ -177,7 +178,7 @@ internal fun LanAddressForm(host: HostIdentity, cancel: () -> Unit, confirm: (Ho
     var address by remember(host) { mutableStateOf(host.origin) }
     var failed by remember { mutableStateOf(false) }
     Heading("LAN 주소 변경", 15)
-    Copy("Phone setup의 새 주소를 입력하세요. 저장한 공개키 지문은 바꾸지 않습니다.", color = Ink.dim)
+    Copy("PC의 herdr에서 beardr: Phone setup에 표시된 새 주소를 입력하세요. 저장한 공개키 지문은 바꾸지 않습니다.", color = Ink.dim)
     Field("새 HTTPS 게이트웨이 주소", address, { address = it; failed = false }, error = failed,
         keyboard = KeyboardOptions(keyboardType = KeyboardType.Uri))
     if (failed) Notice("address_invalid", "기존 주소와 다른 사설 IPv4 HTTPS 주소를 입력하세요.")
@@ -207,8 +208,10 @@ internal fun CheckLine(label: String, checked: Boolean, change: (Boolean) -> Uni
 internal fun Install(back: () -> Unit) = Page("설치 안내", back) {
     val context = LocalContext.current
     val link = stringResource(R.string.host_install_readme_url)
-    Copy(stringResource(R.string.host_install_steps), color = Ink.dim, mono = true,
-        modifier = Modifier.fillMaxWidth().background(Ink.screen, RoundedCornerShape(6.dp)).padding(12.dp))
+    SelectionContainer {
+        Copy(stringResource(R.string.host_install_steps), color = Ink.dim, mono = true,
+            modifier = Modifier.fillMaxWidth().background(Ink.screen, RoundedCornerShape(6.dp)).padding(12.dp))
+    }
     Copy(stringResource(R.string.host_install_readme_note), color = Ink.dim)
     Action(stringResource(R.string.host_install_readme_button), outline = true) {
         try { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link))) }

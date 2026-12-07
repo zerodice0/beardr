@@ -173,4 +173,4 @@ for bundle in "$install_dir"/bundle.????????; do
         *) rm -rf "$bundle" || printf 'beardr: Could not remove retired bundle: %s\n' "$bundle" >&2 ;;
     esac
 done
-printf 'beardr: Installed %s (%s, %s). Open beardr: Phone setup in herdr to continue.\n' "$tag" "$target" "$method"
+printf 'beardr: Installed %s (%s, %s). Run this in a terminal on your PC while herdr is running to open beardr: Phone setup in herdr:\nherdr plugin action invoke phone --plugin io.github.zerodice0.beardr\n' "$tag" "$target" "$method"
