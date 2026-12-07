@@ -130,6 +130,10 @@ async fn phone_confirms_starts_applies_then_verifies_before_issuing_and_revoking
                     control_events.lock().unwrap().push("qr");
                     QR
                 }
+                cmd if cmd == format!("code https://{HOST}") => {
+                    control_events.lock().unwrap().push("code");
+                    "012345"
+                }
                 cmd if cmd == format!("qr-revoke {QR}") => {
                     control_events.lock().unwrap().push("revoke");
                     "ok"
@@ -175,6 +179,12 @@ async fn phone_confirms_starts_applies_then_verifies_before_issuing_and_revoking
         ),
         ("\n", true, vec!["start", "verify", "qr", "revoke"], false),
         (
+            "cod\nCODE\n\n",
+            true,
+            vec!["start", "verify", "qr", "code", "revoke"],
+            false,
+        ),
+        (
             "yes\n\n",
             true,
             vec!["check-prefs", "start", "apply", "verify", "qr", "revoke"],
@@ -214,6 +224,11 @@ async fn phone_confirms_starts_applies_then_verifies_before_issuing_and_revoking
             output.contains("Scan this QR code"),
             expected.contains(&"qr")
         );
+        if expected.contains(&"code") {
+            assert!(output.contains("Unrecognized input. Type code or press Enter."));
+            assert!(output.contains("Manual entry code: 012345"));
+            assert!(output.contains("Press Enter to close.") && input.is_empty());
+        }
         if answers.starts_with("no") {
             assert!(output.contains("No Serve settings changed.\nPress Enter to close."));
             assert!(input.is_empty());

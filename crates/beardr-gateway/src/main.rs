@@ -753,7 +753,11 @@ async fn main() -> Result<()> {
         } else {
             err
         }
-    })?;
+    });
+    if command == "phone-setup" {
+        return plugin::phone_setup(config).await;
+    }
+    let config = config?;
     match command.as_str() {
         "run" => run(config).await,
         "start" => {
@@ -790,7 +794,6 @@ async fn main() -> Result<()> {
             Ok(())
         }
         "phone" => plugin::phone(&config, manual_code, false, phone_path).await,
-        "phone-setup" => plugin::phone_setup(&config).await,
         "machines" => machine_cli::machines(&config, env::args().skip(2)).await,
         "devices" => machine_cli::devices(&config, env::args().skip(2)).await,
         "proxy" => proxy::cli(&config, env::args().skip(2)).await,

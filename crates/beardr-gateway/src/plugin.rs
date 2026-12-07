@@ -564,8 +564,11 @@ fn configure_free_port(mut value: Value, host_port: &str, port: u16, target: &st
     value
 }
 
-pub async fn phone_setup(config: &Config) -> Result<()> {
-    let result = phone(config, false, true, None).await;
+pub async fn phone_setup(config: Result<Config>) -> Result<()> {
+    let result = match config {
+        Ok(config) => phone(&config, false, true, None).await,
+        Err(error) => Err(error),
+    };
     if let Err(err) = &result {
         eprintln!("Phone setup did not complete: {err:#}");
         if io::stdin().is_terminal() {
@@ -1335,15 +1338,7 @@ async fn phone_lan(
             "Scan with the beardr app within 10 minutes. The QR code can only be used once."
         )?;
         if setup_pane {
-            let answer = prompt(
-                input,
-                output,
-                "Type code for manual entry, or press Enter to close and revoke this QR: ",
-            )?;
-            if answer.trim() == "code" {
-                print_manual_code(config, output, &scope, "lan-").await?;
-                prompt(input, output, "Press Enter to close. ")?;
-            }
+            offer_manual_code(config, input, output, &scope, "lan-").await?;
         } else {
             writeln!(
                 output,
@@ -1462,15 +1457,7 @@ async fn show_pairing(
             "Scan this QR code within 10 minutes. It can only be used once."
         )?;
         if setup_pane {
-            let answer = prompt(
-                input,
-                output,
-                "Type code for manual entry, or press Enter to close and revoke this QR: ",
-            )?;
-            if answer.trim() == "code" {
-                print_manual_code(config, output, url, prefix).await?;
-                prompt(input, output, "Press Enter to close. ")?;
-            }
+            offer_manual_code(config, input, output, url, prefix).await?;
         } else {
             writeln!(
                 output,
@@ -1506,6 +1493,32 @@ fn write_pairing_qr(output: &mut impl Write, payload: impl AsRef<[u8]>) -> Resul
         writeln!(output, "\x1b[0;38;2;0;0;0;48;2;255;255;255m{row}\x1b[0m")?;
     }
     Ok(())
+}
+
+async fn offer_manual_code(
+    config: &Config,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+    scope: &str,
+    prefix: &str,
+) -> Result<()> {
+    loop {
+        let answer = prompt(
+            input,
+            output,
+            "Type code for manual entry, or press Enter to close and revoke this QR: ",
+        )?;
+        let answer = answer.trim();
+        if answer.is_empty() {
+            return Ok(());
+        }
+        if answer.eq_ignore_ascii_case("code") {
+            print_manual_code(config, output, scope, prefix).await?;
+            prompt(input, output, "Press Enter to close. ")?;
+            return Ok(());
+        }
+        writeln!(output, "Unrecognized input. Type code or press Enter.")?;
+    }
 }
 
 async fn print_manual_code(
