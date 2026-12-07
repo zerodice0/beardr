@@ -61,23 +61,29 @@ class IdentityStore(context: Context) : CredentialStore {
         val saved = JSONObject().put("origin", host.origin).put("fingerprint", host.fingerprint)
             .put("version", "app-v1").put("hostId", credential.hostId)
             .put("iv", base64.encodeToString(iv)).put("ciphertext", base64.encodeToString(encrypted))
-        val target = file(host)
+        write(file(host), saved)
+    }
+
+    private fun write(target: AtomicFile, saved: JSONObject) {
+        val bytes = saved.toString().encodeToByteArray()
         val stream = target.startWrite()
         try {
-            stream.write(saved.toString().toByteArray())
+            stream.write(bytes)
             target.finishWrite(stream)
         } catch (error: Exception) {
             target.failWrite(stream)
             throw error
         }
+        // AtomicFile can log a failed rename without throwing. Verify the committed file.
+        check(target.readFully().contentEquals(bytes))
     }
 
     @Synchronized override fun load(host: HostIdentity): StoredCredential? {
         val target = file(host)
         if (!target.baseFile.exists()) return null
         val saved = read(target)
-        check(saved.getString("origin") == host.origin && saved.optString("fingerprint").ifEmpty { null } == host.fingerprint)
-        if (!saved.has("version")) return StoredCredential.Legacy
+        legacyMarker(host, saved)?.let { write(target, it); return StoredCredential.Legacy }
+        if (saved.optString("version") == LEGACY_REMOVED) return StoredCredential.Legacy
         check(saved.getString("version") == "app-v1")
         val hostId = saved.getString("hostId")
         check(hostId.matches(Regex("[a-f0-9]{32}")))
@@ -96,7 +102,7 @@ class IdentityStore(context: Context) : CredentialStore {
         file.delete()
         check(!file.baseFile.exists())
         // A damaged record must still be removable; never delete a key using unauthenticated metadata.
-        credential?.let { runCatching { DeviceSigningKey(it.hostId, allowCreate = false).delete() } }
+        credential?.let { runCatching { DeviceSigningKey(it.hostId).delete() } }
         if (lastPane.getString("gateway", null) == CredentialCipher.id(host)) lastPane.edit().clear().apply()
     }
 
@@ -115,11 +121,25 @@ class IdentityStore(context: Context) : CredentialStore {
 
     @Synchronized fun cleanSpikeCredentials() {
         AtomicFile(File(noBackup, "gateway-session.json")).delete()
+        for (host in hosts()) runCatching {
+            val target = file(host)
+            legacyMarker(host, read(target))?.let { write(target, it) }
+        }
         val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        if (keyStore.containsAlias("beardr-gateway-session-v1")) keyStore.deleteEntry("beardr-gateway-session-v1")
+        listOf("beardr-gateway-session-v1", "beardr-device-ec-v1").forEach { alias ->
+            if (keyStore.containsAlias(alias)) keyStore.deleteEntry(alias)
+        }
     }
 
     @Synchronized fun hosts(): List<HostIdentity> = storedHosts(directory) { read(AtomicFile(it)) }
+}
+
+private const val LEGACY_REMOVED = "legacy-removed"
+
+internal fun legacyMarker(host: HostIdentity, saved: JSONObject): JSONObject? {
+    check(saved.getString("origin") == host.origin && saved.optString("fingerprint").ifEmpty { null } == host.fingerprint)
+    if (saved.has("version")) return null
+    return JSONObject().put("origin", host.origin).put("fingerprint", host.fingerprint).put("version", LEGACY_REMOVED)
 }
 
 internal fun storedHosts(directory: File, read: (File) -> JSONObject): List<HostIdentity> =

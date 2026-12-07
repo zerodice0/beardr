@@ -21,6 +21,8 @@ internal class TestDeviceKeys {
     var newKeys = 0
         private set
 
+    @Synchronized fun contains(hostId: String) = identities.containsKey(hostId)
+
     @Synchronized fun signer(hostId: String, create: Boolean): DeviceSigner {
         val key = identities[hostId] ?: run {
             check(create)
@@ -42,7 +44,14 @@ internal class TestDeviceKeys {
 internal class TestCredentialStore(keys: TestDeviceKeys) : CredentialStore {
     var credential: StoredCredential? = StoredCredential.App(TEST_HOST_ID, TEST_DEVICE,
         AppSignature.keyId(keys.signer(TEST_HOST_ID, false).publicKey()), TEST_TOKEN)
-    override fun save(host: HostIdentity, credential: StoredCredential.App) { this.credential = credential }
+    var saveFailure: Exception? = null
+    var lastAttempt: StoredCredential.App? = null
+        private set
+    override fun save(host: HostIdentity, credential: StoredCredential.App) {
+        lastAttempt = credential
+        saveFailure?.let { throw it }
+        this.credential = credential
+    }
     override fun load(host: HostIdentity) = credential
 }
 

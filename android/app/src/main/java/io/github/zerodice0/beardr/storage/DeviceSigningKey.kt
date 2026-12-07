@@ -18,7 +18,7 @@ interface DeviceSigner {
     fun delete() = Unit
 }
 
-internal class DeviceSigningKey(hostId: String, private val allowCreate: Boolean) : DeviceSigner {
+internal class DeviceSigningKey(hostId: String) : DeviceSigner {
     private val alias = "beardr-device-ec-v2-$hostId"
 
     init { require(hostId.matches(Regex("[a-f0-9]{32}"))) }
@@ -31,12 +31,21 @@ internal class DeviceSigningKey(hostId: String, private val allowCreate: Boolean
 
     @Synchronized override fun sign(message: ByteArray): ByteArray = signDeviceMessage(entry().privateKey, message)
 
-    private fun entry(): KeyStore.PrivateKeyEntry {
-        val store = keyStore()
-        (store.getEntry(alias, null) as? KeyStore.PrivateKeyEntry)?.let { return it }
-        check(allowCreate)
-        generateWithStrongBoxFallback(Build.VERSION.SDK_INT >= 28, ::generate)
-        return keyStore().getEntry(alias, null) as KeyStore.PrivateKeyEntry
+    private fun entry(): KeyStore.PrivateKeyEntry =
+        checkNotNull(keyStore().getEntry(alias, null) as? KeyStore.PrivateKeyEntry)
+
+    companion object {
+        fun create(hostId: String): DeviceSigningKey {
+            val key = DeviceSigningKey(hostId)
+            check(!key.keyStore().containsAlias(key.alias))
+            try {
+                generateWithStrongBoxFallback(Build.VERSION.SDK_INT >= 28, key::generate)
+            } catch (error: Exception) {
+                runCatching { key.delete() }
+                throw error
+            }
+            return key
+        }
     }
 
     private fun generate(strongBox: Boolean) {

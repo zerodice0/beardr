@@ -117,7 +117,10 @@ internal class GraphicsConnection(private val scope: CoroutineScope, private val
             status(requireNotNull(failure).guidance)
             return
         }
-        status(failure?.guidance ?: "인라인 이미지에 다시 연결하는 중입니다. 화면 글자는 계속 볼 수 있습니다.")
+        status(if (failure?.code in setOf("app_auth_unavailable", "app_nonce_invalid", "app_clock_skew",
+                "app_rate_limited", "identity_rate_limited", "rate_limited", "invalid_app_request",
+                "invalid_device_key", "app_body_digest_mismatch")) requireNotNull(failure).guidance
+            else "인라인 이미지에 다시 연결하는 중입니다. 화면 글자는 계속 볼 수 있습니다.")
         val retryAfter = failure?.retryAfterSeconds?.coerceAtMost(Long.MAX_VALUE / 1_000)?.times(1_000) ?: 0L
         open(maxOf(backoff, retryAfter))
         backoff = (backoff * 2).coerceAtMost(8000)

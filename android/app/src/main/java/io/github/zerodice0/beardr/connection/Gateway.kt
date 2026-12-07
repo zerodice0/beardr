@@ -85,8 +85,15 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
         }).build()
         return checked.newBuilder().addInterceptor { chain ->
             val request = chain.request()
-            if (request.tag(SignedWrite::class.java) == null || request.header("Signature") != null) chain.proceed(request)
-            else auth.execute(request, { challenge -> send(checked, challenge) }, chain::proceed)
+            try {
+                if (request.tag(SignedWrite::class.java) == null || request.header("Signature") != null) chain.proceed(request)
+                else auth.execute(request, { challenge -> send(checked, challenge) }, chain::proceed)
+            } catch (error: IOException) {
+                throw error
+            } catch (_: Exception) {
+                // OkHttp rethrows non-I/O interceptor failures on its dispatcher. Do not include request data in the error.
+                throw GatewayFailure("invalid_app_request", "앱 인증 요청을 준비하지 못했습니다. 앱과 게이트웨이 버전을 확인하세요.")
+            }
         }.build()
     }
 
@@ -220,6 +227,9 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
         }
     }
 
+    // OkHttp 4.12 WebSockets bypass SignedWrite's event hook and the HTTP network interceptor.
+    // The gateway does not send Retry-After: 0 on 503. If a proxy adds it, OkHttp may resend the
+    // upgrade once, but the gateway accepts its nonce at most once. Recheck this on OkHttp upgrades.
     suspend fun attach(pane: Pane, cols: Int, rows: Int, callbacks: Session.Callbacks, takeOver: Boolean = false): Session {
         check(!closed.get())
         return Session(pane, cols, rows, callbacks, takeOver).also { it.start(http, builder("/api/ws").authenticated()) }
@@ -326,7 +336,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                         require(snapshotSeen)
                         ready = true
                         resize(cols, rows)
-                        token = msg.optString("imageToken").takeIf { it.length == 32 }
+                        token = msg.optString("imageToken").takeIf { AppSignature.hex(it, 32) }
                         callbacks.status("WS_READY", "연결됨")
                         callbacks.inputReady(token != null)
                     }
@@ -578,6 +588,7 @@ private fun responseFailure(response: Response, stage: Stage): GatewayFailure {
         "app_auth_unavailable" -> failure(code, AUTH_UNAVAILABLE)
         "image_too_large" -> failure(code, "이미지는 32 MiB 이하만 보낼 수 있습니다.")
         "invalid_image_format" -> failure(code, "지원하지 않는 이미지 형식입니다.")
+        "image_prefix_pending" -> failure(code, "터미널 입력을 마친 뒤 이미지를 다시 첨부하세요.")
         "app_rate_limited", "rate_limited", "identity_rate_limited" -> {
             val seconds = response.headers("Retry-After").singleOrNull()?.toLongOrNull()?.takeIf { it > 0 }
             GatewayFailure(code, "요청이 너무 많습니다. ${seconds?.let { "${it}초" } ?: "잠시"} 뒤 다시 시도하세요.",

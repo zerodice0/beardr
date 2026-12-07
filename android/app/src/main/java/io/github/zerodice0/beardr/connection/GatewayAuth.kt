@@ -10,7 +10,6 @@ import io.github.zerodice0.beardr.storage.toHex
 import java.io.IOException
 import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicBoolean
-import okhttp3.Call
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
@@ -51,7 +50,9 @@ internal class SignedWrite {
 internal class SignedGatewayAuth(
     private val host: HostIdentity,
     private val store: CredentialStore,
-    private val signer: (hostId: String, create: Boolean) -> DeviceSigner = ::DeviceSigningKey,
+    private val signer: (hostId: String, create: Boolean) -> DeviceSigner = { hostId, create ->
+        if (create) DeviceSigningKey.create(hostId) else DeviceSigningKey(hostId)
+    },
     private val elapsed: () -> Long = SystemClock::elapsedRealtime,
     private val wallSeconds: () -> Long = { System.currentTimeMillis() / 1000 },
 ) : GatewayAuth {
@@ -106,13 +107,14 @@ internal class SignedGatewayAuth(
             }
             result.use {
                 expectResponse(it, Stage.AUTH)
-                if (it.code != 201 || it.headers("Set-Cookie").isNotEmpty()) throw appUnsupported(it.code)
-                val body = try { authJson(it) } catch (failure: GatewayFailure) { throw failure }
-                    catch (_: IOException) { throw pairingUnknown() }
-                val deviceId = body.opt("device_id") as? String ?: throw appUnsupported(it.code)
-                val token = body.opt("token") as? String ?: throw appUnsupported(it.code)
+                if (it.code != 201) throw appUnsupported(it.code)
+                // A 201 may have consumed the secret and created a registration even if its receipt is unusable.
+                if (it.headers("Set-Cookie").isNotEmpty()) throw pairingUnknown(it.code)
+                val body = try { authJson(it) } catch (_: IOException) { throw pairingUnknown(it.code) }
+                val deviceId = body.opt("device_id") as? String ?: throw pairingUnknown(it.code)
+                val token = body.opt("token") as? String ?: throw pairingUnknown(it.code)
                 if (!AppSignature.hex(deviceId, 32) || !AppSignature.hex(token, 64) || body.opt("idle_timeout_seconds") != 7_776_000) {
-                    throw appUnsupported(it.code)
+                    throw pairingUnknown(it.code)
                 }
                 val credential = StoredCredential.App(identity.hostId, deviceId, identity.keyId, token)
                 storage(afterPair = true) { store.save(host, credential) }
@@ -227,6 +229,7 @@ internal class SignedGatewayAuth(
         val builder = request.newBuilder().header("Beardr-Origin", host.origin).header("Beardr-Host-Id", identity.hostId)
             .header("Content-Digest", digest)
         payload?.type?.let { builder.header("Content-Type", it) }
+        // OkHttp 4.12 does not redact Authorization in Request.toString(); never log signed requests.
         token?.let { builder.header("Authorization", "Beardr $it") }
         val created = synchronized(lock) { correction?.let { it.seconds + (elapsed() - it.received) / 1000 } ?: wallSeconds() }
         val canonical = AppSignature.canonical(request.method, target, builder.build().headers, created, nonce, identity.keyId)
@@ -284,8 +287,8 @@ internal class SignedGatewayAuth(
         val extra = if (afterPair) " 발급된 등록이 있다면 호스트의 기기 목록에서 해지하세요." else ""
         throw GatewayFailure("credential_store_failed", "기기 인증 정보를 열거나 저장하지 못했습니다. 새 QR이나 코드로 페어링하세요.$extra")
     }
-    private fun pairingUnknown() = GatewayFailure("pairing_result_unknown",
-        "페어링 결과를 확인하지 못했습니다. 호스트의 기기 목록에서 발급된 등록을 해지하고 새 QR이나 코드를 사용하세요.")
+    private fun pairingUnknown(status: Int? = null) = GatewayFailure("pairing_result_unknown",
+        "페어링 결과를 확인하지 못했습니다. 호스트의 기기 목록에서 발급된 등록을 해지하고 새 QR이나 코드를 사용하세요.", status)
 
     private companion object { const val NONCE_MS = 60_000L }
 }

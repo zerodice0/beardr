@@ -55,6 +55,16 @@ class AppSignatureTest {
     }
 
     @Test fun mutationsFailProfileChecksOrNoLongerMatchSignedBytes() {
+        fun accepted(method: String, target: String, headers: Headers, bodyBase64: String): Boolean {
+            val signed = canonical(method, target, headers)
+            val signature = headers.values("signature").single()
+            require(signature.startsWith("beardr=:") && signature.endsWith(":"))
+            val body = decode(bodyBase64)
+            return signed.input == headers["signature-input"] && AppSignature.digest(body.toByteString()) == headers["content-digest"] &&
+                verifies(signed.message, AppSignature.rawToDer(decode(signature.removePrefix("beardr=:").dropLast(1))))
+        }
+        for ((id, row) in valid) assertTrue(id, accepted(row.getString("method"), row.getString("target"),
+            headers(row).build(), row.getString("body_base64")))
         for (mutation in rows("reject")) {
             val row = valid.getValue(mutation.getString("from"))
             val fields = headers(row)
@@ -64,17 +74,12 @@ class AppSignatureTest {
                 val value = update.getString(1)
                 if (set) fields.set(name, value) else fields.add(name, value)
             }
-            val headers = fields.build()
-            val accepted = runCatching {
-                val signed = canonical(mutation.optString("method", row.getString("method")),
-                    mutation.optString("target", row.getString("target")), headers)
-                val signature = headers.values("signature").single()
-                require(signature.startsWith("beardr=:") && signature.endsWith(":"))
-                val body = decode(mutation.optString("body_base64", row.getString("body_base64")))
-                signed.input == headers["signature-input"] && AppSignature.digest(body.toByteString()) == headers["content-digest"] &&
-                    verifies(signed.message, AppSignature.rawToDer(decode(signature.removePrefix("beardr=:").dropLast(1))))
+            val matches = runCatching {
+                accepted(mutation.optString("method", row.getString("method")),
+                    mutation.optString("target", row.getString("target")), fields.build(),
+                    mutation.optString("body_base64", row.getString("body_base64")))
             }.getOrDefault(false)
-            assertFalse(mutation.getString("id"), accepted)
+            assertFalse(mutation.getString("id"), matches)
         }
         for (row in rows("reject_der")) {
             assertThrows(row.getString("id"), IllegalArgumentException::class.java) {

@@ -13,6 +13,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -30,12 +31,13 @@ import org.junit.Test
 class GatewayTest {
     private class Fixture(val server: MockWebServer, cert: HeldCertificate) {
         val host = HostIdentity.parse(server.url("/").toString().trimEnd('/').replace("http:", "https:"))!!
-        private val keys = TestDeviceKeys()
-        private val store = TestCredentialStore(keys)
+        val keys = TestDeviceKeys()
+        val store = TestCredentialStore(keys)
         val auth = SignedGatewayAuth(host, store, keys::signer, elapsed = { 0 }, wallSeconds = { 1_700_000_000 })
         private val trusted = HandshakeCertificates.Builder().addTrustedCertificate(cert.certificate).build()
-        val gateway = Gateway(host, auth, OkHttpClient.Builder()
+        fun gatewayWith(auth: GatewayAuth) = Gateway(host, auth, OkHttpClient.Builder()
             .sslSocketFactory(trusted.sslSocketFactory(), trusted.trustManager).build())
+        val gateway = gatewayWith(auth)
         private val count = AtomicInteger()
         val challengeOverrides = LinkedBlockingQueue<MockResponse>()
 
@@ -94,6 +96,57 @@ class GatewayTest {
             assertEquals(value, body.getString(field))
             assertFalse(body.has(if (field == "code") "secret" else "code"))
             assertEquals("Beardr $TEST_TOKEN", takeProtected()!!.getHeader("Authorization"))
+        }
+    }
+
+    @Test fun unusablePairingReceiptWarnsThatDeviceMayStillBeRegistered() = Fixture.run {
+        next("""{"device_id":"$TEST_DEVICE","token":"invalid"}""", 201)
+        val previous = store.credential
+        val input = Pairing.manual(host.origin, "012345")!!
+        val result = runCatching { gateway.list(input) {} }.exceptionOrNull() as GatewayFailure
+        assertEquals("pairing_result_unknown", result.code)
+        assertEquals(201, result.httpStatus)
+        assertTrue(result.guidance.contains("기기 목록에서 발급된 등록을 해지"))
+        val request = requireNotNull(takeProtected())
+        assertEquals(AppSignature.PAIR, request.path)
+        assertFalse(keys.contains(requireNotNull(request.getHeader("Beardr-Host-Id"))))
+        assertSame(previous, store.credential)
+        assertNull(store.lastAttempt)
+    }
+
+    @Test fun pairingSaveFailureWarnsToRevokeAndDropsOnlyTheNewKey() = Fixture.run {
+        nextPair()
+        val previous = store.credential
+        store.saveFailure = IOException("Test write failure")
+        val input = Pairing.manual(host.origin, "012345")!!
+        val result = runCatching { gateway.list(input) {} }.exceptionOrNull() as GatewayFailure
+        assertEquals("credential_store_failed", result.code)
+        assertTrue(result.guidance.contains("호스트의 기기 목록에서 해지"))
+        val request = requireNotNull(takeProtected())
+        assertEquals(AppSignature.PAIR, request.path)
+        val attempted = requireNotNull(store.lastAttempt)
+        assertEquals(request.getHeader("Beardr-Host-Id"), attempted.hostId)
+        assertFalse(keys.contains(attempted.hostId))
+        assertTrue(keys.contains(TEST_HOST_ID))
+        assertSame(previous, store.credential)
+    }
+
+    @Test fun asynchronousSigningExceptionIsDeliveredAsAnIoFailure() = Fixture.run {
+        val broken = object : GatewayAuth by auth {
+            override fun execute(request: Request, send: (Request) -> Response, proceed: (Request) -> Response): Response {
+                throw IllegalArgumentException("fixture private detail")
+            }
+        }
+        gatewayWith(broken).use { client ->
+            val failures = LinkedBlockingQueue<Throwable>()
+            client.graphics(object : WebSocketListener() {
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) { failures.add(t) }
+            })
+            val failure = failures.poll(2, SECONDS) as GatewayFailure
+            assertEquals("invalid_app_request", failure.code)
+            assertNull(failure.cause)
+            assertFalse(failure.guidance.contains("fixture private detail"))
+            assertEquals(0, server.requestCount)
         }
     }
 
@@ -330,6 +383,30 @@ class GatewayTest {
                 assertTrue(upload.await())
                 assertEquals("next", frames.poll(2, SECONDS)?.getString("data"))
             }
+        }
+    }
+
+    @Test fun imagePrefixConflictKeepsTheInputGuidance() = Fixture.run {
+        val ready = CountDownLatch(1)
+        server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                if (JSONObject(text).getString("type") != "attach") return
+                webSocket.send("""{"type":"snapshot","data":"","offset":0}""")
+                webSocket.send("""{"type":"input-ready","imageToken":"${"c".repeat(32)}"}""")
+            }
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
+        }))
+        next("""{"error":{"code":"image_prefix_pending"}}""", 409)
+        val pane = Pane("local", "t1", "test", "w1:p1")
+        gateway.attach(pane, 80, 24, object : Gateway.Session.Callbacks {
+            override fun output(bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) { consume() }
+            override fun status(code: String, guidance: String) = Unit
+            override fun inputReady(canAttachImage: Boolean) { if (canAttachImage) ready.countDown() }
+        }).use { session ->
+            assertTrue(ready.await(2, SECONDS))
+            val failure = runCatching { gateway.attachImage(pane, session, byteArrayOf(1, 2, 3)) }.exceptionOrNull() as GatewayFailure
+            assertEquals("image_prefix_pending", failure.code)
+            assertEquals("터미널 입력을 마친 뒤 이미지를 다시 첨부하세요.", failure.guidance)
         }
     }
 
