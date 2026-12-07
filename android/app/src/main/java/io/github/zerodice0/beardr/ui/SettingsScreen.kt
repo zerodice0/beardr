@@ -18,7 +18,12 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import io.github.zerodice0.beardr.connection.HostIdentity
 import io.github.zerodice0.beardr.connection.Pane
+import io.github.zerodice0.beardr.push.PushStatus
+import io.github.zerodice0.beardr.storage.CredentialCipher
+import java.text.DateFormat
+import java.util.Date
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -180,7 +185,9 @@ internal fun chordCaption(chord: String): String {
 internal fun SettingsScreen(keys: KeyPreferences, pane: Pane?, available: Boolean, consent: CrashConsent,
     changeConsent: (CrashConsent) -> Unit, licenses: () -> Unit, share: () -> Unit, back: () -> Unit,
     notice: @Composable () -> Unit, inlineImages: Boolean, graphicsMessage: String, changeImages: (Boolean) -> Unit,
-    bindings: PiBindings, bindingPath: String, reloadBindings: ((String) -> Unit)?) {
+    bindings: PiBindings, bindingPath: String, reloadBindings: ((String) -> Unit)?, pushCompiled: Boolean, pushAvailable: Boolean,
+    pushPermitted: Boolean, pushStatus: Map<String, PushStatus>, pushHosts: List<HostIdentity>, pushBusy: Boolean,
+    changePush: (HostIdentity, Boolean) -> Unit) {
     var imageDetails by remember { mutableStateOf(false) }
     var profile by remember(pane) { mutableStateOf(KeyProfile.forPane(pane)) }
     var editor by remember { mutableStateOf(false) }
@@ -215,6 +222,30 @@ internal fun SettingsScreen(keys: KeyPreferences, pane: Pane?, available: Boolea
             }
         }
         Seam()
+        Section("알림") {
+            when {
+                !pushCompiled -> Copy("이 빌드에는 푸시가 없음", size = 12, color = Ink.dim)
+                !pushAvailable -> Copy("푸시 중계 주소가 설정되지 않았습니다.", size = 12, color = Ink.dim)
+                pushHosts.isEmpty() -> Copy("호스트를 먼저 연결하세요.", size = 12, color = Ink.dim)
+                else -> for (host in pushHosts) {
+                    val status = pushStatus[CredentialCipher.id(host)]
+                    Copy(host.origin, size = 12, color = Ink.dim)
+                    Action(if (status == null) "알림 켜기" else "알림 끄기", enabled = !pushBusy) {
+                        changePush(host, status == null)
+                    }
+                    val message = when {
+                        !pushPermitted -> "알림을 받으려면 Android 설정에서 beardr 알림을 허용하세요."
+                        status == null -> "이 앱에서 알림을 껐습니다."
+                        status.limited -> "중계 등록 한도에 도달했습니다. ${pushRetryTime(status.retryAt)} 이후 다시 시도합니다."
+                        status.linked -> "알림을 켰습니다."
+                        status.retryAt > 0 -> "알림 설정을 바꾸지 못했습니다. ${pushRetryTime(status.retryAt)} 이후 다시 시도합니다."
+                        else -> "알림을 준비하고 있습니다."
+                    }
+                    Copy(message, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, size = 12, color = Ink.dim)
+                }
+            }
+        }
+        Seam()
         Section("크래시 보고") {
             Copy("크래시 보고는 기본적으로 꺼져 있습니다. $CrashExplanation", size = 12, color = Ink.dim)
             if (!available) Copy(NoFirebase, size = 12, color = Ink.dim)
@@ -234,6 +265,8 @@ internal fun SettingsScreen(keys: KeyPreferences, pane: Pane?, available: Boolea
     }
     if (editor) EditKeys(keys, profile, bindingPath, bindings, reloadBindings) { editor = false }
 }
+
+private fun pushRetryTime(seconds: Long) = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(seconds * 1000))
 
 @Composable
 private fun Section(title: String, content: @Composable ColumnScope.() -> Unit) {

@@ -10,6 +10,7 @@ internal object AppSignature {
     const val CHALLENGE = "/api/app/v1/challenge"
     const val PAIR = "/api/app/v1/pair"
     const val DEVICE = "/api/app/v1/device"
+    const val PUSH = "/api/app/v1/push-registration"
     const val IMAGE = "/api/pane/image"
     const val IMAGE_TOKEN = "x-beardr-image-token"
     const val NEXT_NONCE = "beardr-next-nonce"
@@ -54,6 +55,8 @@ internal object AppSignature {
         val (tag, type) = when (method to path) {
             "POST" to CHALLENGE -> "challenge" to JSON
             "POST" to PAIR -> "pair" to JSON
+            "PUT" to PUSH -> "http" to JSON
+            "GET" to PUSH, "DELETE" to PUSH -> "http" to null
             "POST" to IMAGE -> "http" to OCTETS
             "GET" to "/api/ws", "GET" to "/api/graphics" -> "ws" to null
             "GET" to "/api/session", "GET" to "/api/build", "GET" to "/api/panes", "GET" to "/api/hosts",

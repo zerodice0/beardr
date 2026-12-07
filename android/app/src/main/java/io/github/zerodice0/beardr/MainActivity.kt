@@ -42,12 +42,15 @@ import io.github.zerodice0.beardr.connection.supportsLan
 import io.github.zerodice0.beardr.diagnostics.Diagnostic
 import io.github.zerodice0.beardr.diagnostics.Diagnostics
 import io.github.zerodice0.beardr.diagnostics.Stage
+import io.github.zerodice0.beardr.push.AndroidPush
 import io.github.zerodice0.beardr.storage.IdentityStore
 import io.github.zerodice0.beardr.storage.LastPane
 import io.github.zerodice0.beardr.storage.launchPaneTarget
 import io.github.zerodice0.beardr.ui.*
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -72,6 +75,16 @@ class MainActivity : ComponentActivity() {
     private lateinit var diagnostics: Diagnostics
     private lateinit var reporting: CrashReporting
     private lateinit var store: IdentityStore
+    private lateinit var push: AndroidPush
+    private var pushPermissionHost: HostIdentity? = null
+    private var pushPermitted by mutableStateOf(false)
+    private var pushBusy by mutableStateOf(false)
+    private val pushPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val host = pushPermissionHost
+        pushPermissionHost = null
+        pushPermitted = push.permitted()
+        if (granted && host != null) changePush(host, true)
+    }
     private lateinit var keys: KeyPreferences
     private var gateway: Gateway? = null
     private var currentHost: HostIdentity? = null
@@ -92,6 +105,8 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge(SystemBarStyle.dark(android.graphics.Color.TRANSPARENT), SystemBarStyle.dark(android.graphics.Color.TRANSPARENT))
         if (android.os.Build.VERSION.SDK_INT >= 29) window.isNavigationBarContrastEnforced = false
         store = IdentityStore(this)
+        push = AndroidPush.get(this)
+        push.start()
         keys = KeyPreferences(this)
         diagnostics = Diagnostics(applicationContext)
         work.launch(Dispatchers.IO) { runCatching { store.cleanSpikeCredentials() } }
@@ -114,14 +129,20 @@ class MainActivity : ComponentActivity() {
     private fun boot(launch: Intent) {
         if (receiveLink(launch)) return
         val hosts = store.hosts()
-        val target = launchPaneTarget(notification = null, remembered = store.rememberedPane())
+        val notification = push.tap(launch)
+        if (notification != null) setIntent(Intent(Intent.ACTION_MAIN))
+        val target = launchPaneTarget(notification = notification, remembered = store.rememberedPane())
         val host = target?.gateway(hosts)
         if (host != null) connect(host, null, target) else showHosts()
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (route == Route.FIRST) pendingLaunch = intent else receiveLink(intent)
+        if (route == Route.FIRST) pendingLaunch = intent
+        else if (!receiveLink(intent)) push.tap(intent)?.let { target ->
+            setIntent(Intent(Intent.ACTION_MAIN))
+            target.gateway(store.hosts())?.let { connect(it, null, target) }
+        }
     }
 
     private fun receiveLink(intent: Intent): Boolean {
@@ -266,10 +287,16 @@ class MainActivity : ComponentActivity() {
         removingHost = true
         work.launch {
             val result = try {
-                removeHostCredentials(
-                    revoke = { Gateway(host, SignedGatewayAuth(host, store)).use { it.revokeDevice() } },
-                    remove = { store.remove(host) },
-                )
+                withContext(NonCancellable + Dispatchers.IO) {
+                    push.remove(host) {
+                        removeHostCredentials(
+                            revoke = { Gateway(host, SignedGatewayAuth(host, store)).use { it.revokeDevice() } },
+                            remove = { store.remove(host) },
+                        )
+                    }
+                }
+            } catch (_: Exception) {
+                HostRemoval.LOCAL_FAILURE
             } finally {
                 removingHost = false
                 dialog = null
@@ -353,6 +380,7 @@ class MainActivity : ComponentActivity() {
                 if (ticket != epoch || isDestroyed) return@runOnUiThread
                 running = false; ready = result.isSuccess
                 panes = result.getOrDefault(emptyList())
+                if (ready) push.refresh(host)
                 if (restore == null) {
                     if (!ready) { client.close(); gateway = null; currentHost = null }
                     if (client.oldRegistrationRevocationUnconfirmed) {
@@ -365,7 +393,9 @@ class MainActivity : ComponentActivity() {
                     if (error != null) setStatus(error.code!!, error.guidance.orEmpty())
                 } else {
                     val pane = restore.select(panes)
-                    if (pane == null) openWorkbench() else showTerminal(pane, restoring = true)
+                    if (pane != null) showTerminal(pane, restoring = true)
+                    else if (restore.exact) { navigate(Route.TERMINAL); drawer = true }
+                    else openWorkbench()
                 }
             }
         }
@@ -426,8 +456,28 @@ class MainActivity : ComponentActivity() {
         terminal.graphicsEnabled(enabled)
     }
 
+    private fun changePush(host: HostIdentity, enabled: Boolean) {
+        if (pushBusy) return
+        if (enabled && Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            pushPermissionHost = host
+            pushPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            return
+        }
+        if (enabled && !push.permitted()) return
+        pushBusy = true
+        work.launch {
+            try {
+                withContext(NonCancellable + Dispatchers.IO) { if (enabled) push.enable(host) else push.disable(host) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                setStatus("push_settings_failed", "알림 설정을 바꾸지 못했습니다. 연결을 확인한 뒤 다시 시도하세요.")
+            } finally { pushBusy = false }
+        }
+    }
+
     private fun changeCrashConsent(next: CrashConsent) {
-        if (reporting.consent != CrashConsent.OFF && reporting.consent != next) {
+        if (reporting.requiresRestart(next) || reporting.consent != CrashConsent.OFF && reporting.consent != next) {
             ask("크래시 보고 모드 변경", "변경을 적용하려면 앱을 종료한 뒤 다시 열어야 합니다. 계속할까요?",
                 "취소", "변경하고 앱 종료") { applyCrashConsent(next) }
         } else applyCrashConsent(next)
@@ -551,7 +601,8 @@ class MainActivity : ComponentActivity() {
                     if (licenses) LicenseScreen { licenses = false }
                     else SettingsScreen(keys, selected, reporting.available, consent, ::changeCrashConsent,
                         { licenses = true }, ::share, ::back, showNotice, inlineImages, terminal.graphicsMessage, ::changeInlineImages,
-                        bindings, bindingPath, reloadBindings)
+                        bindings, bindingPath, reloadBindings, push.compiled, push.available, pushPermitted,
+                        push.status.collectAsState().value, store.hosts(), pushBusy, ::changePush)
                 }
             }
             dialog?.invoke()
@@ -569,7 +620,7 @@ class MainActivity : ComponentActivity() {
     override fun onStart() { super.onStart(); terminal.foreground() }
     override fun onStop() { terminal.background(); super.onStop() }
     override fun onPause() { resumed = false; terminal.pause(); super.onPause() }
-    override fun onResume() { super.onResume(); terminal.resume(); resumed = true }
+    override fun onResume() { super.onResume(); terminal.resume(); resumed = true; pushPermitted = push.permitted() }
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         terminal.configurationChanged()

@@ -22,6 +22,7 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
+import okio.ByteString.Companion.encodeUtf8
 import okio.ByteString.Companion.toByteString
 import org.json.JSONArray
 import org.json.JSONException
@@ -95,7 +96,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                 if (request.tag(SignedWrite::class.java) == null || request.header("Signature") != null) chain.proceed(request)
                 else {
                     val revoking = request.method == "DELETE" && request.url.encodedPath == AppSignature.DEVICE
-                    if (revoking) auth.restore()
+                    if (revoking || request.url.encodedPath == AppSignature.PUSH) auth.restore()
                     auth.execute(request, { challenge ->
                         send(checked, challenge).also { if (revoking) checkRevokeUnauthorized(it) }
                     }, chain::proceed)
@@ -266,6 +267,46 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             throw appUnsupported(response.code)
         }
     }
+
+    internal suspend fun pushRegistration(method: String, payload: JSONObject? = null): String? =
+        suspendCancellableCoroutine { continuation ->
+            val request = builder(AppSignature.PUSH).apply {
+                when (method) {
+                    "GET" -> get()
+                    "DELETE" -> delete(SignedRequestBody(ByteString.EMPTY, null))
+                    "PUT" -> {
+                        val bytes = requireNotNull(payload).toString().encodeUtf8()
+                        put(SignedRequestBody(bytes, AppSignature.JSON))
+                        tag(AppPayload::class.java, AppPayload(bytes, AppSignature.JSON))
+                    }
+                    else -> error("Unsupported push request")
+                }
+            }.authenticated()
+            val call = http.newCall(request)
+            continuation.invokeOnCancellation { call.cancel() }
+            if (closed.get()) call.cancel()
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) = continuation.resumeWithException(e)
+                override fun onResponse(call: Call, response: Response) {
+                    val result = runCatching {
+                        response.use {
+                            if (it.code == 409 && gatewayError(it)?.optString("code") == "push_registration_conflict") {
+                                throw io.github.zerodice0.beardr.push.PushConflict()
+                            }
+                            expectResponse(it, Stage.AUTH)
+                            if (method == "GET" && it.code == 200) {
+                                val json = JSONObject(it.peekBody(4097).string().takeIf { text -> text.length <= 4096 }
+                                    ?: throw IOException("Invalid push status"))
+                                json.getString("state").takeIf { value -> value in setOf("none", "linked", "needs_registration") }
+                                    ?: throw IOException("Invalid push status")
+                            } else if (method != "GET" && it.code == 204) null
+                            else throw appUnsupported(it.code)
+                        }
+                    }.recoverCatching { throw if (it is org.json.JSONException) IOException("Invalid push status") else it }
+                    continuation.resumeWith(result)
+                }
+            })
+        }
 
     internal suspend fun revokeDevice(): Unit = suspendCancellableCoroutine { continuation ->
         val request = builder(AppSignature.DEVICE).delete(SignedRequestBody(ByteString.EMPTY, null)).authenticated()

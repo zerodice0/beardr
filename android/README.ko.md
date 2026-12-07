@@ -23,11 +23,15 @@ ZXing Android Embedded를 선택한 이유는 스캔이 무료이며 기기 안�
 
 ## 선택형 크래시 보고
 
-`app/google-services.json`이 없으면 Firebase SDK와 Gradle 플러그인 없이 빌드한다. 파일은 버전 관리에 넣지 않는다. Firebase 프로젝트를 연결한 빌드에서도 초기화와 전송은 기본으로 꺼져 있다. 사용자가 설정에서 동의하면 활성화한다. 앱은 Crashlytics에 사용자 ID, 터미널 내용, 호스트 주소나 토큰을 직접 추가하지 않는다. NDK 보고는 별도로 동의해야 한다. 네이티브 미니덤프에 스택 등 프로세스 메모리 일부가 들어가므로 터미널 내용, 주소 또는 토큰이 섞일 수 있다. 모드 변경에 앱 재시작이 필요할 수 있다.
+`app/google-services.json`이 없으면 Firebase SDK와 Gradle 플러그인 없이 빌드한다. 파일은 버전 관리에 넣지 않는다. Firebase 프로젝트를 연결한 빌드에서도 Crashlytics 수집과 전송은 기본으로 꺼져 있다. 설정에서 동의한 경우에만 Crashlytics를 초기화한다. 앱은 Crashlytics에 사용자 ID, 터미널 내용, 호스트 주소나 토큰을 직접 추가하지 않는다. NDK 보고는 별도로 동의해야 한다. 네이티브 미니덤프에 스택 등 프로세스 메모리 일부가 들어가므로 터미널 내용, 주소 또는 토큰이 섞일 수 있다. 모드 변경에 앱 재시작이 필요할 수 있다.
 
 [Firebase NDK 보고 문서](https://firebase.google.com/docs/crashlytics/ndk-reports)와 [Crashpad 미니덤프 설계](https://chromium.googlesource.com/crashpad/crashpad/+/HEAD/doc/overview_design.md)를 참고한다.
 
 Firebase 프로젝트가 있는 빌드에서 배포용 AAB를 만든 뒤 같은 빌드의 NDK 심볼을 `./gradlew :app:uploadCrashlyticsSymbolFileRelease`로 업로드한다. Firebase 콘솔에서 심볼이 해석되는지 배포 전에 확인한다.
+
+## 앱 알림
+
+FCM을 연결하려면 `app/google-services.json`과 `-PbeardrPushRelayOrigin`(또는 `BEARDR_PUSH_RELAY_ORIGIN`)에 HTTPS 중계 주소를 설정한다. 기본 중계 주소는 없다. 둘 중 하나라도 없으면 앱에서 알림을 켤 수 없다. 설정에서 호스트별로 알림을 켤 때에만 FCM 토큰을 요청한다.
 
 ## 게이트웨이 앱 인증
 
@@ -37,4 +41,4 @@ Firebase 프로젝트가 있는 빌드에서 배포용 AAB를 만든 뒤 같은 
 
 회전, 창·화면 크기, 다크 모드 및 물리 키보드 변경은 Activity가 직접 처리한다. 이 변경에 따른 별도 리소스가 없는 고정 다크 화면이며, 진행 중인 터미널의 네이티브 렌더러와 IME 조합을 화면에서 떼지 않는 것이 목적이다. 화면이 다시 배치되면 새 크기를 터미널에 전달한다. 백그라운드에 들어가면 터미널 연결을 닫고 복귀할 때 새로 연결한다. 앱을 새로 열면 이 기기에 저장한 마지막 호스트와 pane을 연다. 저장한 pane을 열 수 없으면 머신을 구분하지 않고 같은 게이트웨이에서 열 수 있는 첫 pane을 목록 순서대로 선택한다. 연결에 실패하면 호스트 목록을 표시한다. herdr가 닫힌 pane의 식별자를 재사용하면 다른 pane이 열릴 수 있다. 저장하는 값은 식별자뿐이며, 화면이나 입력은 저장하거나 다시 보내지 않는다.
 
-`setUnlockedDeviceRequired`는 아직 적용하지 않았다. Android 12~14의 키 동작 관련 알려진 문제를 피하고, 잠긴 동안 푸시를 수신하는 경로와 대화형 인증 자격을 어떻게 분리할지 푸시 구현 때 정한다. 자격은 Android Keystore 키로 암호화하며, 알림에 터미널 자격을 담지 않는다. [Android 키 설정 제약](https://developer.android.com/reference/android/security/keystore/KeyGenParameterSpec.Builder#setUnlockedDeviceRequired(boolean))을 참고한다.
+`setUnlockedDeviceRequired`는 아직 적용하지 않았다. Android 12~14의 키 동작 관련 알려진 문제를 피하고, 앱 푸시 수신 키와 대화형 앱 인증 키는 분리한다. 푸시 수신 키와 중계 관리 토큰은 Android Keystore로 암호화해 백업에서 제외하고, 알림에 터미널 자격을 담지 않는다. [Android 키 설정 제약](https://developer.android.com/reference/android/security/keystore/KeyGenParameterSpec.Builder#setUnlockedDeviceRequired(boolean))을 참고한다.

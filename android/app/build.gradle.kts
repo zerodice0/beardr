@@ -1,3 +1,5 @@
+import java.net.URI
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -12,6 +14,16 @@ buildscript {
             classpath("com.google.firebase:firebase-crashlytics-gradle:3.0.8")
         }
     }
+}
+
+val pushRelayOrigin = providers.gradleProperty("beardrPushRelayOrigin")
+    .orElse(providers.environmentVariable("BEARDR_PUSH_RELAY_ORIGIN")).getOrElse("")
+val pushRelayLiteral = if (pushRelayOrigin.isEmpty()) "\"\"" else {
+    val uri = runCatching { URI(pushRelayOrigin) }.getOrNull()
+    require(uri != null && uri.scheme == "https" && !uri.host.isNullOrEmpty() && uri.userInfo == null &&
+        uri.rawQuery == null && uri.rawFragment == null && (uri.rawPath.isEmpty() || uri.rawPath == "/") &&
+        (uri.port == -1 || uri.port in 1..65535)) { "Push relay must be an HTTPS origin" }
+    "\"${uri.toASCIIString()}\""
 }
 
 val firebaseConfigured = file("google-services.json").isFile
@@ -31,6 +43,7 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.0"
+        buildConfigField("String", "PUSH_RELAY_ORIGIN", pushRelayLiteral)
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
@@ -42,8 +55,11 @@ android {
     packaging { jniLibs.useLegacyPackaging = false }
     sourceSets["main"].jniLibs.srcDir(rootProject.layout.buildDirectory.dir("native/jniLibs"))
     sourceSets["main"].java.srcDir(if (firebaseConfigured) "src/firebase/java" else "src/noFirebase/java")
-    if (firebaseConfigured) buildTypes.configureEach {
-        sourceSets[name].manifest.srcFile("src/firebase/AndroidManifest.xml")
+    if (firebaseConfigured) {
+        sourceSets["test"].java.srcDir("src/firebase/test")
+        buildTypes.configureEach {
+            sourceSets[name].manifest.srcFile("src/firebase/AndroidManifest.xml")
+        }
     }
     sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/notices"))
 }
@@ -55,7 +71,10 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
-    if (firebaseConfigured) implementation("com.google.firebase:firebase-crashlytics-ndk:21.1.0")
+    if (firebaseConfigured) {
+        implementation("com.google.firebase:firebase-crashlytics-ndk:21.1.0")
+        implementation("com.google.firebase:firebase-messaging:25.0.1")
+    }
     androidTestImplementation(platform("androidx.compose:compose-bom:2025.05.01"))
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
     androidTestImplementation("androidx.test:runner:1.6.2")
@@ -76,6 +95,9 @@ tasks.withType<Test>().configureEach {
     val appAuthCases = rootProject.file("../crates/beardr-gateway/tests/fixtures/app-auth-vectors.json")
     inputs.file(appAuthCases).withPathSensitivity(PathSensitivity.RELATIVE)
     systemProperty("beardr.appAuthCases", appAuthCases.absolutePath)
+    val pushCases = rootProject.file("../frontend/tests/fixtures/push-relay-vectors.json")
+    inputs.files(pushCases).withPathSensitivity(PathSensitivity.RELATIVE)
+    systemProperty("beardr.pushRelayCases", pushCases.absolutePath)
     val lanQr = rootProject.file("../frontend/tests/fixtures/lan-qr.json")
     inputs.file(lanQr).withPathSensitivity(PathSensitivity.RELATIVE)
     systemProperty("beardr.lanQr", lanQr.absolutePath)

@@ -33,8 +33,10 @@ class LastPaneTest {
     }
 
     @Test fun notificationTargetTakesPrecedence() {
-        val notification = target.copy(paneId = first.id)
+        val notification = target.copy(paneId = first.id, exact = true)
         assertEquals(notification, launchPaneTarget(notification, target))
         assertEquals(target, launchPaneTarget(null, target))
+        assertEquals(first, notification.select(listOf(exact, first)))
+        assertNull(notification.select(listOf(exact)))
     }
 }

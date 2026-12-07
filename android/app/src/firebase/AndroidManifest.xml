@@ -1,6 +1,24 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <application>
+        <meta-data android:name="firebase_messaging_auto_init_enabled" android:value="false" />
+        <meta-data android:name="firebase_analytics_collection_deactivated" android:value="true" />
+        <service android:name=".push.FirebasePushService" android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
+        <service android:name=".push.PushRetryJob" android:exported="false" android:permission="android.permission.BIND_JOB_SERVICE" />
         <service android:name="com.google.firebase.components.ComponentDiscoveryService" android:exported="false">
+            <meta-data android:name="com.google.firebase.components:com.google.firebase.crashlytics.CrashlyticsRegistrar"
+                tools:node="remove" />
+            <meta-data android:name="com.google.firebase.components:io.github.zerodice0.beardr.ui.ConsentedCrashRegistrar"
+                android:value="com.google.firebase.components.ComponentRegistrar" />
+            <meta-data android:name="com.google.firebase.components:com.google.firebase.sessions.FirebaseSessionsRegistrar"
+                tools:node="remove" />
+            <meta-data android:name="com.google.firebase.components:io.github.zerodice0.beardr.ui.ConsentedSessionsRegistrar"
+                android:value="com.google.firebase.components.ComponentRegistrar" />
             <meta-data android:name="com.google.firebase.components:com.google.firebase.crashlytics.ndk.CrashlyticsNdkRegistrar"
                 tools:node="remove" />
             <meta-data android:name="com.google.firebase.components:io.github.zerodice0.beardr.ui.ConsentedNdkRegistrar"

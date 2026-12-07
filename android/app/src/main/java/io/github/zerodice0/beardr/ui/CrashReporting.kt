@@ -6,6 +6,7 @@ enum class CrashConsent { OFF, MANAGED, NATIVE }
 enum class CrashChange { APPLIED, RESTART_REQUIRED, FAILED }
 
 internal interface CrashBackend {
+    fun requiresRestart(consent: CrashConsent): Boolean = false
     fun restore(consent: CrashConsent, purge: Boolean): Boolean
     fun change(consent: CrashConsent, purge: Boolean): CrashChange
 }
@@ -26,6 +27,8 @@ internal class CrashReporting private constructor(
 
     val available get() = backend != null
     val consent get() = if (available) load().first else CrashConsent.OFF
+
+    fun requiresRestart(next: CrashConsent) = backend?.requiresRestart(next) == true
 
     fun restore() {
         val (consent, purge) = load()
