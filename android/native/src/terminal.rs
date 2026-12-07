@@ -297,7 +297,6 @@ impl Terminal {
             check(ghostty_render_state_get(self.state, GHOSTTY_RENDER_STATE_DATA_COLORS, val(&mut colors)))?;
             let mut cursor = GhosttyRenderStateCursor { size: size_of::<GhosttyRenderStateCursor>(), ..Default::default() };
             check(ghostty_render_state_get(self.state, GHOSTTY_RENDER_STATE_DATA_CURSOR, val(&mut cursor)))?;
-            self.frame.caret = cursor.viewport_has_value.then_some((cursor.viewport_x, cursor.viewport_y));
             let current = (cursor.visible && cursor.viewport_has_value).then(|| Cursor {
                 x: cursor.viewport_x.saturating_sub(u16::from(cursor.wide_tail)), y: cursor.viewport_y,
                 shape: match cursor.visual_style {
@@ -313,6 +312,16 @@ impl Terminal {
             let refresh_all = reshape || self.invalidate_rows || self.frame.background != background;
             let mut changed = refresh_all || self.frame.cursor != current || self.frame.cursor_color != cursor_color;
             let revision = self.frame.revision.wrapping_add(1);
+            // Publish current metadata before any row processing. If a later
+            // read fails, force a full refresh instead of comparing against an
+            // already updated header on the next snapshot.
+            self.invalidate_rows = true;
+            self.frame.width = width;
+            self.frame.height = height;
+            self.frame.caret = cursor.viewport_has_value.then_some((cursor.viewport_x, cursor.viewport_y));
+            self.frame.cursor = current;
+            self.frame.background = background;
+            self.frame.cursor_color = cursor_color;
             if reshape {
                 self.frame.cells.resize_with(usize::from(width) * usize::from(height), CellData::default);
                 self.frame.row_revisions.resize(usize::from(height), revision);
@@ -362,11 +371,6 @@ impl Terminal {
             }
             // The GLES consumer retains a full, coherent frame independent of these iterators.
             check(ghostty_render_state_clean(self.state))?;
-            self.frame.width = width;
-            self.frame.height = height;
-            self.frame.cursor = current;
-            self.frame.background = background;
-            self.frame.cursor_color = cursor_color;
             self.invalidate_rows = false;
             if changed { self.frame.revision = revision; }
         }

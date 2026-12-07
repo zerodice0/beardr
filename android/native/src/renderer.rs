@@ -84,7 +84,6 @@ impl Renderer {
         if self.geometry.font_size != font_size {
             self.geometry.font_size = font_size;
             self.geometry.atlas.reset_for_zoom();
-            self.cache.revision = None;
         }
     }
     pub fn destroy(self) { unsafe {
@@ -104,8 +103,8 @@ impl Renderer {
                     self.gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&self.vbo.data), glow::DYNAMIC_DRAW);
                 } else {
                     for range in &self.vbo.writes {
-                        self.gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, (range.start * 4) as i32,
-                            bytes(&self.vbo.data[range.clone()]));
+                        let (offset, data) = self.vbo.sub_upload(range);
+                        self.gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, offset, data);
                     }
                 }
             }
@@ -134,19 +133,19 @@ impl Renderer {
                 gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
             }
         }
-        const BELOW_BACKGROUND: i32 = -1073741824;
-        self.draw_graphics(|z| z < BELOW_BACKGROUND);
-        gl.bind_vertex_array(Some(self.vao)); gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
-        gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
-        gl.draw_arrays(glow::TRIANGLES, 0, (self.vbo.split / 8) as i32);
-        self.draw_graphics(|z| (BELOW_BACKGROUND..0).contains(&z));
-        gl.bind_vertex_array(Some(self.vao)); gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
-        gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
-        gl.draw_arrays(glow::TRIANGLES, (self.vbo.split / 8) as i32, ((self.vbo.data.len() - self.vbo.split) / 8) as i32);
-        self.draw_graphics(|z| z >= 0);
+        for pass in self.vbo.draw_passes() {
+            match pass {
+                DrawPass::Graphics(layer) => self.draw_graphics(layer),
+                DrawPass::Terminal { first, count } => {
+                    gl.bind_vertex_array(Some(self.vao)); gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
+                    gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+                    gl.draw_arrays(glow::TRIANGLES, first, count);
+                }
+            }
+        }
     } }
 
-    unsafe fn draw_graphics(&self, in_layer: impl Fn(i32) -> bool) {
+    unsafe fn draw_graphics(&self, layer: GraphicsLayer) {
         let [grid_cols, grid_rows] = self.grid;
         if self.graphics.is_empty() || self.graphics_scroll >= grid_rows { return; }
         let gl = &self.gl;
@@ -157,7 +156,7 @@ impl Renderer {
         for &[texture, format, z, col, row, cols, rows, sx, sy, sw, sh, ox, oy, cell_w, cell_h, iw, ih] in &self.graphics {
             let row = row + self.graphics_scroll;
             let Some(name) = std::num::NonZeroU32::new(texture as u32) else { continue; };
-            if !in_layer(z) || col >= grid_cols || row >= grid_rows { continue; }
+            if !layer.contains(z) || col >= grid_cols || row >= grid_rows { continue; }
             let x = col as f32 * cw + (ox as f32 * cw / cell_w as f32).round();
             let y = row as f32 * ch + (oy as f32 * ch / cell_h as f32).round();
             let (width, height) = (cols as f32 * cw, rows as f32 * ch);
@@ -169,16 +168,21 @@ impl Renderer {
                 (sy as f32 + sh as f32 * h / height) / ih as f32];
             vertices.clear();
             quad(&mut vertices, [x, y, w, h], uv, [1.0; 4]);
-            let data = std::slice::from_raw_parts(vertices.as_ptr().cast::<u8>(), vertices.len() * 4);
             gl.bind_texture(glow::TEXTURE_2D, Some(glow::NativeTexture(name)));
             gl.blend_func(if format == 2 { glow::ONE } else { glow::SRC_ALPHA }, glow::ONE_MINUS_SRC_ALPHA);
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, data, glow::STREAM_DRAW);
-            gl.draw_arrays(glow::TRIANGLES, 0, 6);
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&vertices), glow::STREAM_DRAW);
+            gl.draw_arrays(glow::TRIANGLES, 0, vertex_count(vertices.len()));
         }
     }
 }
 
-#[cfg(target_os = "android")]
+const FLOATS_PER_VERTEX: usize = 8;
+const QUAD: usize = 6 * FLOATS_PER_VERTEX;
+
+fn vertex_count(float_count: usize) -> i32 {
+    (float_count / FLOATS_PER_VERTEX) as i32
+}
+
 fn bytes(data: &[f32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(data.as_ptr().cast(), std::mem::size_of_val(data)) }
 }
@@ -374,6 +378,7 @@ struct RowMesh {
 #[derive(Default)]
 struct RowCache {
     revision: Option<u64>,
+    atlas_generation: u64,
     dimensions: (u16, u16),
     block: Option<(usize, usize)>,
     rows: Vec<RowMesh>,
@@ -383,7 +388,8 @@ struct RowCache {
 }
 impl RowCache {
     fn update(&mut self, geometry: &mut Geometry, frame: &Frame) -> Result<bool, String> {
-        if self.revision == Some(frame.revision) { return Ok(false); }
+        let atlas_changed = self.atlas_generation != geometry.atlas.generation;
+        if self.revision == Some(frame.revision) && !atlas_changed { return Ok(false); }
         let dimensions = (frame.width, frame.height);
         let (cols, rows) = (usize::from(frame.width), usize::from(frame.height));
         if frame.cells.len() != cols * rows || frame.row_revisions.len() != rows {
@@ -391,7 +397,7 @@ impl RowCache {
         }
         let block = geometry.block(frame);
         self.changed.clear();
-        let mut full = self.revision.take().is_none() || self.dimensions != dimensions;
+        let mut full = self.revision.take().is_none() || atlas_changed || self.dimensions != dimensions;
         self.rows.resize_with(rows, RowMesh::default);
         let mut attempts = 0;
         loop {
@@ -440,6 +446,7 @@ impl RowCache {
         self.full = full || (rows != 0 && self.changed.len() == rows);
         self.dimensions = dimensions;
         self.block = block;
+        self.atlas_generation = geometry.atlas.generation;
         self.revision = Some(frame.revision);
         Ok(true)
     }
@@ -465,7 +472,38 @@ struct VboLayout {
     data: Vec<f32>,
     writes: Vec<Range<usize>>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GraphicsLayer { BelowBackground, Between, Above }
+impl GraphicsLayer {
+    fn contains(self, z: i32) -> bool {
+        const BELOW_BACKGROUND: i32 = -1073741824;
+        match self {
+            Self::BelowBackground => z < BELOW_BACKGROUND,
+            Self::Between => (BELOW_BACKGROUND..0).contains(&z),
+            Self::Above => z >= 0,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DrawPass {
+    Graphics(GraphicsLayer),
+    Terminal { first: i32, count: i32 },
+}
+
 impl VboLayout {
+    fn draw_passes(&self) -> [DrawPass; 5] {
+        use DrawPass::{Graphics, Terminal};
+        use GraphicsLayer::{Above, BelowBackground, Between};
+        let split = vertex_count(self.split);
+        [Graphics(BelowBackground), Terminal { first: 0, count: split }, Graphics(Between),
+            Terminal { first: split, count: vertex_count(self.data.len() - self.split) }, Graphics(Above)]
+    }
+
+    fn sub_upload(&self, range: &Range<usize>) -> (i32, &[u8]) {
+        ((range.start * size_of::<f32>()) as i32, bytes(&self.data[range.clone()]))
+    }
+
     fn update(&mut self, cache: &RowCache) -> Result<bool, String> {
         let rows = cache.rows.len();
         self.writes.clear();
@@ -485,12 +523,12 @@ impl VboLayout {
                 for (row, slot) in slots.iter_mut().enumerate() {
                     let used = cache.vertices(layer, row).len();
                     if used > slot.capacity {
-                        const QUAD: usize = 6 * 8;
-                        slot.capacity = (used / QUAD).next_power_of_two() * QUAD;
+                        slot.capacity = used.div_ceil(QUAD).next_power_of_two() * QUAD;
                     }
+                    debug_assert!(used <= slot.capacity);
                     *slot = Slot { start, capacity: slot.capacity, used: 0 };
                     // GLES offsets are signed byte counts (glow's API).
-                    start = start.checked_add(slot.capacity).filter(|&n| n <= i32::MAX as usize / 4)
+                    start = start.checked_add(slot.capacity).filter(|&n| n <= i32::MAX as usize / size_of::<f32>())
                         .ok_or("terminal vertex buffer exceeds GLES offsets")?;
                 }
                 if layer == 0 { self.split = start; }
@@ -507,6 +545,7 @@ impl VboLayout {
                 let slot = &mut self.slots[layer][row];
                 let vertices = cache.vertices(layer, row);
                 let used = vertices.len();
+                debug_assert!(used <= slot.capacity);
                 let start = slot.start;
                 let end = start + used.max(slot.used);
                 if self.data[start..start + used] != *vertices || slot.used != used {
@@ -558,7 +597,15 @@ mod tests {
             if upload_all { self.gpu.clone_from(&self.vbo.data); }
             else {
                 for range in &self.vbo.writes {
-                    self.gpu[range.clone()].copy_from_slice(&self.vbo.data[range.clone()]);
+                    let (offset, data) = self.vbo.sub_upload(range);
+                    let float_size = size_of::<f32>();
+                    let offset = usize::try_from(offset).unwrap();
+                    assert_eq!(offset % float_size, 0);
+                    assert_eq!(data.len() % float_size, 0);
+                    let start = offset / float_size;
+                    for (i, bytes) in data.chunks_exact(float_size).enumerate() {
+                        self.gpu[start + i] = f32::from_ne_bytes(bytes.try_into().unwrap());
+                    }
                 }
             }
             assert_eq!(self.gpu, self.vbo.data);
@@ -594,15 +641,12 @@ mod tests {
     fn partial_upload_preserves_the_image_pass_between_terminal_layers() {
         let mut terminal = Terminal::new(0).unwrap();
         terminal.resize(16, 6, 16, 37).unwrap();
-        terminal.consume(b"\x1b[?25l\x1b[41mAAAA\x1b[0m\x1b[2;1HBBBB");
+        terminal.consume(b"\x1b[?25l\x1b[41mAAA\x1b[0m\x1b[2;1HBBBB");
         terminal.snapshot().unwrap();
         let mut geometry = Geometry::new().unwrap();
         let mut fixture = Fixture::default();
         fixture.compare(&mut geometry, &terminal.frame);
-        // Images use a separate VBO. Model one image overlapping both text
-        // layers, inserted at the same split used by the GLES draw calls.
-        let mut image = Vec::new();
-        quad(&mut image, [0.0, 0.0, 32.0, 74.0], [0.0, 0.0, 1.0, 1.0], [1.0; 4]);
+        let passes_before = fixture.vbo.draw_passes();
         let split = fixture.vbo.split;
         assert!(split > 0 && split < fixture.gpu.len());
         let background = fixture.gpu[..split].to_vec();
@@ -611,10 +655,145 @@ mod tests {
         assert!(!fixture.compare(&mut geometry, &terminal.frame));
         assert_eq!(fixture.vbo.split, split);
         assert_eq!(&fixture.gpu[..split], background);
+        assert!(!fixture.vbo.writes.is_empty());
         assert!(fixture.vbo.writes.iter().all(|range| range.start >= split));
-        let passes = [&fixture.gpu[..split], &image, &fixture.gpu[split..]];
-        let packed = passes.concat();
-        assert_eq!(&packed[split..split + image.len()], image);
+
+        // Record the plan actually dispatched by redraw, including the
+        // z predicate used by draw_graphics. The counts include rounded-up
+        // slots (three background quads, then three plus four text quads).
+        use DrawPass::{Graphics, Terminal as Text};
+        use GraphicsLayer::{Above, BelowBackground, Between};
+        let expected = [Graphics(BelowBackground), Text { first: 0, count: 24 }, Graphics(Between),
+            Text { first: 24, count: 48 }, Graphics(Above)];
+        assert_eq!(passes_before, expected);
+        let passes = fixture.vbo.draw_passes();
+        assert_eq!(passes, expected);
+        let mut quad_vertices = Vec::new();
+        quad(&mut quad_vertices, [0.0, 0.0, 32.0, 74.0], [0.0, 0.0, 1.0, 1.0], [1.0; 4]);
+        let image_z = [-1073741825, -1073741824, -1, 0];
+        let mut image_calls = Vec::new();
+        for (pass, draw) in passes.into_iter().enumerate() {
+            if let Graphics(layer) = draw {
+                for z in image_z.into_iter().filter(|&z| layer.contains(z)) {
+                    image_calls.push((pass, z, vertex_count(quad_vertices.len())));
+                }
+            }
+        }
+        assert_eq!(image_calls, [(0, -1073741825, 6), (2, -1073741824, 6), (2, -1, 6), (4, 0, 6)]);
+    }
+
+    #[test]
+    fn region_scroll_alternate_screen_and_erase_match_full_rebuild() {
+        let mut terminal = Terminal::new(0).unwrap();
+        terminal.resize(16, 6, 16, 37).unwrap();
+        let mut geometry = Geometry::new().unwrap();
+        let mut fixture = Fixture::default();
+        let row_heads = |frame: &Frame| -> String {
+            frame.cells.chunks_exact(usize::from(frame.width))
+                .map(|row| row[0].symbol.chars().next().unwrap_or(' ')).collect()
+        };
+        for (input, heads, full) in [
+            ("\x1b[?25lP\r\nQ\r\nR\r\nS\r\nT\r\nU", "PQRSTU", true),
+            ("\x1b[2;4r\x1b[1S", "PRS TU", false),
+            ("\x1b[?1049h\x1b[1;1HALT", "A     ", true),
+            ("\x1b[?1049l", "PRS TU", true),
+            ("\x1b[2J", "      ", true),
+        ] {
+            terminal.consume(input.as_bytes());
+            terminal.snapshot().unwrap();
+            assert_eq!(row_heads(&terminal.frame), heads, "{input:?}");
+            fixture.compare(&mut geometry, &terminal.frame);
+            assert_eq!(fixture.cache.full, full, "{input:?}");
+        }
+        assert!(fixture.gpu.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn partial_row_growth_repacks_without_rebuilding_other_rows() {
+        let mut terminal = Terminal::new(0).unwrap();
+        terminal.resize(16, 6, 16, 37).unwrap();
+        terminal.consume(b"\x1b[?25lA\x1b[2;1HZ\x1b[1;2H");
+        terminal.snapshot().unwrap();
+        let mut geometry = Geometry::new().unwrap();
+        let mut fixture = Fixture::default();
+        assert!(fixture.compare(&mut geometry, &terminal.frame));
+        let old_slot = &fixture.vbo.slots[1][1];
+        let (old_start, old_used) = (old_slot.start, old_slot.used);
+        let unchanged = fixture.gpu[old_start..old_start + old_used].to_vec();
+        terminal.consume(b"BC");
+        terminal.snapshot().unwrap();
+        assert!(fixture.compare(&mut geometry, &terminal.frame));
+        assert!(!fixture.cache.full);
+        assert!(!fixture.cache.changed.contains(&1));
+        let moved = &fixture.vbo.slots[1][1];
+        assert!(moved.start > old_start);
+        assert_eq!(&fixture.gpu[moved.start..moved.start + moved.used], unchanged);
+        assert!(fixture.vbo.writes.is_empty());
+    }
+
+    #[test]
+    fn slot_capacity_rounds_up_when_the_mesh_ends_in_a_triangle() {
+        let mut cache = RowCache { dimensions: (1, 1), changed: vec![0], ..RowCache::default() };
+        let used = QUAD + 3 * FLOATS_PER_VERTEX;
+        cache.rows.push(RowMesh { layers: [vec![1.0; used], vec![2.0; QUAD]], ..RowMesh::default() });
+        let mut vbo = VboLayout::default();
+        assert!(vbo.update(&cache).unwrap());
+        assert_eq!(vbo.split, 2 * QUAD);
+        assert_eq!(&vbo.data[..used], vec![1.0; used]);
+        assert!(vbo.data[used..vbo.split].iter().all(|&v| v == 0.0));
+        assert_eq!(&vbo.data[vbo.split..], vec![2.0; QUAD]);
+    }
+
+    #[test]
+    fn atlas_reset_rebuilds_rows_even_without_new_terminal_input() {
+        let mut terminal = Terminal::new(0).unwrap();
+        terminal.resize(16, 6, 16, 37).unwrap();
+        terminal.consume(b"first\r\nsecond");
+        terminal.snapshot().unwrap();
+        let mut geometry = Geometry::new().unwrap();
+        let mut fixture = Fixture::default();
+        assert!(fixture.compare(&mut geometry, &terminal.frame));
+        assert!(!fixture.cache.update(&mut geometry, &terminal.frame).unwrap());
+        geometry.atlas.reset_for_zoom();
+        assert_ne!(fixture.cache.atlas_generation, geometry.atlas.generation);
+        assert!(fixture.compare(&mut geometry, &terminal.frame));
+        assert_eq!(fixture.cache.changed, (0..6).collect::<Vec<_>>());
+        assert_eq!(fixture.cache.atlas_generation, geometry.atlas.generation);
+        assert!(!fixture.cache.update(&mut geometry, &terminal.frame).unwrap());
+    }
+
+    #[test]
+    fn hollow_cursor_slot_is_drawn_last_and_cleared_when_hidden() {
+        let mut terminal = Terminal::new(0).unwrap();
+        terminal.resize(16, 6, 16, 37).unwrap();
+        terminal.consume(b"\x1b[?25hAA\x1b[1;1H");
+        terminal.snapshot().unwrap();
+        let mut geometry = Geometry::new().unwrap();
+        let mut fixture = Fixture::default();
+        assert!(fixture.compare(&mut geometry, &terminal.frame));
+        assert_eq!(fixture.cache.block, Some((0, 0)));
+        assert!(fixture.cache.cursor.is_empty());
+
+        // The terminal can supply a hollow visual style; DECSCUSR cannot
+        // request it directly. Exercise the renderer with that frame value.
+        terminal.frame.cursor.as_mut().unwrap().shape = 7;
+        terminal.frame.revision += 1;
+        assert!(fixture.compare(&mut geometry, &terminal.frame));
+        assert_eq!(fixture.cache.block, None);
+        assert_eq!(fixture.cache.changed, [0]);
+        let cursor = fixture.vbo.slots[1].last().unwrap();
+        let start = cursor.start;
+        assert_eq!(cursor.used, 4 * QUAD);
+        assert_eq!(start + cursor.capacity, fixture.gpu.len());
+        assert_eq!(&fixture.gpu[start..start + cursor.used], fixture.cache.cursor);
+
+        terminal.consume(b"\x1b[?25l");
+        terminal.snapshot().unwrap();
+        assert!(!fixture.compare(&mut geometry, &terminal.frame));
+        assert!(fixture.cache.cursor.is_empty());
+        assert_eq!(fixture.vbo.slots[1].last().unwrap().used, 0);
+        assert!(fixture.gpu[start..].iter().all(|&v| v == 0.0));
+        assert!(fixture.vbo.writes.contains(&(start..start + 4 * QUAD)));
     }
 
     #[test]
@@ -668,7 +847,6 @@ mod tests {
         terminal.snapshot().unwrap();
         geometry.font_size = 28.0;
         geometry.atlas.reset_for_zoom();
-        fixture.cache.revision = None;
         assert!(fixture.compare(&mut geometry, &terminal.frame));
         assert!(fixture.cache.full);
         // As on EGL context recreation, a new atlas and empty slots must work
