@@ -1112,7 +1112,17 @@ pub async fn phone(
     let configured_proxy = if matches!(path, Some(PhonePath::Tailscale)) {
         None
     } else {
-        proxy::load(&config.state)?
+        match proxy::load(&config.state) {
+            Ok(setup) => setup,
+            Err(error) if matches!(path, Some(PhonePath::Proxy)) => return Err(error),
+            Err(error) => {
+                writeln!(
+                    output,
+                    "Warning: ignoring invalid proxy settings: {error:#}"
+                )?;
+                None
+            }
+        }
     };
     let path = match path {
         Some(path) => path,
@@ -1252,6 +1262,7 @@ async fn phone_proxy(
                 return Ok(());
             }
             let setup = proxy::Setup::unix(proxy::Endpoint::parse(value.trim())?.origin);
+            writeln!(output, "Phone setup uses the gateway's user for the Unix socket. If the proxy runs as another user, cancel and run `beardr-gateway proxy enable {} --proxy-user <name|uid>` instead.", setup.origin)?;
             if !proxy::confirm(&config.state, &setup, input, output)? {
                 writeln!(output, "Proxy settings were not changed.")?;
                 prompt(input, output, "Press Enter to close. ")?;
@@ -1271,6 +1282,9 @@ async fn phone_proxy(
     if let Some(message) = setup.access_warning(&config.state)? {
         writeln!(output, "Warning: {message}")?;
     }
+    if setup.uses_tcp() {
+        writeln!(output, "Warning: {}", proxy::TCP_RISK)?;
+    }
     if setup_pane {
         setup.write_examples(&config.state, output)?;
         prompt(
@@ -1287,7 +1301,7 @@ async fn phone_proxy(
     }
     writeln!(
         output,
-        "\nOpen {}. Every device needs to pair.",
+        "\nOpen {}. Every device needs to pair. Prefer QR pairing: public requests can exhaust the shared manual-code limit.",
         setup.origin
     )?;
     show_pairing(

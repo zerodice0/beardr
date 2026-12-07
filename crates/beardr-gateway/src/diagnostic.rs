@@ -344,6 +344,9 @@ pub(crate) async fn doctor_with(
         ) {
             writeln!(checks.output, "proxy_socket_path: warning: {warning}").unwrap();
         }
+        if setup.uses_tcp() {
+            writeln!(checks.output, "proxy_tcp: warning: {}", proxy::TCP_RISK).unwrap();
+        }
         let ready = async {
             ensure!(running.is_some(), GATEWAY);
             ensure!(

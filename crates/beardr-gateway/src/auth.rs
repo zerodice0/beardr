@@ -103,6 +103,7 @@ struct QrSecret {
 
 #[derive(Debug)]
 pub enum PairError {
+    Closed,
     Invalid { attempts_remaining: u8 },
     InvalidQr,
     RateLimited(u64),
@@ -361,6 +362,15 @@ impl Auth {
                 Ok(result)
             }
             Credential::Code(ip, code) => {
+                // Anonymous Proxy traffic must not build a cooldown before a
+                // code opens, even while an unrelated QR is available.
+                if path == PathKind::Proxy
+                    && !self.proxy.pending.as_ref().is_some_and(|row| {
+                        row.origin.as_deref() == Some(origin) && now < row.expires
+                    })
+                {
+                    return Err(PairFailure::Credential(PairError::Closed));
+                }
                 self.pairing_mut(path)
                     .check_code(ip, code, scope, now)
                     .map_err(PairFailure::Credential)?;
@@ -632,6 +642,9 @@ mod tests {
             // Exercise the aggregate limit with distinct internal bucket keys. The proxy
             // router itself always uses one bucket, regardless of the request headers.
             for last in 1..50 {
+                if last % 5 == 0 {
+                    auth.issue_for(blocked, now, Some(origin.into()));
+                }
                 assert!(matches!(
                     attempt(
                         &mut auth,
@@ -642,12 +655,55 @@ mod tests {
                     Err(PairFailure::Credential(PairError::Invalid { .. }))
                 ));
             }
+            auth.issue_for(blocked, now, Some(origin.into()));
             assert!(matches!(
                 attempt(&mut auth, blocked, IpAddr::from([100, 64, 0, 51]), "wrong"),
                 Err(PairFailure::Credential(PairError::RateLimited(_)))
             ));
             assert!(attempt(&mut auth, other, ip, &code).is_ok());
         }
+    }
+
+    #[test]
+    fn proxy_closed_or_expired_code_does_not_charge_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut auth = Auth::load(dir.path().join("devices.json")).unwrap();
+        let origin = "https://example.test";
+        let path = PathKind::Proxy;
+        let now = Instant::now();
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        let attempt = |auth: &mut Auth, credential, at| {
+            auth.pair_with(path, credential, origin, true, at, |_| Ok::<_, ()>(()))
+        };
+        auth.issue_for(path, now, Some(origin.into()));
+        let now = now + TTL;
+        let qr = auth.issue_qr_for(path, now, Some(origin.into()));
+        for _ in 0..60 {
+            assert!(matches!(
+                attempt(&mut auth, Credential::Code(ip, "wrong"), now),
+                Err(PairFailure::Credential(PairError::Closed))
+            ));
+        }
+        assert!(auth.proxy.shared.is_empty());
+        assert!(auth.proxy.rates.is_empty());
+        let code = auth.issue_for(path, now, Some(origin.into()));
+        assert!(matches!(
+            attempt(&mut auth, Credential::Code(ip, "wrong"), now),
+            Err(PairFailure::Credential(PairError::Invalid {
+                attempts_remaining: 4
+            }))
+        ));
+        assert!(matches!(
+            attempt(&mut auth, Credential::Code(ip, &code), now),
+            Err(PairFailure::Credential(PairError::RateLimited(_)))
+        ));
+        assert!(attempt(&mut auth, Credential::Qr(&qr), now).is_ok());
+        assert!(attempt(
+            &mut auth,
+            Credential::Code(ip, &code),
+            now + Duration::from_secs(1)
+        )
+        .is_ok());
     }
 
     #[test]

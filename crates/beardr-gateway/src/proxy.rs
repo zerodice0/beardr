@@ -6,23 +6,40 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     pin::Pin,
+    sync::Arc,
     task::{Context as TaskContext, Poll},
+    time::Duration,
 };
 
 use anyhow::{bail, ensure, Context, Result};
-use axum::extract::{connect_info::Connected, Extension};
+use axum::{
+    extract::{ConnectInfo, Request, State},
+    http::{header, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    Extension, Router,
+};
+use hyper_util::{
+    rt::{TokioIo, TokioTimer},
+    service::TowerToHyperService,
+};
 use nix::unistd::{geteuid, Uid, User};
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    net::{TcpListener, UnixListener},
-    sync::watch,
+    net::{TcpListener, TcpSocket, UnixListener},
+    sync::{watch, OwnedSemaphorePermit, Semaphore},
     task::JoinHandle,
 };
 
 use crate::{auth::PathKind, web, App, BoundPath, Config};
 
 pub const RISKS: &str = "Anyone on the public internet can reach the configured HTTPS route. Only enable it if you intend to expose it. The reverse proxy that terminates TLS, including a third-party service, can read and alter keystrokes and terminal output.";
+
+pub const TCP_RISK: &str = "Use TCP only on a host with no other local users. Another user can bind this port while the gateway is down and intercept session cookies. Disable the reverse proxy route before stopping the gateway, or use a Unix socket with --proxy-user.";
+const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONNECTIONS: usize = 128;
+const MAX_PENDING_UPGRADES: usize = 16;
 
 #[derive(Clone)]
 pub struct Endpoint {
@@ -181,12 +198,16 @@ impl Setup {
             authority.host()
         )?;
         writeln!(out, "    ssl_certificate /path/to/fullchain.pem;\n    ssl_certificate_key /path/to/privkey.pem;")?;
-        writeln!(out, "    location / {{\n        proxy_pass {};\n        proxy_http_version 1.1;\n        proxy_set_header Host $http_host;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection $beardr_connection;\n    }}\n}}", quoted(&nginx))?;
+        writeln!(out, "    location / {{\n        client_max_body_size 32m;\n        proxy_pass {};\n        proxy_http_version 1.1;\n        proxy_set_header Host $http_host;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection $beardr_connection;\n    }}\n}}", quoted(&nginx))?;
         writeln!(
             out,
-            "Keep proxy_pass without a URI suffix. See docs/user-domain.ko.md for details."
+            "The 32m limit matches the gateway's 32 MiB upload limit. Keep proxy_pass without a URI suffix. See docs/user-domain.ko.md for details."
         )?;
         Ok(())
+    }
+
+    pub fn uses_tcp(&self) -> bool {
+        matches!(self.upstream, Upstream::Tcp { .. })
     }
 
     pub fn access_warning(&self, state: &Path) -> Result<Option<String>> {
@@ -294,13 +315,17 @@ fn bind(state: &Path, setup: &Setup) -> Result<Bound> {
             (Socket::Unix(listener, uid), Some(bound))
         }
         Upstream::Tcp { port } => {
-            let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
-            listener.set_nonblocking(true)?;
-            (Socket::Tcp(TcpListener::from_std(listener)?), None)
+            let socket = TcpSocket::new_v4()?;
+            // Permit rebinding after TIME_WAIT, but never share a live listening port.
+            socket.set_reuseaddr(true)?;
+            socket.bind((Ipv4Addr::LOCALHOST, port).into()).with_context(|| {
+                format!("cannot bind proxy TCP port 127.0.0.1:{port}; another process may already own it. Disable the reverse proxy route until this is resolved")
+            })?;
+            (Socket::Tcp(socket.listen(MAX_CONNECTIONS as u32)?), None)
         }
     };
     Ok(Bound {
-        listener: Listener { socket, stop: None },
+        listener: Listener(socket),
         path,
     })
 }
@@ -310,18 +335,12 @@ enum Socket {
     Tcp(TcpListener),
 }
 
-struct Listener {
-    socket: Socket,
-    stop: Option<watch::Receiver<()>>,
-}
+struct Listener(Socket);
 
-impl axum::serve::Listener for Listener {
-    type Io = Connection;
-    type Addr = ();
-
-    async fn accept(&mut self) -> (Self::Io, ()) {
+impl Listener {
+    async fn accept(&self) -> Box<dyn Stream> {
         loop {
-            let result: io::Result<Option<Box<dyn Stream>>> = match &self.socket {
+            let result: io::Result<Option<Box<dyn Stream>>> = match &self.0 {
                 Socket::Unix(listener, uid) => listener.accept().await.map(|(stream, _)| {
                     stream
                         .peer_cred()
@@ -334,23 +353,50 @@ impl axum::serve::Listener for Listener {
                     .map(|(stream, _)| Some(Box::new(stream) as Box<dyn Stream>)),
             };
             match result {
-                Ok(Some(stream)) => {
-                    return (Connection::new(stream, self.stop.as_ref().unwrap()), ())
-                }
+                Ok(Some(stream)) => return stream,
                 Ok(None) => {}
-                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
             }
         }
     }
-
-    fn local_addr(&self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
-impl Connected<axum::serve::IncomingStream<'_, Listener>> for web::Ingress {
-    fn connect_info(_: axum::serve::IncomingStream<'_, Listener>) -> Self {
-        Self::Proxy
+async fn limit_pending_upgrades(
+    State(limit): State<Arc<Semaphore>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !req.headers().contains_key(header::UPGRADE) {
+        return next.run(req).await;
+    }
+    // Keep upgrades bounded until routing has accepted or rejected authentication.
+    // An accepted WebSocket keeps its connection permit, not this handshake permit.
+    let Ok(_permit) = limit.try_acquire() else {
+        return (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "1")]).into_response();
+    };
+    next.run(req).await
+}
+
+async fn serve(listener: Listener, stop: watch::Receiver<()>, router: Router) {
+    let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let service = TowerToHyperService::new(router);
+    loop {
+        let stream = listener.accept().await;
+        let Ok(permit) = Arc::clone(&connections).try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
+        let stream = Connection::new(stream, &stop, permit);
+        let service = service.clone();
+        tokio::spawn(async move {
+            // The connection owns the permit through HTTP keep-alive and upgrades.
+            let _ = hyper::server::conn::http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEADER_TIMEOUT)
+                .serve_connection(TokioIo::new(stream), service)
+                .with_upgrades()
+                .await;
+        });
     }
 }
 
@@ -374,10 +420,15 @@ struct Connection {
     stream: Box<dyn Stream>,
     read_closed: Closed,
     write_closed: Closed,
+    _permit: OwnedSemaphorePermit,
 }
 
 impl Connection {
-    fn new(stream: Box<dyn Stream>, stop: &watch::Receiver<()>) -> Self {
+    fn new(
+        stream: Box<dyn Stream>,
+        stop: &watch::Receiver<()>,
+        permit: OwnedSemaphorePermit,
+    ) -> Self {
         fn closed(mut stop: watch::Receiver<()>) -> Closed {
             Some(Box::pin(async move {
                 let _ = stop.changed().await;
@@ -387,6 +438,7 @@ impl Connection {
             stream,
             read_closed: closed(stop.clone()),
             write_closed: closed(stop.clone()),
+            _permit: permit,
         }
     }
 }
@@ -429,7 +481,7 @@ impl AsyncWrite for Connection {
 struct Running {
     setup: Setup,
     _stop: watch::Sender<()>,
-    task: JoinHandle<io::Result<()>>,
+    task: JoinHandle<()>,
     path: Option<BoundPath>,
 }
 
@@ -440,14 +492,17 @@ impl Drop for Running {
 }
 
 impl Running {
-    fn start(app: &std::sync::Arc<App>, setup: Setup, mut bound: Bound) -> Result<Self> {
+    fn start(app: &std::sync::Arc<App>, setup: Setup, bound: Bound) -> Result<Self> {
         let endpoint = setup.endpoint()?;
         let (stop, rx) = watch::channel(());
-        bound.listener.stop = Some(rx);
         let service = web::router(app.clone())
             .layer(Extension(endpoint))
-            .into_make_service_with_connect_info::<web::Ingress>();
-        let task = tokio::spawn(async move { axum::serve(bound.listener, service).await });
+            .layer(Extension(ConnectInfo(web::Ingress::Proxy)))
+            .layer(middleware::from_fn_with_state(
+                Arc::new(Semaphore::new(MAX_PENDING_UPGRADES)),
+                limit_pending_upgrades,
+            ));
+        let task = tokio::spawn(serve(bound.listener, rx, service));
         Ok(Self {
             setup,
             _stop: stop,
@@ -486,28 +541,27 @@ impl Runtime {
 
     fn apply(&mut self, app: &std::sync::Arc<App>, setup: Option<Setup>) -> Result<()> {
         ensure!(!*app.stop.borrow(), "gateway is stopping");
-        if setup.as_ref() == self.active() && (setup.is_some() || self.0.is_none()) {
-            if setup.is_none() {
-                save(&app.state_dir, None)?;
-            }
+        let Some(setup) = setup else {
+            self.shutdown();
+            app.auth.lock().unwrap().reset_proxy_pairing();
+            return save(&app.state_dir, None).context(
+                "the live proxy listener is closed, but it may be enabled again on restart; could not save the disabled state",
+            );
+        };
+        if Some(&setup) == self.active() {
             return Ok(());
         }
-        if let Some(setup) = &setup {
-            setup.endpoint()?;
-            // Do not tear down a healthy listener to replace its own address.
-            ensure!(self.0.as_ref().is_none_or(|r| !matches!((&r.setup.upstream, &setup.upstream), (Upstream::Unix { .. }, Upstream::Unix { .. }))
-                && r.setup.upstream != setup.upstream), "disable the existing proxy listener before changing its origin or UID on the same upstream");
+        setup.endpoint()?;
+        // Do not tear down a healthy listener to replace its own address.
+        ensure!(self.active().is_none_or(|current| !matches!((&current.upstream, &setup.upstream), (Upstream::Unix { .. }, Upstream::Unix { .. }))
+            && current.upstream != setup.upstream), "disable the existing proxy listener before changing its origin or UID on the same upstream");
+        if self.active().is_none() {
+            self.shutdown();
         }
-        let bound = setup
-            .as_ref()
-            .map(|setup| bind(&app.state_dir, setup))
-            .transpose()?;
-        save(&app.state_dir, setup.as_ref())?;
+        let bound = bind(&app.state_dir, &setup)?;
+        save(&app.state_dir, Some(&setup))?;
         app.auth.lock().unwrap().reset_proxy_pairing();
-        self.0 = setup
-            .zip(bound)
-            .map(|(setup, bound)| Running::start(app, setup, bound))
-            .transpose()?;
+        self.0 = Some(Running::start(app, setup, bound)?);
         Ok(())
     }
 }
@@ -593,6 +647,9 @@ pub fn confirm(
         setup.target(state)?
     )?;
     writeln!(output, "Warning: {RISKS}")?;
+    if setup.uses_tcp() {
+        writeln!(output, "Warning: {TCP_RISK}")?;
+    }
     if let Some(message) = setup.access_warning(state)? {
         writeln!(output, "Warning: {message}")?;
     }
@@ -619,14 +676,25 @@ pub async fn enable(config: &Config, setup: &Setup) -> Result<()> {
 pub async fn cli(config: &Config, mut args: impl Iterator<Item = String>) -> Result<()> {
     match args.next().as_deref() {
         Some("status") if args.next().is_none() => {
-            let active = status(config).await?;
+            let active = status(config).await;
+            let saved = load(&config.state)?;
+            let active = match active {
+                Ok(active) => active,
+                Err(error) => {
+                    eprintln!("Warning: could not query the live proxy listener: {error:#}");
+                    if saved.is_none() {
+                        return Err(error);
+                    }
+                    None
+                }
+            };
             if let Some(setup) = &active {
                 println!(
                     "Proxy enabled: {} via {}",
                     setup.origin,
                     setup.target(&config.state)?
                 );
-            } else if let Some(setup) = load(&config.state)? {
+            } else if let Some(setup) = &saved {
                 println!(
                     "Proxy configured but not listening: {} via {}. Check the gateway log.",
                     setup.origin,
@@ -635,7 +703,10 @@ pub async fn cli(config: &Config, mut args: impl Iterator<Item = String>) -> Res
             } else {
                 println!("Proxy disabled.");
             }
-            if let Some(setup) = active.or(load(&config.state)?) {
+            if let Some(setup) = active.or(saved) {
+                if setup.uses_tcp() {
+                    println!("Warning: {TCP_RISK}");
+                }
                 if let Some(message) = setup.access_warning(&config.state)? {
                     println!("Warning: {message}");
                 }
@@ -677,6 +748,9 @@ pub async fn cli(config: &Config, mut args: impl Iterator<Item = String>) -> Res
                 io::stdin().is_terminal(),
                 "enabling the proxy requires an interactive terminal"
             );
+            status(config)
+                .await
+                .context("start the gateway before enabling the proxy listener")?;
             if confirm(
                 &config.state,
                 &setup,
@@ -703,18 +777,256 @@ const USAGE: &str = "usage: beardr-gateway proxy [status|disable|enable <https-o
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::serve::Listener as _;
-    use std::time::Duration;
     use tokio::{io::AsyncReadExt, net::UnixStream, time::timeout};
+
+    use crate::auth::{Credential, WebBinding, COOKIE_NAME};
+    use axum::{body::Body, routing::get};
+    use futures_util::StreamExt;
+    use tokio::{io::AsyncWriteExt, net::TcpStream};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tower::ServiceExt;
+
+    const TEST_ORIGIN: &str = "https://example.test";
+    const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n";
+
+    fn fixture(tcp: bool) -> (tempfile::TempDir, Arc<App>, Setup) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        fs::create_dir(&state).unwrap();
+        fs::write(state.join("index.html"), "<head></head>").unwrap();
+        let app = web::tests::default_app(&state, state.join("no-herdr.sock"));
+        let mut setup = Setup::unix(TEST_ORIGIN.into());
+        if tcp {
+            let socket = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            setup.upstream = Upstream::Tcp {
+                port: socket.local_addr().unwrap().port(),
+            };
+        }
+        (dir, app, setup)
+    }
+
+    async fn dial(setup: &Setup, state: &Path) -> Box<dyn Stream> {
+        match setup.upstream {
+            Upstream::Unix { .. } => Box::new(
+                UnixStream::connect(socket_path(state).unwrap())
+                    .await
+                    .unwrap(),
+            ),
+            Upstream::Tcp { port } => Box::new(
+                TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+                    .await
+                    .unwrap(),
+            ),
+        }
+    }
+
+    async fn get_ok(stream: &mut dyn Stream) {
+        stream.write_all(REQUEST).await.unwrap();
+        let mut status = [0; 12];
+        timeout(Duration::from_secs(2), stream.read_exact(&mut status))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&status, b"HTTP/1.1 200");
+    }
+
+    async fn assert_disconnect(stream: &mut dyn Stream) {
+        let mut bytes = Vec::new();
+        let result = timeout(Duration::from_secs(2), stream.read_to_end(&mut bytes))
+            .await
+            .unwrap();
+        assert!(result.is_ok() || result.unwrap_err().kind() == io::ErrorKind::ConnectionReset);
+    }
+
+    #[tokio::test]
+    async fn proxy_restore_and_disable_close_keepalive_and_upgraded_connections() {
+        for tcp in [false, true] {
+            let (_dir, app, setup) = fixture(tcp);
+            save(&app.state_dir, Some(&setup)).unwrap();
+            app.proxy.lock().unwrap().start(&app).unwrap();
+            assert_eq!(app.proxy.lock().unwrap().active(), Some(&setup));
+            let mut stream = dial(&setup, &app.state_dir).await;
+            get_ok(&mut *stream).await;
+            let token = {
+                let mut auth = app.auth.lock().unwrap();
+                let now = std::time::Instant::now();
+                let qr = auth.issue_qr_for(PathKind::Proxy, now, Some(TEST_ORIGIN.into()));
+                auth.pair_web(
+                    WebBinding::Proxy(TEST_ORIGIN.into()),
+                    Credential::Qr(&qr),
+                    "",
+                    TEST_ORIGIN,
+                    now,
+                )
+                .unwrap()
+            };
+            let mut request = "ws://example.test/api/ws".into_client_request().unwrap();
+            request
+                .headers_mut()
+                .insert(header::ORIGIN, TEST_ORIGIN.parse().unwrap());
+            request.headers_mut().insert(
+                header::COOKIE,
+                format!("{COOKIE_NAME}={token}").parse().unwrap(),
+            );
+            let (mut ws, _) =
+                tokio_tungstenite::client_async(request, dial(&setup, &app.state_dir).await)
+                    .await
+                    .unwrap();
+            assert_eq!(control(&app, "proxy-disable\n").as_deref(), Some("ok"));
+            assert!(load(&app.state_dir).unwrap().is_none());
+            assert_disconnect(&mut *stream).await;
+            assert!(!timeout(Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .is_some_and(|item| item.is_ok_and(|msg| !msg.is_close())));
+            app.proxy.lock().unwrap().start(&app).unwrap();
+            assert!(app.proxy.lock().unwrap().active().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_disable_closes_connections_even_when_saving_fails() {
+        let (_dir, app, setup) = fixture(false);
+        app.proxy
+            .lock()
+            .unwrap()
+            .apply(&app, Some(setup.clone()))
+            .unwrap();
+        let mut stream = dial(&setup, &app.state_dir).await;
+        get_ok(&mut *stream).await;
+        let path = app.state_dir.join("proxy.json");
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(path).unwrap();
+        let message = control(&app, "proxy-disable\n").unwrap();
+        assert!(message.contains("may be enabled again on restart"));
+        assert!(app.proxy.lock().unwrap().active().is_none());
+        assert_disconnect(&mut *stream).await;
+    }
+
+    #[tokio::test]
+    async fn proxy_tcp_startup_detects_an_occupied_port() {
+        let (_dir, app, mut setup) = fixture(true);
+        let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        setup.upstream = Upstream::Tcp {
+            port: occupied.local_addr().unwrap().port(),
+        };
+        save(&app.state_dir, Some(&setup)).unwrap();
+        let mut runtime = app.proxy.lock().unwrap();
+        let error = runtime.start(&app).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("another process may already own it"));
+        assert!(runtime.active().is_none());
+    }
+
+    #[tokio::test]
+    async fn proxy_caps_live_connections_and_expires_partial_headers() {
+        async fn check(tcp: bool) {
+            let (_dir, app, setup) = fixture(tcp);
+            app.proxy
+                .lock()
+                .unwrap()
+                .apply(&app, Some(setup.clone()))
+                .unwrap();
+            // Observe the actual HTTP deadline after sending an incomplete header.
+            let mut incomplete = dial(&setup, &app.state_dir).await;
+            incomplete
+                .write_all(b"GET / HTTP/1.1\r\nHost: ")
+                .await
+                .unwrap();
+            let mut byte = [0; 1];
+            assert!(
+                timeout(Duration::from_millis(100), incomplete.read(&mut byte))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                timeout(HEADER_TIMEOUT, incomplete.read(&mut byte))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
+            let mut connections = Vec::new();
+            for _ in 0..MAX_CONNECTIONS {
+                let mut stream = dial(&setup, &app.state_dir).await;
+                get_ok(&mut *stream).await;
+                connections.push(stream);
+            }
+            assert_disconnect(&mut *dial(&setup, &app.state_dir).await).await;
+            drop(connections);
+            app.proxy.lock().unwrap().shutdown();
+        }
+        tokio::join!(check(false), check(true));
+    }
+
+    #[tokio::test]
+    async fn proxy_limits_pending_upgrades_but_not_plain_requests() {
+        let permits = Arc::new(Semaphore::new(MAX_PENDING_UPGRADES));
+        let router = Router::new()
+            .route("/", get(|| async { StatusCode::NO_CONTENT }))
+            .layer(middleware::from_fn_with_state(
+                permits.clone(),
+                limit_pending_upgrades,
+            ));
+        let pending = permits
+            .try_acquire_many(MAX_PENDING_UPGRADES as u32)
+            .unwrap();
+        let upgrade = || {
+            Request::builder()
+                .header(header::UPGRADE, "websocket")
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert_eq!(
+            router.clone().oneshot(upgrade()).await.unwrap().status(),
+            429
+        );
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(Request::new(Body::empty()))
+                .await
+                .unwrap()
+                .status(),
+            204
+        );
+        drop(pending);
+        assert_eq!(router.oneshot(upgrade()).await.unwrap().status(), 204);
+    }
+
+    #[test]
+    fn proxy_authority_and_examples() {
+        assert_eq!(
+            Endpoint::parse("https://EXAMPLE.TEST:0443/")
+                .unwrap()
+                .origin,
+            TEST_ORIGIN
+        );
+        for input in [
+            "https://user@example.test",
+            "https://example.test/path",
+            "https://0x7f000001",
+            "https://127.1",
+        ] {
+            assert!(Endpoint::parse(input).is_err(), "{input}");
+        }
+        let mut out = Vec::new();
+        let setup = Setup::unix(TEST_ORIGIN.into());
+        setup
+            .write_examples(Path::new("/tmp/state"), &mut out)
+            .unwrap();
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .contains("client_max_body_size 32m;"));
+    }
 
     #[tokio::test]
     async fn proxy_unix_accepts_only_configured_kernel_uid() {
         let root = tempfile::tempdir().unwrap();
         let state = root.path().join("state");
         let mut setup = Setup::unix("https://example.test".into());
-        let mut bound = bind(&state, &setup).unwrap();
-        let (_stop, receiver) = watch::channel(());
-        bound.listener.stop = Some(receiver.clone());
+        let bound = bind(&state, &setup).unwrap();
         let path = socket_path(&state).unwrap();
         let _client = UnixStream::connect(&path).await.unwrap();
         assert!(timeout(Duration::from_secs(1), bound.listener.accept())
@@ -725,8 +1037,7 @@ mod tests {
         setup.upstream = Upstream::Unix {
             uid: geteuid().as_raw() ^ 1,
         };
-        let mut bound = bind(&state, &setup).unwrap();
-        bound.listener.stop = Some(receiver);
+        let bound = bind(&state, &setup).unwrap();
         let mut client = UnixStream::connect(&path).await.unwrap();
         assert!(timeout(Duration::from_millis(75), bound.listener.accept())
             .await

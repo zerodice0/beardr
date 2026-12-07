@@ -9,9 +9,11 @@ beardr-gateway proxy enable https://example.com --proxy-user caddy
 beardr-gateway proxy status
 ```
 
-기본 업스트림은 Unix 소켓입니다. `--proxy-user`에는 프록시를 실행하는 계정 이름 또는 UID를 지정합니다. 생략하면 게이트웨이 UID로 실행한 프록시만 연결할 수 있습니다. `proxy status`에서 실제 소켓 경로를 확인하고, 프록시 계정이 소켓의 상위 디렉터리를 탐색할 수 있는지 확인하세요. 개인 홈의 권한을 열지 말고 필요하면 보호된 별도 상태 경로를 사용하세요.
+기본 업스트림은 Unix 소켓입니다. `--proxy-user`에는 프록시를 실행하는 계정 이름 또는 UID를 지정합니다. 생략하면 게이트웨이 UID로 실행한 프록시만 연결할 수 있습니다. `proxy status`에서 실제 소켓 경로를 확인하고, 프록시 계정이 소켓의 상위 디렉터리를 탐색할 수 있는지 확인하세요. 개인 홈의 권한을 열지 말고 필요하면 보호된 별도 상태 경로를 사용하세요. Phone setup은 게이트웨이 UID를 쓰므로, 프록시를 다른 계정에서 실행한다면 위 명령으로 먼저 설정하세요.
 
-Unix 소켓을 쓸 수 없으면 `beardr-gateway proxy enable https://example.com --tcp 8080`으로 명시적으로 127.0.0.1에 TCP 업스트림을 열 수 있습니다. 이 경우 로컬 프로세스의 UID를 검사하지 않습니다. 같은 업스트림에서 공개 주소나 UID를 변경하려면 먼저 `beardr-gateway proxy disable`을 실행하세요.
+Unix 소켓을 쓸 수 없으면 `beardr-gateway proxy enable https://example.com --tcp 8080`으로 명시적으로 127.0.0.1에 TCP 업스트림을 열 수 있습니다. 이 경우 로컬 프로세스의 UID를 검사하지 않습니다. **게이트웨이가 꺼진 동안 다른 로컬 사용자가 포트를 먼저 열면 프록시가 그 프로세스에 세션 쿠키를 전달할 수 있습니다.** 다른 로컬 사용자가 없는 호스트에서만 TCP를 사용하고, 게이트웨이를 중지하거나 재시작하기 전에 프록시에서 공개 경로를 끄세요. 시작할 때 포트가 이미 사용 중이면 게이트웨이는 리스너를 열지 않고 오류를 기록합니다.
+
+같은 업스트림에서 공개 주소나 UID를 변경하려면 먼저 `beardr-gateway proxy disable`을 실행하세요.
 
 ## Caddy
 
@@ -23,11 +25,11 @@ https://example.com {
 }
 ```
 
-TCP 업스트림을 켰다면 `reverse_proxy "127.0.0.1:8080"`으로 바꾸세요. 로컬 HTTPS 시험은 위의 동일한 `reverse_proxy`를 사용하고, 다른 곳에 노출되지 않도록 `bind 127.0.0.1`을 추가했으며, `tls <인증서> <개인 키>`로 임시 인증서를 지정했습니다.
+TCP 업스트림을 켰다면 `reverse_proxy "127.0.0.1:8080"`으로 바꾸세요.
 
 ## nginx
 
-아래 설정은 `http` 블록 안에 넣습니다. 공개 `Host`를 포트까지 그대로 넘기려면 `proxy_set_header Host $http_host;`를 사용하세요. 앱 서명은 요청의 원래 경로와 쿼리를 검증하므로 `proxy_pass`에 `/`를 비롯한 URI를 붙이지 마세요.
+아래 설정은 `http` 블록 안에 넣습니다. 공개 `Host`를 포트까지 그대로 넘기려면 `proxy_set_header Host $http_host;`를 사용하세요. 앱 서명은 요청의 원래 경로와 쿼리를 검증하므로 `proxy_pass`에 `/`를 비롯한 URI를 붙이지 마세요. `client_max_body_size 32m;`은 게이트웨이의 32 MiB 업로드 한도에 맞춘 설정입니다.
 
 ```nginx
 map $http_upgrade $beardr_connection {
@@ -40,6 +42,7 @@ server {
     ssl_certificate /path/to/fullchain.pem;
     ssl_certificate_key /path/to/privkey.pem;
     location / {
+        client_max_body_size 32m;
         proxy_pass "http://unix:/run/example-gateway-proxy/http.sock";
         proxy_http_version 1.1;
         proxy_set_header Host $http_host;
@@ -67,3 +70,7 @@ TCP 업스트림을 켰다면 `service: http://127.0.0.1:8080`으로 바꾸세�
 ## 연결 확인
 
 프록시를 시작한 뒤 `beardr-gateway doctor`로 설정한 HTTPS 주소를 확인하고, `beardr-gateway phone --path proxy`로 그 경로에 맞는 페어링 QR을 만드세요. 브라우저와 앱 모두 이 주소를 사용합니다. Serve에서 발급받은 쿠키나 앱 토큰은 Proxy에서 사용할 수 없습니다. 이 경로를 끄려면 호스트에서 `beardr-gateway proxy disable`을 실행하세요.
+
+공개 경로에서는 직접 입력 코드보다 QR을 먼저 사용하세요. 코드가 열려 있는 동안에는 다른 사람의 실패한 시도도 같은 한도에 포함되므로 코드를 쓰지 못할 수 있습니다. QR에는 이 실패 한도를 적용하지 않습니다.
+
+Unix와 TCP 업스트림 모두 HTTP 헤더 읽기를 5초, 동시 연결을 128개, 동시에 인증을 기다리는 WebSocket 업그레이드를 16개로 제한합니다. `/api/build`에는 인증 또는 일회용 경로 확인 키가 필요하지만, 페어링 화면을 띄우는 HTML과 프런트엔드 번들은 공개되므로 빌드 ID는 비밀이 아닙니다.

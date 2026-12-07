@@ -145,15 +145,16 @@ async fn signed(app: &App, req: Request, next: Next) -> Result<Response, Failure
         return Err(Failure::Unauthorized);
     }
     let path = ingress.path;
-    let admission = match path {
-        PathKind::Tailscale => &app.app_admission,
-        PathKind::Proxy => &app.proxy_app_admission,
-    };
-    let permit = admission
-        .admit(ingress.address, Instant::now())
-        .ok_or(Failure::Limited(1))?;
+    let now = Instant::now();
+    let mut serve_permit = None;
+    let mut proxy_permit = None;
     let binding = match path {
         PathKind::Tailscale => {
+            serve_permit = Some(
+                app.app_admission
+                    .admit(ingress.address, now)
+                    .ok_or(Failure::Limited(1))?,
+            );
             // The Serve configuration must route this canonical origin to the UID-checked socket.
             let backend = app.state_dir.join("http.sock");
             if !crate::plugin::app_origin(&app.local, &backend, &ingress.authority).await {
@@ -171,9 +172,22 @@ async fn signed(app: &App, req: Request, next: Next) -> Result<Response, Failure
                 node,
             }
         }
-        PathKind::Proxy => Binding::Proxy {
-            origin: origin.clone(),
-        },
+        PathKind::Proxy => {
+            let binding = Binding::Proxy {
+                origin: origin.clone(),
+            };
+            let device = app
+                .app_auth
+                .lock()
+                .unwrap()
+                .admission_device(&signed, &binding)?;
+            proxy_permit = Some(
+                app.proxy_app_admission
+                    .admit(device, now)
+                    .ok_or(Failure::Limited(1))?,
+            );
+            binding
+        }
     };
     let connection = Connection {
         binding,
@@ -188,7 +202,8 @@ async fn signed(app: &App, req: Request, next: Next) -> Result<Response, Failure
         } else {
             0
         };
-        let bytes = timeout(Duration::from_secs(5), read(body, limit, false))
+        let body_deadline = Duration::from_secs(if path == PathKind::Proxy { 2 } else { 5 });
+        let bytes = timeout(body_deadline, read(body, limit, false))
             .await
             .map_err(|_| Failure::Invalid)??;
         (bytes, Body::empty())
@@ -226,7 +241,7 @@ async fn signed(app: &App, req: Request, next: Next) -> Result<Response, Failure
     if signed.route != Route::Image {
         signed.verify_digest(&bytes)?;
     }
-    drop(permit);
+    drop((serve_permit, proxy_permit));
     match signed.route {
         Route::Challenge => {
             let auth = (scope.device.is_none()).then(|| app.auth.lock().unwrap());

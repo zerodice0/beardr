@@ -61,7 +61,7 @@ fn app(dir: &Path, socket: PathBuf) -> Arc<App> {
     app
 }
 
-fn default_app(dir: &Path, socket: PathBuf) -> Arc<App> {
+pub(crate) fn default_app(dir: &Path, socket: PathBuf) -> Arc<App> {
     let (stop, rx) = watch::channel(false);
     Arc::new(App {
         app_auth: Mutex::new(crate::app_auth::Apps::load(dir)),
@@ -263,6 +263,18 @@ async fn proxy_web_pairing_build_probe_and_cookie_never_need_localapi() {
         .unwrap()
         .check_proxy(token, "https://other.example")
         .is_none());
+    let local = fake_local(&app.local.0).await;
+    let response = tailscale_test_router(app)
+        .oneshot(
+            req("GET", "/api/session", GUEST)
+                .header("cookie", cookie)
+                .body(body())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    local.abort();
 }
 
 #[tokio::test]
@@ -1745,7 +1757,7 @@ fn identity_keeps_global_caps_and_prunes_only_idle_peers() {
         .admit(address(400), now + Duration::from_millis(10))
         .unwrap();
     let fresh = limit.admit(address(500), later).unwrap();
-    assert_eq!(limit.0.lock().unwrap().peers.len(), 2);
+    assert_eq!(limit.buckets.lock().unwrap().peers.len(), 2);
     drop((active, fresh));
 }
 
@@ -3239,6 +3251,28 @@ mod signed_app {
         assert_eq!(proxy.clone().oneshot(build()).await.unwrap().status(), 200);
         assert_eq!(proxy.oneshot(build()).await.unwrap().status(), 401);
         local.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_anonymous_admission_does_not_block_registered_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path(), dir.path().join("herdr.sock"));
+        let proxy = proxy_test_router(app.clone());
+        let (client, _) = pair_proxy(&app, &proxy, 30).await;
+        let now = Instant::now();
+        let anonymous: Vec<_> = (0..16)
+            .map(|_| app.proxy_app_admission.admit(None, now).unwrap())
+            .collect();
+        let status = |req: Request<Body>| {
+            let proxy = proxy.clone();
+            async move { proxy.oneshot(req).await.unwrap().status() }
+        };
+        assert_eq!(status(Client::new().challenge(31)).await, 429);
+        let mut unregistered = Client::new();
+        unregistered.token = Some(URL_SAFE_NO_PAD.encode([1; 32]));
+        assert_eq!(status(unregistered.challenge(32)).await, 401);
+        assert_eq!(status(client.challenge(33)).await, 200);
+        drop(anonymous);
     }
 
     #[tokio::test]

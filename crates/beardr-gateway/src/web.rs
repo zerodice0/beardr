@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     future::{pending, Future},
+    hash::Hash,
     net::{IpAddr, Ipv4Addr},
     path::{Component, PathBuf},
     pin::Pin,
@@ -50,7 +51,7 @@ use app_dispatch::GatewayAccess;
 pub struct App {
     pub app_auth: Mutex<Apps>,
     pub app_admission: IdentityLimit,
-    pub proxy_app_admission: IdentityLimit,
+    pub proxy_app_admission: ProxyAppAdmission,
     pub auth: Mutex<Auth>,
     pub proxy: Mutex<crate::proxy::Runtime>,
     pub owner_auth: OwnerAuth,
@@ -172,69 +173,117 @@ impl Bucket {
     }
 }
 
-pub struct IdentityLimit(Mutex<IdentityBuckets>);
+pub struct IdentityLimit<K = IpAddr> {
+    buckets: Mutex<IdentityBuckets<K>>,
+    burst: f64,
+    rate: f64,
+    concurrency: usize,
+}
 
-struct IdentityBuckets {
+struct IdentityBuckets<K> {
     global: Bucket,
-    peers: HashMap<IpAddr, Bucket>,
+    peers: HashMap<K, Bucket>,
     next_sweep: Instant,
 }
 
-impl Default for IdentityLimit {
+impl<K> Default for IdentityLimit<K> {
     fn default() -> Self {
+        Self::new(IDENTITY_BURST, IDENTITY_PER_SECOND, IDENTITY_CONCURRENT)
+    }
+}
+
+impl<K> IdentityLimit<K> {
+    fn new(burst: f64, rate: f64, concurrency: usize) -> Self {
         let now = Instant::now();
-        Self(Mutex::new(IdentityBuckets {
-            global: Bucket::new(now, IDENTITY_BURST),
-            peers: HashMap::new(),
-            next_sweep: now + IP_IDLE,
-        }))
+        Self {
+            buckets: Mutex::new(IdentityBuckets {
+                global: Bucket::new(now, burst),
+                peers: HashMap::new(),
+                next_sweep: now + IP_IDLE,
+            }),
+            burst,
+            rate,
+            concurrency,
+        }
     }
 }
 
-struct IdentityPermit<'a>(&'a IdentityLimit, IpAddr);
+struct IdentityPermit<'a, K: Eq + Hash>(&'a IdentityLimit<K>, Option<K>);
 
-impl Drop for IdentityPermit<'_> {
+impl<K: Eq + Hash> Drop for IdentityPermit<'_, K> {
     fn drop(&mut self) {
-        let mut buckets = self.0 .0.lock().unwrap();
+        let mut buckets = self.0.buckets.lock().unwrap();
         buckets.global.in_flight -= 1;
-        buckets.peers.get_mut(&self.1).unwrap().in_flight -= 1;
+        if let Some(key) = &self.1 {
+            buckets.peers.get_mut(key).unwrap().in_flight -= 1;
+        }
     }
 }
 
-impl IdentityLimit {
-    fn admit(&self, ip: IpAddr, now: Instant) -> Option<IdentityPermit<'_>> {
-        let mut state = self.0.lock().unwrap();
+impl<K: Eq + Hash + Clone> IdentityLimit<K> {
+    fn admit(&self, key: K, now: Instant) -> Option<IdentityPermit<'_, K>> {
+        self.admit_with_key(Some(key), now)
+    }
+
+    fn admit_with_key(&self, key: Option<K>, now: Instant) -> Option<IdentityPermit<'_, K>> {
+        let mut state = self.buckets.lock().unwrap();
         let IdentityBuckets {
             global,
             peers,
             next_sweep,
         } = &mut *state;
-        if !global.available(
-            now,
-            IDENTITY_BURST,
-            IDENTITY_PER_SECOND,
-            IDENTITY_CONCURRENT,
-        ) {
+        if !global.available(now, self.burst, self.rate, self.concurrency) {
             return None;
         }
-        if now >= *next_sweep {
-            peers.retain(|_, bucket| {
-                bucket.in_flight != 0 || now.saturating_duration_since(bucket.last) < IP_IDLE
-            });
-            *next_sweep = now + IP_IDLE;
+        if let Some(key) = &key {
+            if now >= *next_sweep {
+                peers.retain(|_, bucket| {
+                    bucket.in_flight != 0 || now.saturating_duration_since(bucket.last) < IP_IDLE
+                });
+                *next_sweep = now + IP_IDLE;
+            }
+            if peers.len() >= IP_BUCKETS && !peers.contains_key(key) {
+                return None;
+            }
+            let peer = peers
+                .entry(key.clone())
+                .or_insert_with(|| Bucket::new(now, IP_BURST));
+            if !peer.available(now, IP_BURST, IP_PER_SECOND, IP_CONCURRENT) {
+                return None;
+            }
+            peer.acquire();
         }
-        if peers.len() >= IP_BUCKETS && !peers.contains_key(&ip) {
-            return None;
-        }
-        let peer = peers
-            .entry(ip)
-            .or_insert_with(|| Bucket::new(now, IP_BURST));
-        if !peer.available(now, IP_BURST, IP_PER_SECOND, IP_CONCURRENT) {
-            return None;
-        }
-        peer.acquire();
         global.acquire();
-        Some(IdentityPermit(self, ip))
+        Some(IdentityPermit(self, key))
+    }
+}
+
+pub struct ProxyAppAdmission {
+    pairing: IdentityLimit<String>,
+    registered: IdentityLimit<String>,
+}
+
+impl Default for ProxyAppAdmission {
+    fn default() -> Self {
+        // Give pairing its own share of the listener's budget. Only a matching
+        // registered token can spend the reserved share, not a claimed address.
+        Self {
+            pairing: IdentityLimit::new(64.0, 32.0, 16),
+            registered: IdentityLimit::new(
+                IDENTITY_BURST - 64.0,
+                IDENTITY_PER_SECOND - 32.0,
+                IDENTITY_CONCURRENT - 16,
+            ),
+        }
+    }
+}
+
+impl ProxyAppAdmission {
+    fn admit(&self, device: Option<String>, now: Instant) -> Option<IdentityPermit<'_, String>> {
+        match device {
+            Some(id) => self.registered.admit(id, now),
+            None => self.pairing.admit_with_key(None, now),
+        }
     }
 }
 
@@ -701,6 +750,7 @@ fn pair_error(err: PairError) -> Response {
             ),
         )
             .into_response(),
+        PairError::Closed => Failure::Closed.response(),
         PairError::InvalidQr => error(StatusCode::UNAUTHORIZED, "invalid_qr_secret"),
         PairError::Storage => error(StatusCode::SERVICE_UNAVAILABLE, "pairing_unavailable"),
         PairError::RateLimited(seconds) => {
@@ -1755,4 +1805,4 @@ async fn attached_socket(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

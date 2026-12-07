@@ -446,6 +446,31 @@ impl Apps {
         Ok(())
     }
 
+    fn registered_token(&self, signed: &Signed, binding: &Binding) -> Result<&Record, Failure> {
+        let hash = signed.token_hash.ok_or(Failure::Unauthorized)?;
+        self.records
+            .as_ref()
+            .ok_or(Failure::Unavailable)?
+            .iter()
+            .find(|row| bool::from(row.token_hash.ct_eq(&hash)))
+            .filter(|row| row.host == signed.host && &row.binding == binding)
+            .ok_or(Failure::Unauthorized)
+    }
+
+    pub fn admission_device(
+        &self,
+        signed: &Signed,
+        binding: &Binding,
+    ) -> Result<Option<String>, Failure> {
+        signed
+            .token_hash
+            .map(|_| {
+                self.registered_token(signed, binding)
+                    .map(|row| row.id.clone())
+            })
+            .transpose()
+    }
+
     pub fn verify(
         &mut self,
         signed: &Signed,
@@ -454,15 +479,8 @@ impl Apps {
     ) -> Result<Scope, Failure> {
         // Read the key only from the bound registration when a token is present.
         let (id, key) = match (signed.token_hash, key) {
-            (Some(hash), None) => {
-                let row = self
-                    .records
-                    .as_ref()
-                    .ok_or(Failure::Unavailable)?
-                    .iter()
-                    .find(|row| bool::from(row.token_hash.ct_eq(&hash)))
-                    .filter(|row| row.host == signed.host && row.binding == connection.binding)
-                    .ok_or(Failure::Unauthorized)?;
+            (Some(_), None) => {
+                let row = self.registered_token(signed, &connection.binding)?;
                 (
                     Some(row.id.clone()),
                     Key::parse(&row.public_key).map_err(|_| Failure::Unavailable)?,

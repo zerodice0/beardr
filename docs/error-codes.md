@@ -69,7 +69,7 @@ Android는 성공한 단계를 `dns_ok`, `tcp_ok`, `tls_ok`, `auth_ok`, `version
 | `invalid_app_request`, `invalid_device_key`, `app_body_digest_mismatch` | 앱 인증 요청의 형식, 공개키 또는 본문 다이제스트가 맞지 않습니다. 앱과 게이트웨이 버전을 확인하세요. |
 | `app_nonce_invalid` | 일회용 요청 값이 만료됐거나 이미 소비됐습니다. 새 값을 받아 다시 서명하세요. 결과가 불명확한 변경 요청이나 터미널 입력은 자동으로 재전송하지 않습니다. |
 | `app_clock_skew` | 서명 시각이 서버 UTC와 30초 넘게 차이 납니다. 앱은 유효한 TLS 응답의 `error.server_time`으로 해당 연결의 시각만 보정합니다. |
-| `pairing_not_open` | 해당 주소에 유효한 QR이나 직접 입력 코드가 없습니다. 호스트에서 새로 발급하세요. |
+| `pairing_not_open` | 해당 주소에서 요청에 필요한 페어링 방법이 열려 있지 않습니다. 호스트에서 새 QR이나 직접 입력 코드를 발급하세요. |
 | `app_rate_limited` | 앱 인증 요청, 일회용 값 또는 등록 수가 상한에 도달했습니다. `Retry-After` 이후에 다시 시도하세요. 등록 한도가 찼다면 쓰지 않는 기기를 해지하세요. |
 | `app_auth_unavailable` | 게이트웨이 시계 또는 앱 기기 저장소를 사용할 수 없습니다. 호스트에서 UTC, 상태 디렉터리와 쓰기 권한을 확인하세요. |
 | `tls_pin_mismatch` | LAN TLS 지문이 저장한 값과 다릅니다. 주소와 지문을 호스트에서 직접 확인하세요. |
