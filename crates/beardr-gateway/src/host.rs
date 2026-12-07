@@ -241,6 +241,7 @@ pub struct Herdr {
     pub binary: OsString,
     pub label: String,
     pub remote: Option<Arc<Remote>>,
+    pub tab_focus: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Deserialize)]
@@ -469,6 +470,29 @@ impl Herdr {
             .await?
             .into_iter()
             .find(|pane| pane.terminal_id == terminal))
+    }
+
+    pub async fn focus_viewed_tab(&self, terminal: &str, allowed: impl Fn() -> bool) -> Result<()> {
+        // Serialize the check and change across views of the same herdr session.
+        let _focus = self.tab_focus.lock().await;
+        if !allowed() {
+            return Ok(());
+        }
+        let reply = self.rpc("session.snapshot", json!({})).await?;
+        let snapshot = &reply["snapshot"];
+        let panes = snapshot["panes"]
+            .as_array()
+            .context("missing herdr panes")?;
+        let tab = panes
+            .iter()
+            .find(|pane| pane["terminal_id"].as_str() == Some(terminal))
+            .and_then(|pane| pane["tab_id"].as_str())
+            .filter(|tab| !tab.is_empty())
+            .context("missing tab for viewed terminal")?;
+        if snapshot["focused_tab_id"].as_str() != Some(tab) && allowed() {
+            self.rpc("tab.focus", json!({"tab_id":tab})).await?;
+        }
+        Ok(())
     }
 
     pub fn local_platform() -> &'static str {
@@ -1055,6 +1079,7 @@ mod tests {
             binary: "unused".into(),
             label: "Test".into(),
             remote: None,
+            tab_focus: Default::default(),
         };
         assert!(herdr.check_socket().is_err());
         let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();

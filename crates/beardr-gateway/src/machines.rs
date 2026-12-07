@@ -1200,6 +1200,7 @@ async fn generation(
                 platform,
                 retired,
             })),
+            tab_focus: Default::default(),
         };
         let ping = tokio::select! {
             biased;

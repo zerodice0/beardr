@@ -197,7 +197,77 @@ async function testGraphicsReclaim(browser: Browser, origin: string, terminalId:
   console.log('graphics reclaim: two contexts, 4001 without ping-pong, visibility, tap, key, pageshow, five-second detach and opt-out');
 }
 
+async function testViewedTabGraphics() {
+  await withGateway(evidence, async ({ origin, herdr }) => {
+    const snapshot = () => JSON.parse(herdr('api', 'snapshot')).result.snapshot;
+    const first = snapshot().focused_tab_id as string;
+    const extra = JSON.parse(herdr('tab', 'create', '--no-focus')).result;
+    const tab = extra.tab.tab_id as string;
+    const pane = extra.root_pane.pane_id as string;
+    const terminalId = extra.root_pane.terminal_id as string;
+    assert.ok(first && tab && pane && terminalId);
+    const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH || undefined,
+      args: ['--no-proxy-server', '--host-resolver-rules=MAP *.beardr.test.ts.net 127.0.0.1', ...(process.platform === 'linux'
+        ? ['--use-gl=angle', '--use-angle=gl-egl', '--ignore-gpu-blocklist', '--enable-gpu-rasterization'] : [])] });
+    try {
+      const page = await browser.newPage({ ignoreHTTPSErrors: true });
+      // Use the gateway's origin without loading the app or opening a third socket.
+      await page.goto(`https://owner.${origin}/api/panes`);
+      await page.evaluate(terminalId => {
+        const state = { scenes: [] as { visible: boolean; placements: unknown[] }[], roles: [] as string[], observers: 0 };
+        Object.assign(window, { focusProbe: state });
+        const socket = (path: string) => new WebSocket(new URL(path, location.href.replace(/^http/, 'ws')));
+        const graphics = socket('/api/graphics');
+        graphics.binaryType = 'arraybuffer';
+        graphics.onopen = () => graphics.send(JSON.stringify({ type: 'graphics-attach', terminalId,
+          geometry: { cols: 80, rows: 24, cellWidth: 9, cellHeight: 15 } }));
+        graphics.onmessage = ({ data }) => {
+          if (!(data instanceof ArrayBuffer)) return;
+          const length = new DataView(data).getUint32(0, true);
+          state.scenes.push(JSON.parse(new TextDecoder().decode(new Uint8Array(data, 4, length))));
+          graphics.send(JSON.stringify({ type: 'graphics-ack' }));
+        };
+        const open = () => {
+          const terminal = socket('/api/ws');
+          terminal.onopen = () => terminal.send(JSON.stringify({ type: 'attach', hostId: 'local', terminalId, cols: 80, rows: 24 }));
+          terminal.onmessage = ({ data }) => {
+            const message = JSON.parse(data);
+            if (message.type === 'snapshot' && message.role === 'observer') state.observers++;
+            if (message.type === 'input-ready') state.roles.push(message.type);
+            if ((message.type === 'snapshot' || message.type === 'pty-data') && message.offset > 0)
+              terminal.send(JSON.stringify({ type: 'pty-ack', offset: message.offset }));
+          };
+          return terminal;
+        };
+        let writer: WebSocket | undefined;
+        Object.assign(window, { focusWriter: () => { writer = open(); }, focusObserver: open,
+          releaseWriter: () => writer?.close() });
+      }, terminalId);
+      const status = () => page.evaluate(() => (window as unknown as { focusProbe: {
+        scenes: { visible: boolean; placements: unknown[] }[]; roles: string[]; observers: number;
+      } }).focusProbe);
+      await until(async () => (await status()).scenes.at(-1)?.visible === false, 'Expected an inactive tab on the open graphics socket');
+      assert.equal(snapshot().focused_tab_id, first, 'Graphics alone changed the active tab');
+      await page.evaluate(() => (window as unknown as { focusWriter(): void }).focusWriter());
+      await until(async () => (await status()).roles.length === 1 && snapshot().focused_tab_id === tab, 'Terminal attach did not focus the tab');
+      herdr('pane', 'run', pane, `printf '\\033[2J\\033[4;2H\\033_Ga=T,t=d,f=100,i=1,c=6,r=2,q=2;${green}\\033\\\\'`);
+      await until(async () => (await status()).scenes.some(scene => scene.visible && scene.placements.length > 0),
+        'An already-open graphics socket did not show the newly focused tab and image');
+      herdr('tab', 'focus', first);
+      await until(async () => (await status()).scenes.at(-1)?.visible === false, 'Graphics did not follow the desktop tab change');
+      await page.evaluate(() => (window as unknown as { focusObserver(): void }).focusObserver());
+      await until(async () => (await status()).observers === 1 && snapshot().focused_tab_id === tab, 'Observer attach did not focus the tab');
+      await until(async () => (await status()).scenes.at(-1)?.visible === true, 'Graphics did not follow observer attach');
+      herdr('tab', 'focus', first);
+      await page.evaluate(() => (window as unknown as { releaseWriter(): void }).releaseWriter());
+      await until(async () => (await status()).roles.length === 2 && snapshot().focused_tab_id === tab, 'Input ownership did not focus the tab');
+      console.log('viewed tab: attach, observer attach and writer promotion moved focus; the same graphics socket sent visible:true with an image');
+    } finally { await browser.close(); }
+  });
+}
+
 export async function testGatewayGraphics() {
+  await testViewedTabGraphics();
   await withGateway(evidence, async ({ origin, root, herdr, rpc, stopGateway, startGateway }) => {
     const first = JSON.parse(herdr('api', 'snapshot')).result.snapshot.focused_pane_id as string;
     herdr('pane', 'split', '--pane', first, '--direction', 'right');
@@ -850,5 +920,6 @@ exec '${python}' "$@"
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   if (process.argv.includes('--remote')) await testRemoteGraphics(process.argv.includes('--visibility'));
+  else if (process.argv.includes('--focus')) await testViewedTabGraphics();
   else await testGatewayGraphics();
 }

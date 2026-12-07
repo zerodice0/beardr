@@ -275,7 +275,7 @@ export function connectTerminalGraphics(terminal: Terminal, pane: Pick<PaneInfo,
         }
         delay = 250;
         const requested = geometry();
-        status(!scene.visible ? '선택한 pane이 이 연결을 열 때 herdr에서 표시하던 탭에 없어 이미지를 볼 수 없습니다.' :
+        status(!scene.visible ? '선택한 pane이 herdr에서 표시 중인 탭에 없어 이미지가 보이지 않습니다. 필요하면 herdr에서 해당 탭을 열어 주세요.' :
           missing.length || [...visible].some(id => rejected.has(id)) ? '메모리 한도 또는 이미지 형식 때문에 일부 이미지를 표시할 수 없습니다.' :
           scene.cols < requested.cols || scene.rows < requested.rows ? 'herdr의 pane 표시 영역을 벗어난 이미지는 잘릴 수 있습니다.' : '');
         socket.send('{"type":"graphics-ack"}');

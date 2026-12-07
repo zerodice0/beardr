@@ -1182,6 +1182,47 @@ impl Subscription {
         self.session.out.lock().unwrap().ready_for(self.id) && self.session.remote_error().is_none()
     }
 
+    fn attached_role(&self) -> Option<bool> {
+        let out = self.session.out.lock().unwrap();
+        (out.ready
+            && !out.pane_missing
+            && !out.detached
+            && out.exit.is_none()
+            && out.clients.contains_key(&self.id)
+            && self.session.remote_error().is_none())
+        .then_some(out.writer == Some(self.id))
+    }
+
+    pub async fn focus_viewed_tab(&self, authorized: impl Fn() -> bool) {
+        let mut updates = self.updates.clone();
+        let mut viewed = false;
+        loop {
+            if self.stopped().is_some() {
+                return;
+            }
+            if let Some(writer) = self.attached_role().filter(|writer| !viewed || *writer) {
+                // Wait for the first real attach frame, not just a spawned PTY.
+                // A viewer who later gains input gets a new focus attempt.
+                let result = self
+                    .session
+                    .herdr
+                    .focus_viewed_tab(&self.session.terminal, || {
+                        authorized() && self.attached_role().is_some()
+                    })
+                    .await;
+                if let Err(err) = result {
+                    eprintln!("Could not focus the viewed herdr tab: {err}");
+                }
+                if writer {
+                    return;
+                }
+                viewed = true;
+            } else if updates.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
     pub fn image_token(&self, access: &Access) -> Option<String> {
         if self.session.remote_error().is_some() {
             return None;

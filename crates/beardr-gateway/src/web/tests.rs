@@ -80,6 +80,7 @@ pub(crate) fn default_app(dir: &Path, socket: PathBuf) -> Arc<App> {
             binary: "herdr".into(),
             label: "Test PC".into(),
             remote: None,
+            tab_focus: Default::default(),
         },
         machines: Arc::default(),
         sharing: Arc::new(Sharing::new(
@@ -1108,21 +1109,23 @@ async fn rpc_expect(
     params: Value,
 ) -> tokio::net::UnixStream {
     use tokio::io::{AsyncBufReadExt, BufReader};
-    let (mut conn, _) = timeout(Duration::from_secs(6), listener.accept())
-        .await
-        .expect("missing fake herdr RPC")
-        .unwrap();
-    let mut line = String::new();
-    BufReader::new(&mut conn)
-        .read_line(&mut line)
-        .await
-        .unwrap();
-    let request: Value = serde_json::from_str(&line).unwrap();
-    assert_eq!(
-        request,
-        json!({"id":"beardr","method":method,"params":params})
-    );
-    conn
+    timeout(Duration::from_secs(6), async {
+        loop {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            if BufReader::new(&mut conn).read_line(&mut line).await.unwrap() == 0 {
+                continue;
+            }
+            let request: Value = serde_json::from_str(&line).unwrap();
+            // Test fixtures focused on input can keep the tab already active.
+            if method != "session.snapshot" && request["method"] == "session.snapshot" {
+                rpc_reply(conn, json!({"result":{"snapshot":{"focused_tab_id":"tab1","panes":[{"terminal_id":"t1","tab_id":"tab1"}]}}})).await;
+                continue;
+            }
+            assert_eq!(request, json!({"id":"beardr","method":method,"params":params}));
+            return conn;
+        }
+    }).await.expect("missing fake herdr RPC")
 }
 
 async fn rpc_reply(mut conn: tokio::net::UnixStream, mut reply: Value) {
@@ -1131,6 +1134,42 @@ async fn rpc_reply(mut conn: tokio::net::UnixStream, mut reply: Value) {
     conn.write_all(format!("{reply}\n").as_bytes())
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn viewed_tab_skips_the_focused_tab_and_a_revoked_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("herdr.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let app = app(dir.path(), socket);
+    let snapshot = |focused| {
+        json!({"result":{"snapshot":{"focused_tab_id":focused,
+        "panes":[{"terminal_id":"t1","tab_id":"tab1"}]}}})
+    };
+    let api = async {
+        for focused in ["tab1", "tab2"] {
+            rpc_reply(
+                rpc_expect(&listener, "session.snapshot", json!({})).await,
+                snapshot(focused),
+            )
+            .await;
+        }
+        assert!(timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err());
+    };
+    let client = async {
+        app.herdr.focus_viewed_tab("t1", || true).await.unwrap();
+        let checked = std::cell::Cell::new(false);
+        app.herdr
+            .focus_viewed_tab("t1", || {
+                // Also check authorization again after receiving the snapshot.
+                !checked.replace(true)
+            })
+            .await
+            .unwrap();
+    };
+    tokio::join!(api, client);
 }
 
 fn pane_list(pane: &str, workspace: &str) -> Value {
@@ -2138,11 +2177,14 @@ esac
                     .starts_with("operational ");
                 servers.spawn(async move {
                     let _mux = mux;
+                    let mut reject_focus = primary;
                     let pane = json!({"pane_id":"p1","terminal_id":"term_abcd","workspace_id":"w1","tab_id":"t1","title":"Test pane"});
                     loop {
                         let (mut socket, _) = api.accept().await.unwrap();
                         let mut line = String::new();
-                        BufReader::new(&mut socket).read_line(&mut line).await.unwrap();
+                        if BufReader::new(&mut socket).read_line(&mut line).await.unwrap() == 0 {
+                            continue;
+                        }
                         let req: Value = serde_json::from_str(&line).unwrap();
                         let method = req["method"].as_str().unwrap();
                         calls.lock().unwrap().push(method.to_owned());
@@ -2150,10 +2192,15 @@ esac
                             drop(socket);
                             continue;
                         }
+                        if method == "tab.focus" && std::mem::take(&mut reject_focus) {
+                            rpc_reply(socket, json!({"error":{"code":"not_found"}})).await;
+                            continue;
+                        }
                         let result = match method {
                             "ping" => json!({"version":"0.9.5","protocol":22}),
                             "session.snapshot" => json!({"snapshot":{"version":"0.9.5","protocol":22,
                                 "workspaces":[{"workspace_id":"w1"}],"tabs":[{"tab_id":"t1"}],"panes":[pane]}}),
+                            "tab.focus" => { assert_eq!(req["params"], json!({"tab_id":"t1"})); json!({}) },
                             "pane.list" => json!({"panes":[pane]}),
                             "pane.get" => json!({"pane":{"terminal_id":"term_abcd","scroll":{"offset_from_bottom":0}}}),
                             "pane.send_text" => { assert_eq!(req["params"]["pane_id"], "p1"); json!({}) },
@@ -2192,6 +2239,23 @@ esac
         }
     };
     let control = wait_machine(GOOD, "").await;
+    let focus_count = || {
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| *m == "tab.focus")
+            .count()
+    };
+    let expect_focus = |count| async move {
+        timeout(Duration::from_secs(2), async {
+            while focus_count() < count {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("view did not request herdr tab focus");
+    };
     let open = |kind, machine, terminal| json!({"type":kind,"hostId":machine,"terminalId":terminal,"cols":80,"rows":24});
     let connect =
         |request| async move { tokio_tungstenite::connect_async(request).await.unwrap().0 };
@@ -2284,6 +2348,7 @@ esac
         json!({"type":"snapshot","data":"","offset":0,"role":"writer"})
     );
     ready(&mut other).await;
+    expect_focus(1).await;
     let mut writer = connect(ws_request(addr, ORIGIN)).await;
     write(&mut writer, open("attach", host(GOOD), "term_abcd")).await;
     assert_eq!(
@@ -2307,6 +2372,8 @@ esac
         }
     }
     assert_eq!(output, b"\x1b[?2026hATTACHED");
+    expect_focus(2).await;
+    // The primary fixture rejected focus, but input must remain available.
     for id in 1..=2 {
         write(&mut writer, json!({"type":"input","id":id,"data":"test"})).await;
         assert_eq!(
@@ -2361,6 +2428,7 @@ esac
     );
     ready(&mut writer).await;
     assert_eq!(attempts(), before + 2);
+    expect_focus(3).await;
     snapshot_failure.store(true, Ordering::Relaxed);
     timeout(Duration::from_secs(7), async {
         while app.machines.route(&host(GOOD)).is_ok() {
@@ -2450,6 +2518,7 @@ esac
         .headers_mut()
         .insert("cookie", HeaderValue::from_str(cookie).unwrap());
     let mut guest = connect(guest).await;
+    let focused_before = focus_count();
     write(&mut guest, open("attach", host(GOOD), "term_abcd")).await;
     assert_eq!(
         read(&mut guest).await,
@@ -2457,6 +2526,9 @@ esac
     );
     ready(&mut guest).await;
     let id = app.auth.lock().unwrap().devices()[0].id.clone();
+    assert!(!app.auth.lock().unwrap().is_admin(&id));
+    // Shared-machine attach permission is enough; promote is not required.
+    expect_focus(focused_before + 1).await;
     app.auth.lock().unwrap().set_admin(&id, true).unwrap();
     assert_eq!(
         router

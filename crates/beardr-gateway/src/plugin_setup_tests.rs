@@ -38,6 +38,7 @@ fn phone_fixture(root: &Path) -> Config {
             socket: root.join("herdr.sock"),
             label: "fixture".into(),
             remote: None,
+            tab_focus: Default::default(),
         },
         machines: crate::machines::Policy::default(),
     }

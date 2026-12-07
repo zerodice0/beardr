@@ -273,6 +273,7 @@ async fn watches_local_events_and_reconnects_after_events_lost_and_eof() {
         binary: "herdr".into(),
         label: "TEST".into(),
         remote: None,
+        tab_focus: Default::default(),
     };
     let notifications = Arc::new(Notifications::default());
     let watcher = tokio::spawn({

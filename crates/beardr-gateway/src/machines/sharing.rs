@@ -454,7 +454,7 @@ async fn probe_with_limit(
         result = timeout(limit, async {
             discover(profile, ssh, &control, &socket).await?;
             // A local listener can bind even when sshd denies the channel.
-            let herdr = Herdr { binary: OsString::new(), socket, label: String::new(), remote: None };
+            let herdr = Herdr { binary: OsString::new(), socket, label: String::new(), remote: None, tab_focus: Default::default() };
             let ping = herdr.rpc("ping", json!({})).await.map_err(|_| MachineError::StreamLocal)?;
             if supported(&ping) { Ok(()) } else { Err(MachineError::HerdrVersion) }
         }) => result.unwrap_or(Err(MachineError::CheckTimeout)),

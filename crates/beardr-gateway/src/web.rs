@@ -1806,6 +1806,11 @@ async fn attached_socket(
         Pin<Box<dyn Future<Output = anyhow::Result<Option<u64>>> + Send + 'a>>,
     );
     let mut input: Option<Pending<'_>> = None;
+    // Scope best-effort focus to this live, authorized subscription, but do not
+    // await it in the input or output path.
+    let focus = sub.focus_viewed_tab(|| app.active(access));
+    tokio::pin!(focus);
+    let mut focus_done = false;
     loop {
         if let Some(reason) = sub.stopped() {
             return Err(reason);
@@ -1816,6 +1821,7 @@ async fn attached_socket(
             return Err(End::HeartbeatTimeout);
         }
         tokio::select! {
+            _ = &mut focus, if !focus_done => focus_done = true,
             _ = heartbeat.tick(), if deadline.is_none() => {
                 let nonce = Bytes::copy_from_slice(&rand::random::<[u8; 8]>());
                 send_frame(ws, Message::Ping(nonce.clone())).await?;

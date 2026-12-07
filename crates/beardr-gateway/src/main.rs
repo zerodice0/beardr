@@ -151,6 +151,7 @@ impl Config {
             binary: herdr_binary,
             label: host_label(get("BEARDR_HOST_LABEL")),
             remote: None,
+            tab_focus: Default::default(),
         };
         let machines = machines::Policy {
             file: settings_file,
