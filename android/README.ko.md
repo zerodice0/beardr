@@ -4,7 +4,7 @@ Android에서 호스트와 페어링한 뒤 pane 목록을 보고 터미널에 �
 
 ## 빌드
 
-JDK 17, Android SDK 35, NDK `28.2.13676358`, Rust의 `aarch64-linux-android`·`x86_64-linux-android` 타깃, `cargo-ndk`, `libclang`, Zig `0.17.0`이 필요하다. 필요한 경우 Android SDK는 환경 변수나 로컬 `local.properties`로 지정하고, Zig 실행 경로는 `ZIG`로 지정한다.
+JDK 17, Android SDK 36, NDK `28.2.13676358`, Rust의 `aarch64-linux-android`·`x86_64-linux-android` 타깃, `cargo-ndk`, `libclang`, Zig `0.17.0`이 필요하다. 필요한 경우 Android SDK는 환경 변수나 로컬 `local.properties`로 지정하고, Zig 실행 경로는 `ZIG`로 지정한다.
 
 ```sh
 cd android
@@ -12,6 +12,18 @@ cd android
 ```
 
 Gradle은 `build-native.sh`를 실행한다. 이 스크립트는 고정 커밋의 공개 Ghostty 소스를 받아 양쪽 ABI의 `libghostty-vt.so`를 만들고 Rust 렌더러를 링크한다. 디버그 APK는 `app/build/outputs/apk/debug/app-debug.apk`에 생성된다. `zipalign -c -P 16 -v 4`와 APK에서 꺼낸 라이브러리에 대한 `readelf -lW`로 각각 ZIP과 ELF의 페이지 정렬을 확인한다.
+
+## Google Play용 빌드
+
+`./gradlew :app:bundleRelease`로 AAB를 만든다. 별도 설정이 없으면 서명하지 않는다. Play에 올릴 때는 [Play 앱 서명](https://developer.android.com/studio/publish/app-signing#app-signing-google-play)을 사용한다. 아래 환경 변수는 Google에 맡기는 앱 서명 키가 아닌 업로드 키에만 쓴다.
+
+- `BEARDR_UPLOAD_STORE_FILE`: 저장소 밖 PKCS#12 키스토어의 절대 경로. 키 별칭은 `beardr-upload`다.
+- `BEARDR_UPLOAD_STORE_PASSWORD_FILE`: 비밀번호 한 줄을 보관한 파일의 절대 경로. 대신 `BEARDR_UPLOAD_STORE_PASSWORD` 환경 변수를 쓸 수 있다. 키와 키스토어 비밀번호는 같다.
+- `BEARDR_PRIVACY_POLICY_URL`: 공개 HTTPS 개인정보처리방침 주소. 환경 변수나 같은 이름의 Gradle 속성으로 지정한다. 비우면 설정에서 항목을 숨기므로 Play 제출 빌드에는 반드시 지정한다.
+
+키와 비밀번호는 저장소와 로그에 넣지 않는다. 키를 보관하는 디렉터리는 `0700`, 키스토어와 비밀번호 파일은 `0600`으로 두고, 별도 안전한 위치에 암호화해 백업한다.
+
+`android/app/build.gradle.kts`의 `versionCode`는 1부터 시작하고, Play에 올리는 AAB마다 Play에 등록된 최댓값보다 1 높인다. 시험 트랙과 프로덕션은 번호를 공유한다. 이미 올린 빌드를 다른 트랙으로 승격할 때는 기존 AAB를 그대로 쓰며 번호를 올리지 않는다. 표시 버전인 `versionName`은 별도로 관리한다.
 
 ## 호스트 연결과 진단
 

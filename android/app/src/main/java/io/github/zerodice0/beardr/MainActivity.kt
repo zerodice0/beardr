@@ -1,6 +1,7 @@
 package io.github.zerodice0.beardr
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
 import android.content.res.Configuration
 import android.content.Intent
@@ -82,6 +83,8 @@ class MainActivity : ComponentActivity() {
     private var pushPermissionHost: HostIdentity? = null
     private var pushPermitted by mutableStateOf(false)
     private var pushBusy by mutableStateOf(false)
+    // The lint check concerns older FragmentActivity versions; this activity is a ComponentActivity.
+    @SuppressLint("InvalidFragmentVersionForActivityResult")
     private val pushPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         val host = pushPermissionHost
         pushPermissionHost = null
@@ -272,19 +275,28 @@ class MainActivity : ComponentActivity() {
             return
         }
         terminal.closeEditor()
+        confirmExternalUrl("다른 주소로 연결되는 링크", link.url, host)
+    }
+
+    private fun showPrivacyPolicy() {
+        val url = BuildConfig.PRIVACY_POLICY_URL
+        if (url.isNotEmpty()) confirmExternalUrl("개인정보처리방침", url, Uri.parse(url).host.orEmpty())
+    }
+
+    private fun confirmExternalUrl(title: String, url: String, host: String) {
         dialog = {
             Modal({ dialog = null }) {
                 val cancelFocus = remember { FocusRequester() }
                 LaunchedEffect(cancelFocus) { cancelFocus.requestFocus() }
-                Heading("다른 주소로 연결되는 링크", 15)
+                Heading(title, 15)
                 Copy(host, size = 15, mono = true, weight = FontWeight.Bold)
-                Copy(link.url, Modifier.heightIn(max = 120.dp).verticalScroll(rememberScrollState()),
+                Copy(url, Modifier.heightIn(max = 120.dp).verticalScroll(rememberScrollState()),
                     color = Ink.dim, mono = true)
                 Seam()
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Action("취소", Modifier.weight(1f).focusRequester(cancelFocus).focusProperties { canFocus = true },
                         primary = true) { dialog = null }
-                    Action("열기", Modifier.weight(1f)) { dialog = null; openTerminalUrl(link.url) }
+                    Action("열기", Modifier.weight(1f)) { dialog = null; openTerminalUrl(url) }
                 }
             }
         }
@@ -353,6 +365,7 @@ class MainActivity : ComponentActivity() {
         else cameraPermission.launch(Manifest.permission.CAMERA)
     }
 
+    @SuppressLint("InvalidFragmentVersionForActivityResult")
     private val cameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (route == Route.ADD) {
             if (granted) navigate(Route.SCAN)
@@ -621,7 +634,8 @@ class MainActivity : ComponentActivity() {
                     else SettingsScreen(keys, selected, reporting.available, consent, ::changeCrashConsent,
                         { licenses = true }, ::share, ::back, showNotice, inlineImages, terminal.graphicsMessage, ::changeInlineImages,
                         bindings, bindingPath, reloadBindings, push.available, pushPermitted,
-                        push.status.collectAsState().value, savedHosts, pushBusy, ::changePush)
+                        push.status.collectAsState().value, savedHosts, pushBusy, ::changePush,
+                        privacyPolicy = if (BuildConfig.PRIVACY_POLICY_URL.isNotEmpty()) ::showPrivacyPolicy else null)
                 }
             }
             dialog?.invoke()

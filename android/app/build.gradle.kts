@@ -26,6 +26,24 @@ val pushRelayLiteral = if (pushRelayOrigin.isEmpty()) "\"\"" else {
     "\"${uri.toASCIIString()}\""
 }
 
+val privacyPolicyUrl = providers.gradleProperty("BEARDR_PRIVACY_POLICY_URL")
+    .orElse(providers.environmentVariable("BEARDR_PRIVACY_POLICY_URL")).getOrElse("").trim()
+val privacyPolicyLiteral = if (privacyPolicyUrl.isEmpty()) "\"\"" else {
+    val uri = runCatching { URI(privacyPolicyUrl) }.getOrNull()
+    require(uri != null && uri.scheme == "https" && !uri.host.isNullOrEmpty() && uri.userInfo == null &&
+        (uri.port == -1 || uri.port in 1..65535)) { "The privacy policy must use a public HTTPS URL" }
+    "\"${uri.toASCIIString()}\""
+}
+
+// Play signs the distributed APKs. These credentials are only for signing the upload.
+val uploadStore = providers.environmentVariable("BEARDR_UPLOAD_STORE_FILE").orNull?.takeIf { it.isNotBlank() }
+val uploadPassword = providers.environmentVariable("BEARDR_UPLOAD_STORE_PASSWORD").orNull?.takeIf { it.isNotEmpty() }
+val uploadPasswordFile = providers.environmentVariable("BEARDR_UPLOAD_STORE_PASSWORD_FILE").orNull?.takeIf { it.isNotBlank() }
+require(uploadPassword == null || uploadPasswordFile == null) { "Configure only one upload password source" }
+require((uploadStore != null) == (uploadPassword != null || uploadPasswordFile != null)) {
+    "Configure both the upload keystore and its password, or neither for an unsigned release"
+}
+
 val firebaseConfigured = file("google-services.json").isFile
 if (firebaseConfigured) {
     apply(plugin = "com.google.gms.google-services")
@@ -35,17 +53,30 @@ if (firebaseConfigured) {
 android {
     namespace = "io.github.zerodice0.beardr"
     buildFeatures { buildConfig = true; compose = true }
-    compileSdk = 35
+    compileSdk = 36
     ndkVersion = "28.2.13676358"
     defaultConfig {
         applicationId = "io.github.zerodice0.beardr"
         minSdk = 26
-        targetSdk = 35
+        targetSdk = 36
         versionCode = 1
         versionName = "0.1.0"
         buildConfigField("String", "PUSH_RELAY_ORIGIN", pushRelayLiteral)
+        buildConfigField("String", "PRIVACY_POLICY_URL", privacyPolicyLiteral)
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
+    }
+    if (uploadStore != null) {
+        val password = uploadPassword ?: file(checkNotNull(uploadPasswordFile)).readText().trimEnd('\r', '\n')
+        require(password.isNotEmpty()) { "The upload keystore password must not be empty" }
+        val upload = signingConfigs.create("upload") {
+            storeFile = file(uploadStore)
+            storeType = "PKCS12"
+            storePassword = password
+            keyAlias = "beardr-upload"
+            keyPassword = password
+        }
+        buildTypes.named("release") { signingConfig = upload }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

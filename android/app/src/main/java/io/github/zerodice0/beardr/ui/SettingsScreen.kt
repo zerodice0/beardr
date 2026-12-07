@@ -188,7 +188,7 @@ internal fun SettingsScreen(keys: KeyPreferences, pane: Pane?, available: Boolea
     notice: @Composable () -> Unit, inlineImages: Boolean, graphicsMessage: String, changeImages: (Boolean) -> Unit,
     bindings: PiBindings, bindingPath: String, reloadBindings: ((String) -> Unit)?, pushAvailable: Boolean,
     pushPermitted: Boolean, pushStatus: Map<String, PushStatus>, pushHosts: List<HostIdentity>, pushBusy: Boolean,
-    changePush: (HostIdentity, Boolean) -> Unit) {
+    changePush: (HostIdentity, Boolean) -> Unit, privacyPolicy: (() -> Unit)?) {
     var imageDetails by remember { mutableStateOf(false) }
     var profile by remember(pane) { mutableStateOf(KeyProfile.forPane(pane)) }
     var editor by remember { mutableStateOf(false) }
@@ -265,6 +265,10 @@ internal fun SettingsScreen(keys: KeyPreferences, pane: Pane?, available: Boolea
         Section("진단") { Action("진단 정보 공유", onClick = share) }
         Seam()
         Action("오픈소스 라이선스", onClick = licenses)
+        if (privacyPolicy != null) {
+            Seam()
+            Action("개인정보처리방침", onClick = privacyPolicy)
+        }
     }
     if (editor) EditKeys(keys, profile, bindingPath, bindings, reloadBindings) { editor = false }
 }
