@@ -1,7 +1,9 @@
 export const KEY_REPEAT_DELAY = 400;
 export const KEY_REPEAT_INTERVAL = 50;
 
-export function bindKeyGesture(button: HTMLButtonElement, press: () => void | Promise<void>, canRepeat: () => boolean): () => void {
+const moved = (event: PointerEvent, start: { x: number; y: number }) => Math.hypot(event.clientX - start.x, event.clientY - start.y) > 9;
+
+export function bindKeyGesture(button: HTMLButtonElement, press: () => void | Promise<void>, canRepeat = () => false): () => void {
   let gesture: { pointer: number; x: number; y: number; repeated: boolean } | undefined;
   let timeout: number | undefined;
   let lastPress = Promise.resolve();
@@ -31,13 +33,13 @@ export function bindKeyGesture(button: HTMLButtonElement, press: () => void | Pr
     }
   });
   button.addEventListener('pointermove', event => {
-    if (gesture?.pointer === event.pointerId && Math.hypot(event.clientX - gesture.x, event.clientY - gesture.y) > 9) cancel();
+    if (gesture?.pointer === event.pointerId && moved(event, gesture)) cancel();
   });
   button.addEventListener('pointerup', event => {
     if (gesture?.pointer !== event.pointerId) return;
-    const repeated = gesture.repeated;
+    const activate = !gesture.repeated && !moved(event, gesture);
     cancel();
-    if (!repeated) lastPress = Promise.resolve(press());
+    if (activate) lastPress = Promise.resolve(press());
   });
   button.addEventListener('pointercancel', cancel);
   button.addEventListener('lostpointercapture', cancel);

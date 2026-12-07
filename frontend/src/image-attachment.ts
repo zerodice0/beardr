@@ -1,3 +1,4 @@
+import { bindKeyGesture } from './key-gesture.ts';
 import type { Stream } from './transport.ts';
 import { GatewayError } from './web-transport.ts';
 
@@ -53,7 +54,7 @@ export function bindImageAttachment(button: HTMLButtonElement, picker: HTMLInput
     }
   }
 
-  button.addEventListener('click', () => {
+  bindKeyGesture(button, () => {
     if (!target?.ready || !target.stream.attachImage || button.disabled) return;
     pickingFor = target.stream;
     picker.value = '';

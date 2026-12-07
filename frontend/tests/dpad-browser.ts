@@ -118,18 +118,10 @@ export async function checkDpad(page: Page) {
     await expanded(false);
     await noKeyboard();
 
-    await pad.tap();
-    await touch('touchStart', x, y);
-    try {
-      const beforeDrag = (await logical()).length;
-      await touch('touchMove', x, y - 45);
-      await awaitDirection(beforeDrag, 'up');
-    } finally { await touch('touchEnd'); }
-    await expanded(true);
-    const collapse = page.getByRole('button', { name: '키 바 접기', exact: true });
-    const target = await collapse.boundingBox();
+    const toggle = page.locator('#toggle-keybar');
+    const target = await toggle.boundingBox();
     assert.ok(target);
-    const trace = await collapse.evaluateHandle(button => {
+    const trace = await toggle.evaluateHandle(button => {
       const controller = new AbortController();
       const events: { type: string; time: number }[] = [];
       for (const type of ['pointerdown', 'touchstart', 'pointerup', 'touchend', 'pointercancel', 'click']) {
@@ -139,34 +131,38 @@ export async function checkDpad(page: Page) {
       return { controller, events };
     });
     try {
-      const tapCollapse = async () => {
-        await touch('touchStart', target.x + target.width / 2, target.y + target.height / 2);
-        await touch('touchEnd');
-      };
-      // This is the first native tap following the swipe. No mouse events are injected.
-      await tapCollapse();
-      await page.waitForTimeout(375);
-      if (await overlay.isVisible()) {
-        await tapCollapse();
-        await page.waitForTimeout(375);
-      }
+      await pad.tap();
+      await expanded(true);
+      const beforeDrag = (await logical()).length;
+      await touch('touchStart', x, y);
+      try {
+        await touch('touchMove', x, y - 45);
+        await awaitDirection(beforeDrag, 'up');
+      } finally { await touch('touchEnd'); }
+      // A single native tap immediately follows the swipe, with no mouse fallback.
+      await touch('touchStart', target.x + target.width / 2, target.y + target.height / 2);
+      await touch('touchEnd');
       const events = await trace.evaluate(state => state.events);
-      console.log('Directional pad: CDP swipe then collapse:', JSON.stringify(events));
-      assert.ok(events.some(event => event.type === 'pointerdown') && events.some(event => event.type === 'pointerup'));
-      if (await overlay.isVisible()) {
-        // Fall back only if the input backend delivered touch events without a click.
-        assert.ok(events.some(event => event.type === 'touchstart') && events.some(event => event.type === 'touchend'));
-        assert.ok(!events.some(event => event.type === 'click'), 'A delivered touch click must collapse the key bar');
-        await collapse.click();
-      }
+      console.log('Directional pad: CDP swipe then first collapse tap:', JSON.stringify(events));
+      assert.deepEqual(events.filter(event => event.type.startsWith('pointer')).map(event => event.type), ['pointerdown', 'pointerup']);
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
       await overlay.waitFor({ state: 'hidden', timeout: 3000 });
+      await toggle.dispatchEvent('click', { detail: 1 });
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'false', 'A compatibility click must not toggle again');
     } finally {
       await trace.evaluate(state => state.controller.abort());
       await trace.dispose();
     }
-    await page.getByRole('button', { name: '키 바 펼치기', exact: true }).click();
+    await toggle.press('Space');
     await pad.waitFor();
     await expanded(false);
+    const tx = target.x + target.width / 2, ty = target.y + target.height / 2;
+    await touch('touchStart', tx, ty);
+    try {
+      await touch('touchMove', tx - 14, ty);
+      await touch('touchMove', tx, ty);
+    } finally { await touch('touchEnd'); }
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'true', 'Moving beyond 9px must cancel a tap even after returning');
   } finally { await cdp.detach(); }
 
   await openSettings(page);

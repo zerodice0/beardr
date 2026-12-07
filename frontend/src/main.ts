@@ -100,7 +100,7 @@ function updateScrollButtons() {
 }
 
 for (const [button, direction] of [[prevKeys, -1], [nextKeys, 1]] as const) {
-  button.addEventListener('click', () => {
+  bindKeyGesture(button, () => {
     if (button.getAttribute('aria-disabled') === 'true') return;
     bar.scrollBy(direction * Math.max(44, bar.clientWidth - 44), 0);
   });
@@ -396,10 +396,7 @@ export async function start(transport: Transport, options: {
     try { terminal.blur(); }
     finally { container.removeEventListener('compositionend', discard, true); }
   }
-  openKeyboard.addEventListener('mousedown', event => {
-    if (container.contains(document.activeElement)) event.preventDefault();
-  });
-  openKeyboard.addEventListener('click', () => {
+  bindKeyGesture(openKeyboard, () => {
     if (ready && session && !preferences.keybarCollapsed) {
       session.focusKeyboard?.();
     }
@@ -472,11 +469,7 @@ export async function start(transport: Transport, options: {
   fontPanel.hidden = keybarToggle.hidden = false;
   fontSmaller.addEventListener('click', () => changeFontSize(clampFontSize(preferences.fontSize - 1)));
   fontLarger.addEventListener('click', () => changeFontSize(clampFontSize(preferences.fontSize + 1)));
-  keybarToggle.addEventListener('mousedown', event => {
-    // A tap must not dismiss the open screen keyboard. Tab can still focus the toggle.
-    if (container.contains(document.activeElement)) event.preventDefault();
-  });
-  keybarToggle.addEventListener('click', () => {
+  bindKeyGesture(keybarToggle, () => {
     preferences.keybarCollapsed = !preferences.keybarCollapsed;
     if (preferences.keybarCollapsed) {
       dpad.close();
