@@ -285,9 +285,11 @@
       <strong id="terminal-link-host"></strong>
       <span id="terminal-link-url"></span>
     </p>
+    <p id="terminal-link-copy-status" class="access-error visually-hidden" role="status"></p>
     <form method="dialog" class="editor-footer">
       <button type="submit" value="cancel" autofocus>취소</button>
-      <button type="submit" value="open">열기</button>
+      <button id="terminal-link-copy" type="button">주소 복사</button>
+      <button type="submit" value="open" class="primary-action">열기</button>
     </form>
   </dialog>
   <script type="module" src="/src/bootstrap.ts"></script>

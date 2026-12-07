@@ -49,6 +49,9 @@ const terminalBottom = byId<HTMLButtonElement>('terminal-bottom');
 const terminalCopy = byId<HTMLButtonElement>('terminal-copy');
 const pasteDialog = byId<HTMLDialogElement>('paste-dialog');
 const terminalLinkDialog = byId<HTMLDialogElement>('terminal-link-dialog');
+const terminalLinkUrl = byId('terminal-link-url');
+const terminalLinkCopy = byId<HTMLButtonElement>('terminal-link-copy');
+const terminalLinkCopyStatus = byId('terminal-link-copy-status');
 const bar = byId('keybar');
 const strip = byId('key-strip');
 const prevKeys = byId<HTMLButtonElement>('prev-keys');
@@ -825,8 +828,22 @@ export async function start(transport: Transport, options: {
       if (canvas && selection) {
         const options = { signal: current.events.signal };
         let pendingLink: string | undefined;
+        let copyAttempt = 0;
+        let copyResetTimer: number | undefined;
+        function resetLinkCopy() {
+          window.clearTimeout(copyResetTimer);
+          terminalLinkCopy.textContent = '주소 복사';
+          terminalLinkCopyStatus.textContent = '';
+          terminalLinkCopyStatus.classList.add('visually-hidden');
+          const selected = window.getSelection();
+          if (selected && terminalLinkUrl.contains(selected.anchorNode) && terminalLinkUrl.contains(selected.focusNode)) {
+            selected.removeAllRanges();
+          }
+        }
         function closeLinkDialog() {
           pendingLink = undefined;
+          copyAttempt++;
+          resetLinkCopy();
           terminalLinkDialog.close();
           if (session === current && !options.signal.aborted) terminal.focus();
         }
@@ -840,6 +857,30 @@ export async function start(transport: Transport, options: {
           closeLinkDialog();
           if (link && event.submitter instanceof HTMLButtonElement && event.submitter.value === 'open') openTerminalLink(link);
         }, options);
+        terminalLinkCopy.addEventListener('click', async () => {
+          const link = pendingLink;
+          if (!link || !terminalLinkDialog.open) return;
+          const attempt = ++copyAttempt;
+          resetLinkCopy();
+          let copied = false;
+          try {
+            if (navigator.clipboard) {
+              await navigator.clipboard.writeText(link);
+              copied = true;
+            }
+          } catch { /* Select the displayed address when clipboard access is denied. */ }
+          // The dialog can close or another copy can start while permission is pending.
+          if (attempt !== copyAttempt) return;
+          if (copied) {
+            terminalLinkCopy.textContent = '복사됨';
+            terminalLinkCopyStatus.textContent = '주소를 복사했습니다.';
+            copyResetTimer = window.setTimeout(resetLinkCopy, 1800);
+          } else {
+            window.getSelection()?.selectAllChildren(terminalLinkUrl);
+            terminalLinkCopyStatus.classList.remove('visually-hidden');
+            terminalLinkCopyStatus.textContent = '자동으로 복사하지 못했습니다. 주소를 직접 복사하세요.';
+          }
+        }, options);
         options.signal.addEventListener('abort', () => {
           if (terminalLinkDialog.open) closeLinkDialog();
         }, { once: true });
@@ -848,7 +889,7 @@ export async function start(transport: Transport, options: {
           if (!hit.confirmHost) { openTerminalLink(hit.link); return; }
           pendingLink = hit.link;
           byId('terminal-link-host').textContent = hit.confirmHost;
-          byId('terminal-link-url').textContent = hit.link;
+          terminalLinkUrl.textContent = hit.link;
           discardComposition();
           // Native dialogs restore the previously focused editor on close.
           // Disarm the mobile keyboard even if that editor was already focused.

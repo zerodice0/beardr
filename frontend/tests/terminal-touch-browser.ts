@@ -261,8 +261,11 @@ export async function checkMobileLinks(browser: Browser, origin: string) {
     await write(page, `\x1b[2J\x1b[6;1H${linkText('https://bücher.test/documentation/start', 'https://docs.test/start')}`);
     await page.context().route(popupUrl, route => route.fulfill({ body: 'Link destination', contentType: 'text/plain' }));
     const dialog = page.getByRole('alertdialog', { name: '다른 주소로 연결되는 링크' });
-    const cancel = dialog.getByRole('button', { name: '취소' });
-    const open = dialog.getByRole('button', { name: '열기' });
+    const cancel = dialog.getByRole('button', { name: '취소', exact: true });
+    const open = dialog.getByRole('button', { name: '열기', exact: true });
+    const copy = dialog.getByRole('button', { name: '주소 복사', exact: true });
+    const copied = dialog.getByRole('button', { name: '복사됨', exact: true });
+    const copyStatus = dialog.getByRole('status');
     const editor = page.locator('#terminal textarea');
     const focused = (locator: typeof editor) => locator.evaluate(el => document.activeElement === el);
     const focusWithoutKeyboard = () => editor.evaluate(el => [document.activeElement === el, el.getAttribute('inputmode')]);
@@ -274,22 +277,61 @@ export async function checkMobileLinks(browser: Browser, origin: string) {
     assert.equal(await dialog.locator('#terminal-link-url').textContent(), popupUrl);
     assert.equal(await focused(cancel), true, 'Initial focus is on the safe choice');
     assert.deepEqual(await openedLinks(page), expected, 'A hidden destination cannot open without confirmation');
-    const evidence = new URL('../../spike/output/link-confirm/', import.meta.url);
+    const buttons = await Promise.all([cancel, copy, open].map(button => button.boundingBox()));
+    assert.ok(buttons.every(button => button?.height === 44 && button.y === buttons[0]?.y), 'All actions share one touch-sized row');
+    const evidence = new URL('../../spike/output/link-copy/', import.meta.url);
     await mkdir(evidence, { recursive: true });
     await page.screenshot({ path: fileURLToPath(new URL('phone-390x844.png', evidence)) });
     const beforeKeys = await page.evaluate(() => window.touchFixture.inputs.slice());
     await page.keyboard.press('x');
     await page.keyboard.press('Tab');
+    assert.equal(await focused(copy), true);
+    await page.keyboard.press('Tab');
     assert.equal(await focused(open), true);
     await page.keyboard.press('Shift+Tab');
+    assert.equal(await focused(copy), true);
+    await page.keyboard.press('Shift+Tab');
     assert.equal(await focused(cancel), true);
+
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
+    try {
+      await copy.tap();
+      await copied.waitFor();
+      assert.equal(await copyStatus.textContent(), '주소를 복사했습니다.');
+      assert.equal(await page.evaluate(() => navigator.clipboard.readText()), popupUrl);
+      assert.deepEqual(await focusWithoutKeyboard(), [false, 'none']);
+      assert.deepEqual(await openedLinks(page), expected, 'Copying does not open a tab');
+      await copy.waitFor();
+      assert.equal(await dialog.isVisible(), true, 'Copying leaves the confirmation open');
+    } finally { await page.context().clearPermissions(); }
+
+    for (const clipboardAvailable of [true, false]) {
+      await page.evaluate(available => Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: available ? { writeText: () => Promise.reject(new DOMException('Denied', 'NotAllowedError')) } : undefined,
+      }), clipboardAvailable);
+      try {
+        if (clipboardAvailable) {
+          await copy.focus();
+          await page.keyboard.press('Enter');
+          assert.equal(await focused(copy), true, 'Keyboard copy preserves the focused button');
+        } else await copy.tap();
+        await dialog.getByText('자동으로 복사하지 못했습니다. 주소를 직접 복사하세요.').waitFor();
+        assert.equal(await page.evaluate(() => window.getSelection()?.toString()), popupUrl);
+        assert.deepEqual(await focusWithoutKeyboard(), [false, 'none']);
+        assert.deepEqual(await openedLinks(page), expected, 'The manual fallback does not open a tab');
+        assert.equal(await dialog.isVisible(), true);
+      } finally { await page.evaluate(() => Reflect.deleteProperty(navigator, 'clipboard')); }
+    }
     await cancel.tap();
     await dialog.waitFor({ state: 'hidden' });
     assert.deepEqual(await openedLinks(page), expected, 'Cancellation must not open a tab');
     assert.deepEqual(await page.evaluate(() => window.touchFixture.inputs), beforeKeys, 'Dialog keys must not reach the terminal');
+    assert.equal(await page.evaluate(() => window.getSelection()?.toString()), '', 'Closing clears the fallback selection');
     assert.deepEqual(await focusWithoutKeyboard(), [true, 'none']);
     await tap(4, 6);
     await dialog.waitFor();
+    assert.equal(await copyStatus.textContent(), '', 'A reopened dialog starts without stale copy feedback');
     await page.keyboard.press('Escape');
     await dialog.waitFor({ state: 'hidden' });
     assert.deepEqual(await openedLinks(page), expected, 'Escape must not open a tab');
