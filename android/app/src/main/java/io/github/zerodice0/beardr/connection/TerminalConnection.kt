@@ -3,6 +3,7 @@ package io.github.zerodice0.beardr.connection
 import io.github.zerodice0.beardr.GraphicsResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -37,6 +38,8 @@ internal class TerminalConnection(private val listener: Listener) {
     private var readingScroll: Job? = null
     private var atBottom = false
     private var session: Gateway.Session? = null
+    private class SnapshotRecovery(val takeOver: Boolean, val released: Deferred<Boolean>, var failed: Boolean = false)
+    private var snapshotRecovery: SnapshotRecovery? = null
     private var size: Pair<Int, Int>? = null
     private var generation = 0
     private var visible = false
@@ -86,9 +89,14 @@ internal class TerminalConnection(private val listener: Listener) {
     fun graphicsEnabled(value: Boolean) = graphics.enabled(value)
     fun graphicsResize(geometry: GraphicsGeometry) = graphics.resize(geometry)
     fun rendererContextLost(terminalLost: Boolean) {
-        if (terminalLost && (session != null || attaching?.isActive == true)) {
-            // An attach begins with a complete snapshot; deltas alone cannot restore a new terminal.
-            retry()
+        val attached = session
+        if (terminalLost && attached != null && !attached.isClosed()) {
+            // Deltas cannot restore a new terminal. Wait for the gateway to release this subscription
+            // before joining again with the same input-ownership intent.
+            val recovery = SnapshotRecovery(attached.takeOver, attached.releaseForSnapshot())
+            detach()
+            snapshotRecovery = recovery
+            start()
         } else {
             graphics.contextLost()
         }
@@ -125,14 +133,25 @@ internal class TerminalConnection(private val listener: Listener) {
     }
 
     fun start(takeOver: Boolean = false): Boolean {
-        if (!visible || !rendererReady || rePairRequired || session != null || attaching?.isActive == true) return false
-        val (cols, rows) = size ?: return false
+        val recovery = snapshotRecovery
+        if (!visible || !rendererReady || rePairRequired || session != null || attaching?.isActive == true || recovery?.failed == true) return false
+        if (size == null) return false
         val selection = target ?: return false
         val ticket = generation
         listener.attaching(selection.pane)
         listener.status("ws_connecting", "연결 중", false)
         attaching = scope.launch {
             try {
+                if (recovery != null) {
+                    if (!recovery.released.await()) {
+                        recovery.failed = true
+                        listener.status("ws_snapshot_release", "이전 터미널 연결의 종료를 확인하지 못했습니다.", true)
+                        return@launch
+                    }
+                    if (!rendererReady) return@launch
+                    snapshotRecovery = null
+                }
+                val (cols, rows) = size ?: return@launch
                 session = selection.gateway.attach(selection.pane, cols, rows, object : Gateway.Session.Callbacks {
                     override fun output(bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) {
                         listener.output(ticket, bytes, snapshot) {
@@ -168,7 +187,7 @@ internal class TerminalConnection(private val listener: Listener) {
                     override fun ended(code: String, guidance: String) {
                         scope.launch { if (ticket == generation) failed(code, guidance) }
                     }
-                }, takeOver = takeOver)
+                }, takeOver = recovery?.takeOver ?: takeOver)
                 size?.let { (w, h) -> session?.resize(w, h) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -193,6 +212,7 @@ internal class TerminalConnection(private val listener: Listener) {
     private fun detach() {
         generation++
         attaching?.cancel(); attaching = null
+        snapshotRecovery = null
         resizing?.cancel(); resizing = null
         readingScroll?.cancel(); readingScroll = null
         atBottom = false

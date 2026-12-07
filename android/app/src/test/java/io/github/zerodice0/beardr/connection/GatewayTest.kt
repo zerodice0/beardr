@@ -1,5 +1,6 @@
 package io.github.zerodice0.beardr.connection
 
+import io.github.zerodice0.beardr.GraphicsResult
 import io.github.zerodice0.beardr.diagnostics.Diagnostic
 import io.github.zerodice0.beardr.diagnostics.Stage
 import io.github.zerodice0.beardr.storage.StoredCredential
@@ -18,11 +19,17 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeUnit.SECONDS
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
 import okhttp3.Dns
 import okhttp3.OkHttpClient
@@ -493,6 +500,76 @@ class GatewayTest {
             assertEquals("detach", events.poll(2, SECONDS))
             assertEquals("close:1000", events.poll(2, SECONDS))
             assertNull(ended.poll(100, TimeUnit.MILLISECONDS))
+        }
+    }
+
+    @Test fun rendererRecoveryWaitsForReleaseAndRepeatsTakeover() = checkRendererRecovery(true, "normal")
+
+    @Test fun rendererRecoveryDoesNotEscalateAnOrdinaryAttach() = checkRendererRecovery(false, "normal")
+
+    @Test fun rendererRecoveryDoesNotReattachWithoutNormalClose() = checkRendererRecovery(true, "gateway-stopping")
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun checkRendererRecovery(takeOver: Boolean, closeReason: String) = Fixture.run {
+        val dispatcher = StandardTestDispatcher()
+        val frames = LinkedBlockingQueue<String>()
+        val peer = LinkedBlockingQueue<WebSocket>()
+        val statuses = mutableListOf<String>()
+        val wsListener = object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) { peer.add(webSocket) }
+            override fun onMessage(webSocket: WebSocket, text: String) { frames.add(JSONObject(text).getString("type")) }
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
+        }
+        repeat(2) { server.enqueue(MockResponse().withWebSocketUpgrade(wsListener)) }
+        Dispatchers.setMain(dispatcher)
+        val connection = TerminalConnection(object : TerminalConnection.Listener {
+            override fun invalidated(generation: Int) = Unit
+            override fun attaching(pane: Pane) = Unit
+            override fun output(generation: Int, bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) = consume()
+            override fun status(code: String, guidance: String, retry: Boolean) { statuses.add(code) }
+            override fun inputReady(canAttachImage: Boolean) = Unit
+            override fun scrollOffset(offset: Long) = Unit
+            override fun clearGraphics(epoch: Long) = Unit
+            override fun renderGraphics(epoch: Long, frame: GraphicsFrame, consumed: (GraphicsResult?) -> Unit) = Unit
+            override fun graphicsStatus(message: String) = Unit
+        })
+        try {
+            connection.select(gateway, Pane("local", "terminal", "test", "pane"), {}, null)
+            connection.setForeground(true)
+            connection.resize(80, 24)
+            connection.setRendererReady(true)
+            if (takeOver) connection.retry(takeOver = true)
+            dispatcher.scheduler.runCurrent()
+            val expected = if (takeOver) "take-over" else "attach"
+            assertEquals(expected, frames.poll(2, SECONDS))
+            val previous = peer.poll(2, SECONDS)!!
+            connection.rendererContextLost(terminalLost = true)
+            dispatcher.scheduler.runCurrent()
+            assertEquals("detach", frames.poll(2, SECONDS))
+            connection.resize(81, 24)
+            connection.rendererContextLost(terminalLost = true)
+            dispatcher.scheduler.runCurrent()
+            assertNull(peer.poll(100, TimeUnit.MILLISECONDS))
+
+            val normal = closeReason == "normal"
+            assertTrue(previous.close(if (normal) 1000 else 1001, closeReason))
+            withTimeout(2_000) {
+                while (frames.isEmpty() && "ws_snapshot_release" !in statuses) {
+                    delay(10)
+                    dispatcher.scheduler.runCurrent()
+                }
+            }
+            if (normal) assertEquals(expected, frames.poll())
+            else {
+                assertEquals("ws_snapshot_release", statuses.last())
+                connection.resize(82, 24)
+                dispatcher.scheduler.runCurrent()
+                assertNull(peer.poll(100, TimeUnit.MILLISECONDS))
+            }
+        } finally {
+            connection.destroy()
+            dispatcher.scheduler.runCurrent()
+            Dispatchers.resetMain()
         }
     }
 

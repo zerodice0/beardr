@@ -7,8 +7,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TerminalImeTest {
-    @Test fun drawnCursorKeepsItsPositionEvenWhenLogicalCaretDiffers() {
-        assertEquals(PreeditAnchor(40, 80), preeditAnchor(intArrayOf(40, 80, 20, 40, 60, 120), 100, 200))
+    @Test fun logicalCaretWinsWhenDrawnCursorSpansAWideCell() {
+        assertEquals(PreeditAnchor(60, 80), preeditAnchor(intArrayOf(40, 80, 20, 40, 60, 80), 100, 200))
+    }
+
+    @Test fun drawnCursorIsTheFallbackWhenLogicalCaretIsUnavailable() {
+        assertEquals(PreeditAnchor(40, 80), preeditAnchor(intArrayOf(40, 80, 20, 40, -1, -1), 100, 200))
     }
 
     @Test fun hiddenCursorUsesLogicalCaretIncludingFirstCell() {

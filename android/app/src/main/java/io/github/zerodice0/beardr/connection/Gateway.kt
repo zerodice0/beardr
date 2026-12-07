@@ -3,6 +3,7 @@ package io.github.zerodice0.beardr.connection
 import java.util.Base64
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -374,7 +375,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
     }
 
     class Session(private val pane: Pane, private var cols: Int, private var rows: Int,
-        private val callbacks: Callbacks, private val takeOver: Boolean, private val lan: Boolean = false) : WebSocketListener(), AutoCloseable {
+        private val callbacks: Callbacks, internal val takeOver: Boolean, private val lan: Boolean = false) : WebSocketListener(), AutoCloseable {
         interface Callbacks {
             fun output(bytes: ByteArray, snapshot: Boolean, consume: () -> Unit)
             fun status(code: String, guidance: String)
@@ -383,6 +384,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             fun scrollOffset(offset: Long) = Unit
         }
         private var socket: WebSocket? = null
+        private var snapshotRelease: CompletableDeferred<Boolean>? = null
         private var stopped = false
         private var open = false
         private var ready = false
@@ -577,13 +579,21 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             if (!stopped && socket?.send(frame.toString()) != true) finish("WS_SEND", "웹소켓에 메시지를 보내지 못했습니다.")
         }
         @Synchronized override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            if (snapshotRelease != null) {
+                webSocket.close(1000, null)
+                return
+            }
             when {
                 socketAuthFailure(code, reason) != null -> finishStreamError(reason)
                 code == 1011 && reason in streamErrorHelp -> finishStreamError(reason)
                 else -> endReason(reason)
             }
         }
+        @Synchronized override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+            snapshotRelease?.complete(code == 1000 && reason == "normal")
+        }
         @Synchronized override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            snapshotRelease?.complete(false)
             val failure = socketHandshakeFailure(t, response, lan)
             finish(failure.code, failure.guidance)
         }
@@ -597,6 +607,28 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             val guidance = streamErrorHelp[code]
             if (guidance == null) finish("WS_GATEWAY_ERROR", "게이트웨이에서 터미널 연결을 끝냈습니다.")
             else finish(code, guidance)
+        }
+        /** The gateway releases the pane before replying to detach with a normal close. */
+        @Synchronized internal fun releaseForSnapshot(): Deferred<Boolean> {
+            snapshotRelease?.let { return it }
+            val previous = socket
+            if (!open || stopped || previous == null) {
+                disconnect()
+                return CompletableDeferred(false)
+            }
+            val released = CompletableDeferred<Boolean>()
+            snapshotRelease = released
+            stopped = true
+            clearInputs()
+            socket = null
+            // Let the gateway initiate closing. A local close or I/O failure does not confirm release.
+            if (previous.send(json("type" to "detach").toString())) {
+                cleanup.schedule({ if (released.complete(false)) previous.cancel() }, 3, TimeUnit.SECONDS)
+            } else {
+                released.complete(false)
+                cleanup.execute { previous.cancel() }
+            }
+            return released
         }
         @Synchronized fun disconnect() {
             stopped = true

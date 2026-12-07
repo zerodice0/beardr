@@ -29,6 +29,18 @@ impl Frame {
     pub fn viewport_caret(&self) -> Option<(u16, u16)> {
         self.caret.filter(|&(x, y)| x < self.width && y < self.height)
     }
+
+    pub fn cursor_positions(&self, w: i32, h: i32) -> [i32; 6] {
+        let mut positions = [-1; 6];
+        if let Some(c) = &self.cursor {
+            positions[..4].copy_from_slice(&[i32::from(c.x) * w, i32::from(c.y) * h, w, h]);
+        }
+        if let Some((x, y)) = self.viewport_caret() {
+            positions[4] = i32::from(x) * w;
+            positions[5] = i32::from(y) * h;
+        }
+        positions
+    }
 }
 
 // All handles and their borrowed iterator data stay on the GLSurfaceView thread.
@@ -442,6 +454,18 @@ mod tests {
         assert_eq!(terminal.frame.viewport_caret(), Some((2, 0)));
         assert!(terminal.frame.cursor.is_none());
         assert_eq!(&terminal.text_grid().unwrap()[4..8], &[2, 0, 0, 0]);
+    }
+
+    #[test]
+    fn draw_positions_update_after_cup_alone_moves_a_hidden_cursor() {
+        let mut terminal = terminal(12, 5);
+        terminal.consume(b"\x1b[?25l\x1b[1;2H");
+        terminal.snapshot().unwrap();
+        assert_eq!(terminal.frame.cursor_positions(8, 16), [-1, -1, -1, -1, 8, 0]);
+
+        terminal.consume(b"\x1b[3;5H");
+        terminal.snapshot().unwrap();
+        assert_eq!(terminal.frame.cursor_positions(8, 16), [-1, -1, -1, -1, 32, 32]);
     }
 
     #[test]
