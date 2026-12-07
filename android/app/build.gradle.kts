@@ -73,6 +73,9 @@ tasks.withType<Test>().configureEach {
     val linkCases = rootProject.file("../frontend/tests/fixtures/link-compare-cases.json")
     inputs.file(linkCases).withPathSensitivity(PathSensitivity.RELATIVE)
     systemProperty("beardr.linkCompareCases", linkCases.absolutePath)
+    val appAuthCases = rootProject.file("../crates/beardr-gateway/tests/fixtures/app-auth-vectors.json")
+    inputs.file(appAuthCases).withPathSensitivity(PathSensitivity.RELATIVE)
+    systemProperty("beardr.appAuthCases", appAuthCases.absolutePath)
 }
 
 val buildNative by tasks.registering(Exec::class) {
