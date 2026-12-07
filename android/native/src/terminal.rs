@@ -20,6 +20,9 @@ pub struct Cursor { pub x: u16, pub y: u16, pub shape: u8 }
 pub struct Frame {
     pub width: u16, pub height: u16, pub cells: Vec<CellData>, pub cursor: Option<Cursor>,
     pub background: u32, pub cursor_color: u32, pub revision: u64,
+    // text_grid() can take and clean a snapshot without a draw. Retain the
+    // last change per row instead of exposing only the latest dirty list.
+    pub row_revisions: Vec<u64>,
     caret: Option<(u16, u16)>,
 }
 
@@ -27,6 +30,7 @@ pub struct Frame {
 pub struct Terminal {
     vt: GhosttyTerminal, state: GhosttyRenderState, rows: GhosttyRenderStateRowIterator,
     cells: GhosttyRenderStateRowCells, pub frame: Frame, scratch: Vec<u32>,
+    invalidate_rows: bool,
 }
 fn val<T>(p: &mut T) -> *mut c_void { (p as *mut T).cast() }
 fn check(result: GhosttyResult) -> Result<(), String> {
@@ -39,7 +43,8 @@ impl Terminal {
     pub fn new(revision: u64) -> Result<Self, String> {
         let mut this = Self { vt: null_mut(), state: null_mut(), rows: null_mut(), cells: null_mut(),
             frame: Frame { width: 0, height: 0, cells: Vec::new(), cursor: None, background: BACKGROUND,
-                cursor_color: CURSOR, revision, caret: None }, scratch: Vec::new() };
+                cursor_color: CURSOR, revision, row_revisions: Vec::new(), caret: None },
+            scratch: Vec::new(), invalidate_rows: true };
         unsafe {
             check(ghostty_terminal_new(null_mut(), &mut this.vt, 80, 24))?;
             check(ghostty_render_state_new(null_mut(), &mut this.state))?;
@@ -62,12 +67,15 @@ impl Terminal {
         Ok(this)
     }
     pub fn resize(&mut self, cols: u16, rows: u16, cw: u32, ch: u32) -> Result<(), String> {
-        unsafe { check(ghostty_terminal_resize(self.vt, cols, rows, cw, ch)) }
+        unsafe { check(ghostty_terminal_resize(self.vt, cols, rows, cw, ch))?; }
+        self.invalidate_rows = true;
+        Ok(())
     }
     pub fn consume(&mut self, bytes: &[u8]) {
         unsafe { ghostty_terminal_vt_write(self.vt, bytes.as_ptr(), bytes.len()); }
     }
     pub fn scroll(&mut self, delta: i32) {
+        self.invalidate_rows |= delta != 0;
         unsafe { ghostty_terminal_scroll_viewport(self.vt, GhosttyTerminalScrollViewport {
             tag: GHOSTTY_SCROLL_VIEWPORT_DELTA,
             value: GhosttyTerminalScrollViewportValue { _padding: [delta as i64 as u64, 0] },
@@ -300,24 +308,25 @@ impl Terminal {
                 },
             });
             let reshape = (width, height) != (self.frame.width, self.frame.height);
-            let mut changed = reshape || self.frame.cursor != current || self.frame.background != pack(colors.background);
-            self.frame.width = width;
-            self.frame.height = height;
-            self.frame.cursor = current;
-            self.frame.background = pack(colors.background);
+            let background = pack(colors.background);
             let cursor_color = if colors.cursor_has_value { pack(colors.cursor) } else { CURSOR };
-            changed |= self.frame.cursor_color != cursor_color;
-            self.frame.cursor_color = cursor_color;
+            let refresh_all = reshape || self.invalidate_rows || self.frame.background != background;
+            let mut changed = refresh_all || self.frame.cursor != current || self.frame.cursor_color != cursor_color;
+            let revision = self.frame.revision.wrapping_add(1);
             if reshape {
                 self.frame.cells.resize_with(usize::from(width) * usize::from(height), CellData::default);
+                self.frame.row_revisions.resize(usize::from(height), revision);
             }
             check(ghostty_render_state_get(self.state, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, val(&mut self.rows)))?;
             let mut y = 0u16;
             loop {
-                if reshape {
+                // Ghostty also visits every row on global changes (e.g.
+                // viewport movement or a palette change).
+                if refresh_all {
                     if !ghostty_render_state_row_iterator_next(self.rows) { break; }
                 } else if !ghostty_render_state_row_iterator_next_dirty(self.rows, &mut y) { break; }
                 changed = true;
+                self.frame.row_revisions[usize::from(y)] = revision;
                 check(ghostty_render_state_row_get(self.rows, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, val(&mut self.cells)))?;
                 let row = &mut self.frame.cells[usize::from(y) * usize::from(width)..][..usize::from(width)];
                 for cell in row {
@@ -342,18 +351,24 @@ impl Terminal {
                     cell.fg = pack(fg);
                     let mut bg = colors.background;
                     if ghostty_render_state_row_cells_get(self.cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR, val(&mut bg)) != GHOSTTY_SUCCESS { bg = colors.background; }
-                    cell.bg = if pack(bg) == self.frame.background { 0 } else { pack(bg) };
+                    cell.bg = if pack(bg) == background { 0 } else { pack(bg) };
                     let mut style = GhosttyStyle { size: size_of::<GhosttyStyle>(), ..Default::default() };
                     check(ghostty_render_state_row_cells_get(self.cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE, val(&mut style)))?;
                     cell.modifier = u16::from(style.bold) | u16::from(style.faint) << 1 | u16::from(style.italic) << 2
                         | u16::from(style.inverse) << 6 | u16::from(style.invisible) << 7 | u16::from(style.strikethrough) << 8
                         | ((style.underline as u16) & 15) << 12;
                 }
-                if reshape { y += 1; }
+                if refresh_all { y += 1; }
             }
             // The GLES consumer retains a full, coherent frame independent of these iterators.
             check(ghostty_render_state_clean(self.state))?;
-            if changed { self.frame.revision = self.frame.revision.wrapping_add(1); }
+            self.frame.width = width;
+            self.frame.height = height;
+            self.frame.cursor = current;
+            self.frame.background = background;
+            self.frame.cursor_color = cursor_color;
+            self.invalidate_rows = false;
+            if changed { self.frame.revision = revision; }
         }
         Ok(())
     }

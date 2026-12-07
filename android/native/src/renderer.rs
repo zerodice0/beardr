@@ -1,11 +1,16 @@
 use crate::{fonts::{Fonts, D2CODING_BASELINE_FACTOR, SYMBOLS_FACE}, paint::{cell_metrics, cell_span, color, symbol_rect, Atlas}, procedural};
+#[cfg(target_os = "android")]
 use glow::HasContext;
-use crate::terminal::{CellData, Frame};
+use crate::terminal::{CellData, Cursor, Frame};
+use std::ops::Range;
 
+#[cfg(target_os = "android")]
 const VERTEX: &str = "#version 300 es\nprecision highp float;\nlayout(location=0) in vec2 position;\nlayout(location=1) in vec2 uv;\nlayout(location=2) in vec4 color;\nuniform vec2 viewport;\nuniform vec3 zoom;\nout vec2 v_uv;\nout vec4 v_color;\nvoid main(){vec2 p=position*zoom.x+zoom.yz;gl_Position=vec4(p.x/viewport.x*2.0-1.0,1.0-p.y/viewport.y*2.0,0.0,1.0);v_uv=uv;v_color=color;}";
+#[cfg(target_os = "android")]
 const FRAGMENT: &str = "#version 300 es\nprecision mediump float;\nuniform sampler2D atlas;\nin vec2 v_uv;\nin vec4 v_color;\nout vec4 result;\nvoid main(){result=texture(atlas,v_uv)*v_color;}";
 
 /// Owned by the GLSurfaceView thread. Unchanged revisions only draw the retained VBO.
+#[cfg(target_os = "android")]
 pub struct Renderer {
     gl: glow::Context,
     program: glow::Program,
@@ -22,25 +27,16 @@ pub struct Renderer {
     zoom_uniform: Option<glow::UniformLocation>,
     // [scale, pivot_x, pivot_y] in surface pixels, independent of the PTY grid.
     pub preview_zoom: [f32; 3],
-    atlas: Atlas,
-    fonts: Fonts,
-    vertices: Vec<f32>,
-    run: String,
-    clusters: Vec<(u32, usize)>,
-    shape_buffer: Option<rustybuzz::UnicodeBuffer>,
-    uploaded_vertex_count: i32,
-    background_vertex_count: i32,
+    geometry: Geometry,
+    cache: RowCache,
+    vbo: VboLayout,
     width: i32,
     height: i32,
-    font_size: f32,
-    ligatures: bool,
-    focused: bool,
-    cached: Option<u64>,
 }
+#[cfg(target_os = "android")]
 impl Renderer {
     pub unsafe fn new(gl: glow::Context) -> Result<Self, String> {
-        let fonts = Fonts::new()?;
-        let atlas = Atlas::new();
+        let geometry = Geometry::new()?;
         let program = gl.create_program()?;
         for (kind, source) in [(glow::VERTEX_SHADER, VERTEX), (glow::FRAGMENT_SHADER, FRAGMENT)] {
             let shader = gl.create_shader(kind)?;
@@ -76,44 +72,43 @@ impl Renderer {
         gl.enable(glow::BLEND); gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
         Ok(Self { gl, program, vao, buffer, texture, graphics_buffer, graphics_vao,
             graphics: Vec::new(), grid: [0, 0], graphics_scroll: 0, texture_size: 0, viewport_uniform, zoom_uniform,
-            preview_zoom: [1.0, 0.0, 0.0], vertices: Vec::new(), run: String::new(), clusters: Vec::new(),
-            shape_buffer: Some(rustybuzz::UnicodeBuffer::new()), uploaded_vertex_count: 0, background_vertex_count: 0, atlas, fonts,
-            width: 1, height: 1, font_size: 32.0, ligatures: true, focused: true, cached: None })
+            preview_zoom: [1.0, 0.0, 0.0], geometry, cache: RowCache::default(), vbo: VboLayout::default(),
+            width: 1, height: 1 })
     }
     pub fn resize(&mut self, width: i32, height: i32, font_size: f32) {
-        self.width = width.max(1);
-        self.height = height.max(1);
-        if self.font_size != font_size {
-            self.font_size = font_size;
-            self.atlas.reset_for_zoom();
-            self.cached = None;
+        if (self.width, self.height) != (width.max(1), height.max(1)) {
+            self.width = width.max(1);
+            self.height = height.max(1);
+            self.cache.revision = None;
+        }
+        if self.geometry.font_size != font_size {
+            self.geometry.font_size = font_size;
+            self.geometry.atlas.reset_for_zoom();
+            self.cache.revision = None;
         }
     }
-    fn cw(&self) -> f32 { cell_metrics(self.font_size)[0] }
-    fn ch(&self) -> f32 { cell_metrics(self.font_size)[1] }
     pub fn destroy(self) { unsafe {
         self.gl.delete_texture(self.texture); self.gl.delete_buffer(self.buffer);
         self.gl.delete_vertex_array(self.vao); self.gl.delete_program(self.program);
         self.gl.delete_vertex_array(self.graphics_vao); self.gl.delete_buffer(self.graphics_buffer);
     } }
     pub fn render(&mut self, frame: &Frame) -> Result<(), String> {
-        if self.cached != Some(frame.revision) {
-            let mut attempts = 0;
-            let background_count = loop {
-                let generation = self.atlas.generation;
-                let count = self.rebuild(frame)?;
-                if generation == self.atlas.generation { break count; }
-                attempts += 1;
-                if attempts > 6 { return Err("visible glyph working set exceeds atlas capacity".into()); }
-            };
+        if self.cache.update(&mut self.geometry, frame)? {
+            let repack = self.vbo.update(&self.cache).inspect_err(|_| {
+                self.cache.revision = None;
+                self.vbo = VboLayout::default();
+            })?;
             unsafe {
                 self.gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.buffer));
-                let bytes = std::slice::from_raw_parts(self.vertices.as_ptr().cast::<u8>(), self.vertices.len() * 4);
-                self.gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::DYNAMIC_DRAW);
+                if repack {
+                    self.gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&self.vbo.data), glow::DYNAMIC_DRAW);
+                } else {
+                    for range in &self.vbo.writes {
+                        self.gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, (range.start * 4) as i32,
+                            bytes(&self.vbo.data[range.clone()]));
+                    }
+                }
             }
-            self.uploaded_vertex_count = i32::try_from(self.vertices.len() / 8).map_err(|_| "too many vertices")?;
-            self.background_vertex_count = background_count;
-            self.cached = Some(frame.revision);
         }
         self.redraw(frame.background); Ok(())
     }
@@ -125,17 +120,17 @@ impl Renderer {
         let [scale, x, y] = self.preview_zoom;
         gl.uniform_3_f32(self.zoom_uniform.as_ref(), scale, x * (1.0 - scale), y * (1.0 - scale));
         gl.bind_vertex_array(Some(self.vao)); gl.active_texture(glow::TEXTURE0); gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
-        if let Some([left, top, right, bottom]) = self.atlas.dirty_rect.take() {
+        if let Some([left, top, right, bottom]) = self.geometry.atlas.dirty_rect.take() {
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-            if self.texture_size != self.atlas.size {
-                gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, self.atlas.size as i32, self.atlas.size as i32,
-                    0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&self.atlas.pixels)));
-                self.texture_size = self.atlas.size;
+            if self.texture_size != self.geometry.atlas.size {
+                gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, self.geometry.atlas.size as i32, self.geometry.atlas.size as i32,
+                    0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&self.geometry.atlas.pixels)));
+                self.texture_size = self.geometry.atlas.size;
             } else if right > left && bottom > top {
-                gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, self.atlas.size as i32);
-                let start = (top * self.atlas.size + left) * 4;
+                gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, self.geometry.atlas.size as i32);
+                let start = (top * self.geometry.atlas.size + left) * 4;
                 gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, left as i32, top as i32, (right-left) as i32, (bottom-top) as i32,
-                    glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&self.atlas.pixels[start..])));
+                    glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&self.geometry.atlas.pixels[start..])));
                 gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
             }
         }
@@ -143,11 +138,11 @@ impl Renderer {
         self.draw_graphics(|z| z < BELOW_BACKGROUND);
         gl.bind_vertex_array(Some(self.vao)); gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
         gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
-        gl.draw_arrays(glow::TRIANGLES, 0, self.background_vertex_count);
+        gl.draw_arrays(glow::TRIANGLES, 0, (self.vbo.split / 8) as i32);
         self.draw_graphics(|z| (BELOW_BACKGROUND..0).contains(&z));
         gl.bind_vertex_array(Some(self.vao)); gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
         gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
-        gl.draw_arrays(glow::TRIANGLES, self.background_vertex_count, self.uploaded_vertex_count-self.background_vertex_count);
+        gl.draw_arrays(glow::TRIANGLES, (self.vbo.split / 8) as i32, ((self.vbo.data.len() - self.vbo.split) / 8) as i32);
         self.draw_graphics(|z| z >= 0);
     } }
 
@@ -155,7 +150,7 @@ impl Renderer {
         let [grid_cols, grid_rows] = self.grid;
         if self.graphics.is_empty() || self.graphics_scroll >= grid_rows { return; }
         let gl = &self.gl;
-        let (cw, ch) = (self.cw(), self.ch());
+        let (cw, ch) = (self.geometry.cw(), self.geometry.ch());
         gl.bind_vertex_array(Some(self.graphics_vao));
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.graphics_buffer));
         let mut vertices = Vec::with_capacity(48);
@@ -181,75 +176,106 @@ impl Renderer {
             gl.draw_arrays(glow::TRIANGLES, 0, 6);
         }
     }
+}
+
+#[cfg(target_os = "android")]
+fn bytes(data: &[f32]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(data.as_ptr().cast(), std::mem::size_of_val(data)) }
+}
+
+struct Geometry {
+    atlas: Atlas,
+    fonts: Fonts,
+    vertices: Vec<f32>,
+    run: String,
+    clusters: Vec<(u32, usize)>,
+    shape_buffer: Option<rustybuzz::UnicodeBuffer>,
+    font_size: f32,
+    ligatures: bool,
+    focused: bool,
+}
+impl Geometry {
+    fn new() -> Result<Self, String> {
+        Ok(Self { atlas: Atlas::new(), fonts: Fonts::new()?, vertices: Vec::new(), run: String::new(),
+            clusters: Vec::new(), shape_buffer: Some(rustybuzz::UnicodeBuffer::new()),
+            font_size: 32.0, ligatures: true, focused: true })
+    }
+    fn cw(&self) -> f32 { cell_metrics(self.font_size)[0] }
+    fn ch(&self) -> f32 { cell_metrics(self.font_size)[1] }
+    fn cursor<'a>(&self, frame: &'a Frame) -> Option<&'a Cursor> {
+        frame.cursor.as_ref().filter(|c| c.x < frame.width && c.y < frame.height)
+    }
+    fn block(&self, frame: &Frame) -> Option<(usize, usize)> {
+        self.cursor(frame).filter(|c| self.focused && c.shape <= 2).map(|c| (c.x as usize, c.y as usize))
+    }
     fn solid(&mut self, rect: [f32; 4], fg: [f32; 4]) {
         quad(&mut self.vertices, rect, [0.5 / self.atlas.size as f32; 4], fg);
     }
-    fn rebuild(&mut self, frame: &Frame) -> Result<i32, String> {
-        self.vertices.clear();
+    fn background(&mut self, row: &[CellData], y: usize, block_col: Option<usize>) {
         let (cw, ch) = (self.cw(), self.ch());
-        if frame.width == 0 || frame.height == 0 { return Ok(0); }
-        if frame.cells.len() != usize::from(frame.width) * usize::from(frame.height) { return Err("surface dimensions do not match cells".into()); }
-        let cursor = frame.cursor.as_ref().filter(|c| c.x < frame.width && c.y < frame.height);
-        let block = cursor.filter(|c| self.focused && c.shape <= 2);
-        for (index, cell) in frame.cells.iter().enumerate() {
-            let x = index % frame.width as usize; let y = index / frame.width as usize;
-            let selected = block.is_some_and(|c| c.x as usize == x && c.y as usize == y);
-            let reverse = (cell.modifier & 0x40 != 0) ^ selected;
+        for (x, cell) in row.iter().enumerate() {
+            let reverse = (cell.modifier & 0x40 != 0) ^ (block_col == Some(x));
             // The global clear supplies default backgrounds; low-z images must
             // remain visible through them. Explicit and reversed cells cover them.
             if reverse || cell.bg != 0 {
                 self.solid([x as f32 * cw, y as f32 * ch, cw, ch], color(if reverse { cell.fg } else { cell.bg }, reverse));
             }
         }
-        let background_count = i32::try_from(self.vertices.len()/8).map_err(|_| "too many background vertices")?;
-        for (y, row) in frame.cells.chunks(frame.width as usize).enumerate() {
-            let mut x = 0;
-            while x < row.len() {
-                let cell = &row[x];
-                if cell.skip || cell.symbol.is_empty() || cell.modifier & 0x80 != 0 { x += 1; continue; }
-                let span = cell_span(row, x);
-                let selected = block.is_some_and(|c| c.x as usize == x && c.y as usize == y);
-                let fg = foreground(cell, selected);
-                let first = cell.symbol.chars().next().unwrap();
-                if procedural::is_procedural(first) && cell.symbol.chars().count() == 1 {
-                    let uv = [0.5 / self.atlas.size as f32; 4];
-                    procedural::draw(first, [x as f32 * cw, y as f32 * ch, span as f32 * cw, ch], |rect| quad(&mut self.vertices, rect, uv, fg));
-                    self.decorate(cell, [x as f32 * cw, y as f32 * ch, span as f32 * cw, ch], fg);
-                    x += span; continue;
-                }
-                let style = ((cell.modifier & 1) | ((cell.modifier & 4) >> 1)) as u8;
-                let face = self.fonts.resolve(&cell.symbol, style);
-                if self.fonts.color_source(face).is_some() {
-                    // Android Skia resolves full COLRv1 paint graphs and performs
-                    // emoji GSUB on the whole grapheme (including ZWJ and flags).
-                    let glyph = self.atlas.color_grapheme(&self.fonts, face, &cell.symbol, self.font_size)?;
-                    let target = span as f32 * cw;
-                    let fit = (target / glyph.width).min(ch / glyph.height).min(1.0);
-                    let rect = [x as f32 * cw + (target - glyph.width * fit) * 0.5,
-                        y as f32 * ch + (ch - glyph.height * fit) * 0.5,
-                        glyph.width * fit, glyph.height * fit];
-                    quad(&mut self.vertices, rect, glyph.uv, [1.0, 1.0, 1.0, fg[3]]);
-                    self.decorate(cell, [x as f32 * cw, y as f32 * ch, target, ch], fg);
-                    x += span; continue;
-                }
-                let start = x;
-                self.run.clear(); self.clusters.clear();
-                while x < row.len() {
-                    let next = &row[x];
-                    let next_selected = block.is_some_and(|c| c.x as usize == x && c.y as usize == y);
-                    if next.skip || next.symbol.is_empty() || next.modifier != cell.modifier || next.fg != cell.fg || next.bg != cell.bg || next.hyperlink != cell.hyperlink || next_selected != selected { break; }
-                    if next.symbol.chars().next().is_some_and(procedural::is_procedural) { break; }
-                    if self.fonts.resolve(&next.symbol, style) != face { break; }
-                    self.clusters.push((self.run.len() as u32, x)); self.run.push_str(&next.symbol);
-                    let width = cell_span(row, x);
-                    self.decorate(next, [x as f32 * cw, y as f32 * ch, width as f32 * cw, ch], fg);
-                    x += width;
-                }
-                self.clusters.push((self.run.len() as u32, x));
-                if x == start { x += span; continue; }
-                self.shape_run(face, y, fg)?;
+    }
+    fn foreground(&mut self, row: &[CellData], y: usize, block_col: Option<usize>) -> Result<(), String> {
+        let (cw, ch) = (self.cw(), self.ch());
+        let mut x = 0;
+        while x < row.len() {
+            let cell = &row[x];
+            if cell.skip || cell.symbol.is_empty() || cell.modifier & 0x80 != 0 { x += 1; continue; }
+            let span = cell_span(row, x);
+            let selected = block_col == Some(x);
+            let fg = foreground(cell, selected);
+            let first = cell.symbol.chars().next().unwrap();
+            if procedural::is_procedural(first) && cell.symbol.chars().count() == 1 {
+                let uv = [0.5 / self.atlas.size as f32; 4];
+                procedural::draw(first, [x as f32 * cw, y as f32 * ch, span as f32 * cw, ch], |rect| quad(&mut self.vertices, rect, uv, fg));
+                self.decorate(cell, [x as f32 * cw, y as f32 * ch, span as f32 * cw, ch], fg);
+                x += span; continue;
             }
+            let style = ((cell.modifier & 1) | ((cell.modifier & 4) >> 1)) as u8;
+            let face = self.fonts.resolve(&cell.symbol, style);
+            #[cfg(target_os = "android")]
+            if self.fonts.color_source(face).is_some() {
+                // Android Skia resolves full COLRv1 paint graphs and performs
+                // emoji GSUB on the whole grapheme (including ZWJ and flags).
+                let glyph = self.atlas.color_grapheme(&self.fonts, face, &cell.symbol, self.font_size)?;
+                let target = span as f32 * cw;
+                let fit = (target / glyph.width).min(ch / glyph.height).min(1.0);
+                let rect = [x as f32 * cw + (target - glyph.width * fit) * 0.5,
+                    y as f32 * ch + (ch - glyph.height * fit) * 0.5,
+                    glyph.width * fit, glyph.height * fit];
+                quad(&mut self.vertices, rect, glyph.uv, [1.0, 1.0, 1.0, fg[3]]);
+                self.decorate(cell, [x as f32 * cw, y as f32 * ch, target, ch], fg);
+                x += span; continue;
+            }
+            let start = x;
+            self.run.clear(); self.clusters.clear();
+            while x < row.len() {
+                let next = &row[x];
+                let next_selected = block_col == Some(x);
+                if next.skip || next.symbol.is_empty() || next.modifier != cell.modifier || next.fg != cell.fg || next.bg != cell.bg || next.hyperlink != cell.hyperlink || next_selected != selected { break; }
+                if next.symbol.chars().next().is_some_and(procedural::is_procedural) { break; }
+                if self.fonts.resolve(&next.symbol, style) != face { break; }
+                self.clusters.push((self.run.len() as u32, x)); self.run.push_str(&next.symbol);
+                let width = cell_span(row, x);
+                self.decorate(next, [x as f32 * cw, y as f32 * ch, width as f32 * cw, ch], fg);
+                x += width;
+            }
+            self.clusters.push((self.run.len() as u32, x));
+            if x == start { x += span; continue; }
+            self.shape_run(face, y, fg)?;
         }
+        Ok(())
+    }
+    fn draw_cursor(&mut self, frame: &Frame) {
+        let (cw, ch) = (self.cw(), self.ch());
+        let cursor = self.cursor(frame);
         if let Some(cursor) = cursor {
             let rect = [cursor.x as f32 * cw, cursor.y as f32 * ch, cw, ch];
             let fg = color(frame.cursor_color, true); let t = (self.font_size / 14.0).round().max(1.0);
@@ -259,7 +285,6 @@ impl Renderer {
             } else if matches!(cursor.shape, 3 | 4) { self.solid([rect[0], rect[1]+ch-t*2.0, cw, t*2.0], fg); }
             else if matches!(cursor.shape, 5 | 6) { self.solid([rect[0], rect[1], t*2.0, ch], fg); }
         }
-        Ok(background_count)
     }
     fn shape_run(&mut self, face: usize, row: usize, fg: [f32; 4]) -> Result<(), String> {
         let shaped = self.fonts.shape(face, &self.run, self.ligatures, self.shape_buffer.take().unwrap());
@@ -339,6 +364,169 @@ impl Renderer {
         if cell.modifier & 0x100 != 0 { self.solid([x, y + h * 0.52, w, t], fg); }
     }
 }
+#[derive(Default)]
+struct RowMesh {
+    revision: u64,
+    layers: [Vec<f32>; 2],
+    crosses_row: bool,
+}
+
+#[derive(Default)]
+struct RowCache {
+    revision: Option<u64>,
+    dimensions: (u16, u16),
+    block: Option<(usize, usize)>,
+    rows: Vec<RowMesh>,
+    cursor: Vec<f32>,
+    changed: Vec<usize>,
+    full: bool,
+}
+impl RowCache {
+    fn update(&mut self, geometry: &mut Geometry, frame: &Frame) -> Result<bool, String> {
+        if self.revision == Some(frame.revision) { return Ok(false); }
+        let dimensions = (frame.width, frame.height);
+        let (cols, rows) = (usize::from(frame.width), usize::from(frame.height));
+        if frame.cells.len() != cols * rows || frame.row_revisions.len() != rows {
+            return Err("surface dimensions do not match cells".into());
+        }
+        let block = geometry.block(frame);
+        self.changed.clear();
+        let mut full = self.revision.take().is_none() || self.dimensions != dimensions;
+        self.rows.resize_with(rows, RowMesh::default);
+        let mut attempts = 0;
+        loop {
+            let generation = geometry.atlas.generation;
+            self.changed.clear();
+            let mut crossing_changed = false;
+            for (y, mesh) in self.rows.iter_mut().enumerate() {
+                let block_col = |at: Option<(usize, usize)>| at.filter(|&(_, row)| row == y).map(|(x, _)| x);
+                if !full && mesh.revision == frame.row_revisions[y] && block_col(self.block) == block_col(block) {
+                    continue;
+                }
+                let row = &frame.cells[y * cols..(y + 1) * cols];
+                std::mem::swap(&mut geometry.vertices, &mut mesh.layers[0]);
+                geometry.vertices.clear();
+                geometry.background(row, y, block_col(block));
+                std::mem::swap(&mut geometry.vertices, &mut mesh.layers[0]);
+                std::mem::swap(&mut geometry.vertices, &mut mesh.layers[1]);
+                geometry.vertices.clear();
+                geometry.foreground(row, y, block_col(block))?;
+                std::mem::swap(&mut geometry.vertices, &mut mesh.layers[1]);
+                // A wide glyph can leave a spacer at the right edge when it
+                // wraps to the next row. Ink can also overhang vertically.
+                let wrapped = row.last().is_some_and(|cell| cell.skip)
+                    && !row.len().checked_sub(2).is_some_and(|x| row[x].span == 2);
+                let ch = geometry.ch();
+                let top = y as f32 * ch;
+                let crosses = wrapped || mesh.layers[1].chunks_exact(8)
+                    .any(|v| v[1] < top - 0.001 || v[1] > top + ch + 0.001);
+                crossing_changed |= mesh.crosses_row || crosses;
+                mesh.crosses_row = crosses;
+                mesh.revision = frame.row_revisions[y];
+                self.changed.push(y);
+            }
+            if generation != geometry.atlas.generation {
+                // After growth or eviction even clean rows hold stale UVs.
+                attempts += 1;
+                if attempts > 6 { return Err("visible glyph working set exceeds atlas capacity".into()); }
+            } else if !crossing_changed || full || self.changed.len() == rows {
+                break;
+            }
+            full = true;
+        }
+        geometry.vertices.clear();
+        geometry.draw_cursor(frame);
+        std::mem::swap(&mut geometry.vertices, &mut self.cursor);
+        self.full = full || (rows != 0 && self.changed.len() == rows);
+        self.dimensions = dimensions;
+        self.block = block;
+        self.revision = Some(frame.revision);
+        Ok(true)
+    }
+
+    fn vertices(&self, layer: usize, row: usize) -> &[f32] {
+        if row == self.rows.len() { &self.cursor } else { &self.rows[row].layers[layer] }
+    }
+}
+
+#[derive(Default)]
+struct Slot { start: usize, capacity: usize, used: usize }
+
+// Backgrounds and foregrounds must each remain in row order, with images
+// drawn between the two. Geometrically sized slots absorb most row growth
+// without shifting subsequent rows or adding a GL draw call per row. Empty
+// slot space is filled with degenerate triangles. Only a capacity overflow
+// repacks unchanged rows; decorations and shaping can make a fixed bound large.
+#[derive(Default)]
+struct VboLayout {
+    dimensions: (u16, u16),
+    slots: [Vec<Slot>; 2],
+    split: usize,
+    data: Vec<f32>,
+    writes: Vec<Range<usize>>,
+}
+impl VboLayout {
+    fn update(&mut self, cache: &RowCache) -> Result<bool, String> {
+        let rows = cache.rows.len();
+        self.writes.clear();
+        let resize = self.dimensions != cache.dimensions;
+        let repack = resize || (0..2).any(|layer| {
+            let cursor = (layer == 1).then_some(rows);
+            cache.changed.iter().copied().chain(cursor).any(|row| {
+                self.slots[layer].get(row).is_none_or(|slot| cache.vertices(layer, row).len() > slot.capacity)
+            })
+        });
+        if repack {
+            let mut start = 0;
+            for layer in 0..2 {
+                let slots = &mut self.slots[layer];
+                if resize { slots.clear(); }
+                slots.resize_with(rows + layer, Slot::default);
+                for (row, slot) in slots.iter_mut().enumerate() {
+                    let used = cache.vertices(layer, row).len();
+                    if used > slot.capacity {
+                        const QUAD: usize = 6 * 8;
+                        slot.capacity = (used / QUAD).next_power_of_two() * QUAD;
+                    }
+                    *slot = Slot { start, capacity: slot.capacity, used: 0 };
+                    // GLES offsets are signed byte counts (glow's API).
+                    start = start.checked_add(slot.capacity).filter(|&n| n <= i32::MAX as usize / 4)
+                        .ok_or("terminal vertex buffer exceeds GLES offsets")?;
+                }
+                if layer == 0 { self.split = start; }
+            }
+            self.data.clear();
+            self.data.resize(start, 0.0);
+            self.dimensions = cache.dimensions;
+        }
+        let upload_all = repack || cache.full;
+        for layer in 0..2 {
+            let cursor = (layer == 1).then_some(rows);
+            let indices = if upload_all { 0..rows } else { 0..cache.changed.len() };
+            for row in indices.map(|i| if upload_all { i } else { cache.changed[i] }).chain(cursor) {
+                let slot = &mut self.slots[layer][row];
+                let vertices = cache.vertices(layer, row);
+                let used = vertices.len();
+                let start = slot.start;
+                let end = start + used.max(slot.used);
+                if self.data[start..start + used] != *vertices || slot.used != used {
+                    self.data[start..start + used].copy_from_slice(vertices);
+                    self.data[start + used..end].fill(0.0);
+                    slot.used = used;
+                    if !upload_all && start < end {
+                        if let Some(last) = self.writes.last_mut().filter(|last| last.end == start) {
+                            last.end = end;
+                        } else {
+                            self.writes.push(start..end);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(upload_all)
+    }
+}
+
 fn foreground(cell: &CellData, selected: bool) -> [f32; 4] {
     let reverse = (cell.modifier & 0x40 != 0) ^ selected;
     let mut fg = color(if reverse { cell.bg } else { cell.fg }, !reverse);
@@ -349,5 +537,142 @@ fn quad(vertices: &mut Vec<f32>, rect: [f32; 4], uv: [f32; 4], color: [f32; 4]) 
     for (px,py,u,v) in [(x,y,uv[0],uv[1]),(x+w,y,uv[2],uv[1]),(x,y+h,uv[0],uv[3]),
         (x,y+h,uv[0],uv[3]),(x+w,y,uv[2],uv[1]),(x+w,y+h,uv[2],uv[3])] {
         vertices.extend_from_slice(&[px,py,u,v,color[0],color[1],color[2],color[3]]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terminal::Terminal;
+
+    #[derive(Default)]
+    struct Fixture {
+        cache: RowCache,
+        vbo: VboLayout,
+        gpu: Vec<f32>,
+    }
+    impl Fixture {
+        fn compare(&mut self, geometry: &mut Geometry, frame: &Frame) -> bool {
+            assert!(self.cache.update(geometry, frame).unwrap());
+            let upload_all = self.vbo.update(&self.cache).unwrap();
+            if upload_all { self.gpu.clone_from(&self.vbo.data); }
+            else {
+                for range in &self.vbo.writes {
+                    self.gpu[range.clone()].copy_from_slice(&self.vbo.data[range.clone()]);
+                }
+            }
+            assert_eq!(self.gpu, self.vbo.data);
+
+            // Compare submitted data with an uncached reconstruction in the
+            // original background/foreground order, excluding slot padding.
+            // Both sample the same current glyph atlas.
+            let generation = geometry.atlas.generation;
+            let cols = usize::from(frame.width);
+            let block = geometry.block(frame);
+            assert_eq!(self.vbo.split, self.vbo.slots[0].iter().map(|slot| slot.capacity).sum());
+            for (layer, slots) in self.vbo.slots.iter().enumerate() {
+                geometry.vertices.clear();
+                for (y, row) in frame.cells.chunks_exact(cols).enumerate() {
+                    let col = block.filter(|&(_, at)| at == y).map(|(x, _)| x);
+                    if layer == 0 { geometry.background(row, y, col); }
+                    else { geometry.foreground(row, y, col).unwrap(); }
+                }
+                if layer == 1 { geometry.draw_cursor(frame); }
+                let mut actual = Vec::new();
+                for slot in slots {
+                    actual.extend_from_slice(&self.gpu[slot.start..slot.start + slot.used]);
+                    assert!(self.gpu[slot.start + slot.used..slot.start + slot.capacity].iter().all(|v| *v == 0.0));
+                }
+                assert_eq!(actual, geometry.vertices, "layer {layer}");
+            }
+            assert_eq!(generation, geometry.atlas.generation);
+            upload_all
+        }
+    }
+
+    #[test]
+    fn partial_upload_preserves_the_image_pass_between_terminal_layers() {
+        let mut terminal = Terminal::new(0).unwrap();
+        terminal.resize(16, 6, 16, 37).unwrap();
+        terminal.consume(b"\x1b[?25l\x1b[41mAAAA\x1b[0m\x1b[2;1HBBBB");
+        terminal.snapshot().unwrap();
+        let mut geometry = Geometry::new().unwrap();
+        let mut fixture = Fixture::default();
+        fixture.compare(&mut geometry, &terminal.frame);
+        // Images use a separate VBO. Model one image overlapping both text
+        // layers, inserted at the same split used by the GLES draw calls.
+        let mut image = Vec::new();
+        quad(&mut image, [0.0, 0.0, 32.0, 74.0], [0.0, 0.0, 1.0, 1.0], [1.0; 4]);
+        let split = fixture.vbo.split;
+        assert!(split > 0 && split < fixture.gpu.len());
+        let background = fixture.gpu[..split].to_vec();
+        terminal.consume(b"\x1b[2;1HZ");
+        terminal.snapshot().unwrap();
+        assert!(!fixture.compare(&mut geometry, &terminal.frame));
+        assert_eq!(fixture.vbo.split, split);
+        assert_eq!(&fixture.gpu[..split], background);
+        assert!(fixture.vbo.writes.iter().all(|range| range.start >= split));
+        let passes = [&fixture.gpu[..split], &image, &fixture.gpu[split..]];
+        let packed = passes.concat();
+        assert_eq!(&packed[split..split + image.len()], image);
+    }
+
+    #[test]
+    fn partial_upload_matches_uncached_vertices_after_terminal_updates() {
+        let mut terminal = Terminal::new(0).unwrap();
+        terminal.resize(16, 6, 16, 37).unwrap();
+        let mut geometry = Geometry::new().unwrap();
+        let mut fixture = Fixture::default();
+        terminal.consume(b"\x1b[?25l\x1b[41;4mAAAA\x1b[0m\x1b[2;1HBBBB\x1b[4;1HDDDD");
+        terminal.snapshot().unwrap();
+        assert!(fixture.compare(&mut geometry, &terminal.frame));
+        assert!(!fixture.cache.update(&mut geometry, &terminal.frame).unwrap());
+
+        terminal.consume(b"\x1b[2;1HZ");
+        terminal.text_grid().unwrap(); // A selection begins by taking a snapshot.
+        terminal.consume(b"\x1b[4;1HW");
+        terminal.snapshot().unwrap();
+        assert!(!fixture.compare(&mut geometry, &terminal.frame));
+        assert_eq!(fixture.cache.changed, vec![1, 3]);
+        assert!(!fixture.vbo.writes.is_empty());
+
+        for (input, rows) in [("\x1b[2;1H\x1b[?25h", &[1][..]), ("\x1b[4;1H", &[1, 3]),
+            ("\x1b[?25l", &[3])] {
+            terminal.consume(input.as_bytes());
+            terminal.snapshot().unwrap();
+            fixture.compare(&mut geometry, &terminal.frame);
+            assert!(rows.iter().all(|row| fixture.cache.changed.contains(row)));
+            assert!(!fixture.cache.full);
+        }
+
+        // A narrower row must erase old vertices without overwriting other rows.
+        terminal.consume(b"\x1b[2;1H\x1b[2K");
+        terminal.snapshot().unwrap();
+        assert!(!fixture.compare(&mut geometry, &terminal.frame));
+        assert!(fixture.cache.changed.contains(&1));
+        assert!(!fixture.vbo.writes.is_empty());
+
+        for input in ["\x1b[3;1H한👍🏽", "\x1b[3;16H글", "\x1b[6;1H\nnext\nend", "\x1b]11;#123456\x07"] {
+            terminal.consume(input.as_bytes());
+            terminal.snapshot().unwrap();
+            fixture.compare(&mut geometry, &terminal.frame);
+            if !input.contains('👍') { assert!(fixture.cache.full, "{input:?}"); }
+        }
+        for delta in [-1, 1] {
+            terminal.scroll(delta);
+            terminal.snapshot().unwrap();
+            assert!(fixture.compare(&mut geometry, &terminal.frame));
+            assert!(fixture.cache.full);
+        }
+        terminal.resize(12, 5, 14, 32).unwrap();
+        terminal.snapshot().unwrap();
+        geometry.font_size = 28.0;
+        geometry.atlas.reset_for_zoom();
+        fixture.cache.revision = None;
+        assert!(fixture.compare(&mut geometry, &terminal.frame));
+        assert!(fixture.cache.full);
+        // As on EGL context recreation, a new atlas and empty slots must work
+        // with no new terminal input.
+        assert!(Fixture::default().compare(&mut Geometry::new().unwrap(), &terminal.frame));
     }
 }

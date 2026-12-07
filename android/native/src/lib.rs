@@ -5,6 +5,6 @@ mod color_font;
 mod fonts;
 mod paint;
 mod procedural;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
 mod renderer;
 mod terminal;
