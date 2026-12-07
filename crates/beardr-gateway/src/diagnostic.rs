@@ -371,7 +371,7 @@ pub(crate) async fn doctor_with(
         match lan::status_at(&state.join("ctl.sock")).await {
             Ok(status) => {
                 writeln!(checks.output, "lan_listener: {status}").unwrap();
-                if let lan::Status::On(endpoint) = status {
+                if let Some(endpoint) = status.endpoint() {
                     lan_enabled = true;
                     writeln!(checks.output, "lan_reachability: warning: {}", lan::RISK).unwrap();
                     checks.report(

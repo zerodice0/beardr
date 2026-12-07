@@ -1,4 +1,5 @@
 mod network;
+mod restart;
 #[cfg(test)]
 pub(crate) mod tests;
 mod tls;
@@ -8,6 +9,7 @@ use std::{
     future::Future,
     io::{self, BufRead, Write},
     net::{IpAddr, Ipv4Addr, SocketAddrV4},
+    panic::AssertUnwindSafe,
     path::Path,
     sync::{Arc, Weak},
     time::{Duration, Instant},
@@ -16,6 +18,7 @@ use std::{
 use anyhow::{bail, ensure, Context, Result};
 use axum::{extract::ConnectInfo, Extension, Router};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use futures_util::FutureExt;
 use hyper_util::service::TowerToHyperService;
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -27,6 +30,7 @@ use tokio::{
 use tokio_rustls::TlsAcceptor;
 
 use crate::{auth::PathKind, proxy, web, App, Config};
+use restart::{Blocked, Saved};
 
 pub const DEFAULT_PORT: u16 = 8443;
 pub const RISK: &str = "Other devices on this LAN can reach the port. The phone must be on the same network, and the host firewall or Wi-Fi client isolation can block the connection. Devices using many LAN addresses can fill the shared connection limit and prevent the phone from connecting or reconnecting.";
@@ -93,6 +97,8 @@ pub enum OffReason {
     NetworkUnknown,
     ListenerFailed,
     RenewalFailed,
+    RestartBlocked(Blocked),
+    ConsentRemovalFailed,
 }
 
 impl OffReason {
@@ -104,6 +110,10 @@ impl OffReason {
             Self::NetworkUnknown => "could not verify current network",
             Self::ListenerFailed => "listener failed",
             Self::RenewalFailed => "could not renew the TLS certificate",
+            Self::RestartBlocked(reason) => reason.description(),
+            Self::ConsentRemovalFailed => {
+                "could not remove saved LAN consent; retry lan disable before restarting"
+            }
         }
     }
 }
@@ -111,18 +121,40 @@ impl OffReason {
 #[derive(Deserialize, Serialize)]
 pub enum Status {
     On(Endpoint),
+    Restored(Endpoint),
     Off(OffReason),
+}
+
+impl Status {
+    pub fn endpoint(&self) -> Option<&Endpoint> {
+        match self {
+            Self::On(endpoint) | Self::Restored(endpoint) => Some(endpoint),
+            Self::Off(_) => None,
+        }
+    }
 }
 
 impl std::fmt::Display for Status {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::On(endpoint) => write!(
-                f,
-                "enabled at {} (SPKI SHA-256: {})",
-                endpoint.origin(),
-                endpoint.spki
-            ),
+            Self::On(endpoint) | Self::Restored(endpoint) => {
+                write!(
+                    f,
+                    "enabled at {} (SPKI SHA-256: {})",
+                    endpoint.origin(),
+                    endpoint.spki
+                )?;
+                if matches!(self, Self::Restored(_)) {
+                    write!(
+                        f,
+                        "; automatically enabled after restart on the same network"
+                    )?;
+                }
+                Ok(())
+            }
+            Self::Off(OffReason::RestartBlocked(reason)) => {
+                write!(f, "left disabled at startup: {}", reason.description())
+            }
             Self::Off(reason) => write!(f, "disabled: {}", reason.description()),
         }
     }
@@ -130,6 +162,7 @@ impl std::fmt::Display for Status {
 
 struct Running {
     endpoint: Endpoint,
+    restored: bool,
     stop: watch::Sender<()>,
     task: JoinHandle<()>,
 }
@@ -149,11 +182,11 @@ impl Drop for TaskStop {
     }
 }
 
-// The runtime never persists the enabled bit; only the TLS key survives restart.
 #[derive(Default)]
 pub struct Runtime {
     running: Option<Running>,
     reason: OffReason,
+    generation: u64,
 }
 
 impl Runtime {
@@ -163,6 +196,8 @@ impl Runtime {
             .map_or(Status::Off(self.reason), |running| {
                 if running.task.is_finished() {
                     Status::Off(OffReason::ListenerFailed)
+                } else if running.restored {
+                    Status::Restored(running.endpoint.clone())
                 } else {
                     Status::On(running.endpoint.clone())
                 }
@@ -175,14 +210,28 @@ impl Runtime {
             .as_ref()
             .is_some_and(|running| running.task.is_finished())
         {
-            self.disable(app, OffReason::ListenerFailed);
+            self.disable_and_warn(app, OffReason::ListenerFailed);
         }
     }
 
-    fn disable(&mut self, app: &App, reason: OffReason) {
+    fn stop(&mut self, app: &App, reason: OffReason) {
         self.running = None;
         self.reason = reason;
+        self.generation = self.generation.wrapping_add(1);
         app.auth.lock().unwrap().reset_pairing(PathKind::Lan);
+    }
+
+    fn disable(&mut self, app: &App, reason: OffReason) -> Result<()> {
+        self.stop(app, reason);
+        restart::clear(&app.state_dir).inspect_err(|_| {
+            self.reason = OffReason::ConsentRemovalFailed;
+        })
+    }
+
+    fn disable_and_warn(&mut self, app: &App, reason: OffReason) {
+        if let Err(error) = self.disable(app, reason) {
+            eprintln!("Warning: {error:#}; {}", self.reason.description());
+        }
     }
 
     fn finish(&mut self, app: &App, stopped: &watch::Receiver<()>, reason: OffReason) {
@@ -191,12 +240,13 @@ impl Runtime {
             .as_ref()
             .is_some_and(|running| stopped.same_channel(&running.stop.subscribe()))
         {
-            self.disable(app, reason);
+            self.disable_and_warn(app, reason);
         }
     }
 
     pub fn shutdown(&mut self, app: &App) {
-        self.disable(app, OffReason::GatewayStarted);
+        self.reap(app);
+        self.stop(app, OffReason::GatewayStarted);
     }
 }
 
@@ -212,20 +262,92 @@ pub fn private_address(value: &str, port: u16) -> Result<SocketAddrV4> {
 
 async fn start(app: &Arc<App>, address: SocketAddrV4) -> Result<Endpoint> {
     let address = private_address(&address.ip().to_string(), address.port())?;
+    let generation = app.lan.lock().unwrap().generation;
     let events = network::Events::subscribe().context(crate::diagnostic::LAN_NETWORK)?;
-    let events = Arc::new(events);
-    start_monitored(
+    let (initial, network) = network::identify(*address.ip())
+        .await
+        .context(crate::diagnostic::LAN_NETWORK)?
+        .context("LAN address is not assigned to an active interface")?;
+    let saved = Saved { address, network };
+    launch(
         app,
         address,
-        move |watched| {
+        monitor(events, initial, *address.ip()),
+        Activation::Manual {
+            saved: &saved,
+            generation,
+        },
+    )
+}
+
+fn monitor(
+    events: network::Events,
+    initial: network::Snapshot,
+    ip: Ipv4Addr,
+) -> impl Future<Output = OffReason> + Send + 'static {
+    let watched = initial.watched(ip);
+    let events = Arc::new(events);
+    network::monitor(
+        initial,
+        move || {
             let events = events.clone();
             async move { events.changed(watched).await }
         },
-        move || network::snapshot(*address.ip()),
+        move || network::snapshot(ip),
     )
-    .await
 }
 
+pub async fn restore_at_start(app: &Arc<App>) {
+    restore_with(
+        app,
+        async |ip| {
+            let events = network::Events::subscribe()?;
+            Ok(network::identify(ip)
+                .await?
+                .map(|(initial, current)| (current, monitor(events, initial, ip))))
+        },
+        |address, monitor| launch(app, address, monitor, Activation::Restore),
+    )
+    .await;
+}
+
+async fn restore_with<M>(
+    app: &App,
+    observe: impl AsyncFnOnce(Ipv4Addr) -> Result<Option<(restart::Identity, M)>>,
+    boot: impl FnOnce(SocketAddrV4, M) -> Result<Endpoint>,
+) {
+    let outcome = async {
+        let Some(saved) = restart::load(&app.state_dir).map_err(|_| Blocked::State)? else {
+            return Ok(());
+        };
+        let (current, monitor) = observe(*saved.address.ip())
+            .await
+            .map_err(|_| Blocked::NetworkUnknown)?
+            .ok_or(Blocked::Address)?;
+        saved.network.compare(&current)?;
+        boot(saved.address, monitor).map_err(restore_error)?;
+        Ok(())
+    }
+    .await;
+    if let Err(reason) = outcome {
+        let status = OffReason::RestartBlocked(reason);
+        app.lan.lock().unwrap().reason = status;
+        eprintln!("LAN left disabled at startup: {}", status.description());
+    }
+}
+
+fn restore_error(error: anyhow::Error) -> Blocked {
+    if error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|error| error.kind() == io::ErrorKind::AddrInUse)
+    {
+        Blocked::PortInUse
+    } else {
+        Blocked::Listener
+    }
+}
+
+#[cfg(test)]
 async fn start_monitored<E, S>(
     app: &Arc<App>,
     address: SocketAddrV4,
@@ -245,6 +367,7 @@ where
         app,
         address,
         network::monitor(initial, move || event(watched), snapshot),
+        Activation::Fixture,
     )
 }
 
@@ -263,12 +386,28 @@ fn bind_error(address: SocketAddrV4, kind: io::ErrorKind) -> String {
     message
 }
 
+enum Activation<'a> {
+    Manual {
+        saved: &'a Saved,
+        generation: u64,
+    },
+    Restore,
+    #[cfg(test)]
+    Fixture,
+}
+
 fn launch(
     app: &Arc<App>,
     address: SocketAddrV4,
     monitor: impl Future<Output = OffReason> + Send + 'static,
+    activation: Activation<'_>,
 ) -> Result<Endpoint> {
-    let key = tls::load_key(&app.state_dir)?;
+    let restored = matches!(activation, Activation::Restore);
+    let key = if restored {
+        tls::load_existing_key(&app.state_dir)?
+    } else {
+        tls::load_key(&app.state_dir)?
+    };
     let mut runtime = app.lan.lock().unwrap();
     runtime.reap(app);
     ensure!(!*app.stop.borrow(), "gateway is stopping");
@@ -289,6 +428,16 @@ fn launch(
         unreachable!()
     };
     let (endpoint, tls) = tls::server(address, &key)?;
+    if let Activation::Manual { saved, generation } = activation {
+        ensure!(
+            runtime.generation == generation,
+            "LAN was disabled during enable; run lan enable again"
+        );
+        if let Err(error) = restart::save(&app.state_dir, saved) {
+            runtime.disable_and_warn(app, OffReason::Disabled);
+            return Err(error.context("save LAN consent"));
+        }
+    }
     let (stop, stopped) = watch::channel(());
     // Capture before spawn so even abort before the task's first poll signals stop.
     let guard = TaskStop(stop.clone());
@@ -303,14 +452,18 @@ fn launch(
             stopped.clone(),
             web::router(app.clone()),
             monitor,
-        )
-        .await;
+        );
+        let reason = AssertUnwindSafe(reason)
+            .catch_unwind()
+            .await
+            .unwrap_or(OffReason::ListenerFailed);
         drop(guard);
         let mut runtime = app.lan.lock().unwrap();
         runtime.finish(&app, &stopped, reason);
     });
     runtime.running = Some(Running {
         endpoint: endpoint.clone(),
+        restored,
         stop,
         task,
     });
@@ -442,10 +595,13 @@ pub async fn control(app: &Arc<App>, command: &str) -> Option<String> {
             runtime.reap(app);
             serde_json::to_string(&runtime.status()).map_err(Into::into)
         }
-        "lan-disable" => {
-            app.lan.lock().unwrap().disable(app, OffReason::Disabled);
-            Ok("ok".into())
-        }
+        "lan-disable" => app
+            .lan
+            .lock()
+            .unwrap()
+            .disable(app, OffReason::Disabled)
+            .map(|()| "ok".into())
+            .context(OffReason::ConsentRemovalFailed.description()),
         _ => {
             let (action, argument) = line.split_once(' ')?;
             match action {
@@ -461,9 +617,8 @@ pub async fn control(app: &Arc<App>, command: &str) -> Option<String> {
                 "lan-code" | "lan-qr" => (|| {
                     let mut runtime = app.lan.lock().unwrap();
                     runtime.reap(app);
-                    let Status::On(endpoint) = runtime.status() else {
-                        bail!("LAN is disabled")
-                    };
+                    let status = runtime.status();
+                    let endpoint = status.endpoint().context("LAN is disabled")?;
                     ensure!(
                         argument == format!("{} {}", endpoint.origin(), endpoint.spki),
                         "LAN endpoint changed; reopen Phone setup"
@@ -495,12 +650,17 @@ pub fn addresses() -> Result<Vec<Ipv4Addr>> {
     network::private_addresses()
 }
 
+pub fn may_restore(state: &Path) -> bool {
+    !matches!(restart::load(state), Ok(None))
+}
+
 pub fn confirm(
     address: SocketAddrV4,
     input: &mut impl BufRead,
     output: &mut impl Write,
 ) -> Result<bool> {
     writeln!(output, "Warning: {RISK}")?;
+    writeln!(output, "LAN will automatically turn back on when the gateway restarts on the same network, if the gateway can verify it.")?;
     write!(
         output,
         "Enable app-only LAN access on {address}? Type yes to confirm: "
@@ -533,10 +693,11 @@ pub async fn cli(config: &Config, args: impl Iterator<Item = String>) -> Result<
     {
         ["status"] => println!("LAN: {}", status_at(&config.control()).await?),
         ["disable"] => {
-            ensure!(
-                crate::ask(config, "lan-disable").await? == "ok",
-                "could not disable LAN"
-            );
+            let response = crate::ask(config, "lan-disable").await?;
+            if let Some(error) = response.strip_prefix("error ") {
+                bail!("{error}");
+            }
+            ensure!(response == "ok", "could not disable LAN");
             println!("LAN: disabled");
         }
         ["enable", ip] | ["enable", ip, "--port", _] => {

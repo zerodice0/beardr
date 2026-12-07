@@ -1,4 +1,5 @@
 mod events;
+mod neighbor;
 pub use events::{Event, Events, Watched};
 
 use std::{collections::BTreeSet, net::Ipv4Addr, time::Duration};
@@ -11,7 +12,13 @@ use nix::{
     net::if_::{if_nametoindex, InterfaceFlags},
 };
 
-use super::OffReason;
+use super::{restart::Identity, OffReason};
+
+pub(super) type Mac = [u8; 6];
+
+pub(super) fn valid_mac(mac: &Mac) -> bool {
+    *mac != [0; 6] && mac[0] & 1 == 0
+}
 
 const DEBOUNCE: Duration = Duration::from_millis(200);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(1);
@@ -89,6 +96,41 @@ impl Snapshot {
     pub fn watched(&self, address: Ipv4Addr) -> Watched {
         Watched::new(self.interface.index, address, self.interface.flags as u32)
     }
+
+    fn gateway(&self) -> Option<Ipv4Addr> {
+        let (interface, gateway) = self.default_routes.first()?;
+        if self.default_routes.len() != 1 || *interface != self.interface.name {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        let gateway = Ipv4Addr::from(u32::from_str_radix(gateway, 16).ok()?.to_ne_bytes());
+        #[cfg(target_os = "macos")]
+        let gateway: Ipv4Addr = gateway.parse().ok()?;
+        (!gateway.is_unspecified()).then_some(gateway)
+    }
+}
+
+pub(super) async fn identify(address: Ipv4Addr) -> Result<Option<(Snapshot, Identity)>> {
+    let Some(initial) = snapshot(address).await? else {
+        return Ok(None);
+    };
+    let gateway = initial.gateway();
+    let mac = if let Some(ip) = gateway {
+        neighbor::resolve(address, initial.interface.index, ip).await
+    } else {
+        None
+    };
+    ensure!(
+        snapshot(address).await?.as_ref() == Some(&initial),
+        "LAN network changed while identifying the default gateway"
+    );
+    let identity = Identity {
+        interface: initial.interface.name.clone(),
+        netmask: initial.interface.netmask,
+        gateway,
+        mac,
+    };
+    Ok(Some((initial, identity)))
 }
 
 #[cfg(any(test, target_os = "linux"))]

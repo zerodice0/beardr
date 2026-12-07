@@ -28,6 +28,14 @@ use super::Endpoint;
 const KEY_FILE: &str = "lan-key.der";
 
 pub fn load_key(state: &Path) -> Result<KeyPair> {
+    open_key(state, true)
+}
+
+pub fn load_existing_key(state: &Path) -> Result<KeyPair> {
+    open_key(state, false)
+}
+
+fn open_key(state: &Path, create: bool) -> Result<KeyPair> {
     let path = state.join(KEY_FILE);
     let open = || {
         OpenOptions::new()
@@ -37,7 +45,7 @@ pub fn load_key(state: &Path) -> Result<KeyPair> {
     };
     let file = match open() {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+        Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
             let key = KeyPair::generate()?;
             let mut temporary = tempfile::Builder::new()
                 .permissions(fs::Permissions::from_mode(0o600))

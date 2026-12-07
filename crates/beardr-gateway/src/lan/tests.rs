@@ -295,3 +295,281 @@ fn key_persists_across_renewal_and_qr_has_only_wire_fields() {
     symlink(real, path).unwrap();
     assert!(tls::load_key(dir.path()).is_err());
 }
+
+fn identity() -> restart::Identity {
+    restart::Identity {
+        interface: "fixture".into(),
+        netmask: Some(Ipv4Addr::new(255, 255, 255, 0)),
+        gateway: Some(Ipv4Addr::new(192, 168, 1, 1)),
+        mac: Some([2, 1, 2, 3, 4, 5]),
+    }
+}
+
+fn saved(port: u16) -> Saved {
+    Saved {
+        address: SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 2), port),
+        network: identity(),
+    }
+}
+
+fn loopback(address: SocketAddrV4) -> SocketAddrV4 {
+    SocketAddrV4::new(Ipv4Addr::LOCALHOST, address.port())
+}
+
+async fn boot(app: &Arc<App>, current: Result<Option<restart::Identity>>) {
+    restore_with(
+        app,
+        async |ip| {
+            assert_eq!(ip, *saved(DEFAULT_PORT).address.ip());
+            Ok(current?.map(|id| (id, std::future::pending())))
+        },
+        |address, monitor| launch(app, loopback(address), monitor, Activation::Restore),
+    )
+    .await;
+}
+
+fn expect_blocked(app: &App, expected: Blocked) {
+    let status = app.lan.lock().unwrap().status();
+    assert!(
+        matches!(&status, Status::Off(OffReason::RestartBlocked(reason)) if *reason == expected)
+    );
+    assert_eq!(
+        status.to_string(),
+        format!("left disabled at startup: {}", expected.description())
+    );
+}
+
+#[tokio::test]
+async fn verified_restart_uses_the_saved_port_and_tls_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("herdr.sock");
+    let before = web::tests::app(dir.path(), socket.clone());
+    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let saved = saved(port);
+    let endpoint = launch(
+        &before,
+        loopback(saved.address),
+        std::future::pending(),
+        Activation::Manual {
+            saved: &saved,
+            generation: 0,
+        },
+    )
+    .unwrap();
+    before.lan.lock().unwrap().shutdown(&before);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while TcpStream::connect(endpoint.address).await.is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let restarted = web::tests::app(dir.path(), socket);
+    boot(&restarted, Ok(Some(identity()))).await;
+    let status: Status =
+        serde_json::from_str(&control(&restarted, "lan-status\n").await.unwrap()).unwrap();
+    assert!(matches!(&status, Status::Restored(restored) if *restored == endpoint));
+    assert!(status
+        .to_string()
+        .contains("automatically enabled after restart on the same network"));
+    let secret = control(
+        &restarted,
+        &format!("lan-qr {} {}\n", endpoint.origin(), endpoint.spki),
+    )
+    .await
+    .unwrap();
+    assert!(crate::auth::qr_secret_well_formed(&secret));
+    let probe = endpoint.probe().await;
+    assert_eq!(
+        control(&restarted, "lan-disable\n").await.as_deref(),
+        Some("ok")
+    );
+    probe.unwrap();
+    assert!(restart::load(dir.path()).unwrap().is_none());
+    let next = web::tests::app(dir.path(), dir.path().join("herdr.sock"));
+    boot(
+        &next,
+        Err(anyhow::anyhow!(
+            "there must be no observation without saved consent"
+        )),
+    )
+    .await;
+    assert!(matches!(
+        next.lan.lock().unwrap().status(),
+        Status::Off(OffReason::GatewayStarted)
+    ));
+}
+
+#[tokio::test]
+async fn restart_refuses_each_changed_or_unverifiable_network_field() {
+    use Blocked::*;
+    let dir = tempfile::tempdir().unwrap();
+    let state = saved(DEFAULT_PORT);
+    restart::save(dir.path(), &state).unwrap();
+    for (reason, current) in [
+        (Address, Ok(None)),
+        (
+            Interface,
+            Ok(Some(restart::Identity {
+                interface: "other".into(),
+                ..identity()
+            })),
+        ),
+        (
+            Netmask,
+            Ok(Some(restart::Identity {
+                netmask: Some(Ipv4Addr::new(255, 255, 0, 0)),
+                ..identity()
+            })),
+        ),
+        (
+            Gateway,
+            Ok(Some(restart::Identity {
+                gateway: Some(Ipv4Addr::new(192, 168, 1, 254)),
+                ..identity()
+            })),
+        ),
+        (
+            GatewayMac,
+            Ok(Some(restart::Identity {
+                mac: Some([2, 5, 4, 3, 2, 1]),
+                ..identity()
+            })),
+        ),
+        (
+            GatewayMacUnknown,
+            Ok(Some(restart::Identity {
+                mac: None,
+                ..identity()
+            })),
+        ),
+        (
+            GatewayUnknown,
+            Ok(Some(restart::Identity {
+                gateway: None,
+                ..identity()
+            })),
+        ),
+        (
+            NetmaskUnknown,
+            Ok(Some(restart::Identity {
+                netmask: None,
+                ..identity()
+            })),
+        ),
+        (
+            NetworkUnknown,
+            Err(anyhow::anyhow!("network observation failed")),
+        ),
+    ] {
+        let app = web::tests::app(dir.path(), dir.path().join("herdr.sock"));
+        restore_with(
+            &app,
+            async |_| Ok(current?.map(|id| (id, ()))),
+            |_, _| panic!("must not bind on {reason:?}"),
+        )
+        .await;
+        expect_blocked(&app, reason);
+    }
+    let mut unverified = state;
+    unverified.network.mac = None;
+    restart::save(dir.path(), &unverified).unwrap();
+    let app = web::tests::app(dir.path(), dir.path().join("herdr.sock"));
+    boot(&app, Ok(Some(identity()))).await;
+    expect_blocked(&app, GatewayMacUnknown);
+}
+
+#[tokio::test]
+async fn observed_network_change_clears_consent_before_the_next_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("herdr.sock");
+    let app = web::tests::app(dir.path(), socket.clone());
+    let (endpoint, network) = fixture(&app).await;
+    restart::save(dir.path(), &saved(endpoint.address.port())).unwrap();
+    network.events.send(Event::Disconnected).unwrap();
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if matches!(
+                app.lan.lock().unwrap().status(),
+                Status::Off(OffReason::NetworkChanged)
+            ) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    app.lan.lock().unwrap().shutdown(&app);
+    assert!(restart::load(dir.path()).unwrap().is_none());
+    let next = web::tests::app(dir.path(), socket);
+    boot(&next, Ok(Some(identity()))).await;
+    assert!(matches!(
+        next.lan.lock().unwrap().status(),
+        Status::Off(OffReason::GatewayStarted)
+    ));
+}
+
+#[tokio::test]
+async fn restart_fails_closed_without_its_key_or_when_the_saved_port_is_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let state = saved(occupied.local_addr().unwrap().port());
+    restart::save(dir.path(), &state).unwrap();
+    let app = web::tests::app(dir.path(), dir.path().join("herdr.sock"));
+    boot(&app, Ok(Some(identity()))).await;
+    expect_blocked(&app, Blocked::Listener);
+    assert!(!dir.path().join("lan-key.der").exists());
+    tls::load_key(dir.path()).unwrap();
+    boot(&app, Ok(Some(identity()))).await;
+    expect_blocked(&app, Blocked::PortInUse);
+    let result = restart::load(dir.path()).unwrap().unwrap();
+    assert_eq!(result.address, state.address);
+}
+
+#[tokio::test]
+async fn restart_rejects_insecure_corrupt_or_invalid_state() {
+    use std::{
+        fs,
+        os::unix::fs::{symlink, PermissionsExt},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let app = web::tests::app(dir.path(), dir.path().join("herdr.sock"));
+    let path = dir.path().join("lan-restart.json");
+    restart::save(dir.path(), &saved(DEFAULT_PORT)).unwrap();
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+        0o600
+    );
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    boot(&app, Ok(Some(identity()))).await;
+    expect_blocked(&app, Blocked::State);
+
+    // Atomic replacement does not preserve the previous file's insecure mode.
+    restart::save(dir.path(), &saved(DEFAULT_PORT)).unwrap();
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+        0o600
+    );
+    fs::write(&path, "{unfinished").unwrap();
+    boot(&app, Ok(Some(identity()))).await;
+    expect_blocked(&app, Blocked::State);
+    let mut invalid = saved(DEFAULT_PORT);
+    invalid.address = loopback(invalid.address);
+    restart::save(dir.path(), &invalid).unwrap();
+    boot(&app, Ok(Some(identity()))).await;
+    expect_blocked(&app, Blocked::State);
+
+    restart::save(dir.path(), &saved(DEFAULT_PORT)).unwrap();
+    let moved = dir.path().join("moved-consent");
+    fs::rename(&path, &moved).unwrap();
+    symlink(&moved, &path).unwrap();
+    boot(&app, Ok(Some(identity()))).await;
+    expect_blocked(&app, Blocked::State);
+}

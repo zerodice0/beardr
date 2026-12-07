@@ -590,6 +590,7 @@ async fn run(config: Config) -> Result<()> {
     if let Err(error) = app.proxy.lock().unwrap().start(&app) {
         eprintln!("Warning: proxy listener did not start: {error:#}");
     }
+    lan::restore_at_start(&app).await;
     let ctl_task = tokio::spawn(control(ctl, app.clone(), status));
     let push_task = {
         let app = app.clone();

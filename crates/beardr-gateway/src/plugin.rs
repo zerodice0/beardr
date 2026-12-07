@@ -1126,10 +1126,9 @@ pub async fn phone(
         }
     };
     let configured_lan = if path.is_none() {
-        matches!(
-            crate::lan::status_at(&config.control()).await,
-            Ok(crate::lan::Status::On(_))
-        )
+        crate::lan::status_at(&config.control())
+            .await
+            .is_ok_and(|status| status.endpoint().is_some())
     } else {
         false
     };
@@ -1263,17 +1262,20 @@ async fn phone_lan(
     output: &mut impl Write,
 ) -> Result<()> {
     use crate::lan::{self, Status};
-    let status = if ask(config, "status")
+    let running = ask(config, "status")
         .await
-        .is_ok_and(|status| is_running(&status))
-    {
+        .is_ok_and(|status| is_running(&status));
+    let status = if running {
+        lan::status_at(&config.control()).await?
+    } else if setup_pane && lan::may_restore(&config.state) {
+        start_phone_gateway(config).await?;
         lan::status_at(&config.control()).await?
     } else {
         Status::Off(lan::OffReason::GatewayStarted)
     };
     writeln!(output, "LAN: {status}")?;
     let endpoint = match status {
-        Status::On(endpoint) => endpoint,
+        Status::On(endpoint) | Status::Restored(endpoint) => endpoint,
         Status::Off(_) if !setup_pane => bail!(
             "Open Phone setup or run beardr-gateway lan enable <private IPv4> [--port <port>]."
         ),
