@@ -83,6 +83,8 @@ herdr 0.9.5의 격리된 named server를 사용했다. 탭 A에는 좌우로 나
 
 ### 권장 절차와 계획에 반영할 점
 
+> 2026-12-08: 사용자 결정 57a에 따라 탭을 자동으로 바꾸지 않던 이전 결정을 바꿨다. 웹과 Android에서는 pane에 연결하거나 입력권을 얻을 때 해당 탭에 포커스를 맞춘다. 아래 내용은 스파이크 당시의 권고다.
+
 - 0.9.5 제품 경로에서는 그래픽 연결을 기본으로 활성화하거나, 대상 탭을 보려고 `tab.focus`를 자동 호출하지 않는다. 부작용을 허용한 격리 검증에서만 `direct_graphics:false`로 연결한 뒤 surface를 활성화한다. 대상 탭이 이미 선택돼 있다면 `tab.focus`를 생략한다. `surface_size`는 pane 크기가 아니라 탭 전체 크기이므로 attach 크기와 단순히 같게 선언하지 않는다.
 - 격리 검증에서 그리려면 snapshot과 같은 탭을 나타내는 `PaneSurface`에서 대상 pane ID로 placement를 골라 `inner_rect` 원점을 뺀다. 이미지 키로 asset을 보관하고, 이후 scene에 빠진 placement는 지운다. 장면의 좌표에는 스크롤과 잘림이 이미 반영되어 있다. surface에서 이미 잘려 사라진 배치는 클라이언트가 복원할 수 없다.
 - herdr에 필요한 것은 foreground 승격, 크기 claim, `tab.focus` 없이 pane 또는 terminal ID를 지정해 **attach와 같은 표시 범위**의 이미지·배치를 읽는 구독이다. 그 구독은 pane 기준 원점과 실제 뷰포트를 알려 주고 스크롤·잘림·삭제를 반영해야 한다. `docs/plan.ko.md`의 0단계 완료 기준에는 attach PTY 불변뿐 아니라 공유 레이아웃, 다른 pane PTY, TUI 탭·포커스를 보존하는 조건도 적는 편이 좋다. 제품 적용은 이 조건을 확인한 뒤로 미룬다.

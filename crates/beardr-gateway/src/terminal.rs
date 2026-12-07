@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, VecDeque},
-    future::pending,
+    future::{pending, Future},
     io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -1182,43 +1182,54 @@ impl Subscription {
         self.session.out.lock().unwrap().ready_for(self.id) && self.session.remote_error().is_none()
     }
 
-    fn attached_role(&self) -> Option<bool> {
-        let out = self.session.out.lock().unwrap();
-        (out.ready
-            && !out.pane_missing
-            && !out.detached
-            && out.exit.is_none()
-            && out.clients.contains_key(&self.id)
-            && self.session.remote_error().is_none())
-        .then_some(out.writer == Some(self.id))
-    }
-
-    pub async fn focus_viewed_tab(&self, authorized: impl Fn() -> bool) {
+    pub fn focus_viewed_tab(
+        &self,
+        authorized: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        let session = self.session.clone();
+        let id = self.id;
         let mut updates = self.updates.clone();
-        let mut viewed = false;
-        loop {
-            if self.stopped().is_some() {
-                return;
-            }
-            if let Some(writer) = self.attached_role().filter(|writer| !viewed || *writer) {
-                // Wait for the first real attach frame, not just a spawned PTY.
-                // A viewer who later gains input gets a new focus attempt.
-                let result = self
-                    .session
-                    .herdr
-                    .focus_viewed_tab(&self.session.terminal, || {
-                        authorized() && self.attached_role().is_some()
-                    })
-                    .await;
-                if let Err(err) = result {
-                    eprintln!("Could not focus the viewed herdr tab: {err}");
+        let mut end = self.end.clone();
+        async move {
+            let role = || {
+                let out = session.out.lock().unwrap();
+                (out.ready
+                    && !out.pane_missing
+                    && !out.detached
+                    && out.exit.is_none()
+                    && out.clients.contains_key(&id)
+                    && session.remote_error().is_none())
+                .then_some(out.writer == Some(id))
+            };
+            let view = async {
+                let mut viewed = false;
+                loop {
+                    if let Some(writer) = role().filter(|writer| !viewed || *writer) {
+                        // Wait for a real attach frame. A viewer who gains input
+                        // gets a second focus attempt.
+                        let result = session
+                            .herdr
+                            .focus_viewed_tab(&session.terminal, || {
+                                authorized() && role().is_some()
+                            })
+                            .await;
+                        if let Err(err) = result {
+                            eprintln!("Could not focus the viewed herdr tab: {err}");
+                        }
+                        if writer {
+                            return;
+                        }
+                        viewed = true;
+                    } else if updates.changed().await.is_err() {
+                        return;
+                    }
                 }
-                if writer {
-                    return;
-                }
-                viewed = true;
-            } else if updates.changed().await.is_err() {
-                return;
+            };
+            tokio::select! {
+                biased;
+                _ = end.wait_for(Option::is_some) => {},
+                _ = session.remote_closed() => {},
+                _ = view => {},
             }
         }
     }

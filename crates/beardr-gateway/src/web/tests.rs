@@ -1113,19 +1113,24 @@ async fn rpc_expect(
         loop {
             let (mut conn, _) = listener.accept().await.unwrap();
             let mut line = String::new();
-            if BufReader::new(&mut conn).read_line(&mut line).await.unwrap() == 0 {
+            if BufReader::new(&mut conn)
+                .read_line(&mut line)
+                .await
+                .unwrap()
+                == 0
+            {
                 continue;
             }
             let request: Value = serde_json::from_str(&line).unwrap();
-            // Test fixtures focused on input can keep the tab already active.
-            if method != "session.snapshot" && request["method"] == "session.snapshot" {
-                rpc_reply(conn, json!({"result":{"snapshot":{"focused_tab_id":"tab1","panes":[{"terminal_id":"t1","tab_id":"tab1"}]}}})).await;
-                continue;
-            }
-            assert_eq!(request, json!({"id":"beardr","method":method,"params":params}));
+            assert_eq!(
+                request,
+                json!({"id":"beardr","method":method,"params":params})
+            );
             return conn;
         }
-    }).await.expect("missing fake herdr RPC")
+    })
+    .await
+    .expect("missing fake herdr RPC")
 }
 
 async fn rpc_reply(mut conn: tokio::net::UnixStream, mut reply: Value) {
@@ -1172,8 +1177,78 @@ async fn viewed_tab_skips_the_focused_tab_and_a_revoked_view() {
     tokio::join!(api, client);
 }
 
+#[tokio::test]
+async fn closing_or_revoking_a_view_cancels_its_pending_focus() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::AsyncReadExt;
+
+    for revoke in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("herdr.sock");
+        let mut app = app(dir.path(), socket.clone());
+        let script = dir.path().join("attach");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nstty raw -echo\nprintf '\\033[?2026h'\nexec cat\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Arc::get_mut(&mut app).unwrap().herdr.binary = script.into();
+        let local = fake_local(&app.local.0).await;
+        let fake = UnixListener::bind(socket).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let web =
+            tokio::spawn(axum::serve(listener, tailscale_test_router(app.clone())).into_future());
+        let (mut browser, _) = tokio_tungstenite::connect_async(ws_request(addr, ORIGIN))
+            .await
+            .unwrap();
+        write(
+            &mut browser,
+            json!({"type":"attach","hostId":"local","terminalId":"t1","cols":80,"rows":24}),
+        )
+        .await;
+        rpc_reply(
+            rpc_expect(&fake, "pane.list", json!({})).await,
+            pane_list("p1", "w1"),
+        )
+        .await;
+        let mut pending = rpc_expect(&fake, "session.snapshot", json!({})).await;
+        // Keep the RPC open: cancelling the focus must release the lock without
+        // waiting for the request timeout or receiving a reply from herdr.
+        if revoke {
+            app.set_owner_auth(false).await.unwrap();
+        } else {
+            browser.close(None).await.unwrap();
+        }
+        let next_view = app.herdr.focus_viewed_tab("t1", || true);
+        let api = async {
+            assert_eq!(pending.read(&mut [0]).await.unwrap(), 0);
+            expect_focused_view(&fake).await;
+        };
+        let (result, ()) = timeout(Duration::from_secs(2), async {
+            tokio::join!(next_view, api)
+        })
+        .await
+        .expect("the ended view kept its focus RPC or lock");
+        result.unwrap();
+        app.stop.send_replace(true);
+        app.terminals.wait_for_exit().await;
+        web.abort();
+        local.abort();
+    }
+}
+
 fn pane_list(pane: &str, workspace: &str) -> Value {
     json!({"result":{"panes":[{"pane_id":pane,"terminal_id":"t1","workspace_id":workspace,"tab_id":"tab1"}]}})
+}
+
+async fn expect_focused_view(listener: &UnixListener) {
+    rpc_reply(
+        rpc_expect(listener, "session.snapshot", json!({})).await,
+        json!({"result":{"snapshot":{"focused_tab_id":"tab1","panes":[{"terminal_id":"t1","tab_id":"tab1"}]}}}),
+    )
+    .await;
 }
 
 fn pane_get_result(offset: u64) -> Value {
@@ -1189,9 +1264,19 @@ fn image_request(ip: &str, token: &str, body: Body) -> Request<Body> {
         .unwrap()
 }
 
-async fn fake_herdr_input(listener: UnixListener, path: PathBuf, inputs: &[(&str, bool)]) {
+async fn fake_herdr_input(
+    listener: UnixListener,
+    path: PathBuf,
+    inputs: &[(&str, bool)],
+    views: usize,
+    focused: tokio::sync::oneshot::Sender<()>,
+) {
     let list = rpc_expect(&listener, "pane.list", json!({})).await;
     rpc_reply(list, pane_list("p1", "w1")).await;
+    for _ in 0..views {
+        expect_focused_view(&listener).await;
+    }
+    focused.send(()).unwrap();
     for &(text, accept) in inputs {
         let get = rpc_expect(&listener, "pane.get", json!({"pane_id":"p1"})).await;
         rpc_reply(get, pane_get_result(0)).await;
@@ -1234,11 +1319,26 @@ async fn input_rpc_order_pty_exceptions_and_pane_move() {
     let mut image = vec![0; 5000];
     image[..6].copy_from_slice(b"GIF89a");
     let expected_image = image.clone();
+    let (focused, both_views_focused) = tokio::sync::oneshot::channel();
     let api = tokio::spawn(async move {
         let empty = json!({"result":{}});
         let missing = json!({"error":{"code":"pane_not_found"}});
+        rpc_reply(
+            rpc_expect(&fake, "pane.list", json!({})).await,
+            pane_list("p1", "w1"),
+        )
+        .await;
+        expect_focused_view(&fake).await;
+        expect_focused_view(&fake).await;
+        focused.send(()).unwrap();
+        // After the two attaches, only the expected input RPCs may arrive.
         for (method, params, reply) in [
-            ("pane.list", json!({}), pane_list("p1", "w1")),
+            ("pane.get", json!({"pane_id":"p1"}), pane_get_result(3)),
+            (
+                "pane.scroll",
+                json!({"pane_id":"p1","offset_from_bottom":0}),
+                empty.clone(),
+            ),
             ("pane.get", json!({"pane_id":"p1"}), pane_get_result(0)),
             (
                 "pane.send_text",
@@ -1307,6 +1407,12 @@ async fn input_rpc_order_pty_exceptions_and_pane_move() {
         ] {
             rpc_reply(rpc_expect(&fake, method, params).await, reply).await;
         }
+        assert!(
+            timeout(Duration::from_millis(50), fake.accept())
+                .await
+                .is_err(),
+            "unexpected RPC after the last input"
+        );
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1348,6 +1454,7 @@ async fn input_rpc_order_pty_exceptions_and_pane_move() {
     .await;
     let snapshot = read(&mut observer).await;
     assert_eq!(snapshot["role"], "observer");
+    both_views_focused.await.unwrap();
     write(
         &mut observer,
         json!({"type":"pty-ack","offset":snapshot["offset"]}),
@@ -1392,6 +1499,15 @@ async fn input_rpc_order_pty_exceptions_and_pane_move() {
     );
     write(&mut browser, wheel(92, -2)).await;
     accept_output(&mut browser, 92, "\x1b[<69;80;3M\x1b[<69;80;3M").await;
+    write(
+        &mut browser,
+        json!({"type":"scroll","id":93,"scroll":{"action":"bottom"}}),
+    )
+    .await;
+    assert_eq!(
+        read(&mut browser).await,
+        json!({"type":"input-accepted","id":93,"offsetFromBottom":0})
+    );
 
     let raw = |id, text| json!({"type":"input","id":id,"data":text});
     let keys = |id, key| json!({"type":"send-keys","id":id,"keys":[key]});
@@ -1545,12 +1661,17 @@ async fn uploads_time_out_and_lose_their_token_on_takeover() {
     fixture.image_uploads.body_timeout = Duration::from_secs(1);
     let local = fake_local(&app.local.0).await;
     let fake = UnixListener::bind(socket).unwrap();
+    let (focused, mut views_focused) = tokio::sync::mpsc::channel(2);
     let api = tokio::spawn(async move {
         rpc_reply(
             rpc_expect(&fake, "pane.list", json!({})).await,
             pane_list("p1", "w1"),
         )
         .await;
+        for _ in 0..2 {
+            expect_focused_view(&fake).await;
+            focused.send(()).await.unwrap();
+        }
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1618,6 +1739,7 @@ async fn uploads_time_out_and_lose_their_token_on_takeover() {
         .await
         .unwrap();
     let old = token(&mut owner, "attach").await;
+    assert_eq!(views_focused.recv().await, Some(()));
     let mut wrong_principal = image_request(GUEST, &old, Body::from("GIF89a"));
     wrong_principal
         .headers_mut()
@@ -1647,6 +1769,7 @@ async fn uploads_time_out_and_lose_their_token_on_takeover() {
         .await
         .unwrap();
     let new = token(&mut successor, "take-over").await;
+    assert_eq!(views_focused.recv().await, Some(()));
     assert_ne!(old, new);
     assert_eq!(interrupted.await.unwrap(), StatusCode::CONFLICT);
     for (key, expected) in [
@@ -1687,10 +1810,13 @@ async fn full_output_window_still_accepts_ctrl_c_and_closes_with_4008() {
     Arc::get_mut(&mut app).unwrap().herdr.binary = script.into();
     let local = fake_local(&app.local.0).await;
     let fake = UnixListener::bind(socket).unwrap();
+    let (focused, view_focused) = tokio::sync::oneshot::channel();
     let api = tokio::spawn(fake_herdr_input(
         fake,
         capture.clone(),
         &[("x", false), ("\u{3}", true)],
+        1,
+        focused,
     ));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1714,6 +1840,7 @@ async fn full_output_window_still_accepts_ctrl_c_and_closes_with_4008() {
         }
     }
     assert_eq!(offset, 256 * 1024);
+    view_focused.await.unwrap();
     write(&mut browser, json!({"type":"input","id":8,"data":"x"})).await;
     assert_eq!(
         read(&mut browser).await,
@@ -1928,7 +2055,8 @@ async fn advancing_slow_observer_is_closed_after_ten_seconds_and_writer_resumes(
     Arc::get_mut(&mut app).unwrap().herdr.binary = script.into();
     let local = fake_local(&app.local.0).await;
     let fake = UnixListener::bind(socket).unwrap();
-    let api = tokio::spawn(fake_herdr_input(fake, trigger, &[("x", true)]));
+    let (focused, both_views_focused) = tokio::sync::oneshot::channel();
+    let api = tokio::spawn(fake_herdr_input(fake, trigger, &[("x", true)], 2, focused));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let web = tokio::spawn(axum::serve(listener, tailscale_test_router(app.clone())).into_future());
@@ -1944,6 +2072,7 @@ async fn advancing_slow_observer_is_closed_after_ten_seconds_and_writer_resumes(
     write(&mut observer, attach).await;
     let snapshot = read(&mut observer).await;
     assert_eq!(snapshot["role"], "observer");
+    both_views_focused.await.unwrap();
     write(&mut writer, json!({"type":"input","id":1,"data":"x"})).await;
 
     let writer = async {
@@ -2255,6 +2384,7 @@ esac
         })
         .await
         .expect("view did not request herdr tab focus");
+        assert_eq!(focus_count(), count, "unexpected number of tab.focus calls");
     };
     let open = |kind, machine, terminal| json!({"type":kind,"hostId":machine,"terminalId":terminal,"cols":80,"rows":24});
     let connect =
@@ -2409,6 +2539,7 @@ esac
             .count(),
         2
     );
+    assert_eq!(focus_count(), 2, "input must not request focus");
     let attempts = || {
         std::fs::read_to_string(control.with_extension("attempts"))
             .unwrap()
@@ -2477,6 +2608,7 @@ esac
     let mut replacement = connect(ws_request(addr, ORIGIN)).await;
     write(&mut replacement, open("take-over", host(GOOD), "term_abcd")).await;
     ready(&mut replacement).await;
+    expect_focus(4).await;
     assert_eq!(non_output(&mut writer).await["reason"], "takeover");
     let data = std::fs::read_to_string(control.with_extension("start")).unwrap();
     let pid = data
@@ -2518,7 +2650,6 @@ esac
         .headers_mut()
         .insert("cookie", HeaderValue::from_str(cookie).unwrap());
     let mut guest = connect(guest).await;
-    let focused_before = focus_count();
     write(&mut guest, open("attach", host(GOOD), "term_abcd")).await;
     assert_eq!(
         read(&mut guest).await,
@@ -2528,7 +2659,7 @@ esac
     let id = app.auth.lock().unwrap().devices()[0].id.clone();
     assert!(!app.auth.lock().unwrap().is_admin(&id));
     // Shared-machine attach permission is enough; promote is not required.
-    expect_focus(focused_before + 1).await;
+    expect_focus(5).await;
     app.auth.lock().unwrap().set_admin(&id, true).unwrap();
     assert_eq!(
         router
@@ -2567,6 +2698,7 @@ esac
     let mut owner = connect(ws_request(addr, ORIGIN)).await;
     write(&mut owner, open("attach", host(GOOD), "term_abcd")).await;
     ready(&mut owner).await;
+    expect_focus(6).await;
     let attempt_log = std::fs::read_to_string(dir.path().join("master-attempts")).unwrap();
     for error in ["authentication", "bad-key", "old-client"] {
         assert_eq!(
@@ -3321,14 +3453,20 @@ mod signed_app {
         std::fs::create_dir(&cwd).unwrap();
         let rpc_cwd = cwd.clone();
         let (sent, pasted) = tokio::sync::oneshot::channel();
+        let (focused, view_focused) = tokio::sync::oneshot::channel();
         let api = tokio::spawn(async move {
-            for _ in 0..2 {
-                rpc_reply(
-                    rpc_expect(&fake, "pane.list", json!({})).await,
-                    pane_list("p1", "w1"),
-                )
-                .await;
-            }
+            rpc_reply(
+                rpc_expect(&fake, "pane.list", json!({})).await,
+                pane_list("p1", "w1"),
+            )
+            .await;
+            expect_focused_view(&fake).await;
+            focused.send(()).unwrap();
+            rpc_reply(
+                rpc_expect(&fake, "pane.list", json!({})).await,
+                pane_list("p1", "w1"),
+            )
+            .await;
             for _ in 0..2 {
                 let mut result = pane_get_result(0);
                 result["result"]["pane"]["foreground_cwd"] = json!(rpc_cwd);
@@ -3469,6 +3607,7 @@ mod signed_app {
                 _ => panic!("unexpected message: {msg}"),
             }
         };
+        view_focused.await.unwrap();
         let target = "/api/pane/image?hostId=local&terminalId=t1";
         let gif = b"GIF89a fixture";
         for (index, body, status) in [
@@ -4111,15 +4250,21 @@ mod signed_app {
         std::fs::create_dir(&cwd).unwrap();
         let rpc_cwd = cwd.clone();
         let (sent, pasted) = tokio::sync::oneshot::channel();
+        let (focused, view_focused) = tokio::sync::oneshot::channel();
         let api = tokio::spawn(async move {
             // Both attach and paste look up the terminal's current pane ID.
-            for _ in 0..2 {
-                rpc_reply(
-                    rpc_expect(&fake, "pane.list", json!({})).await,
-                    pane_list("p1", "w1"),
-                )
-                .await;
-            }
+            rpc_reply(
+                rpc_expect(&fake, "pane.list", json!({})).await,
+                pane_list("p1", "w1"),
+            )
+            .await;
+            expect_focused_view(&fake).await;
+            focused.send(()).unwrap();
+            rpc_reply(
+                rpc_expect(&fake, "pane.list", json!({})).await,
+                pane_list("p1", "w1"),
+            )
+            .await;
             // Paste resolves the PTY foreground directory, then rechecks the pane before sending input.
             for _ in 0..2 {
                 let mut result = pane_get_result(0);
@@ -4182,6 +4327,7 @@ mod signed_app {
                 _ => panic!("unexpected message: {msg}"),
             }
         };
+        view_focused.await.unwrap();
         let target = "/api/pane/image?hostId=local&terminalId=t1";
         let gif = b"GIF89a fixture";
         let upload = |index_nonce: &str, body| {

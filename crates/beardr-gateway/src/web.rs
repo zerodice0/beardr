@@ -1716,7 +1716,7 @@ fn authorization_end(failure: Failure) -> End {
     }
 }
 
-async fn socket(ws: &mut WebSocket, app: &App, access: &Access) -> Result<End, End> {
+async fn socket(ws: &mut WebSocket, app: &Shared, access: &Access) -> Result<End, End> {
     use ClientMessage as C;
     let receive = timeout(Duration::from_secs(5), async {
         loop {
@@ -1776,6 +1776,21 @@ async fn socket(ws: &mut WebSocket, app: &App, access: &Access) -> Result<End, E
         return Err(end);
     }
     let _viewing = app.push.notifications.viewing(&host_id, &terminal_id);
+    // A blocked WebSocket send must not stall the shared focus lock. Dropping
+    // the set on socket exit cancels the independently polled focus task.
+    let mut focus_task = tokio::task::JoinSet::new();
+    let focus = sub.focus_viewed_tab({
+        let (app, access) = (app.clone(), access.clone());
+        move || app.check_access(&access).is_ok()
+    });
+    let (focus_app, focus_access) = (app.clone(), access.clone());
+    focus_task.spawn(async move {
+        tokio::select! {
+            biased;
+            _ = focus_app.unauthorized(&focus_access) => {},
+            _ = focus => {},
+        }
+    });
     let result = tokio::select! {
         biased;
         failure = app.unauthorized(access) => Err(authorization_end(failure)),
@@ -1806,11 +1821,6 @@ async fn attached_socket(
         Pin<Box<dyn Future<Output = anyhow::Result<Option<u64>>> + Send + 'a>>,
     );
     let mut input: Option<Pending<'_>> = None;
-    // Scope best-effort focus to this live, authorized subscription, but do not
-    // await it in the input or output path.
-    let focus = sub.focus_viewed_tab(|| app.active(access));
-    tokio::pin!(focus);
-    let mut focus_done = false;
     loop {
         if let Some(reason) = sub.stopped() {
             return Err(reason);
@@ -1821,7 +1831,6 @@ async fn attached_socket(
             return Err(End::HeartbeatTimeout);
         }
         tokio::select! {
-            _ = &mut focus, if !focus_done => focus_done = true,
             _ = heartbeat.tick(), if deadline.is_none() => {
                 let nonce = Bytes::copy_from_slice(&rand::random::<[u8; 8]>());
                 send_frame(ws, Message::Ping(nonce.clone())).await?;

@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { chmod, mkdir, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { request as httpsRequest } from 'node:https';
 import { createServer } from 'node:net';
 import { dirname, join } from 'node:path';
 import { connect as connectTls } from 'node:tls';
@@ -198,14 +199,26 @@ async function testGraphicsReclaim(browser: Browser, origin: string, terminalId:
 }
 
 async function testViewedTabGraphics() {
-  await withGateway(evidence, async ({ origin, herdr }) => {
+  for (const acrossWorkspaces of [false, true]) await withGateway(evidence, async ({ origin, herdr }) => {
     const snapshot = () => JSON.parse(herdr('api', 'snapshot')).result.snapshot;
-    const first = snapshot().focused_tab_id as string;
-    const extra = JSON.parse(herdr('tab', 'create', '--no-focus')).result;
+    const { focused_tab_id: first, focused_workspace_id: firstWorkspace } = snapshot();
+    const extra = JSON.parse(herdr(acrossWorkspaces ? 'workspace' : 'tab', 'create', '--no-focus')).result;
     const tab = extra.tab.tab_id as string;
+    const workspace = acrossWorkspaces ? extra.workspace.workspace_id as string : firstWorkspace;
     const pane = extra.root_pane.pane_id as string;
     const terminalId = extra.root_pane.terminal_id as string;
-    assert.ok(first && tab && pane && terminalId);
+    assert.ok(first && tab && firstWorkspace && workspace && pane && terminalId);
+    const focused = (tabId: string, workspaceId: string) => {
+      const state = snapshot();
+      return state.focused_tab_id === tabId && state.focused_workspace_id === workspaceId;
+    };
+    if (acrossWorkspaces) {
+      assert.notEqual(firstWorkspace, workspace);
+      herdr('tab', 'focus', tab);
+      assert.ok(focused(tab, workspace), 'herdr tab.focus did not switch the workspace');
+      herdr('tab', 'focus', first);
+    }
+    assert.ok(focused(first, firstWorkspace));
     const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH || undefined,
       args: ['--no-proxy-server', '--host-resolver-rules=MAP *.beardr.test.ts.net 127.0.0.1', ...(process.platform === 'linux'
         ? ['--use-gl=angle', '--use-angle=gl-egl', '--ignore-gpu-blocklist', '--enable-gpu-rasterization'] : [])] });
@@ -247,21 +260,21 @@ async function testViewedTabGraphics() {
         scenes: { visible: boolean; placements: unknown[] }[]; roles: string[]; observers: number;
       } }).focusProbe);
       await until(async () => (await status()).scenes.at(-1)?.visible === false, 'Expected an inactive tab on the open graphics socket');
-      assert.equal(snapshot().focused_tab_id, first, 'Graphics alone changed the active tab');
+      assert.ok(focused(first, firstWorkspace), 'Graphics alone changed focus');
       await page.evaluate(() => (window as unknown as { focusWriter(): void }).focusWriter());
-      await until(async () => (await status()).roles.length === 1 && snapshot().focused_tab_id === tab, 'Terminal attach did not focus the tab');
+      await until(async () => (await status()).roles.length === 1 && focused(tab, workspace), 'Terminal attach did not focus the tab');
       herdr('pane', 'run', pane, `printf '\\033[2J\\033[4;2H\\033_Ga=T,t=d,f=100,i=1,c=6,r=2,q=2;${green}\\033\\\\'`);
       await until(async () => (await status()).scenes.some(scene => scene.visible && scene.placements.length > 0),
         'An already-open graphics socket did not show the newly focused tab and image');
       herdr('tab', 'focus', first);
       await until(async () => (await status()).scenes.at(-1)?.visible === false, 'Graphics did not follow the desktop tab change');
       await page.evaluate(() => (window as unknown as { focusObserver(): void }).focusObserver());
-      await until(async () => (await status()).observers === 1 && snapshot().focused_tab_id === tab, 'Observer attach did not focus the tab');
+      await until(async () => (await status()).observers === 1 && focused(tab, workspace), 'Observer attach did not focus the tab');
       await until(async () => (await status()).scenes.at(-1)?.visible === true, 'Graphics did not follow observer attach');
       herdr('tab', 'focus', first);
       await page.evaluate(() => (window as unknown as { releaseWriter(): void }).releaseWriter());
-      await until(async () => (await status()).roles.length === 2 && snapshot().focused_tab_id === tab, 'Input ownership did not focus the tab');
-      console.log('viewed tab: attach, observer attach and writer promotion moved focus; the same graphics socket sent visible:true with an image');
+      await until(async () => (await status()).roles.length === 2 && focused(tab, workspace), 'Input ownership did not focus the tab');
+      console.log(`viewed tab (${acrossWorkspaces ? 'two workspaces' : 'same workspace'}): attach, observer attach and writer promotion moved focus; the same graphics socket sent visible:true with an image`);
     } finally { await browser.close(); }
   });
 }
@@ -779,12 +792,30 @@ async function testRemoteGraphics(visibilityOnly = false) {
         const body = new Uint8Array(size);
         if (size >= signature.length) body.set(signature);
         const query = new URLSearchParams({ hostId: target, terminalId: terminal });
-        const response = await fetch(`/api/pane/image?${query}`, { method: 'POST', body,
+        const response = await fetch(`/api/pane/image?${query}`, { method: 'POST', body, signal: AbortSignal.timeout(12_000),
           headers: { 'Content-Type': 'application/octet-stream', 'X-Beardr-Image-Token': token } });
         return [response.status, (await response.json()).error];
       }, { target, terminal, token, size, signature: png ? [...bytes] : [] });
       assert.match(imageToken, /^[a-f0-9]{32}$/);
-      assert.deepEqual(await apiUpload(host, imageToken, 32 * 1024 * 1024 + 1), [413, { code: 'image_too_large' }]);
+      // Test early rejection without racing a browser's 32 MiB upload against
+      // a response that does not require the body to arrive.
+      const oversized = await new Promise<unknown>((resolve, reject) => {
+        const query = new URLSearchParams({ hostId: host, terminalId: terminal });
+        const fixture = new URL(base);
+        const upload = httpsRequest({ hostname: '127.0.0.1', port: Number(fixture.port), servername: fixture.hostname,
+          path: `/api/pane/image?${query}`, method: 'POST', rejectUnauthorized: false, agent: false,
+          signal: AbortSignal.timeout(8_000), headers: { Host: fixture.host, Origin: base, Connection: 'close',
+            'Content-Type': 'application/octet-stream', 'Content-Length': 32 * 1024 * 1024 + 1, 'X-Beardr-Image-Token': imageToken } }, async response => {
+          try {
+            let body = '';
+            for await (const chunk of response) body += chunk;
+            resolve([response.statusCode, JSON.parse(body).error]);
+          } catch (error) { reject(error); }
+        });
+        upload.on('error', reject);
+        upload.end();
+      });
+      assert.deepEqual(oversized, [413, { code: 'image_too_large' }]);
       assert.deepEqual(await apiUpload(host, imageToken, bytes.length, false), [415, { code: 'invalid_image_format' }]);
       await assertRemoteLine('');
       await rm(imageDir, { recursive: true });

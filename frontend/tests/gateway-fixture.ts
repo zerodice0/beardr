@@ -204,6 +204,8 @@ print('\\r\\n19048375')
         response.pipe(res);
       });
       upstream.on('error', () => { if (!res.headersSent) res.writeHead(502); res.end(); });
+      // Let the gateway reject a request on headers without waiting for body bytes.
+      upstream.flushHeaders();
       req.pipe(upstream);
     });
     proxy.on('connection', track);
