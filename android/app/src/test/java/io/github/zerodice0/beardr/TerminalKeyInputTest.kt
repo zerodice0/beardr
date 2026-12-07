@@ -29,19 +29,27 @@ class TerminalKeyInputTest {
 
     @Test fun hardwareCombinesLatchedAndPhysicalModifiersWithoutStealingTextOrClipboardShortcuts() {
         val ctrl = setOf("ctrl")
-        assertEquals("ctrl+c", physicalInputChord(null, "c", "c", ctrl, ctrl, false, false))
+        assertEquals("ctrl+c", physicalInputChord(null, "c", "c", ctrl, ctrl, null, false))
         assertEquals("ctrl+alt+shift+c",
-            physicalInputChord(null, "C", "c", ctrl, setOf("alt", "shift"), false, false))
-        assertEquals("ctrl+d", physicalInputChord(null, "d", "h", ctrl, emptySet(), false, false))
-        assertEquals("ctrl+c", physicalInputChord(null, "ㅊ", "c", ctrl, emptySet(), false, false))
-        assertEquals("ctrl+v", physicalInputChord(null, "v", "v", ctrl, ctrl, false, false))
-        assertEquals("shift+tab", physicalInputChord("tab", null, null, setOf("shift"), emptySet(), false, false))
+            physicalInputChord(null, "C", "c", ctrl, setOf("alt", "shift"), null, false))
+        assertEquals("ctrl+d", physicalInputChord(null, "d", "h", ctrl, emptySet(), null, false))
+        assertEquals("ctrl+c", physicalInputChord(null, "ㅊ", "c", ctrl, emptySet(), null, false))
+        assertEquals("ctrl+v", physicalInputChord(null, "v", "v", ctrl, ctrl, null, false))
+        assertEquals("shift+tab", physicalInputChord("tab", null, null, setOf("shift"), emptySet(), null, false))
         assertEquals(TerminalKeyInput.Text("\u001B[1;5H"), resolveTerminalKey("ctrl+home"))
         assertTrue(physicalClipboardKey("v", emptySet(), ctrl))
         assertTrue(physicalClipboardKey("c", emptySet(), setOf("super")))
-        assertNull(physicalInputChord(null, "v", "v", emptySet(), ctrl, false, false))
-        assertNull(physicalInputChord(null, "C", "c", emptySet(), setOf("shift"), false, false))
-        assertNull(physicalInputChord(null, "c", "c", ctrl, emptySet(), true, false))
-        assertNull(physicalInputChord(null, "€", "e", ctrl, setOf("alt"), false, true))
+        assertNull(physicalInputChord(null, "v", "v", emptySet(), ctrl, null, false))
+        assertNull(physicalInputChord(null, "C", "c", emptySet(), setOf("shift"), null, false))
+        assertNull(physicalInputChord(null, "c", "c", ctrl, emptySet(), "한", false))
+        assertNull(physicalInputChord(null, "€", "e", ctrl, setOf("alt"), null, true))
+    }
+
+    @Test fun anEmptyComposingRegionDoesNotSuppressHardwareLatches() {
+        val ctrl = setOf("ctrl")
+        // An IME can leave a zero-length composing region after deleting the last jamo.
+        assertEquals("ctrl+backspace", physicalInputChord("backspace", null, null, ctrl, emptySet(), "", false))
+        assertEquals("ctrl+c", physicalInputChord(null, "c", "c", ctrl, emptySet(), "", false))
+        assertNull(physicalInputChord("backspace", null, null, ctrl, emptySet(), "ㅎ", false))
     }
 }

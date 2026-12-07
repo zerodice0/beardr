@@ -248,7 +248,7 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
         if (event.action == KeyEvent.ACTION_UP) return true
         if (event.action != KeyEvent.ACTION_DOWN) return false
         val editor = connection
-        val composing = editor?.isComposing() == true
+        val preedit = editor?.preedit()
         val code = event.keyCode
         val key = when (code) {
             KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> "enter"
@@ -269,8 +269,9 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
             in KeyEvent.KEYCODE_F1..KeyEvent.KEYCODE_F12 -> "f${code - KeyEvent.KEYCODE_F1 + 1}"
             else -> null
         }
-        if (key == "backspace" && composing && editor != null) {
-            return editor.deleteSurroundingTextInCodePoints(1, 0)
+        if (key == "backspace" && !preedit.isNullOrEmpty()) {
+            editor?.deleteSurroundingTextInCodePoints(1, 0)
+            return true
         }
         val native = buildSet {
             if (event.isCtrlPressed) add("ctrl")
@@ -290,8 +291,8 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
             !Character.isISOControl(cp) && text != layoutText
         val held = keyLatches()
         val shortcutText = text?.takeUnless { Character.isISOControl(cp) } ?: layoutText
-        if (!composing && physicalClipboardKey(shortcutText, held, native)) return false
-        val chord = physicalInputChord(key, shortcutText, letter, held, native, composing, altGraph)
+        if (preedit.isNullOrEmpty() && physicalClipboardKey(shortcutText, held, native)) return false
+        val chord = physicalInputChord(key, shortcutText, letter, held, native, preedit, altGraph)
         if (chord != null || key != null) { sendKey(chord ?: key.orEmpty()); return true }
         if (text == null || Character.isISOControl(cp)) return false
         // This is already a physical key decision, not a new IME commit.

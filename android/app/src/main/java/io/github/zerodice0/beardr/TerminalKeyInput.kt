@@ -52,8 +52,8 @@ internal fun physicalClipboardKey(key: String?, held: Set<String>, native: Set<S
         (key.equals("v", ignoreCase = true) || ("super" in native && key.equals("c", ignoreCase = true)))
 
 internal fun physicalInputChord(named: String?, text: String?, letter: String?, held: Set<String>, native: Set<String>,
-    composing: Boolean, altGraph: Boolean): String? {
-    if (composing) return null
+    preedit: String?, altGraph: Boolean): String? {
+    if (!preedit.isNullOrEmpty()) return null
     val printable = text != null && singleText(text)
     val key = named ?: when {
         letter != null && (printable && !latin.matches(text.orEmpty()) || !printable && "alt" in native) -> letter
