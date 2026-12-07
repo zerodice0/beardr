@@ -6,7 +6,20 @@ import java.nio.ByteOrder
 internal data class TerminalTextCell(val text: String, val span: Int = 1)
 internal data class TerminalTextRow(val cells: List<TerminalTextCell>, val wrapped: Boolean = false)
 
-internal data class TerminalTextGrid(val cols: Int, val rows: List<TerminalTextRow>) {
+internal data class TerminalTextGrid(val cols: Int, val rows: List<TerminalTextRow>,
+    val caretCol: Int = -1, val caretRow: Int = -1) {
+    fun piEditorHit(col: Int, row: Int): Boolean? {
+        if (caretCol !in 0 until cols) return null
+        val editor = piEditorRows(caretRow, cols, rows.size) { y ->
+            buildString(cols) {
+                for (cell in rows[y].cells) {
+                    if (cell.text.isEmpty()) append(' ') else appendCodePoint(cell.text.codePointAt(0))
+                }
+            }
+        } ?: return null
+        return col in 0 until cols && row in editor
+    }
+
     fun cell(col: Int, row: Int): IntRange {
         val at = row.coerceIn(rows.indices)
         val x = col.coerceIn(0, cols - 1)
@@ -58,10 +71,12 @@ internal data class TerminalTextGrid(val cols: Int, val rows: List<TerminalTextR
 
     companion object {
         fun parse(bytes: ByteArray?): TerminalTextGrid? {
-            if (bytes == null || bytes.size < 4) return null
+            if (bytes == null || bytes.size < 8) return null
             val source = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
             val cols = source.short.toInt()
             val rows = source.short.toInt()
+            val caretCol = source.short.toInt()
+            val caretRow = source.short.toInt()
             if (cols !in 1..500 || rows !in 1..300 || source.remaining() < rows * (1 + cols * 3)) return null
             val lines = List(rows) {
                 if (!source.hasRemaining()) return null
@@ -77,7 +92,7 @@ internal data class TerminalTextGrid(val cols: Int, val rows: List<TerminalTextR
                 }
                 TerminalTextRow(cells, wrapped)
             }
-            return if (source.hasRemaining()) null else TerminalTextGrid(cols, lines)
+            return if (source.hasRemaining()) null else TerminalTextGrid(cols, lines, caretCol, caretRow)
         }
     }
 }

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { cursorHit, piEditorRows } from '../src/terminal-keyboard.ts';
 
@@ -24,12 +25,13 @@ test('hidden, out-of-grid, clipped and unlaid-out cursors are not keyboard targe
   assert.equal(cursorHit(center, cursor, { ...grid, rect: { ...grid.rect, height: 0 } }, visible), false);
 });
 
-test('pi includes only the caret row and the rows inside nearby editor borders', () => {
-  const line = (n: number) => ({ 5: '───── ↑ 2 more ─────', 9: '━'.repeat(grid.cols) })[n as 5 | 9];
-  assert.deepEqual(piEditorRows(7, grid.cols, grid.rows, line), { top: 5, bottom: 9 });
-  const distant = (n: number) => n === 3 || n === 10 ? '─'.repeat(grid.cols) : undefined;
-  assert.equal(piEditorRows(7, grid.cols, grid.rows, distant), undefined);
-  const partial = (n: number) => n === 5 ? '─'.repeat(grid.cols - 1) : line(n);
-  assert.equal(piEditorRows(7, grid.cols, grid.rows, partial), undefined);
-  assert.equal(piEditorRows(7, grid.cols, grid.rows, () => undefined), undefined);
-});
+type EditorCase = { name: string; cursor: number; cols: number; rows: number;
+  lines: Partial<Record<number, string>>; borders: [number, number] | null };
+const editorCases: EditorCase[] = JSON.parse(readFileSync(new URL('./fixtures/pi-editor-rows.json', import.meta.url), 'utf8'));
+
+for (const { name, cursor, cols, rows, lines, borders } of editorCases) {
+  test(`pi editor rows: ${name}`, () => {
+    assert.deepEqual(piEditorRows(cursor, cols, rows, row => lines[row]),
+      borders ? { top: borders[0], bottom: borders[1] } : undefined);
+  });
+}

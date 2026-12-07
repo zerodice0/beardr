@@ -59,7 +59,8 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
     private var dragging = false
     private var dismissSelection = false
     private var downTime = 0L
-    private data class Tap(val nearCursor: Boolean, var firstLink: TerminalLink? = null)
+    var piPane = false
+    private data class Tap(var firstKeyboardHit: Boolean = false, var firstLink: TerminalLink? = null)
     private var tap: Tap? = null
     private val hold = Runnable { if (!dragging && pinch == null) { tap = null; selection.start(lastX, lastY) } }
     private data class Pinch(val first: Int, val second: Int, val span: Float, val base: Int,
@@ -115,8 +116,9 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
     private fun insideCursor(x: Float, y: Float) = cursor[0] >= 0 && x >= cursor[0] && x <= cursor[0] + cursor[2] &&
         y >= cursor[1] && y <= cursor[1] + cursor[3]
 
-    private fun readLink(x: Float, y: Float, onLink: (TerminalLink?) -> Unit) =
-        surface.readLink(floor(x / cellSize[0]).toInt(), floor(y / cellSize[1]).toInt(), onLink)
+    private fun readTapTarget(x: Float, y: Float, result: (TerminalLink?, Boolean) -> Unit) =
+        surface.readTapTarget(floor(x / cellSize[0]).toInt(), floor(y / cellSize[1]).toInt(),
+            piPane, insideCursor(x, y), result)
 
     override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
         if (ev.actionMasked != MotionEvent.ACTION_DOWN) return false
@@ -139,9 +141,12 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
                 downTime = event.eventTime
                 dragging = false
                 if (!dismissSelection) {
-                    val next = Tap(insideCursor(startX, startY))
+                    val next = Tap()
                     tap = next
-                    readLink(startX, startY) { next.firstLink = it }
+                    readTapTarget(startX, startY) { link, keyboardHit ->
+                        next.firstLink = link
+                        next.firstKeyboardHit = keyboardHit
+                    }
                 }
                 if (onCopy != null) postDelayed(hold, 500)
             }
@@ -171,12 +176,11 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
                 } else if (isTap) {
                     val candidate = tap
                     if (candidate != null) {
-                        val endCursor = insideCursor(event.x, event.y)
-                        readLink(event.x, event.y) { last ->
-                            if (tap !== candidate) return@readLink
+                        readTapTarget(event.x, event.y) { last, keyboardHit ->
+                            if (tap !== candidate) return@readTapTarget
                             tap = null
                             if (last != null && last == candidate.firstLink) onLink(last)
-                            else if (last == null && candidate.firstLink == null && candidate.nearCursor && endCursor) performClick()
+                            else if (last == null && candidate.firstLink == null && candidate.firstKeyboardHit && keyboardHit) performClick()
                         }
                     }
                 } else tap = null

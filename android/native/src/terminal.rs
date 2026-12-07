@@ -20,6 +20,7 @@ pub struct Cursor { pub x: u16, pub y: u16, pub shape: u8 }
 pub struct Frame {
     pub width: u16, pub height: u16, pub cells: Vec<CellData>, pub cursor: Option<Cursor>,
     pub background: u32, pub cursor_color: u32, pub revision: u64,
+    caret: Option<(u16, u16)>,
 }
 
 // All handles and their borrowed iterator data stay on the GLSurfaceView thread.
@@ -38,7 +39,7 @@ impl Terminal {
     pub fn new(revision: u64) -> Result<Self, String> {
         let mut this = Self { vt: null_mut(), state: null_mut(), rows: null_mut(), cells: null_mut(),
             frame: Frame { width: 0, height: 0, cells: Vec::new(), cursor: None, background: BACKGROUND,
-                cursor_color: CURSOR, revision }, scratch: Vec::new() };
+                cursor_color: CURSOR, revision, caret: None }, scratch: Vec::new() };
         unsafe {
             check(ghostty_terminal_new(null_mut(), &mut this.vt, 80, 24))?;
             check(ghostty_render_state_new(null_mut(), &mut this.state))?;
@@ -256,10 +257,14 @@ impl Terminal {
     }
     pub fn text_grid(&mut self) -> Result<Vec<u8>, String> {
         self.snapshot()?;
-        let Frame { width, height, cells, .. } = &self.frame;
-        let mut data = Vec::with_capacity(4 + usize::from(*height) + cells.len() * 4);
+        let Frame { width, height, cells, caret, .. } = &self.frame;
+        let mut data = Vec::with_capacity(8 + usize::from(*height) + cells.len() * 4);
         data.extend(width.to_le_bytes());
         data.extend(height.to_le_bytes());
+        // Keep the viewport caret even when the TUI hides the drawn cursor.
+        let (x, y) = caret.unwrap_or((u16::MAX, u16::MAX));
+        data.extend(x.to_le_bytes());
+        data.extend(y.to_le_bytes());
         for y in 0..usize::from(*height) {
             let grid = self.grid_ref(GHOSTTY_POINT_TAG_VIEWPORT, 0, y as u32)?;
             data.push(u8::from(self.wrapped(&grid)?));
@@ -284,6 +289,7 @@ impl Terminal {
             check(ghostty_render_state_get(self.state, GHOSTTY_RENDER_STATE_DATA_COLORS, val(&mut colors)))?;
             let mut cursor = GhosttyRenderStateCursor { size: size_of::<GhosttyRenderStateCursor>(), ..Default::default() };
             check(ghostty_render_state_get(self.state, GHOSTTY_RENDER_STATE_DATA_CURSOR, val(&mut cursor)))?;
+            self.frame.caret = cursor.viewport_has_value.then_some((cursor.viewport_x, cursor.viewport_y));
             let current = (cursor.visible && cursor.viewport_has_value).then(|| Cursor {
                 x: cursor.viewport_x.saturating_sub(u16::from(cursor.wide_tail)), y: cursor.viewport_y,
                 shape: match cursor.visual_style {

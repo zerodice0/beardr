@@ -44,7 +44,10 @@ internal class TerminalScreen(private val activity: Activity, private val record
     var graphicsMessage by mutableStateOf(GRAPHICS_IDLE)
         private set
     private val connection = TerminalConnection(object : TerminalConnection.Listener {
-        override fun attaching(pane: Pane) { attachAttempt = AttachAttempt(pane) }
+        override fun attaching(pane: Pane) {
+            input.piPane = pane.agent == "pi"
+            attachAttempt = AttachAttempt(pane)
+        }
 
         override fun output(generation: Int, bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) =
             surface.receive(generation, bytes, snapshot, consume)
@@ -76,6 +79,7 @@ internal class TerminalScreen(private val activity: Activity, private val record
 
         override fun invalidated(generation: Int) {
             attachAttempt = null
+            input.piPane = false
             scrolledBack = false
             inputReady = false
             canAttachImage = false

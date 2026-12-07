@@ -35,10 +35,10 @@ class TerminalTextGridTest {
 
     @Test fun snapshotPreservesUtf8AndRejectsTruncation() {
         val text = "한".toByteArray()
-        val bytes = ByteBuffer.allocate(4 + 1 + 6 + text.size).order(ByteOrder.LITTLE_ENDIAN)
-            .putShort(2).putShort(1).put(1).put(2).putShort(text.size.toShort()).put(text)
+        val bytes = ByteBuffer.allocate(8 + 1 + 6 + text.size).order(ByteOrder.LITTLE_ENDIAN)
+            .putShort(2).putShort(1).putShort(1).putShort(0).put(1).put(2).putShort(text.size.toShort()).put(text)
             .put(1).putShort(0).array()
-        assertEquals(TerminalTextGrid(2, listOf(TerminalTextRow(listOf(wide, blank), true))), TerminalTextGrid.parse(bytes))
+        assertEquals(TerminalTextGrid(2, listOf(TerminalTextRow(listOf(wide, blank), true)), 1, 0), TerminalTextGrid.parse(bytes))
         assertNull(TerminalTextGrid.parse(bytes.copyOf(bytes.size - 1)))
     }
 }

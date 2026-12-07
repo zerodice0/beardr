@@ -1,0 +1,96 @@
+[
+  {
+    "name": "nearby borders",
+    "cursor": 7,
+    "cols": 20,
+    "rows": 16,
+    "lines": {
+      "5": "───── ↑ 2 more ─────",
+      "9": "━━━━━━━━━━━━━━━━━━━━"
+    },
+    "borders": [
+      5,
+      9
+    ]
+  },
+  {
+    "name": "too distant",
+    "cursor": 7,
+    "cols": 20,
+    "rows": 16,
+    "lines": {
+      "3": "────────────────────",
+      "10": "────────────────────"
+    },
+    "borders": null
+  },
+  {
+    "name": "short border",
+    "cursor": 7,
+    "cols": 20,
+    "rows": 16,
+    "lines": {
+      "5": "───────────────────",
+      "9": "━━━━━━━━━━━━━━━━━━━━"
+    },
+    "borders": null
+  },
+  {
+    "name": "missing borders",
+    "cursor": 7,
+    "cols": 20,
+    "rows": 16,
+    "lines": {},
+    "borders": null
+  },
+  {
+    "name": "bottom overflow",
+    "cursor": 7,
+    "cols": 20,
+    "rows": 16,
+    "lines": {
+      "5": "════════════════════",
+      "10": "───── ↓ 5 more ─────"
+    },
+    "borders": [
+      5,
+      10
+    ]
+  },
+  {
+    "name": "wrong overflow arrow",
+    "cursor": 7,
+    "cols": 20,
+    "rows": 16,
+    "lines": {
+      "5": "───── ↓ 5 more ─────",
+      "10": "───── ↑ 2 more ─────"
+    },
+    "borders": null
+  },
+  {
+    "name": "caret outside grid",
+    "cursor": 16,
+    "cols": 20,
+    "rows": 16,
+    "lines": {
+      "5": "────────────────────",
+      "9": "────────────────────"
+    },
+    "borders": null
+  },
+  {
+    "name": "height limit increases on tall screens",
+    "cursor": 12,
+    "cols": 20,
+    "rows": 40,
+    "lines": {
+      "4": "────────────────────",
+      "13": "────────────────────"
+    },
+    "borders": [
+      4,
+      13
+    ]
+  }
+]
