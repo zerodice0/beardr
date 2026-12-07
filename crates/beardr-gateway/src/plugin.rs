@@ -1329,11 +1329,10 @@ async fn phone_lan(
         "gateway did not provide a LAN QR secret"
     );
     let shown = async {
-        let qr = QrCode::new(endpoint.qr(&secret))?;
+        write_pairing_qr(output, endpoint.qr(&secret))?;
         writeln!(
             output,
-            "{}\nScan with the beardr app within 10 minutes. The QR code can only be used once.",
-            qr.render::<unicode::Dense1x2>().build()
+            "Scan with the beardr app within 10 minutes. The QR code can only be used once."
         )?;
         if setup_pane {
             let answer = prompt(
@@ -1457,11 +1456,10 @@ async fn show_pairing(
         "gateway did not provide a QR secret"
     );
     let shown = async {
-        let qr = QrCode::new(format!("{url}/#pair={secret}"))?;
+        write_pairing_qr(output, format!("{url}/#pair={secret}"))?;
         writeln!(
             output,
-            "{}\nScan this QR code within 10 minutes. It can only be used once.",
-            qr.render::<unicode::Dense1x2>().build()
+            "Scan this QR code within 10 minutes. It can only be used once."
         )?;
         if setup_pane {
             let answer = prompt(
@@ -1495,6 +1493,21 @@ async fn show_pairing(
     Ok(())
 }
 
+fn write_pairing_qr(output: &mut impl Write, payload: impl AsRef<[u8]>) -> Result<()> {
+    let qr = QrCode::new(payload)?;
+    // Phone setup already requires a TTY. These colors are part of the symbol,
+    // not decoration: keep them even under NO_COLOR and bypass the theme palette.
+    for row in qr
+        .render::<unicode::Dense1x2>()
+        .quiet_zone(true)
+        .build()
+        .lines()
+    {
+        writeln!(output, "\x1b[0;38;2;0;0;0;48;2;255;255;255m{row}\x1b[0m")?;
+    }
+    Ok(())
+}
+
 async fn print_manual_code(
     config: &Config,
     output: &mut impl Write,
@@ -1516,6 +1529,35 @@ async fn print_manual_code(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pairing_qr_colors_every_row_without_changing_modules_or_quiet_zone() {
+        let payload = "https://pair.example.invalid/#pair=fixture";
+        let qr = QrCode::new(payload).unwrap();
+        let plain = qr.render::<unicode::Dense1x2>().build();
+        let mut output = Vec::new();
+        write_pairing_qr(&mut output, payload).unwrap();
+        let colored = String::from_utf8(output).unwrap();
+        let rows: Vec<_> = colored
+            .split_terminator('\n')
+            .map(|row| {
+                row.strip_prefix("\x1b[0;38;2;0;0;0;48;2;255;255;255m")
+                    .unwrap()
+                    .strip_suffix("\x1b[0m")
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(rows.join("\n"), plain);
+        assert!(colored.ends_with("\x1b[0m\n"));
+        assert_eq!(rows.len(), (qr.width() + 8).div_ceil(2));
+        for row in &rows {
+            assert_eq!(row.chars().count(), qr.width() + 8);
+            assert!(row.starts_with("    ") && row.ends_with("    "));
+        }
+        for row in rows.iter().take(2).chain(rows.iter().rev().take(2)) {
+            assert!(row.chars().all(|cell| cell == ' '));
+        }
+    }
 
     #[test]
     fn bundled_gateway_uses_assets_from_its_own_installation() {
