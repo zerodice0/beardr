@@ -8,6 +8,7 @@ mod machine_cli;
 mod machines;
 mod owner_auth;
 mod plugin;
+mod proxy;
 mod pty;
 mod push;
 mod terminal;
@@ -65,7 +66,7 @@ impl Config {
         let status_only = command == "status";
         let home = absolute(env::var_os("HOME").context("missing HOME")?, "HOME")?;
         let executable = resolved_executable();
-        let maintenance = matches!(command, "machines" | "devices" | "owner-auth");
+        let maintenance = matches!(command, "machines" | "devices" | "owner-auth" | "proxy");
         let installed_root = (command == "phone" || maintenance)
             .then(|| executable.as_deref().and_then(plugin::installed_root))
             .flatten();
@@ -436,6 +437,8 @@ async fn control(listener: UnixListener, app: Arc<App>, status: String) {
             }
             let response = if let Some(response) = machine_cli::control(&app, &command).await {
                 response
+            } else if let Some(response) = proxy::control(&app, &command) {
+                response
             } else {
                 match command.as_str() {
                     "status\n" => {
@@ -548,7 +551,9 @@ async fn run(config: Config) -> Result<()> {
     let app = Arc::new(App {
         app_auth: Mutex::new(app_auth::Apps::load(&config.state)),
         app_admission: Default::default(),
+        proxy_app_admission: Default::default(),
         auth: Mutex::new(auth),
+        proxy: Default::default(),
         owner_auth,
         local: config.serve.local,
         identity_limit: Default::default(),
@@ -569,6 +574,9 @@ async fn run(config: Config) -> Result<()> {
         revocations,
         graphics: Default::default(),
     });
+    if let Err(error) = app.proxy.lock().unwrap().start(&app) {
+        eprintln!("Warning: proxy listener did not start: {error:#}");
+    }
     let ctl_task = tokio::spawn(control(ctl, app.clone(), status));
     let push_task = {
         let app = app.clone();
@@ -601,6 +609,7 @@ async fn run(config: Config) -> Result<()> {
         result = check_bindings([&backend_path, &control_path]) => result,
     };
     request_stop.send_replace(true);
+    app.proxy.lock().unwrap().shutdown();
     server.abort();
     ctl_task.abort();
     push_task.abort();
@@ -632,7 +641,10 @@ async fn ask_at(socket: &Path, command: &str) -> Result<String> {
         );
         stream.write_all(format!("{command}\n").as_bytes()).await?;
         let mut response = String::new();
-        if command == "status" || management {
+        if matches!(command, "status" | "proxy-status" | "proxy-disable")
+            || command.starts_with("proxy-enable ")
+            || management
+        {
             const STATUS_LIMIT: u64 = 8 * 1024 * 1024;
             stream
                 .take(STATUS_LIMIT + 1)
@@ -667,16 +679,25 @@ async fn wait_stopped(socket: &Path, limit: Duration) -> Result<()> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let command = env::args().nth(1).unwrap_or_else(|| "run".into());
-    let manual_code = if command == "phone" {
+    let mut manual_code = false;
+    let mut phone_path = None;
+    if command == "phone" {
+        const USAGE: &str = "usage: beardr-gateway phone [--code] [--path proxy|tailscale]";
         let mut options = env::args().skip(2);
-        match (options.next().as_deref(), options.next()) {
-            (None, None) => false,
-            (Some("--code"), None) => true,
-            _ => bail!("usage: beardr-gateway phone [--code]"),
+        while let Some(option) = options.next() {
+            match option.as_str() {
+                "--code" if !manual_code => manual_code = true,
+                "--path" if phone_path.is_none() => {
+                    phone_path = Some(match options.next().as_deref() {
+                        Some("proxy") => plugin::PhonePath::Proxy,
+                        Some("tailscale") => plugin::PhonePath::Tailscale,
+                        _ => bail!(USAGE),
+                    })
+                }
+                _ => bail!(USAGE),
+            }
         }
-    } else {
-        false
-    };
+    }
     if command == "phone-open" {
         return plugin::phone_open();
     }
@@ -726,17 +747,24 @@ async fn main() -> Result<()> {
             if let Some((_, details)) = status.split_once('\n') {
                 println!("{details}");
             }
+            if let Ok(Some(setup)) = proxy::status(&config).await {
+                println!("Proxy phone address: {}", setup.origin);
+                if let Some(message) = setup.access_warning(&config.state)? {
+                    println!("Warning: {message}");
+                }
+            }
             plugin::report_address(&config.serve, &config.backend()).await;
             Ok(())
         }
-        "phone" => plugin::phone(&config, manual_code, false).await,
+        "phone" => plugin::phone(&config, manual_code, false, phone_path).await,
         "phone-setup" => plugin::phone_setup(&config).await,
         "machines" => machine_cli::machines(&config, env::args().skip(2)).await,
         "devices" => machine_cli::devices(&config, env::args().skip(2)).await,
+        "proxy" => proxy::cli(&config, env::args().skip(2)).await,
         "owner-auth" => machine_cli::owner_auth(&config, env::args().skip(2)).await,
         "app-clock" => machine_cli::app_clock(&config, env::args().skip(2)).await,
         _ => bail!(
-            "usage: beardr-gateway [run|start|stop|status|phone [--code]|doctor|machines|devices|owner-auth|app-clock]"
+            "usage: beardr-gateway [run|start|stop|status|phone [--code] [--path proxy|tailscale]|doctor|machines|devices|owner-auth|proxy|app-clock]"
         ),
     }
 }

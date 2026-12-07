@@ -66,7 +66,9 @@ fn default_app(dir: &Path, socket: PathBuf) -> Arc<App> {
     Arc::new(App {
         app_auth: Mutex::new(crate::app_auth::Apps::load(dir)),
         app_admission: Default::default(),
+        proxy_app_admission: Default::default(),
         auth: Mutex::new(Auth::load(dir.join("devices.json")).unwrap()),
+        proxy: Default::default(),
         owner_auth: OwnerAuth::load(dir),
         local: LocalApi(dir.join("local.sock")),
         identity_limit: Default::default(),
@@ -103,10 +105,19 @@ fn tailscale_test_router(app: Shared) -> Router {
     router(app).layer(axum::Extension(ConnectInfo(Ingress::Tailscale)))
 }
 
+fn proxy_test_router(app: Shared) -> Router {
+    router(app)
+        .layer(axum::Extension(
+            crate::proxy::Endpoint::parse(ORIGIN).unwrap(),
+        ))
+        .layer(axum::Extension(ConnectInfo(Ingress::Proxy)))
+}
+
 fn req(method: &str, path: &str, ip: &str) -> axum::http::request::Builder {
     Request::builder()
         .method(method)
         .uri(path)
+        .header("host", HOST)
         .header("x-forwarded-host", HOST)
         .header("x-forwarded-proto", "https")
         .header("x-forwarded-for", ip)
@@ -114,6 +125,144 @@ fn req(method: &str, path: &str, ip: &str) -> axum::http::request::Builder {
 
 fn body() -> Body {
     Body::empty()
+}
+
+#[tokio::test]
+async fn proxy_strips_forwarding_and_requires_public_host_and_browser_origin() {
+    let endpoint = crate::proxy::Endpoint::parse("https://public.example:8443").unwrap();
+    let route = Router::new()
+        .route(
+            "/",
+            get(|req: IngressRequest| async move {
+                assert_eq!(req.ingress.path, PathKind::Proxy);
+                assert!(req.same_origin());
+                assert!(!req
+                    .headers
+                    .keys()
+                    .any(|key| key.as_str().starts_with("x-forwarded-") || key == "forwarded"));
+                StatusCode::NO_CONTENT
+            }),
+        )
+        .layer(middleware::from_fn(accept_ingress))
+        .layer(Extension(endpoint))
+        .layer(Extension(ConnectInfo(Ingress::Proxy)));
+    for (host, origin, extra, status) in [
+        (
+            "public.example:8443",
+            "https://public.example:8443",
+            "x-forwarded-prefix",
+            204,
+        ),
+        (
+            "public.example",
+            "https://public.example:8443",
+            "x-forwarded-host",
+            403,
+        ),
+        (
+            "public.example:8443",
+            "https://public.example",
+            "x-forwarded-proto",
+            403,
+        ),
+        (
+            "public.example:8443",
+            "https://public.example:8443",
+            "tailscale-anything",
+            401,
+        ),
+    ] {
+        let request = Request::builder()
+            .uri("/")
+            .header("host", host)
+            .header("origin", origin)
+            .header("forwarded", "for=100.64.0.1;proto=https")
+            .header(extra, "fake")
+            .body(body())
+            .unwrap();
+        assert_eq!(
+            route.clone().oneshot(request).await.unwrap().status(),
+            status
+        );
+    }
+}
+
+#[tokio::test]
+async fn proxy_web_pairing_build_probe_and_cookie_never_need_localapi() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(dir.path(), dir.path().join("no-herdr.sock"));
+    // There is no LocalAPI socket. Owner auto-auth is enabled only for Serve.
+    assert!(app.owner_auth.enabled());
+    let router = proxy_test_router(app.clone());
+    std::fs::write(dir.path().join("index.html"), "beardr fixture").unwrap();
+    let get = |path, cookie| {
+        router.clone().oneshot(
+            req("GET", path, OWNER)
+                .header("cookie", cookie)
+                .body(body())
+                .unwrap(),
+        )
+    };
+    assert_eq!(get("/api/session", "").await.unwrap().status(), 401);
+    assert_eq!(get("/api/build", "").await.unwrap().status(), 401);
+    let now = Instant::now();
+    let serve_probe = app.auth.lock().unwrap().issue_probe(now).unwrap();
+    let proxy_probe = app
+        .auth
+        .lock()
+        .unwrap()
+        .issue_probe_for(PathKind::Proxy, now)
+        .unwrap();
+    let path = |probe: &str| format!("/api/build?probe={}", probe.split_once(' ').unwrap().0);
+    let serve_path = path(&serve_probe);
+    let proxy_path = path(&proxy_probe);
+    assert_eq!(get(&serve_path, "").await.unwrap().status(), 404);
+    assert_eq!(get(&proxy_path, "").await.unwrap().status(), 200);
+    assert_eq!(get(&proxy_path, "").await.unwrap().status(), 404);
+    let qr = app
+        .auth
+        .lock()
+        .unwrap()
+        .issue_qr_for(PathKind::Proxy, now, Some(ORIGIN.into()));
+    let response = router
+        .clone()
+        .oneshot(
+            req("POST", "/api/devices/pair", OWNER)
+                .header("origin", ORIGIN)
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"secret":qr}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 204);
+    let set_cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
+    assert!(set_cookie.starts_with("__Host-beardr_device="));
+    for attr in ["Path=/", "Secure", "HttpOnly", "SameSite=Strict"] {
+        assert!(set_cookie.contains(attr));
+    }
+    let cookie = set_cookie.split(';').next().unwrap();
+    let response = get("/api/session", cookie).await.unwrap();
+    assert_eq!(response.status(), 200);
+    let session: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
+    assert_eq!(session["role"], "device");
+    assert_eq!(session["ownerAutoAuth"], false);
+    assert_eq!(get("/api/build", cookie).await.unwrap().status(), 200);
+    assert_eq!(
+        get("/api/push/vapid-public-key", cookie)
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let token = cookie.split_once('=').unwrap().1;
+    assert!(app
+        .auth
+        .lock()
+        .unwrap()
+        .check_proxy(token, "https://other.example")
+        .is_none());
 }
 
 #[tokio::test]
@@ -573,6 +722,7 @@ fn ws_request(addr: std::net::SocketAddr, origin: &str) -> Request<()> {
 fn ws_request_path(addr: std::net::SocketAddr, origin: &str, path: &str) -> Request<()> {
     let mut request = format!("ws://{addr}{path}").into_client_request().unwrap();
     for (k, v) in [
+        ("host", HOST),
         ("x-forwarded-host", HOST),
         ("x-forwarded-proto", "https"),
         ("x-forwarded-for", OWNER),
@@ -3025,6 +3175,98 @@ mod signed_app {
         (client, paired["device_id"].as_str().unwrap().into())
     }
 
+    async fn pair_proxy(app: &App, router: &Router, index: u8) -> (Client, String) {
+        let mut client = Client::new();
+        let code = app.auth.lock().unwrap().issue_for(
+            PathKind::Proxy,
+            Instant::now(),
+            Some(ORIGIN.into()),
+        );
+        let pair_nonce = nonce(router, &client, index).await;
+        let payload = serde_json::to_vec(&json!({"code":code,"public_key":client.spki})).unwrap();
+        let request = client.request("POST", "/api/app/v1/pair", &payload, &pair_nonce, "pair");
+        let paired = json(
+            router.clone().oneshot(request).await.unwrap(),
+            StatusCode::CREATED,
+        )
+        .await;
+        client.token = Some(paired["token"].as_str().unwrap().into());
+        (client, paired["device_id"].as_str().unwrap().into())
+    }
+
+    #[tokio::test]
+    async fn proxy_app_tokens_and_nonces_stay_on_their_own_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path(), dir.path().join("herdr.sock"));
+        std::fs::write(dir.path().join("index.html"), "beardr fixture").unwrap();
+        let local = fake_local(&app.local.0).await;
+        let proxy = proxy_test_router(app.clone());
+        let serve = tailscale_test_router(app.clone());
+        let (client, _) = pair_proxy(&app, &proxy, 20).await;
+        let (tailscale, _) = pair_by_code(&app, &serve, 23).await;
+        assert_eq!(
+            proxy
+                .clone()
+                .oneshot(tailscale.challenge(26))
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        assert_eq!(
+            serve.oneshot(client.challenge(27)).await.unwrap().status(),
+            401
+        );
+        let wrong_origin = client.request(
+            "GET",
+            "/api/build",
+            b"",
+            &URL_SAFE_NO_PAD.encode([27; 24]),
+            "http",
+        );
+        let wrong = router(app.clone())
+            .layer(Extension(
+                crate::proxy::Endpoint::parse("https://wrong.example").unwrap(),
+            ))
+            .layer(Extension(ConnectInfo(Ingress::Proxy)));
+        let mut wrong_origin = wrong_origin;
+        wrong_origin
+            .headers_mut()
+            .insert("host", HeaderValue::from_static("wrong.example"));
+        assert_eq!(wrong.oneshot(wrong_origin).await.unwrap().status(), 401);
+        let available = nonce(&proxy, &client, 28).await;
+        let build = || client.request("GET", "/api/build", b"", &available, "http");
+        assert_eq!(proxy.clone().oneshot(build()).await.unwrap().status(), 200);
+        assert_eq!(proxy.oneshot(build()).await.unwrap().status(), 401);
+        local.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_app_accepts_both_signed_websockets() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path(), dir.path().join("herdr.sock"));
+        let router = proxy_test_router(app.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let web = tokio::spawn(axum::serve(listener, router.clone()).into_future());
+        let (client, id) = pair_proxy(&app, &router, 20).await;
+        let mut sockets = Vec::new();
+        for (path, index) in [("/api/ws", 22), ("/api/graphics", 23)] {
+            let usable = nonce(&router, &client, index).await;
+            sockets.push(
+                tokio_tungstenite::connect_async(signed_ws(&client, addr, path, &usable))
+                    .await
+                    .unwrap()
+                    .0,
+            );
+        }
+        app.app_auth.lock().unwrap().force_expiry(&id);
+        for socket in sockets {
+            expect_close(socket, 1008, "unauthenticated").await;
+        }
+        web.abort();
+    }
+
     fn signed_ws(
         client: &Client,
         addr: std::net::SocketAddr,
@@ -3187,6 +3429,15 @@ mod signed_app {
 
     #[tokio::test]
     async fn signed_image_digest_limit_and_paste() {
+        image_digest_limit_and_paste(false).await;
+    }
+
+    #[tokio::test]
+    async fn proxy_signed_image_digest_limit_and_paste() {
+        image_digest_limit_and_paste(true).await;
+    }
+
+    async fn image_digest_limit_and_paste(proxy: bool) {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("herdr.sock");
@@ -3199,7 +3450,11 @@ mod signed_app {
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
         Arc::get_mut(&mut app).unwrap().herdr.binary = script.into();
-        let local = fake_local(&app.local.0).await;
+        let local = if proxy {
+            None
+        } else {
+            Some(fake_local(&app.local.0).await)
+        };
         let fake = UnixListener::bind(sock).unwrap();
         let cwd = dir.path().join("pane cwd");
         std::fs::create_dir(&cwd).unwrap();
@@ -3238,8 +3493,16 @@ mod signed_app {
                 .unwrap();
             rpc_reply(conn, json!({"result":{}})).await;
         });
-        let router = tailscale_test_router(app.clone());
-        let (client, _) = pair_by_code(&app, &router, 20).await;
+        let router = if proxy {
+            proxy_test_router(app.clone())
+        } else {
+            tailscale_test_router(app.clone())
+        };
+        let (client, _) = if proxy {
+            pair_proxy(&app, &router, 20).await
+        } else {
+            pair_by_code(&app, &router, 20).await
+        };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let web = tokio::spawn(axum::serve(listener, router.clone()).into_future());
@@ -3319,7 +3582,9 @@ mod signed_app {
         app.stop.send_replace(true);
         app.terminals.wait_for_exit().await;
         web.abort();
-        local.abort();
+        if let Some(local) = local {
+            local.abort();
+        }
         api.await.unwrap();
     }
 

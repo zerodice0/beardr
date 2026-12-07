@@ -34,7 +34,7 @@ use tokio::{
 
 use crate::{
     app_auth::{Apps, Failure},
-    auth::{Access, Auth, Credential, PairError, COOKIE_AGE, COOKIE_NAME},
+    auth::{Access, Auth, Credential, PairError, PathKind, WebBinding, COOKIE_AGE, COOKIE_NAME},
     host::{self, Herdr, LocalApi, NodeIdentity, SelfCache},
     image::{self, ImageError},
     machines::{MachineError, Machines, Sharing},
@@ -50,7 +50,9 @@ use app_dispatch::GatewayAccess;
 pub struct App {
     pub app_auth: Mutex<Apps>,
     pub app_admission: IdentityLimit,
+    pub proxy_app_admission: IdentityLimit,
     pub auth: Mutex<Auth>,
+    pub proxy: Mutex<crate::proxy::Runtime>,
     pub owner_auth: OwnerAuth,
     pub local: LocalApi,
     pub identity_limit: IdentityLimit,
@@ -77,32 +79,32 @@ type Shared = Arc<App>;
 #[derive(Clone, Copy)]
 pub(crate) enum Ingress {
     Tailscale,
-    // No production listener constructs either of these yet.
+    // The app-only LAN listener is not implemented yet.
     #[allow(dead_code)]
     Lan,
-    #[allow(dead_code)]
     Proxy,
 }
 
 #[derive(Clone)]
-struct TailscaleIngress {
+struct RequestIngress {
+    path: PathKind,
     address: IpAddr,
     authority: String,
 }
 
-struct TailscaleRequest {
-    ingress: TailscaleIngress,
+struct IngressRequest {
+    ingress: RequestIngress,
     headers: HeaderMap,
 }
 
-impl<S: Sync> FromRequestParts<S> for TailscaleRequest {
+impl<S: Sync> FromRequestParts<S> for IngressRequest {
     type Rejection = Response;
 
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
         Ok(Self {
             ingress: parts
                 .extensions
-                .get::<TailscaleIngress>()
+                .get::<RequestIngress>()
                 .cloned()
                 .ok_or_else(unauth)?,
             headers: parts.headers.clone(),
@@ -110,7 +112,11 @@ impl<S: Sync> FromRequestParts<S> for TailscaleRequest {
     }
 }
 
-impl TailscaleRequest {
+impl IngressRequest {
+    fn origin(&self) -> String {
+        format!("https://{}", self.ingress.authority)
+    }
+
     fn same_origin(&self) -> bool {
         one(&self.headers, "origin").and_then(|origin| origin.strip_prefix("https://"))
             == Some(self.ingress.authority.as_str())
@@ -270,8 +276,19 @@ impl App {
 
     async fn identify(
         &self,
-        request: &TailscaleRequest,
-    ) -> Result<(NodeIdentity, Access), IdentityError> {
+        request: &IngressRequest,
+    ) -> Result<(Option<NodeIdentity>, Access), IdentityError> {
+        if request.ingress.path == PathKind::Proxy {
+            let access = request.device_token().and_then(|token| {
+                self.auth
+                    .lock()
+                    .unwrap()
+                    .check_proxy(token, &request.origin())
+            });
+            return access
+                .map(|id| (None, Access::Device(id)))
+                .ok_or(IdentityError::Unknown);
+        }
         let generation = self.owner_auth.generation();
         let token = request.device_token();
         if generation.is_none() && token.is_none() {
@@ -295,10 +312,10 @@ impl App {
                     .map(Access::Device)
             }),
         };
-        Ok((node, access.ok_or(IdentityError::Unknown)?))
+        Ok((Some(node), access.ok_or(IdentityError::Unknown)?))
     }
 
-    async fn access(&self, request: &TailscaleRequest) -> Result<Access, IdentityError> {
+    async fn access(&self, request: &IngressRequest) -> Result<Access, IdentityError> {
         self.identify(request).await.map(|(_, access)| access)
     }
 
@@ -398,7 +415,6 @@ impl App {
             .map(|row| {
                 let mut value = serde_json::to_value(row).unwrap();
                 value["kind"] = "web".into();
-                value["path"] = "tailscale".into();
                 value
             })
             .collect();
@@ -463,7 +479,7 @@ pub fn valid_pair_origin(origin: &str) -> bool {
     authority(&headers).is_some_and(|expected| origin.strip_prefix("https://") == Some(expected))
 }
 
-fn tailscale_ingress(headers: &HeaderMap) -> Option<TailscaleIngress> {
+fn tailscale_ingress(headers: &HeaderMap) -> Option<RequestIngress> {
     if headers.contains_key("tailscale-funnel-request")
         || one(headers, "x-forwarded-proto")? != "https"
     {
@@ -475,7 +491,8 @@ fn tailscale_ingress(headers: &HeaderMap) -> Option<TailscaleIngress> {
         IpAddr::V4(ip) => u32::from(ip) >> 22 == u32::from(Ipv4Addr::new(100, 64, 0, 0)) >> 22,
         IpAddr::V6(ip) => ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
     };
-    network.then(|| TailscaleIngress {
+    network.then(|| RequestIngress {
+        path: PathKind::Tailscale,
         address: ip,
         authority: authority.to_owned(),
     })
@@ -543,8 +560,47 @@ async fn accept_ingress(mut req: axum::extract::Request, next: Next) -> Response
             req.extensions_mut().insert(ingress);
             next.run(req).await
         }
+        Some(ConnectInfo(Ingress::Proxy)) => {
+            let Some(proxy) = req.extensions().get::<crate::proxy::Endpoint>().cloned() else {
+                return rejection();
+            };
+            let headers = req.headers();
+            if headers
+                .keys()
+                .any(|key| key.as_str().starts_with("tailscale-"))
+            {
+                return rejection();
+            }
+            let host = one(headers, "host").and_then(crate::proxy::canonical_authority);
+            // This is an HTTP origin server, not a forward proxy. HTTP/1 absolute-form
+            // and HTTP/2 authority cannot override the configured HTTP Host.
+            if host.as_deref() != Some(&proxy.authority)
+                || req.uri().authority().is_some()
+                || (headers.contains_key(header::ORIGIN)
+                    && one(headers, "origin") != Some(proxy.origin.as_str()))
+            {
+                return forbidden();
+            }
+            let forwarded: Vec<_> = req
+                .headers()
+                .keys()
+                .filter(|key| {
+                    key.as_str() == "forwarded" || key.as_str().starts_with("x-forwarded-")
+                })
+                .cloned()
+                .collect();
+            for key in forwarded {
+                req.headers_mut().remove(key);
+            }
+            req.extensions_mut().insert(RequestIngress {
+                path: PathKind::Proxy,
+                address: Ipv4Addr::LOCALHOST.into(),
+                authority: proxy.authority,
+            });
+            next.run(req).await
+        }
         // Never inspect Tailscale forwarding headers on a different listener.
-        Some(ConnectInfo(Ingress::Lan | Ingress::Proxy)) | None => rejection(),
+        Some(ConnectInfo(Ingress::Lan)) | None => rejection(),
     }
 }
 
@@ -570,22 +626,19 @@ async fn headers(req: axum::extract::Request, next: Next) -> Response {
 async fn session(
     State(app): State<Shared>,
     GatewayAccess { access, .. }: GatewayAccess,
-    request: TailscaleRequest,
+    request: IngressRequest,
     node: Option<Extension<NodeIdentity>>,
 ) -> Response {
     if let Access::AppDevice(id) = access {
         return Json(json!({"role":"app_device","deviceId":id})).into_response();
     }
-    let Some(Extension(node)) = node else {
-        return unauth();
-    };
-    let access = browser_identity(&app, &request, &node, access);
+    let access = browser_identity(&app, &request, node.as_ref().map(|node| &node.0), access);
     let can_manage_devices = access.admin(&app.auth.lock().unwrap());
     if access.owner(&app) {
         Json(json!({"role":"owner", "ownerAutoAuth":true, "canManageDevices":can_manage_devices}))
             .into_response()
     } else if let Some(id) = access.device {
-        Json(json!({"role":"device", "deviceId":id, "ownerAutoAuth":app.owner_auth.enabled(), "canManageDevices":can_manage_devices})).into_response()
+        Json(json!({"role":"device", "deviceId":id, "ownerAutoAuth":request.ingress.path == PathKind::Tailscale && app.owner_auth.enabled(), "canManageDevices":can_manage_devices})).into_response()
     } else {
         unauth()
     }
@@ -602,7 +655,7 @@ struct Pair {
 
 async fn pair(
     State(app): State<Shared>,
-    request: TailscaleRequest,
+    request: IngressRequest,
     Json(input): Json<Pair>,
 ) -> Response {
     if !request.same_origin() {
@@ -614,9 +667,14 @@ async fn pair(
         _ => return error(StatusCode::BAD_REQUEST, "invalid_pairing_credential"),
     };
     let ip = request.ingress.address;
-    let (node, _) = match app.lookup_peer(ip, None).await {
-        Ok(identity) => identity,
-        Err(err) => return err.response(),
+    let origin = request.origin();
+    let binding = if request.ingress.path == PathKind::Proxy {
+        WebBinding::Proxy(origin.clone())
+    } else {
+        match app.lookup_peer(ip, None).await {
+            Ok((node, _)) => WebBinding::Node(node),
+            Err(err) => return err.response(),
+        }
     };
     let result = {
         let mut auth = app.auth.lock().unwrap();
@@ -626,13 +684,7 @@ async fn pair(
             (_, Some(secret)) => Credential::Qr(secret),
             _ => unreachable!(),
         };
-        auth.pair_web(
-            node,
-            credential,
-            &input.label,
-            &format!("https://{}", request.ingress.authority),
-            now,
-        )
+        auth.pair_web(binding, credential, &input.label, &origin, now)
     };
     match result {
         Ok(token) => (StatusCode::NO_CONTENT, [(header::SET_COOKIE, format!("{COOKIE_NAME}={token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age={COOKIE_AGE}"))]).into_response(),
@@ -662,7 +714,7 @@ fn pair_error(err: PairError) -> Response {
     }
 }
 
-async fn devices(State(app): State<Shared>, request: TailscaleRequest) -> Response {
+async fn devices(State(app): State<Shared>, request: IngressRequest) -> Response {
     let access = match browser_access(&app, &request).await {
         Ok(access) => access,
         Err(err) => return err.response(),
@@ -676,7 +728,7 @@ async fn devices(State(app): State<Shared>, request: TailscaleRequest) -> Respon
 
 async fn revoke(
     State(app): State<Shared>,
-    request: TailscaleRequest,
+    request: IngressRequest,
     Path(id): Path<String>,
 ) -> Response {
     if !request.same_origin() {
@@ -720,16 +772,16 @@ impl BrowserAccess {
 
 async fn browser_access(
     app: &App,
-    request: &TailscaleRequest,
+    request: &IngressRequest,
 ) -> Result<BrowserAccess, IdentityError> {
     let (node, access) = app.identify(request).await?;
-    Ok(browser_identity(app, request, &node, access))
+    Ok(browser_identity(app, request, node.as_ref(), access))
 }
 
 fn browser_identity(
     app: &App,
-    request: &TailscaleRequest,
-    node: &NodeIdentity,
+    request: &IngressRequest,
+    node: Option<&NodeIdentity>,
     access: Access,
 ) -> BrowserAccess {
     match access {
@@ -743,7 +795,7 @@ fn browser_identity(
             owner: Some(generation),
             device: request
                 .device_token()
-                .and_then(|token| app.auth.lock().unwrap().check(token, node)),
+                .and_then(|token| app.auth.lock().unwrap().check(token, node?)),
         },
         Access::AppDevice(_) => BrowserAccess {
             owner: None,
@@ -763,18 +815,18 @@ fn machine_problem(problem: MachineError) -> Response {
     (status, Json(json!({"error": problem.report()}))).into_response()
 }
 
-async fn machine_list(State(app): State<Shared>, request: TailscaleRequest) -> Response {
+async fn machine_list(State(app): State<Shared>, request: IngressRequest) -> Response {
     machine_rows(app, request, false).await
 }
 
-async fn machine_refresh(State(app): State<Shared>, request: TailscaleRequest) -> Response {
+async fn machine_refresh(State(app): State<Shared>, request: IngressRequest) -> Response {
     if !request.same_origin() {
         return forbidden();
     }
     machine_rows(app, request, true).await
 }
 
-async fn machine_rows(app: Shared, request: TailscaleRequest, schedule: bool) -> Response {
+async fn machine_rows(app: Shared, request: IngressRequest, schedule: bool) -> Response {
     let access = match browser_access(&app, &request).await {
         Ok(access) => access,
         Err(err) => return err.response(),
@@ -791,7 +843,7 @@ async fn machine_rows(app: Shared, request: TailscaleRequest, schedule: bool) ->
 
 async fn machine_check(
     State(app): State<Shared>,
-    request: TailscaleRequest,
+    request: IngressRequest,
     Path(id): Path<String>,
 ) -> Response {
     if !request.same_origin() {
@@ -823,7 +875,7 @@ struct ConfirmShare {
 
 async fn machine_share(
     State(app): State<Shared>,
-    request: TailscaleRequest,
+    request: IngressRequest,
     Path(id): Path<String>,
     Json(input): Json<ConfirmShare>,
 ) -> Response {
@@ -870,7 +922,7 @@ async fn machine_share(
 
 async fn machine_unshare(
     State(app): State<Shared>,
-    request: TailscaleRequest,
+    request: IngressRequest,
     Path(id): Path<String>,
 ) -> Response {
     if !request.same_origin() {
@@ -900,7 +952,7 @@ async fn machine_unshare(
     }
 }
 
-async fn push_key(State(app): State<Shared>, request: TailscaleRequest) -> Response {
+async fn push_key(State(app): State<Shared>, request: IngressRequest) -> Response {
     if let Err(err) = app.access(&request).await {
         return err.response();
     }
@@ -910,7 +962,7 @@ async fn push_key(State(app): State<Shared>, request: TailscaleRequest) -> Respo
     }
 }
 
-async fn push_device(app: &App, request: &TailscaleRequest) -> Result<(String, Access), Response> {
+async fn push_device(app: &App, request: &IngressRequest) -> Result<(String, Access), Response> {
     if !request.same_origin() {
         return Err(forbidden());
     }
@@ -919,7 +971,10 @@ async fn push_device(app: &App, request: &TailscaleRequest) -> Result<(String, A
         .await
         .map_err(IdentityError::response)?;
     let device = match &access {
-        Access::Owner(_) => format!("owner:{}:{}", node.user, node.stable_id),
+        Access::Owner(_) => {
+            let node = node.ok_or_else(unauth)?;
+            format!("owner:{}:{}", node.user, node.stable_id)
+        }
         Access::Device(id) => id.clone(),
         Access::AppDevice(_) => return Err(unauth()),
     };
@@ -935,7 +990,7 @@ struct PushSubscribe {
 
 async fn push_subscribe(
     State(app): State<Shared>,
-    request: TailscaleRequest,
+    request: IngressRequest,
     Json(input): Json<PushSubscribe>,
 ) -> Response {
     let (device, access) = match push_device(&app, &request).await {
@@ -996,7 +1051,7 @@ struct PushUnsubscribe {
 
 async fn push_unsubscribe(
     State(app): State<Shared>,
-    request: TailscaleRequest,
+    request: IngressRequest,
     Json(input): Json<PushUnsubscribe>,
 ) -> Response {
     let (device, access) = match push_device(&app, &request).await {
@@ -1091,7 +1146,7 @@ struct ImagePane {
 
 async fn pane_image(
     State(app): State<Shared>,
-    request: TailscaleRequest,
+    request: IngressRequest,
     GatewayAccess { access, image }: GatewayAccess,
     query: Result<Query<ImagePane>, axum::extract::rejection::QueryRejection>,
     body: Body,
@@ -1207,13 +1262,28 @@ struct BuildQuery {
     probe: Option<String>,
 }
 
-async fn build(State(app): State<Shared>, Query(query): Query<BuildQuery>) -> Response {
+async fn build(
+    State(app): State<Shared>,
+    request: IngressRequest,
+    signed: Option<Extension<GatewayAccess>>,
+    Query(query): Query<BuildQuery>,
+) -> Response {
+    let path = request.ingress.path;
+    if path == PathKind::Proxy && query.probe.is_none() && signed.is_none() {
+        if let Err(err) = app.access(&request).await {
+            return err.response();
+        }
+    }
     let Ok(index) = tokio::fs::read(app.dist.join("index.html")).await else {
         return error(StatusCode::NOT_FOUND, "build_unavailable");
     };
     let id = build_id(&index);
     if let Some(key) = query.probe {
-        let nonce = app.auth.lock().unwrap().take_probe(&key, Instant::now());
+        let nonce = app
+            .auth
+            .lock()
+            .unwrap()
+            .take_probe_for(path, &key, Instant::now());
         return match nonce {
             Some(nonce) => Json(json!({"id": id, "nonce": nonce})).into_response(),
             None => error(StatusCode::NOT_FOUND, "invalid_build_probe"),

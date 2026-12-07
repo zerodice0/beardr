@@ -30,6 +30,7 @@ pub fn qr_secret_well_formed(value: &str) -> bool {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Device {
+    pub path: &'static str,
     pub id: String,
     label: String,
     created_at: u64,
@@ -44,6 +45,8 @@ struct Stored {
     hash: [u8; 32],
     #[serde(default)]
     node: Option<NodeIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proxy_origin: Option<String>,
     #[serde(default)]
     admin: bool,
 }
@@ -51,6 +54,11 @@ struct Stored {
 impl Stored {
     fn public(&self) -> Device {
         Device {
+            path: if self.proxy_origin.is_some() {
+                "proxy"
+            } else {
+                "tailscale"
+            },
             id: self.id.clone(),
             label: self.label.clone(),
             created_at: self.created_at,
@@ -58,7 +66,8 @@ impl Stored {
         }
     }
     fn active(&self) -> bool {
-        self.node.is_some() && unix_time().saturating_sub(self.created_at) < COOKIE_AGE
+        (self.node.is_some() ^ self.proxy_origin.is_some())
+            && unix_time().saturating_sub(self.created_at) < COOKIE_AGE
     }
 }
 
@@ -117,14 +126,32 @@ pub enum Access {
     AppDevice(String),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PathKind {
+    #[default]
+    Tailscale,
+    Proxy,
+}
+
+pub enum WebBinding {
+    Node(NodeIdentity),
+    Proxy(String),
+}
+
+#[derive(Default)]
+struct Pairing {
+    pending: Option<Code>,
+    qr: Option<QrSecret>,
+    rates: HashMap<IpAddr, (u32, Instant)>,
+    shared: VecDeque<Instant>,
+}
+
 pub struct Auth {
     path: PathBuf,
     devices: Vec<Stored>,
-    pending: Option<Code>,
-    qr: Option<QrSecret>,
-    probes: HashMap<String, (Instant, String)>,
-    rates: HashMap<IpAddr, (u32, Instant)>,
-    shared: VecDeque<Instant>,
+    tailscale: Pairing,
+    proxy: Pairing,
+    probes: HashMap<String, (Instant, String, PathKind)>,
 }
 
 impl Auth {
@@ -137,12 +164,24 @@ impl Auth {
         Ok(Self {
             path,
             devices,
-            pending: None,
-            qr: None,
+            tailscale: Pairing::default(),
+            proxy: Pairing::default(),
             probes: HashMap::new(),
-            rates: HashMap::new(),
-            shared: VecDeque::new(),
         })
+    }
+
+    fn pairing(&self, path: PathKind) -> &Pairing {
+        match path {
+            PathKind::Tailscale => &self.tailscale,
+            PathKind::Proxy => &self.proxy,
+        }
+    }
+
+    fn pairing_mut(&mut self, path: PathKind) -> &mut Pairing {
+        match path {
+            PathKind::Tailscale => &mut self.tailscale,
+            PathKind::Proxy => &mut self.proxy,
+        }
     }
 
     #[cfg(test)]
@@ -151,8 +190,12 @@ impl Auth {
     }
 
     pub fn issue_at(&mut self, now: Instant, origin: Option<String>) -> String {
+        self.issue_for(PathKind::Tailscale, now, origin)
+    }
+
+    pub fn issue_for(&mut self, path: PathKind, now: Instant, origin: Option<String>) -> String {
         let value = format!("{:06}", OsRng.gen_range(0..1_000_000));
-        self.pending = Some(Code {
+        self.pairing_mut(path).pending = Some(Code {
             value: value.clone(),
             expires: now + TTL,
             failures: 0,
@@ -167,10 +210,14 @@ impl Auth {
     }
 
     pub fn issue_qr_at(&mut self, now: Instant, origin: Option<String>) -> String {
+        self.issue_qr_for(PathKind::Tailscale, now, origin)
+    }
+
+    pub fn issue_qr_for(&mut self, path: PathKind, now: Instant, origin: Option<String>) -> String {
         let mut bytes = [0; 24];
         OsRng.fill_bytes(&mut bytes);
         let secret = URL_SAFE_NO_PAD.encode(bytes);
-        self.qr = Some(QrSecret {
+        self.pairing_mut(path).qr = Some(QrSecret {
             hash: digest(&secret),
             origin,
             expires: now + TTL,
@@ -179,18 +226,27 @@ impl Auth {
     }
 
     pub fn revoke_qr(&mut self, secret: &str) {
-        if qr_secret_well_formed(secret)
-            && self
+        if !qr_secret_well_formed(secret) {
+            return;
+        }
+        let hash = digest(secret);
+        for pairing in [&mut self.tailscale, &mut self.proxy] {
+            if pairing
                 .qr
                 .as_ref()
-                .is_some_and(|qr| bool::from(qr.hash.ct_eq(&digest(secret))))
-        {
-            self.qr = None;
+                .is_some_and(|qr| bool::from(qr.hash.ct_eq(&hash)))
+            {
+                pairing.qr = None;
+            }
         }
     }
 
     pub fn issue_probe(&mut self, now: Instant) -> Option<String> {
-        self.probes.retain(|_, (expires, _)| now < *expires);
+        self.issue_probe_for(PathKind::Tailscale, now)
+    }
+
+    pub fn issue_probe_for(&mut self, path: PathKind, now: Instant) -> Option<String> {
+        self.probes.retain(|_, (expires, _, _)| now < *expires);
         if self.probes.len() >= 16 {
             return None;
         }
@@ -199,23 +255,41 @@ impl Auth {
         let key = random_hex::<16>();
         let nonce = random_hex::<16>();
         let result = format!("{key} {nonce}");
-        self.probes.insert(key, (now + PROBE_TTL, nonce));
+        self.probes.insert(key, (now + PROBE_TTL, nonce, path));
         Some(result)
     }
 
+    #[cfg(test)]
     pub fn take_probe(&mut self, key: &str, now: Instant) -> Option<String> {
-        let (expires, nonce) = self.probes.remove(key)?;
+        self.take_probe_for(PathKind::Tailscale, key, now)
+    }
+
+    pub fn take_probe_for(&mut self, path: PathKind, key: &str, now: Instant) -> Option<String> {
+        if self.probes.get(key)?.2 != path {
+            return None;
+        }
+        let (expires, nonce, _) = self.probes.remove(key)?;
         (now < expires).then_some(nonce)
     }
 
-    pub fn pairing_open(&self, origin: &str, now: Instant) -> bool {
-        self.pending
+    pub fn pairing_open(&self, path: PathKind, origin: &str, now: Instant) -> bool {
+        let pairing = self.pairing(path);
+        pairing
+            .pending
             .as_ref()
             .is_some_and(|row| row.origin.as_deref() == Some(origin) && now < row.expires)
-            || self
+            || pairing
                 .qr
                 .as_ref()
                 .is_some_and(|row| row.origin.as_deref() == Some(origin) && now < row.expires)
+    }
+
+    pub fn reset_proxy_pairing(&mut self) {
+        // Keep accumulated failures when the operator changes the endpoint.
+        self.proxy.pending = None;
+        self.proxy.qr = None;
+        self.probes
+            .retain(|_, (_, _, path)| *path != PathKind::Proxy);
     }
 
     #[cfg(test)]
@@ -226,20 +300,35 @@ impl Auth {
         label: &str,
         now: Instant,
     ) -> Result<String, PairError> {
-        self.pair_web(node, Credential::Qr(secret), label, "", now)
+        self.pair_web(
+            WebBinding::Node(node),
+            Credential::Qr(secret),
+            label,
+            "",
+            now,
+        )
     }
 
     pub fn pair_web(
         &mut self,
-        node: NodeIdentity,
+        binding: WebBinding,
         credential: Credential<'_>,
         label: &str,
         origin: &str,
         now: Instant,
     ) -> Result<String, PairError> {
-        self.pair_with(credential, origin, false, now, |auth| {
-            auth.add_device(node, label)
-        })
+        let path = match &binding {
+            WebBinding::Node(_) => PathKind::Tailscale,
+            WebBinding::Proxy(_) => PathKind::Proxy,
+        };
+        self.pair_with(
+            path,
+            credential,
+            origin,
+            path == PathKind::Proxy,
+            now,
+            |auth| auth.add_device(binding, label),
+        )
         .map_err(|failure| match failure {
             PairFailure::Credential(err) | PairFailure::Commit(err) => err,
         })
@@ -247,6 +336,7 @@ impl Auth {
 
     pub fn pair_with<T, E>(
         &mut self,
+        path: PathKind,
         credential: Credential<'_>,
         origin: &str,
         require_scope: bool,
@@ -258,7 +348,7 @@ impl Auth {
         match credential {
             Credential::Qr(secret) => {
                 if !qr_secret_well_formed(secret)
-                    || !self.qr.as_ref().is_some_and(|qr| {
+                    || !self.pairing(path).qr.as_ref().is_some_and(|qr| {
                         scope(qr.origin.as_deref())
                             && now < qr.expires
                             && bool::from(qr.hash.ct_eq(&digest(secret)))
@@ -267,15 +357,17 @@ impl Auth {
                     return Err(PairFailure::Credential(PairError::InvalidQr));
                 }
                 let result = commit(self).map_err(PairFailure::Commit)?;
-                self.qr = None;
+                self.pairing_mut(path).qr = None;
                 Ok(result)
             }
             Credential::Code(ip, code) => {
-                self.check_code(ip, code, scope, now)
+                self.pairing_mut(path)
+                    .check_code(ip, code, scope, now)
                     .map_err(PairFailure::Credential)?;
                 let result = commit(self).map_err(PairFailure::Commit)?;
-                self.pending = None;
-                self.rates.remove(&ip);
+                let pairing = self.pairing_mut(path);
+                pairing.pending = None;
+                pairing.rates.remove(&ip);
                 Ok(result)
             }
         }
@@ -303,9 +395,124 @@ impl Auth {
         label: &str,
         now: Instant,
     ) -> Result<String, PairError> {
-        self.pair_web(node, Credential::Code(ip, value), label, "", now)
+        self.pair_web(
+            WebBinding::Node(node),
+            Credential::Code(ip, value),
+            label,
+            "",
+            now,
+        )
     }
 
+    fn add_device(&mut self, binding: WebBinding, label: &str) -> Result<String, PairError> {
+        let token = random_hex::<32>();
+        let label: String = label
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(48)
+            .collect();
+        let mut devices: Vec<_> = self
+            .devices
+            .iter()
+            .filter(|entry| entry.active())
+            .cloned()
+            .collect();
+        let (node, proxy_origin) = match binding {
+            WebBinding::Node(node) => (Some(node), None),
+            WebBinding::Proxy(origin) => (None, Some(origin)),
+        };
+        devices.push(Stored {
+            id: random_hex::<8>(),
+            label: if label.is_empty() {
+                "Device".into()
+            } else {
+                label
+            },
+            created_at: unix_time(),
+            hash: digest(&token),
+            node,
+            proxy_origin,
+            admin: false,
+        });
+        self.save(&devices).map_err(|_| PairError::Storage)?;
+        self.devices = devices;
+        Ok(token)
+    }
+
+    pub fn check(&self, token: &str, node: &NodeIdentity) -> Option<String> {
+        self.check_bound(token, |entry| entry.node.as_ref() == Some(node))
+    }
+
+    pub fn check_proxy(&self, token: &str, origin: &str) -> Option<String> {
+        self.check_bound(token, |entry| entry.proxy_origin.as_deref() == Some(origin))
+    }
+
+    fn check_bound(&self, token: &str, bound: impl Fn(&Stored) -> bool) -> Option<String> {
+        if token.len() != 64 {
+            return None;
+        }
+        let hash = digest(token);
+        self.devices
+            .iter()
+            .find(|entry| bool::from(entry.hash.ct_eq(&hash)) && entry.active() && bound(entry))
+            .map(|entry| entry.id.clone())
+    }
+
+    pub fn active(&self, id: &str) -> bool {
+        self.devices
+            .iter()
+            .any(|entry| entry.id == id && entry.active())
+    }
+
+    pub fn is_admin(&self, id: &str) -> bool {
+        self.devices
+            .iter()
+            .any(|entry| entry.id == id && entry.admin && entry.active())
+    }
+
+    pub fn set_admin(&mut self, id: &str, admin: bool) -> io::Result<bool> {
+        let mut next = self.devices.clone();
+        let Some(entry) = next
+            .iter_mut()
+            .find(|entry| entry.id == id && entry.active())
+        else {
+            return Ok(false);
+        };
+        if entry.admin != admin {
+            entry.admin = admin;
+            self.save(&next)?;
+            self.devices = next;
+        }
+        Ok(true)
+    }
+
+    pub fn devices(&self) -> Vec<Device> {
+        self.devices
+            .iter()
+            .filter(|entry| entry.active())
+            .map(Stored::public)
+            .collect()
+    }
+
+    pub fn revoke(&mut self, id: &str) -> io::Result<bool> {
+        let next: Vec<_> = self
+            .devices
+            .iter()
+            .filter(|entry| entry.id != id)
+            .cloned()
+            .collect();
+        if next.len() == self.devices.len() {
+            return Ok(false);
+        }
+        self.save(&next)?;
+        self.devices = next;
+        Ok(true)
+    }
+}
+
+impl Pairing {
     fn check_code(
         &mut self,
         ip: IpAddr,
@@ -380,109 +587,68 @@ impl Auth {
         }
         Ok(())
     }
-
-    fn add_device(&mut self, node: NodeIdentity, label: &str) -> Result<String, PairError> {
-        let token = random_hex::<32>();
-        let label: String = label
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(48)
-            .collect();
-        let mut devices: Vec<_> = self
-            .devices
-            .iter()
-            .filter(|entry| entry.active())
-            .cloned()
-            .collect();
-        devices.push(Stored {
-            id: random_hex::<8>(),
-            label: if label.is_empty() {
-                "Device".into()
-            } else {
-                label
-            },
-            created_at: unix_time(),
-            hash: digest(&token),
-            node: Some(node),
-            admin: false,
-        });
-        self.save(&devices).map_err(|_| PairError::Storage)?;
-        self.devices = devices;
-        Ok(token)
-    }
-
-    pub fn check(&self, token: &str, node: &NodeIdentity) -> Option<String> {
-        if token.len() != 64 {
-            return None;
-        }
-        let hash = digest(token);
-        self.devices
-            .iter()
-            .find(|entry| {
-                bool::from(entry.hash.ct_eq(&hash))
-                    && entry.active()
-                    && entry.node.as_ref() == Some(node)
-            })
-            .map(|entry| entry.id.clone())
-    }
-
-    pub fn active(&self, id: &str) -> bool {
-        self.devices
-            .iter()
-            .any(|entry| entry.id == id && entry.active())
-    }
-
-    pub fn is_admin(&self, id: &str) -> bool {
-        self.devices
-            .iter()
-            .any(|entry| entry.id == id && entry.admin && entry.active())
-    }
-
-    pub fn set_admin(&mut self, id: &str, admin: bool) -> io::Result<bool> {
-        let mut next = self.devices.clone();
-        let Some(entry) = next
-            .iter_mut()
-            .find(|entry| entry.id == id && entry.active())
-        else {
-            return Ok(false);
-        };
-        if entry.admin != admin {
-            entry.admin = admin;
-            self.save(&next)?;
-            self.devices = next;
-        }
-        Ok(true)
-    }
-
-    pub fn devices(&self) -> Vec<Device> {
-        self.devices
-            .iter()
-            .filter(|entry| entry.active())
-            .map(Stored::public)
-            .collect()
-    }
-
-    pub fn revoke(&mut self, id: &str) -> io::Result<bool> {
-        let next: Vec<_> = self
-            .devices
-            .iter()
-            .filter(|entry| entry.id != id)
-            .cloned()
-            .collect();
-        if next.len() == self.devices.len() {
-            return Ok(false);
-        }
-        self.save(&next)?;
-        self.devices = next;
-        Ok(true)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_and_serve_do_not_share_pairing_failure_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut auth = Auth::load(dir.path().join("devices.json")).unwrap();
+        let origin = "https://example.test";
+        let now = Instant::now();
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        for blocked in [PathKind::Proxy, PathKind::Tailscale] {
+            let other = if blocked == PathKind::Proxy {
+                PathKind::Tailscale
+            } else {
+                PathKind::Proxy
+            };
+            auth = Auth::load(auth.path.clone()).unwrap();
+            auth.issue_for(blocked, now, Some(origin.into()));
+            let code = auth.issue_for(other, now, Some(origin.into()));
+            let attempt = |auth: &mut Auth, path, addr, code| {
+                auth.pair_with(
+                    path,
+                    Credential::Code(addr, code),
+                    origin,
+                    true,
+                    now,
+                    |_| Ok::<_, ()>(()),
+                )
+            };
+            assert!(matches!(
+                attempt(&mut auth, blocked, ip, "wrong"),
+                Err(PairFailure::Credential(PairError::Invalid {
+                    attempts_remaining: 4
+                }))
+            ));
+            assert!(matches!(
+                attempt(&mut auth, blocked, ip, "wrong"),
+                Err(PairFailure::Credential(PairError::RateLimited(_)))
+            ));
+            // Exercise the aggregate limit with distinct internal bucket keys. The proxy
+            // router itself always uses one bucket, regardless of the request headers.
+            for last in 1..50 {
+                assert!(matches!(
+                    attempt(
+                        &mut auth,
+                        blocked,
+                        IpAddr::from([100, 64, 0, last]),
+                        "wrong"
+                    ),
+                    Err(PairFailure::Credential(PairError::Invalid { .. }))
+                ));
+            }
+            assert!(matches!(
+                attempt(&mut auth, blocked, IpAddr::from([100, 64, 0, 51]), "wrong"),
+                Err(PairFailure::Credential(PairError::RateLimited(_)))
+            ));
+            assert!(attempt(&mut auth, other, ip, &code).is_ok());
+        }
+    }
 
     #[test]
     fn qr_is_independent_of_manual_code_failures_and_is_single_use() {

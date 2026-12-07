@@ -46,7 +46,7 @@ pub(super) async fn dispatch(State(app): State<Shared>, mut req: Request, next: 
     // Session also checks an explicitly marked web cookie when the owner
     // policy takes precedence. Share that lookup instead of doing it twice.
     if access_required {
-        let Ok(web) = TailscaleRequest::from_request_parts(&mut req_parts(&req), &()).await else {
+        let Ok(web) = IngressRequest::from_request_parts(&mut req_parts(&req), &()).await else {
             return unauth();
         };
         if origin_required && !web.same_origin() {
@@ -57,7 +57,9 @@ pub(super) async fn dispatch(State(app): State<Shared>, mut req: Request, next: 
             Err(err) => return err.response(),
         };
         if req.uri().path() == "/api/session" {
-            req.extensions_mut().insert(node);
+            if let Some(node) = node {
+                req.extensions_mut().insert(node);
+            }
         }
         let image = (req.uri().path() == "/api/pane/image")
             .then(|| {
@@ -136,34 +138,45 @@ async fn signed(app: &App, req: Request, next: Next) -> Result<Response, Failure
     let signed = Signed::parse(&parts.method, &parts.uri, &parts.headers)?;
     let ingress = parts
         .extensions
-        .get::<TailscaleIngress>()
+        .get::<RequestIngress>()
         .ok_or(Failure::Unauthorized)?;
     let origin = format!("https://{}", ingress.authority);
     if signed.origin != origin {
         return Err(Failure::Unauthorized);
     }
-    let permit = app
-        .app_admission
+    let path = ingress.path;
+    let admission = match path {
+        PathKind::Tailscale => &app.app_admission,
+        PathKind::Proxy => &app.proxy_app_admission,
+    };
+    let permit = admission
         .admit(ingress.address, Instant::now())
         .ok_or(Failure::Limited(1))?;
-    // Only the UID-checked Serve Unix listener inserts TailscaleIngress. The
-    // actual Serve configuration must route this canonical public origin here.
-    let backend = app.state_dir.join("http.sock");
-    if !crate::plugin::app_origin(&app.local, &backend, &ingress.authority).await {
-        return Err(Failure::Unauthorized);
-    }
-    let (node, _) = app
-        .lookup_peer(ingress.address, None)
-        .await
-        .map_err(|err| match err {
-            IdentityError::Busy => Failure::IdentityLimited,
-            _ => Failure::Unauthorized,
-        })?;
-    let connection = Connection {
-        binding: Binding::Tailscale {
+    let binding = match path {
+        PathKind::Tailscale => {
+            // The Serve configuration must route this canonical origin to the UID-checked socket.
+            let backend = app.state_dir.join("http.sock");
+            if !crate::plugin::app_origin(&app.local, &backend, &ingress.authority).await {
+                return Err(Failure::Unauthorized);
+            }
+            let (node, _) =
+                app.lookup_peer(ingress.address, None)
+                    .await
+                    .map_err(|err| match err {
+                        IdentityError::Busy => Failure::IdentityLimited,
+                        _ => Failure::Unauthorized,
+                    })?;
+            Binding::Tailscale {
+                origin: origin.clone(),
+                node,
+            }
+        }
+        PathKind::Proxy => Binding::Proxy {
             origin: origin.clone(),
-            node,
         },
+    };
+    let connection = Connection {
+        binding,
         origin,
         ip: ingress.address,
     };
@@ -217,10 +230,9 @@ async fn signed(app: &App, req: Request, next: Next) -> Result<Response, Failure
     match signed.route {
         Route::Challenge => {
             let auth = (scope.device.is_none()).then(|| app.auth.lock().unwrap());
-            if auth
-                .as_ref()
-                .is_some_and(|auth| !auth.pairing_open(&scope.connection.origin, Instant::now()))
-            {
+            if auth.as_ref().is_some_and(|auth| {
+                !auth.pairing_open(path, &scope.connection.origin, Instant::now())
+            }) {
                 return Err(Failure::Closed);
             }
             Ok(Json(
@@ -240,15 +252,22 @@ async fn signed(app: &App, req: Request, next: Next) -> Result<Response, Failure
             };
             let mut auth = app.auth.lock().unwrap();
             let now = Instant::now();
-            if !auth.pairing_open(&scope.connection.origin, now) {
+            if !auth.pairing_open(path, &scope.connection.origin, now) {
                 return Err(Failure::Closed);
             }
-            let result = auth.pair_with(credential, &scope.connection.origin, true, now, |_| {
-                app.app_auth
-                    .lock()
-                    .unwrap()
-                    .register(&scope, key.unwrap(), &pair.label)
-            });
+            let result = auth.pair_with(
+                path,
+                credential,
+                &scope.connection.origin,
+                true,
+                now,
+                |_| {
+                    app.app_auth
+                        .lock()
+                        .unwrap()
+                        .register(&scope, key.unwrap(), &pair.label)
+                },
+            );
             match result {
                 Ok(registration) => Ok((StatusCode::CREATED, Json(registration)).into_response()),
                 Err(PairFailure::Credential(err)) => Ok(super::pair_error(err)),

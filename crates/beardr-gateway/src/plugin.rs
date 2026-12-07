@@ -24,7 +24,7 @@ use crate::{
     diagnostic::*,
     fingerprint,
     host::{LocalApi, Status},
-    private_directory, state_path, Config, PLUGIN,
+    private_directory, proxy, state_path, Config, PLUGIN,
 };
 
 const SERVE_CONFIG_PATH: &str = "/localapi/v0/serve-config";
@@ -565,7 +565,7 @@ fn configure_free_port(mut value: Value, host_port: &str, port: u16, target: &st
 }
 
 pub async fn phone_setup(config: &Config) -> Result<()> {
-    let result = phone(config, false, true).await;
+    let result = phone(config, false, true, None).await;
     if let Err(err) = &result {
         eprintln!("Phone setup did not complete: {err:#}");
         if io::stdin().is_terminal() {
@@ -817,7 +817,7 @@ pub async fn configured_url(
     )
 }
 
-async fn lookup_listener(serve: &ServeAddressConfig, backend: &Path) -> Result<Option<String>> {
+pub async fn lookup_listener(serve: &ServeAddressConfig, backend: &Path) -> Result<Option<String>> {
     tokio::time::timeout(ADDRESS_LOOKUP_TIMEOUT, async {
         let host = tailscale_host(&tailscale_status(&serve.local).await?)?;
         configured_url(serve, backend, &host).await
@@ -967,20 +967,45 @@ async fn verify_phone_url_with_client(
     builder: reqwest::ClientBuilder,
     attempts: usize,
 ) -> Result<()> {
+    let client = endpoint.client(builder)?;
+    verify_https(&client, &endpoint.url(), dist, control, attempts, false).await
+}
+
+pub async fn verify_proxy_url(origin: &str, dist: &Path, control: &Path) -> Result<()> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(18))
+        .timeout(Duration::from_secs(20))
+        .build()
+        .context(PROXY_VERIFY)?;
+    verify_https(&client, origin, dist, control, 3, true).await
+}
+
+async fn verify_https(
+    client: &reqwest::Client,
+    origin: &str,
+    dist: &Path,
+    control: &Path,
+    attempts: usize,
+    proxy: bool,
+) -> Result<()> {
     use sha2::{Digest, Sha256};
 
     let index = tokio::fs::read(dist.join("index.html"))
         .await
         .context(FRONTEND)?;
     let expected_id = hex::encode(Sha256::digest(&index));
-    let client = endpoint.client(builder)?;
-    let url = format!("{}/api/build", endpoint.url());
+    let url = format!("{origin}/api/build");
+    let issue = if proxy { PROXY_VERIFY } else { TS_VERIFY };
+    let command = if proxy { "proxy-probe" } else { "probe" };
     for attempt in 0..attempts {
-        let challenge = crate::ask_at(control, "probe").await.context(GATEWAY)?;
+        let challenge = crate::ask_at(control, command).await.context(GATEWAY)?;
         let (key, expected_nonce) = challenge.split_once(' ').filter(|(key, nonce)| {
             [*key, *nonce].into_iter().all(|part| part.len() == 32 && part.bytes().all(|byte| byte.is_ascii_hexdigit())) && key != nonce
-        }).context(TS_VERIFY.with_fix("The gateway did not issue an HTTPS probe. Check for concurrent setup attempts or restart the gateway with this build."))?;
-        match request_probe(&client, &url, key, &expected_id, expected_nonce).await {
+        }).context(issue.with_fix("The gateway did not issue an HTTPS probe. Check for concurrent setup attempts or restart the gateway with this build."))?;
+        match request_probe_with_path(client, &url, key, &expected_id, expected_nonce, proxy).await
+        {
             Ok(()) => return Ok(()),
             Err(error) if error.is::<RetryProbe>() && attempt + 1 < attempts => {
                 tokio::time::sleep(Duration::from_secs(2)).await;
@@ -988,7 +1013,7 @@ async fn verify_phone_url_with_client(
             Err(error) => return Err(error),
         }
     }
-    Err(TS_VERIFY.into())
+    Err(issue.into())
 }
 
 #[derive(Debug)]
@@ -1002,18 +1027,23 @@ impl std::fmt::Display for RetryProbe {
 
 impl std::error::Error for RetryProbe {}
 
-async fn request_probe(
+async fn request_probe_with_path(
     client: &reqwest::Client,
     url: &str,
     key: &str,
     id: &str,
     nonce: &str,
+    proxy: bool,
 ) -> Result<()> {
+    let issue = if proxy { PROXY_VERIFY } else { TS_VERIFY };
     let timeout = || {
+        if proxy {
+            return issue;
+        }
         TS_VERIFY.with_fix("The HTTPS request timed out. First certificate issuance can take longer; wait and retry, and check Tailscale connectivity and policy. In userspace-networking mode, the host may not be able to reach its own Tailscale IP.")
     };
     let mut response = client.get(url).query(&[("probe", key)]).send().await.map_err(|error| {
-        let issue = if error.is_timeout() { timeout() } else {
+        let issue = if proxy { issue } else if error.is_timeout() { timeout() } else {
             TS_VERIFY.with_fix("Could not connect with a valid HTTPS certificate. Check the local Tailscale listener, access policy and certificate status; first issuance can take time. In userspace-networking mode, the host may not be able to reach its own Tailscale IP.")
         };
         anyhow::Error::new(error.without_url()).context(RetryProbe).context(issue)
@@ -1021,14 +1051,18 @@ async fn request_probe(
     let status = response.status();
     let status_error = || anyhow::anyhow!("HTTPS responded with {status}");
     if status.is_server_error() {
-        return Err(status_error()
-            .context(RetryProbe)
-            .context(TS_VERIFY.with_fix(
+        return Err(status_error().context(RetryProbe).context(if proxy {
+            issue
+        } else {
+            TS_VERIFY.with_fix(
                 "Serve could not reach the gateway. Check the route target and gateway.log.",
-            )));
+            )
+        }));
     }
     if !status.is_success() {
-        let issue = if matches!(status.as_u16(), 401 | 403) {
+        let issue = if proxy {
+            issue
+        } else if matches!(status.as_u16(), 401 | 403) {
             TS_VERIFY.with_fix("The HTTPS request was refused. Check the tailnet access policy and Serve's forwarded identity.")
         } else {
             TS_VERIFY.with_fix("The HTTPS route did not return a build probe. Check that Serve points to this gateway's Unix socket.")
@@ -1041,12 +1075,12 @@ async fn request_probe(
             .context(RetryProbe)
             .context(timeout())
     })? {
-        ensure!(body.len().saturating_add(chunk.len()) <= 1024, TS_VERIFY);
+        ensure!(body.len().saturating_add(chunk.len()) <= 1024, issue);
         body.extend_from_slice(&chunk);
     }
-    let result: Value = serde_json::from_slice(&body).context(TS_VERIFY)?;
+    let result: Value = serde_json::from_slice(&body).context(issue)?;
     ensure!(result["id"].as_str() == Some(id) && result["nonce"].as_str() == Some(nonce),
-        TS_VERIFY.with_fix("The response did not prove it came from this gateway instance and frontend build. Check the Serve route target and restart the matching gateway build."));
+        issue.with_fix("The response did not prove it came from this gateway instance and frontend build. Check the upstream target and restart the matching gateway build."));
     Ok(())
 }
 
@@ -1057,13 +1091,62 @@ async fn configured_address_line(serve: &ServeAddressConfig, backend: &Path) -> 
     ))
 }
 
-pub async fn phone(config: &Config, manual_code: bool, setup_pane: bool) -> Result<()> {
+#[derive(Clone, Copy)]
+pub enum PhonePath {
+    Tailscale,
+    Proxy,
+}
+
+pub async fn phone(
+    config: &Config,
+    manual_code: bool,
+    setup_pane: bool,
+    path: Option<PhonePath>,
+) -> Result<()> {
     if !phone_interactive() {
         report_noninteractive_phone();
         return Ok(());
     }
     let mut input = io::stdin().lock();
     let mut output = io::stdout();
+    let configured_proxy = if matches!(path, Some(PhonePath::Tailscale)) {
+        None
+    } else {
+        proxy::load(&config.state)?
+    };
+    let path = match path {
+        Some(path) => path,
+        None if setup_pane || configured_proxy.is_some() => {
+            let tailscale = lookup_listener(&config.serve, &config.backend())
+                .await
+                .ok()
+                .flatten();
+            match (tailscale, &configured_proxy, setup_pane) {
+                (None, Some(_), false) => PhonePath::Proxy,
+                _ => {
+                    let answer = prompt(&mut input, &mut output, "Connection path: 1) Tailscale Serve  2) Custom domain (advanced)  [1/2, Enter cancels]: ")?;
+                    match answer.trim() {
+                        "1" => PhonePath::Tailscale,
+                        "2" => PhonePath::Proxy,
+                        "" => return Ok(()),
+                        _ => bail!("select 1 or 2"),
+                    }
+                }
+            }
+        }
+        None => PhonePath::Tailscale,
+    };
+    if matches!(path, PhonePath::Proxy) {
+        return phone_proxy(
+            config,
+            manual_code,
+            setup_pane,
+            configured_proxy,
+            &mut input,
+            &mut output,
+        )
+        .await;
+    }
     phone_with_io(
         config,
         manual_code,
@@ -1145,10 +1228,93 @@ async fn phone_with_io(
         return Err(err);
     }
     writeln!(output, "\nOpen {url} on a device connected to Tailscale. New devices need to pair unless you explicitly enabled Tailscale owner auto-auth.")?;
-    if manual_code {
-        return print_manual_code(config, output, &url).await;
+    show_pairing(config, manual_code, setup_pane, input, output, &url, "").await
+}
+
+async fn phone_proxy(
+    config: &Config,
+    manual_code: bool,
+    setup_pane: bool,
+    configured: Option<proxy::Setup>,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> Result<()> {
+    ensure!(config.dist.join("index.html").is_file(), FRONTEND);
+    let setup = match configured {
+        Some(setup) => setup,
+        None if !setup_pane => bail!(
+            "No proxy path is configured. Open Phone setup or run beardr-gateway proxy enable."
+        ),
+        None => {
+            writeln!(output, "Warning: {}", proxy::RISKS)?;
+            let value = prompt(input, output, "Public HTTPS origin (Enter cancels): ")?;
+            if value.trim().is_empty() {
+                return Ok(());
+            }
+            let setup = proxy::Setup::unix(proxy::Endpoint::parse(value.trim())?.origin);
+            if !proxy::confirm(&config.state, &setup, input, output)? {
+                writeln!(output, "Proxy settings were not changed.")?;
+                prompt(input, output, "Press Enter to close. ")?;
+                return Ok(());
+            }
+            start_phone_gateway(config).await?;
+            proxy::enable(config, &setup).await?;
+            setup
+        }
+    };
+    start_phone_gateway(config).await?;
+    ensure!(
+        proxy::status(config).await?.as_ref() == Some(&setup),
+        PROXY_LISTENER
+    );
+    writeln!(output, "Point your HTTPS reverse proxy at {} and preserve the public Host, request path and query. WebSocket upgrades must pass through.", setup.target(&config.state)?)?;
+    if let Some(message) = setup.access_warning(&config.state)? {
+        writeln!(output, "Warning: {message}")?;
     }
-    let secret = ask(config, &format!("qr {url}")).await?;
+    if setup_pane {
+        setup.write_examples(&config.state, output)?;
+        prompt(
+            input,
+            output,
+            "Press Enter when the upstream is configured to check the HTTPS route. ",
+        )?;
+    }
+    writeln!(output, "Checking the HTTPS route at {}.", setup.origin)?;
+    output.flush()?;
+    if let Err(error) = verify_proxy_url(&setup.origin, &config.dist, &config.control()).await {
+        writeln!(output, "The proxy listener remains configured. To turn it off, run beardr-gateway proxy disable.")?;
+        return Err(error);
+    }
+    writeln!(
+        output,
+        "\nOpen {}. Every device needs to pair.",
+        setup.origin
+    )?;
+    show_pairing(
+        config,
+        manual_code,
+        setup_pane,
+        input,
+        output,
+        &setup.origin,
+        "proxy-",
+    )
+    .await
+}
+
+async fn show_pairing(
+    config: &Config,
+    manual_code: bool,
+    setup_pane: bool,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+    url: &str,
+    prefix: &str,
+) -> Result<()> {
+    if manual_code {
+        return print_manual_code(config, output, url, prefix).await;
+    }
+    let secret = ask(config, &format!("{prefix}qr {url}")).await?;
     ensure!(
         crate::auth::qr_secret_well_formed(&secret),
         "gateway did not provide a QR secret"
@@ -1167,7 +1333,7 @@ async fn phone_with_io(
                 "Type code for manual entry, or press Enter to close and revoke this QR: ",
             )?;
             if answer.trim() == "code" {
-                print_manual_code(config, output, &url).await?;
+                print_manual_code(config, output, url, prefix).await?;
                 prompt(input, output, "Press Enter to close. ")?;
             }
         } else {
@@ -1192,8 +1358,13 @@ async fn phone_with_io(
     Ok(())
 }
 
-async fn print_manual_code(config: &Config, output: &mut impl Write, origin: &str) -> Result<()> {
-    let code = ask(config, &format!("code {origin}")).await?;
+async fn print_manual_code(
+    config: &Config,
+    output: &mut impl Write,
+    origin: &str,
+    prefix: &str,
+) -> Result<()> {
+    let code = ask(config, &format!("{prefix}code {origin}")).await?;
     ensure!(
         code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()),
         "gateway did not provide a manual entry code"

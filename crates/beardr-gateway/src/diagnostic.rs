@@ -7,9 +7,9 @@ use std::{
 
 use anyhow::{ensure, Context, Result};
 
-use crate::{host::Herdr, machines, plugin};
+use crate::{host::Herdr, machines, plugin, proxy};
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Issue {
     pub code: &'static str,
     fix: &'static str,
@@ -80,6 +80,18 @@ pub const TS_ROUTE: Issue = Issue::new(
 pub const TS_VERIFY: Issue = Issue::new(
     "tailscale_https_probe_failed",
     "Check Tailscale reachability, HTTPS certificates and the Serve route, then reopen beardr: Phone setup in herdr. In userspace-networking mode, the host may not be able to reach its own Tailscale IP.",
+);
+pub const PROXY_CONFIG: Issue = Issue::new(
+    "proxy_settings_invalid",
+    "Check the private gateway state and reconfigure the listener with beardr-gateway proxy enable.",
+);
+pub const PROXY_LISTENER: Issue = Issue::new(
+    "proxy_listener_unavailable",
+    "Check beardr-gateway proxy status and gateway.log. Verify that the upstream socket or loopback port can be bound.",
+);
+pub const PROXY_VERIFY: Issue = Issue::new(
+    "proxy_https_probe_failed",
+    "Check public DNS and the HTTPS certificate. Ensure the reverse proxy points to the reported upstream, preserves Host and query, and runs as the configured UID for Unix sockets.",
 );
 pub const FRONTEND: Issue = Issue::new(
     "frontend_build_missing",
@@ -310,6 +322,74 @@ pub(crate) async fn doctor_with(
         })(),
         MACHINES,
     );
+
+    let custom = state.as_ref().and_then(|state| match proxy::load(state) {
+        Ok(None) => {
+            writeln!(checks.output, "proxy_listener: disabled").unwrap();
+            None
+        }
+        result => checks
+            .report("proxy_settings", result, PROXY_CONFIG)
+            .flatten(),
+    });
+    if let (Some(setup), Some(state)) = (&custom, &state) {
+        let control = state.join("ctl.sock");
+        if let Some(target) = checks.report("proxy_upstream", setup.target(state), PROXY_CONFIG) {
+            writeln!(checks.output, "proxy_target: {} via {target}", setup.origin).unwrap();
+        }
+        if let Some(Some(warning)) = checks.report(
+            "proxy_socket_path",
+            setup.access_warning(state),
+            PROXY_CONFIG,
+        ) {
+            writeln!(checks.output, "proxy_socket_path: warning: {warning}").unwrap();
+        }
+        let ready = async {
+            ensure!(running.is_some(), GATEWAY);
+            ensure!(
+                proxy::status_at(&control).await?.as_ref() == Some(setup),
+                PROXY_LISTENER
+            );
+            Ok(())
+        }
+        .await;
+        if checks
+            .report("proxy_listener", ready, PROXY_LISTENER)
+            .is_some()
+        {
+            checks.report(
+                "proxy_https_probe",
+                async {
+                    plugin::verify_proxy_url(
+                        &setup.origin,
+                        dist.as_deref().context(FRONTEND)?,
+                        &control,
+                    )
+                    .await
+                }
+                .await,
+                PROXY_VERIFY,
+            );
+        }
+        // Tailscale is optional when this installation uses a custom domain.
+        // If a Serve route is also configured, diagnose it independently.
+        let have_serve = match plugin::ServeAddressConfig::load(&get) {
+            Ok(serve) => plugin::lookup_listener(&serve, &state.join("http.sock"))
+                .await
+                .ok()
+                .flatten()
+                .is_some(),
+            Err(_) => false,
+        };
+        if !have_serve {
+            writeln!(
+                checks.output,
+                "tailscale_serve: not detected (optional with a proxy path)"
+            )
+            .unwrap();
+            return checks;
+        }
+    }
 
     let serve = checks.report(
         "tailscale_settings",
