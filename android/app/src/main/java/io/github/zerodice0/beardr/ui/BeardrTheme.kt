@@ -107,11 +107,18 @@ internal fun Tap(modifier: Modifier = Modifier, enabled: Boolean = true, label: 
 
 @Composable
 internal fun Action(text: String, modifier: Modifier = Modifier, primary: Boolean = false, enabled: Boolean = true,
-    outline: Boolean = false, takeFocus: Boolean = true, label: String? = null, onClick: () -> Unit) {
+    outline: Boolean = false, takeFocus: Boolean = true, label: String? = null, destructive: Boolean = false,
+    onClick: () -> Unit) {
     Tap(modifier, enabled, label = label, takeFocus = takeFocus, onClick = onClick) { down ->
         val shape = RoundedCornerShape(6.dp)
-        val fill = when { primary && enabled -> Ink.mint; outline -> Color.Transparent; else -> Ink.key }
-        val fg = when { !enabled -> Ink.faint; primary -> Ink.screen; outline -> Ink.mint; else -> Ink.glyph }
+        val fill = when { primary && enabled && !destructive -> Ink.mint; outline -> Color.Transparent; else -> Ink.key }
+        val fg = when {
+            !enabled -> Ink.faint
+            destructive -> Ink.amber
+            primary -> Ink.screen
+            outline -> Ink.mint
+            else -> Ink.glyph
+        }
         Box(Modifier.matchParentSize().background(fill, shape).border(1.dp,
             when { down -> Color.White.copy(alpha = .24f); outline -> Ink.mint.copy(alpha = .40f); else -> Ink.edge }, shape))
         Copy(text, Modifier.padding(horizontal = 12.dp, vertical = 8.dp), color = fg,

@@ -170,7 +170,9 @@ class MainActivity : ComponentActivity() {
                 Heading(host.origin, 15)
                 Copy("호스트에서 이 기기의 등록을 해지하고, 이 앱에 저장한 자격을 삭제합니다.", color = Ink.dim)
                 Seam()
-                Action("삭제하고 다시 페어링", Modifier.fillMaxWidth(), primary = true, enabled = !removingHost) { forgetHost(host, true) }
+                Action("삭제하고 다시 페어링", Modifier.fillMaxWidth(), enabled = !removingHost, destructive = true) {
+                    forgetHost(host, true)
+                }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Action("취소", enabled = !removingHost) { dialog = null }
                     Action("삭제", enabled = !removingHost) { forgetHost(host, false) }
