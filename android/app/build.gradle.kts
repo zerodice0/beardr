@@ -36,12 +36,24 @@ val privacyPolicyLiteral = if (privacyPolicyUrl.isEmpty()) "\"\"" else {
 }
 
 // Play signs the distributed APKs. These credentials are only for signing the upload.
-val uploadStore = providers.environmentVariable("BEARDR_UPLOAD_STORE_FILE").orNull?.takeIf { it.isNotBlank() }
+val uploadStore = providers.environmentVariable("BEARDR_UPLOAD_STORE_FILE").orNull?.takeIf { it.isNotBlank() }?.let {
+    val store = File(it)
+    require(store.isAbsolute) { "BEARDR_UPLOAD_STORE_FILE must be an absolute path" }
+    val checkout = rootProject.projectDir.toPath().toRealPath().parent
+    require(!store.toPath().normalize().startsWith(checkout)) { "Keep the upload keystore outside the repository" }
+    require(store.isFile) { "BEARDR_UPLOAD_STORE_FILE must point to a keystore file" }
+    val resolved = store.toPath().toRealPath()
+    require(!resolved.startsWith(checkout)) { "Keep the upload keystore outside the repository" }
+    resolved.toFile()
+}
 val uploadPassword = providers.environmentVariable("BEARDR_UPLOAD_STORE_PASSWORD").orNull?.takeIf { it.isNotEmpty() }
 val uploadPasswordFile = providers.environmentVariable("BEARDR_UPLOAD_STORE_PASSWORD_FILE").orNull?.takeIf { it.isNotBlank() }
 require(uploadPassword == null || uploadPasswordFile == null) { "Configure only one upload password source" }
 require((uploadStore != null) == (uploadPassword != null || uploadPasswordFile != null)) {
     "Configure both the upload keystore and its password, or neither for an unsigned release"
+}
+require(uploadStore == null || privacyPolicyUrl.isNotEmpty()) {
+    "Set BEARDR_PRIVACY_POLICY_URL for builds signed with the upload key"
 }
 
 val firebaseConfigured = file("google-services.json").isFile
@@ -70,7 +82,7 @@ android {
         val password = uploadPassword ?: file(checkNotNull(uploadPasswordFile)).readText().trimEnd('\r', '\n')
         require(password.isNotEmpty()) { "The upload keystore password must not be empty" }
         val upload = signingConfigs.create("upload") {
-            storeFile = file(uploadStore)
+            storeFile = uploadStore
             storeType = "PKCS12"
             storePassword = password
             keyAlias = "beardr-upload"
@@ -121,14 +133,17 @@ dependencies {
 }
 
 val demoFixture = rootProject.file("../frontend/fixtures/herdr-0.9.5.json")
+val demoPanes = rootProject.file("../frontend/fixtures/demo-panes.json")
 val copyDemoFixture by tasks.registering(Sync::class) {
     from(demoFixture) { rename { "terminal-recording.json" } }
+    from(demoPanes)
     into(layout.buildDirectory.dir("generated/demo/demo"))
 }
 
 tasks.withType<Test>().configureEach {
-    inputs.file(demoFixture).withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.files(demoFixture, demoPanes).withPathSensitivity(PathSensitivity.RELATIVE)
     systemProperty("beardr.demoFixture", demoFixture.absolutePath)
+    systemProperty("beardr.demoPanes", demoPanes.absolutePath)
     val linkCases = rootProject.file("../frontend/tests/fixtures/link-compare-cases.json")
     inputs.file(linkCases).withPathSensitivity(PathSensitivity.RELATIVE)
     systemProperty("beardr.linkCompareCases", linkCases.absolutePath)

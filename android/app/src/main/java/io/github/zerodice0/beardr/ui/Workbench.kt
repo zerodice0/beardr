@@ -1,11 +1,7 @@
 package io.github.zerodice0.beardr.ui
 
 import android.content.res.Configuration
-import android.net.Uri
 import android.view.ViewGroup
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -50,7 +46,6 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -66,15 +61,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import io.github.zerodice0.beardr.connection.Pane
-import io.github.zerodice0.beardr.connection.Gateway
-import io.github.zerodice0.beardr.connection.GatewayFailure
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
-import java.io.ByteArrayOutputStream
-import java.io.IOException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -130,11 +116,14 @@ private fun StateGlyph(state: String) {
     }
 }
 
+internal data class ImageAttachment(val available: Boolean, val busy: Boolean, val message: String?, val pick: () -> Unit)
+internal val NoImageAttachment = ImageAttachment(false, false, null) {}
+
 @Composable
 internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: Pane?, previous: Pane?, panes: List<Pane>,
     drawer: Boolean, picking: Boolean, toggleDrawer: () -> Unit, closeDrawer: () -> Unit, openAgents: () -> Unit,
     closeAgents: () -> Unit, choose: (Pane) -> Unit, settings: (() -> Unit)?, notice: @Composable () -> Unit,
-    bindings: PiBindings, covered: Boolean, exitDemo: (() -> Unit)? = null) {
+    bindings: PiBindings, covered: Boolean, images: ImageAttachment = NoImageAttachment, exitDemo: (() -> Unit)? = null) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val rail = maxWidth >= 840.dp
         val wide = maxWidth >= 600.dp
@@ -161,7 +150,6 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
         val sendDpad: (String) -> Unit = { sendChord(it, false) }
         DpadBackHandler(dpadOpen) { dpadOpen = false }
         var readout by remember { mutableStateOf(false) }
-        val images = if (terminal is TerminalScreen) rememberImageAttachment(terminal, pane) else NoImageAttachment
         var lastFont by remember { mutableIntStateOf(keys.font) }
         LaunchedEffect(keys.font, terminal.gridFont) {
             readout = false
@@ -522,76 +510,6 @@ private fun KeyFace(name: String, wide: Boolean, enabled: Boolean, pressed: Bool
         } else Modifier).padding(horizontal = if (wide) 10.dp else 8.dp), contentAlignment = Alignment.Center) {
         Copy(name, size = 13, mono = name.all { it.code < 128 || it in "←↓↑→⇧⌫" },
             color = if (!enabled) Ink.faint else if (latched) Ink.mint else if (pressed) Ink.glyph else Ink.dim, lines = 1)
-    }
-}
-
-private data class ImageAttachment(val available: Boolean, val busy: Boolean, val message: String?, val pick: () -> Unit)
-private val NoImageAttachment = ImageAttachment(false, false, null) {}
-
-@Composable
-private fun rememberImageAttachment(terminal: TerminalScreen, pane: Pane?): ImageAttachment {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val selected by rememberUpdatedState(pane?.let { it.host to it.terminal })
-    var pickingFor by remember { mutableStateOf<Pair<String, String>?>(null) }
-    var workingFor by remember { mutableStateOf<Pair<String, String>?>(null) }
-    var message by remember { mutableStateOf<String?>(null) }
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        val target = pickingFor
-        pickingFor = null
-        if (uri != null && target != null && target == selected) {
-            workingFor = target
-            scope.launch {
-                message = "이미지를 올리는 중입니다."
-                try {
-                    val bytes = withContext(Dispatchers.IO) { readImage(context.contentResolver, uri) }
-                    // The picker can cover the activity, which intentionally detaches the terminal.
-                    // Wait for the same pane to regain a writer instead of sending to a different pane.
-                    val upload = withTimeoutOrNull(7000) {
-                        snapshotFlow { selected == target && terminal.canAttachImage }.first { it }
-                        terminal.imageTarget()
-                    } ?: throw IOException()
-                    val fallback = upload(bytes)
-                    if (selected == target) message = if (fallback)
-                        "게이트웨이 상태 폴더에 이미지를 저장하고 경로를 넣었습니다."
-                    else "입력 줄에 이미지 경로를 넣었습니다."
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failed: GatewayFailure) {
-                    if (selected == target) message = failed.guidance
-                } catch (_: Exception) {
-                    if (selected == target) message = "이미지를 첨부하지 못했습니다. 연결 상태를 확인하세요."
-                } finally {
-                    workingFor = null
-                    if (selected != target) message = null
-                }
-            }
-        }
-    }
-    LaunchedEffect(selected) { message = null }
-    LaunchedEffect(message, workingFor) {
-        if (message != null && workingFor == null) { delay(6000); message = null }
-    }
-    return ImageAttachment(terminal.canAttachImage, pickingFor != null || workingFor != null, message) {
-        if (terminal.canAttachImage && pickingFor == null && workingFor == null) {
-            pickingFor = selected
-            picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-        }
-    }
-}
-
-private fun readImage(resolver: android.content.ContentResolver, uri: Uri): ByteArray {
-    val source = resolver.openInputStream(uri) ?: throw IOException()
-    return source.use {
-        val output = ByteArrayOutputStream()
-        val block = ByteArray(8192)
-        while (true) {
-            val count = source.read(block)
-            if (count < 0) break
-            if (output.size() + count > Gateway.MAX_IMAGE_BYTES) throw GatewayFailure("image_too_large", "이미지는 32 MiB 이하만 보낼 수 있습니다.")
-            output.write(block, 0, count)
-        }
-        output.toByteArray()
     }
 }
 

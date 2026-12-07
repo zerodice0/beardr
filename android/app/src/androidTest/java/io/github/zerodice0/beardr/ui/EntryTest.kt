@@ -43,6 +43,26 @@ class EntryTest {
         ui.onNodeWithText("보낼 수 없음").assertExists()
     }
 
+    @Test fun privacyPolicyRowIsShownOnlyWhenConfigured() {
+        val showPolicy = androidx.compose.runtime.mutableStateOf(false)
+        var opened = false
+        ui.setContent {
+            BeardrTheme {
+                val context = LocalContext.current
+                SettingsScreen(remember(context) { KeyPreferences(context) }, null, false, CrashConsent.OFF,
+                    {}, {}, {}, {}, {}, false, "", {}, PiBindings(emptyMap()), "", null, false,
+                    false, emptyMap(), emptyList(), false, { _, _ -> },
+                    privacyPolicy = if (showPolicy.value) ({ opened = true }) else null)
+            }
+        }
+        ui.onNodeWithText("개인정보처리방침").assertDoesNotExist()
+        ui.runOnIdle { showPolicy.value = true }
+        ui.onNodeWithText("개인정보처리방침").performScrollTo().performClick()
+        ui.runOnIdle { assertEquals(true, opened) }
+        ui.runOnIdle { showPolicy.value = false }
+        ui.onNodeWithText("개인정보처리방침").assertDoesNotExist()
+    }
+
     @Test fun nativeCrashConsentRequiresSeparateChoice() {
         var chosen: CrashConsent? = null
         ui.setContent { BeardrTheme { FirstConsent(true) { chosen = it } } }

@@ -1,21 +1,17 @@
 package io.github.zerodice0.beardr
 
-import android.content.ClipData
-import android.content.ClipDescription
-import android.content.ClipboardManager
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
-import android.os.Build
-import android.os.PersistableBundle
 import android.view.View
 import android.widget.Button
 import android.widget.FrameLayout
 import kotlin.math.floor
 import kotlin.math.roundToInt
 
-internal class TerminalTouchSelection(private val parent: FrameLayout, private val surface: TerminalSurface) {
+internal class TerminalTouchSelection(private val parent: FrameLayout, private val surface: TerminalSurface,
+    private val onCopy: ((String) -> Unit)?) {
     private val context = parent.context
     private val density = context.resources.displayMetrics.density
     private fun dp(value: Int) = (value * density).roundToInt()
@@ -54,13 +50,7 @@ internal class TerminalTouchSelection(private val parent: FrameLayout, private v
         setOnClickListener {
             val text = copiedText
             clear()
-            if (text.isNotEmpty()) {
-                val clip = ClipData.newPlainText("터미널 텍스트", text)
-                if (Build.VERSION.SDK_INT >= 33) clip.description.extras = PersistableBundle().apply {
-                    putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
-                }
-                context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(clip)
-            }
+            if (text.isNotEmpty()) onCopy?.invoke(text)
         }
     }
 

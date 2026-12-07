@@ -150,7 +150,15 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (route == Route.DEMO) return // External launches cannot turn demo playback into a real connection.
+        if (route == Route.DEMO) {
+            // Keep the latest external request in memory without opening it during playback.
+            if (intent.action == Intent.ACTION_VIEW || intent.action == AndroidPush.TAP) pendingLaunch = intent
+            return
+        }
+        handleLaunch(intent)
+    }
+
+    private fun handleLaunch(intent: Intent) {
         if (route == Route.FIRST) pendingLaunch = intent
         else if (route == Route.LOADING) boot(intent)
         else {
@@ -351,6 +359,17 @@ class MainActivity : ComponentActivity() {
     private fun showDemo() {
         launchTask?.cancel()
         navigate(Route.DEMO)
+    }
+
+    private fun exitDemo() {
+        navigate(Route.ADD)
+        if (resumed) {
+            terminal.foreground()
+            resumeLiveTerminal()
+        }
+        val launch = pendingLaunch
+        pendingLaunch = null
+        launch?.let(::handleLaunch)
     }
 
     private fun requireLanSupport(host: HostIdentity): Boolean {
@@ -570,7 +589,7 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun Content() {
         if (route == Route.DEMO) {
-            DemoScreen(resumed) { navigate(Route.ADD) }
+            DemoScreen(resumed, ::exitDemo)
             return
         }
         BackHandler(route != Route.HOSTS || settings || dialog != null, ::back)
@@ -632,7 +651,7 @@ class MainActivity : ComponentActivity() {
                         if (drawer) refreshPanes()
                     }, closeDrawer = { drawer = false }, openAgents = { terminal.closeEditor(); agentPicker = true; refreshPanes() },
                     closeAgents = { agentPicker = false }, choose = { showTerminal(it) }, settings = ::showSettings, notice = showNotice,
-                    bindings = bindings, covered = settings || dialog != null)
+                    bindings = bindings, covered = settings || dialog != null, images = rememberImageAttachment(terminal, selected))
             }
             if (settings) Box(Modifier.fillMaxSize().background(Ink.bezel)) {
                 // Shield otherwise empty areas without consuming the page's own gestures.
@@ -667,12 +686,15 @@ class MainActivity : ComponentActivity() {
     override fun onPause() { resumed = false; if (route != Route.DEMO) terminal.pause(); super.onPause() }
     override fun onResume() {
         super.onResume()
-        if (route != Route.DEMO) {
-            terminal.resume()
-            pushPermitted = push.permitted()
-        }
+        if (route != Route.DEMO) resumeLiveTerminal()
         resumed = true
     }
+
+    private fun resumeLiveTerminal() {
+        terminal.resume()
+        pushPermitted = push.permitted()
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         if (route != Route.DEMO) terminal.configurationChanged()

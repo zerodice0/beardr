@@ -267,7 +267,7 @@ internal class AndroidPush private constructor(private val context: Context) {
     companion object {
         private const val CHANNEL = "beardr-pane"
         private const val JOB = 0x626561
-        private const val TAP = "io.github.zerodice0.beardr.PUSH_TAP"
+        internal const val TAP = "io.github.zerodice0.beardr.PUSH_TAP"
         private fun now() = System.currentTimeMillis() / 1000
         @SuppressLint("StaticFieldLeak") // Holds the application context, not an activity.
         @Volatile private var instance: AndroidPush? = null

@@ -32,7 +32,7 @@ import kotlin.math.roundToInt
 internal class TerminalInputView(context: Context, private val surface: TerminalSurface, private val onText: (String) -> Unit,
     private val onKeys: (String) -> Unit, private val onScroll: (Int, Int, Int) -> Unit,
     private val onPinch: (Int?) -> Unit, private val onFont: (Int) -> Unit, private val onInteract: () -> Unit,
-    private val onLink: (TerminalLink) -> Unit) : FrameLayout(context) {
+    private val onLink: (TerminalLink) -> Unit, private val onCopy: ((String) -> Unit)? = null) : FrameLayout(context) {
     private val imm = context.getSystemService(InputMethodManager::class.java)
     private val preedit = TextView(context).apply {
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
@@ -43,7 +43,7 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
     }
     private var connection: TerminalConnection? = null
     private var cursor = intArrayOf(-1, -1, 0, 0)
-    private val selection = TerminalTouchSelection(this, surface)
+    private val selection = TerminalTouchSelection(this, surface, onCopy)
     var cellSize = intArrayOf(1, 1)
         set(value) {
             if (!field.contentEquals(value)) selection.clear()
@@ -143,7 +143,7 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
                     tap = next
                     readLink(startX, startY) { next.firstLink = it }
                 }
-                postDelayed(hold, 500)
+                if (onCopy != null) postDelayed(hold, 500)
             }
             MotionEvent.ACTION_MOVE -> {
                 lastX = event.x; lastY = event.y

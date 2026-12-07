@@ -1,0 +1,195 @@
+{
+  "panes": [
+    {
+      "host": {
+        "id": "local",
+        "label": "lab",
+        "platform": "linux"
+      },
+      "workspace": {
+        "id": "beardr",
+        "label": "beardr",
+        "number": 1,
+        "agentStatus": "working",
+        "repoName": "beardr"
+      },
+      "tab": {
+        "id": "dev",
+        "label": "개발",
+        "number": 1
+      },
+      "paneId": "p1",
+      "terminalId": "vt-p1",
+      "label": "🟧 [메인] orange-beaver",
+      "agent": "pi",
+      "agentName": "🟧 [메인] orange-beaver",
+      "agentStatus": "working",
+      "stateChangeSeq": 8,
+      "summary": "상단 바와 pane 목록을 herdr 사이드바처럼 다시 그리는 중",
+      "color": "orange"
+    },
+    {
+      "host": {
+        "id": "local",
+        "label": "lab",
+        "platform": "linux"
+      },
+      "workspace": {
+        "id": "beardr",
+        "label": "beardr",
+        "number": 1,
+        "agentStatus": "working",
+        "repoName": "beardr"
+      },
+      "tab": {
+        "id": "dev",
+        "label": "개발",
+        "number": 1
+      },
+      "paneId": "p2",
+      "terminalId": "vt-p2",
+      "label": "셸"
+    },
+    {
+      "host": {
+        "id": "local",
+        "label": "lab",
+        "platform": "linux"
+      },
+      "workspace": {
+        "id": "beardr",
+        "label": "beardr",
+        "number": 1,
+        "agentStatus": "working",
+        "repoName": "beardr"
+      },
+      "tab": {
+        "id": "agents",
+        "label": "2",
+        "number": 2
+      },
+      "paneId": "p3",
+      "terminalId": "vt-p3",
+      "label": "Claude Code",
+      "agent": "claude",
+      "agentName": "Claude Code",
+      "agentStatus": "done",
+      "stateChangeSeq": 6,
+      "summary": "시험 47개 통과",
+      "color": "blue"
+    },
+    {
+      "host": {
+        "id": "local",
+        "label": "lab",
+        "platform": "linux"
+      },
+      "workspace": {
+        "id": "beardr",
+        "label": "beardr",
+        "number": 1,
+        "agentStatus": "working",
+        "repoName": "beardr"
+      },
+      "tab": {
+        "id": "agents",
+        "label": "2",
+        "number": 2
+      },
+      "paneId": "p4",
+      "terminalId": "vt-p4",
+      "label": "Codex",
+      "agent": "codex",
+      "agentName": "Codex",
+      "agentStatus": "blocked",
+      "stateChangeSeq": 7,
+      "summary": "명령 실행 승인을 기다립니다",
+      "color": "green"
+    },
+    {
+      "host": {
+        "id": "review",
+        "label": "review",
+        "platform": "macos"
+      },
+      "workspace": {
+        "id": "bindings",
+        "label": "키 설정",
+        "number": 2,
+        "agentStatus": "idle"
+      },
+      "tab": {
+        "id": "pi",
+        "label": "1",
+        "number": 1
+      },
+      "paneId": "p1",
+      "terminalId": "vt-p1",
+      "label": "pi · 키 변경",
+      "agent": "pi",
+      "agentName": "pi · 키 변경",
+      "agentStatus": "idle",
+      "summary": "키 설정을 바꾼 호스트"
+    },
+    {
+      "host": {
+        "id": "quiet",
+        "label": "quiet",
+        "platform": "linux"
+      },
+      "workspace": {
+        "id": "bindings",
+        "label": "키 설정",
+        "number": 2,
+        "agentStatus": "idle"
+      },
+      "tab": {
+        "id": "pi",
+        "label": "1",
+        "number": 1
+      },
+      "paneId": "p1",
+      "terminalId": "vt-p1",
+      "label": "pi · 빈 목록",
+      "agent": "pi",
+      "agentName": "pi · 빈 목록",
+      "agentStatus": "idle"
+    },
+    {
+      "host": {
+        "id": "wsl",
+        "label": "wsl",
+        "platform": "wsl"
+      },
+      "workspace": {
+        "id": "bindings",
+        "label": "키 설정",
+        "number": 2,
+        "agentStatus": "idle"
+      },
+      "tab": {
+        "id": "pi",
+        "label": "1",
+        "number": 1
+      },
+      "paneId": "p1",
+      "terminalId": "vt-p1",
+      "label": "pi · WSL",
+      "agent": "pi",
+      "agentName": "pi · WSL",
+      "agentStatus": "working",
+      "summary": "WSL 기본 키로 응답 생성 중"
+    }
+  ],
+  "bindings": {
+    "review": {
+      "app.thinking.cycle": [
+        "ctrl+shift+x",
+        "shift+tab"
+      ]
+    },
+    "quiet": {
+      "app.thinking.cycle": []
+    }
+  }
+}

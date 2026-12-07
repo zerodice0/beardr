@@ -19,7 +19,7 @@ Gradle은 `build-native.sh`를 실행한다. 이 스크립트는 고정 커밋�
 
 - `BEARDR_UPLOAD_STORE_FILE`: 저장소 밖 PKCS#12 키스토어의 절대 경로. 키 별칭은 `beardr-upload`다.
 - `BEARDR_UPLOAD_STORE_PASSWORD_FILE`: 비밀번호 한 줄을 보관한 파일의 절대 경로. 대신 `BEARDR_UPLOAD_STORE_PASSWORD` 환경 변수를 쓸 수 있다. 키와 키스토어 비밀번호는 같다.
-- `BEARDR_PRIVACY_POLICY_URL`: 공개 HTTPS 개인정보처리방침 주소. 환경 변수나 같은 이름의 Gradle 속성으로 지정한다. 비우면 설정에서 항목을 숨기므로 Play 제출 빌드에는 반드시 지정한다.
+- `BEARDR_PRIVACY_POLICY_URL`: 공개 HTTPS 개인정보처리방침 주소. 환경 변수나 같은 이름의 Gradle 속성으로 지정한다. 서명하지 않는 빌드에서는 비우면 설정에서 항목을 숨긴다. 업로드 키로 서명하는 빌드에서는 비어 있으면 빌드가 실패한다.
 
 키와 비밀번호는 저장소와 로그에 넣지 않는다. 키를 보관하는 디렉터리는 `0700`, 키스토어와 비밀번호 파일은 `0600`으로 두고, 별도 안전한 위치에 암호화해 백업한다.
 

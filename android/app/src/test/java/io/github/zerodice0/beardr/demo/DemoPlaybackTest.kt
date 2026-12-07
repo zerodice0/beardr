@@ -10,9 +10,21 @@ import org.junit.Test
 class DemoPlaybackTest {
     private val fixture = File(requireNotNull(System.getProperty("beardr.demoFixture"))).readText()
 
+    private val catalog = DemoCatalog(File(requireNotNull(System.getProperty("beardr.demoPanes"))).readText())
+    private val demoPanes = catalog.panes
+
+    @Test fun loadsTheSharedPaneMetadataAndKeybindings() {
+        assertEquals(listOf("local/p1", "local/p2", "local/p3", "local/p4", "review/p1", "quiet/p1", "wsl/p1"),
+            demoPanes.map { "${it.host}/${it.id}" })
+        assertEquals(listOf("linux", "macos", "linux", "wsl"), demoPanes.map { it.host to it.hostPlatform }.distinct().map { it.second })
+        assertEquals(listOf("ctrl+shift+x", "shift+tab"), catalog.bindings("review")["app.thinking.cycle"])
+        assertEquals(emptyList<String>(), catalog.bindings("quiet")["app.thinking.cycle"])
+        assertTrue(catalog.bindings("local").isEmpty())
+    }
+
     @Test fun replaysTheWebRecordingForEachSyntheticPane() {
         val frames = mutableListOf<Pair<ByteArray, Boolean>>()
-        val demo = DemoPlayback(fixture) { bytes, snapshot -> frames += bytes to snapshot }
+        val demo = DemoPlayback(fixture, catalog) { bytes, snapshot -> frames += bytes to snapshot }
         val vt = Base64.getDecoder().decode(JSONObject(fixture).getString("attachBase64"))
         assertEquals(setOf("local", "review", "quiet", "wsl"), demoPanes.map { it.host }.toSet())
         assertEquals(setOf("working", "", "done", "blocked", "idle"), demoPanes.map { it.agentStatus }.toSet())
@@ -28,7 +40,7 @@ class DemoPlaybackTest {
 
     @Test fun echoesSafeTextAndKeysOnlyWhileTheDemoIsOpen() {
         val frames = mutableListOf<String>()
-        val demo = DemoPlayback(fixture) { bytes, snapshot -> if (!snapshot) frames += bytes.decodeToString() }
+        val demo = DemoPlayback(fixture, catalog) { bytes, snapshot -> if (!snapshot) frames += bytes.decodeToString() }
         demo.text("ignored")
         demo.select(demoPanes.first())
         demo.text("\u001b[?25;1R")
@@ -44,21 +56,25 @@ class DemoPlaybackTest {
     @Test fun demoClassesHaveNoDirectDependencyOnLiveServicesOrPersistence() {
         val source = requireNotNull(DemoPlayback::class.java.protectionDomain?.codeSource)
         val root = File(source.location.toURI())
-        val pkg = "io/github/zerodice0/beardr/demo/"
+        val pkg = "io/github/zerodice0/beardr/"
+        val shared = setOf("ui/WorkbenchKt", "ui/WorkbenchTerminal", "TerminalInputView", "TerminalTouchSelection")
+        fun checked(name: String): Boolean = name.startsWith(pkg) && name.endsWith(".class") &&
+            (name.startsWith("${pkg}demo/") || name.removePrefix(pkg).substringBefore('$').removeSuffix(".class") in shared)
         val classes = if (root.isDirectory) {
-            root.resolve(pkg).walkTopDown().filter { it.extension == "class" }
-                .associate { it.name to it.readText(Charsets.ISO_8859_1) }
+            root.resolve(pkg).walkTopDown().filter { checked(it.relativeTo(root).invariantSeparatorsPath) }
+                .associate { it.relativeTo(root).invariantSeparatorsPath to it.readText(Charsets.ISO_8859_1) }
         } else JarFile(root).use { jar ->
-            jar.entries().asSequence().filter { it.name.startsWith(pkg) && it.name.endsWith(".class") }.associate {
-                it.name.removePrefix(pkg) to jar.getInputStream(it).bufferedReader(Charsets.ISO_8859_1).use { reader -> reader.readText() }
+            jar.entries().asSequence().filter { checked(it.name) }.associate {
+                it.name to jar.getInputStream(it).bufferedReader(Charsets.ISO_8859_1).use { reader -> reader.readText() }
             }
         }
-        assertTrue("Demo screen is included in the boundary check", "DemoScreenKt.class" in classes)
+        for (name in shared + "demo/DemoScreenKt") assertTrue("Missing $name in the boundary check", "$pkg$name.class" in classes)
         val forbidden = listOf("okhttp3/", "java/net/", "javax/net/", "java/security/KeyStore", "AndroidKeyStore",
-            "beardr/connection/Gateway", "beardr/connection/TerminalConnection", "beardr/push/", "beardr/storage/",
+            "beardr/connection/Gateway", "beardr/push/", "beardr/storage/", "beardr/ui/LiveImageAttachmentKt",
+            "beardr/TerminalClipboardKt", "android/content/ClipboardManager", "setPrimaryClip",
             "getSharedPreferences", "getFilesDir", "getNoBackupFilesDir", "startActivity")
         for ((name, classData) in classes) {
-            for (dependency in forbidden) assertFalse("$name references $dependency", dependency in classData)
+            for (dependency in if (name.startsWith("${pkg}demo/")) forbidden + "beardr/connection/TerminalConnection" else forbidden) assertFalse("$name references $dependency", dependency in classData)
         }
     }
 }

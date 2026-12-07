@@ -66,14 +66,14 @@ internal fun DemoScreen(resumed: Boolean, exit: () -> Unit) {
     DisposableEffect(terminal) { onDispose(terminal::close) }
     Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom))
         .imePadding()) {
-        Workbench(terminal, keys, terminal.pane, previous, demoPanes, drawer, picking,
+        Workbench(terminal, keys, terminal.pane, previous, terminal.catalog.panes, drawer, picking,
             toggleDrawer = { terminal.input.closeEditor(); drawer = !drawer }, closeDrawer = { drawer = false },
             openAgents = { terminal.input.closeEditor(); picking = true }, closeAgents = { picking = false },
             choose = { pane ->
                 if (pane != terminal.pane) { previous = terminal.pane; terminal.select(pane) }
                 drawer = false
                 picking = false
-            }, settings = null, notice = {}, bindings = PiBindings(demoBindings(terminal.pane.host)), covered = false,
+            }, settings = null, notice = {}, bindings = PiBindings(terminal.catalog.bindings(terminal.pane.host)), covered = false,
             exitDemo = ::close)
     }
 }
@@ -88,7 +88,8 @@ private class DemoKeys : WorkbenchKeys {
 }
 
 private class DemoTerminal(context: Context, keys: DemoKeys) : WorkbenchTerminal {
-    var pane by mutableStateOf(demoPanes.first())
+    val catalog = DemoCatalog(context.assets.open("demo/demo-panes.json").bufferedReader().use { it.readText() })
+    var pane by mutableStateOf(catalog.panes.first())
         private set
     override var status by mutableStateOf(TerminalStatus("demo_loading", "녹화 화면을 여는 중", false))
         private set
@@ -103,7 +104,7 @@ private class DemoTerminal(context: Context, keys: DemoKeys) : WorkbenchTerminal
     private var paused = false
     private var closed = false
     private val surface = TerminalSurface(context, ::resize, ::cursor, ::diagnostic, ::contextLost)
-    private val playback = DemoPlayback(context.assets.open("demo/terminal-recording.json").bufferedReader().use { it.readText() }) { bytes, snapshot ->
+    private val playback = DemoPlayback(context.assets.open("demo/terminal-recording.json").bufferedReader().use { it.readText() }, catalog) { bytes, snapshot ->
         surface.receive(surface.generation, bytes, snapshot) {}
     }
     override val input = TerminalInputView(context, surface, playback::text, playback::key, { _, _, _ -> },

@@ -3,6 +3,7 @@ package io.github.zerodice0.beardr.ui
 import android.app.Activity
 import androidx.compose.runtime.*
 import io.github.zerodice0.beardr.GraphicsResult
+import io.github.zerodice0.beardr.copyTerminalText
 import io.github.zerodice0.beardr.TerminalInputView
 import io.github.zerodice0.beardr.TerminalLink
 import io.github.zerodice0.beardr.TerminalSurface
@@ -102,7 +103,7 @@ internal class TerminalScreen(private val activity: Activity, private val record
                 }
             }, connection::graphicsContextLost)
             input = TerminalInputView(activity, surface, connection::text, connection::keys, connection::scroll,
-                { pinchFont = it }, setFont, connection::interact, onLink)
+                { pinchFont = it }, setFont, connection::interact, onLink) { copyTerminalText(activity, it) }
         }
         open = true
         status = TerminalStatus("ws_connecting", "연결 중", false)
