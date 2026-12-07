@@ -66,7 +66,11 @@ command = "io.github.zerodice0.beardr.phone"
 
 호스트의 **beardr: Phone setup**에서 `Same LAN (app only)`을 선택하고 표시된 사설 IPv4 주소 중 하나를 고르세요. 호스트 터미널에서는 실행 중인 게이트웨이에 `beardr-gateway lan enable <사설 IPv4> [--port <포트>]`로 적용할 수 있습니다. 기본 포트는 `8443`이며 두 방식 모두 `yes`로 확인해야 합니다. 같은 LAN의 다른 기기도 포트에 접근할 수 있습니다. 여러 IP에서 접속해 연결 한도를 채우면 휴대전화가 새로 연결하거나 재접속하지 못할 수 있습니다. 방화벽이나 Wi-Fi 단말 간 연결 차단도 연결을 막을 수 있습니다.
 
-확인과 페어링 정보 발급에는 `beardr-gateway lan status`, `beardr-gateway doctor`, `beardr-gateway phone --path lan`을 사용하세요. QR을 찍을 수 없다면 `phone --path lan --code`로 주소, TLS 공개키 지문, 6자리 코드를 표시하세요. `beardr-gateway lan disable`은 LAN 연결을 즉시 끊습니다. 게이트웨이가 재시작되거나 호스트의 인터페이스 또는 기본 경로가 바뀌면 LAN을 다시 켜기 전에 `yes`로 확인해야 합니다. 링크나 주소가 그대로인 Wi-Fi 로밍은 감지하지 못할 수 있으므로, 다른 네트워크로 옮기기 전에 LAN을 직접 끄세요. macOS에서 LAN을 끈 직후 같은 포트를 열지 못하면 잠시 기다렸다가 다시 시도하세요.
+게이트웨이를 다시 시작하면 저장된 사설 IPv4를 같은 인터페이스에서 사용하고, 넷마스크와 기본 게이트웨이의 IPv4·MAC 주소가 모두 같을 때만 기존 포트에서 LAN을 자동으로 다시 켭니다. 네트워크가 다르거나 확인할 수 없으면 꺼진 채로 두고, `lan status`, `doctor`, **Phone setup**의 LAN 화면에서 이유를 보여 줍니다.
+
+`beardr-gateway lan disable`은 LAN 연결을 즉시 끊고 재시작 때 쓸 설정도 지웁니다. 실행 중 네트워크 변경을 감지해 LAN을 끈 경우에도 다시 `yes`로 확인해야 합니다. 링크나 주소가 그대로인 Wi-Fi 로밍은 감지하지 못할 수 있으므로, 다른 네트워크로 옮기기 전에 LAN을 직접 끄세요. macOS에서 LAN을 끈 직후 같은 포트를 열지 못하면 잠시 기다렸다가 다시 시도하세요.
+
+앱 페어링 정보는 `beardr-gateway phone --path lan`으로 발급받으세요. QR을 찍을 수 없다면 `--code`를 붙여 주소, TLS 공개키 지문, 6자리 코드를 표시하세요.
 
 ### 원격 머신 공유
 
