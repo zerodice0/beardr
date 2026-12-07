@@ -1,5 +1,5 @@
 mod events;
-pub use events::Events;
+pub use events::{Event, Events, Watched};
 
 use std::{collections::BTreeSet, net::Ipv4Addr, time::Duration};
 
@@ -55,10 +55,13 @@ fn bound_interface(address: Ipv4Addr) -> Result<Option<Interface>> {
         {
             continue;
         }
-        let flags = entry.flags
-            & (InterfaceFlags::IFF_RUNNING
-                | InterfaceFlags::IFF_LOOPBACK
-                | InterfaceFlags::IFF_POINTOPOINT);
+        let watched_flags = InterfaceFlags::IFF_UP
+            | InterfaceFlags::IFF_RUNNING
+            | InterfaceFlags::IFF_LOOPBACK
+            | InterfaceFlags::IFF_POINTOPOINT;
+        #[cfg(target_os = "linux")]
+        let watched_flags = watched_flags | InterfaceFlags::IFF_LOWER_UP;
+        let flags = entry.flags & watched_flags;
         let index = if_nametoindex(entry.interface_name.as_str())?;
         found.insert(Interface {
             name: entry.interface_name,
@@ -80,6 +83,12 @@ fn bound_interface(address: Ipv4Addr) -> Result<Option<Interface>> {
 pub struct Snapshot {
     interface: Interface,
     default_routes: BTreeSet<(String, String)>,
+}
+
+impl Snapshot {
+    pub fn watched(&self, address: Ipv4Addr) -> Watched {
+        Watched::new(self.interface.index, address, self.interface.flags as u32)
+    }
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -176,7 +185,7 @@ pub(super) async fn monitor<E, S>(
     mut snapshot: impl FnMut() -> S,
 ) -> OffReason
 where
-    E: std::future::Future<Output = Result<()>>,
+    E: std::future::Future<Output = Result<Event>>,
     S: std::future::Future<Output = Result<Option<Snapshot>>>,
 {
     let mut checks = tokio::time::interval(CHECK_INTERVAL);
@@ -185,7 +194,8 @@ where
         let recheck = tokio::select! {
             biased;
             event = event() => match event {
-                Ok(()) => true,
+                Ok(Event::Recheck) => true,
+                Ok(Event::Disconnected) => return OffReason::NetworkChanged,
                 Err(_) => return OffReason::NetworkUnknown,
             },
             _ = checks.tick() => false,
@@ -198,7 +208,11 @@ where
                 tokio::select! {
                     biased;
                     _ = &mut deadline => break,
-                    event = event() => if event.is_err() { return OffReason::NetworkUnknown; },
+                    event = event() => match event {
+                        Ok(Event::Recheck) => (),
+                        Ok(Event::Disconnected) => return OffReason::NetworkChanged,
+                        Err(_) => return OffReason::NetworkUnknown,
+                    },
                 }
             }
             checks.reset();

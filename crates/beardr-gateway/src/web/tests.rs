@@ -3461,7 +3461,7 @@ mod signed_app {
     }
 
     #[tokio::test]
-    async fn lan_terminates_websockets_on_disable_monitor_failure_and_panic() {
+    async fn lan_terminates_websockets_on_disable_disconnect_monitor_failure_and_panic() {
         use crate::lan::{self, tests as lan_test};
         let dir = tempfile::tempdir().unwrap();
         let app = app(dir.path(), dir.path().join("herdr.sock"));
@@ -3476,6 +3476,7 @@ mod signed_app {
             None,
             Some(lan_test::Event::Failure),
             Some(lan_test::Event::Panic),
+            Some(lan_test::Event::Disconnected),
         ]
         .into_iter()
         .enumerate()
@@ -3521,6 +3522,10 @@ mod signed_app {
                 );
             }
             if let Some(trigger) = trigger {
+                // Begin a recheck burst, then observe a disconnect without changing the snapshot.
+                if matches!(trigger, lan_test::Event::Disconnected) {
+                    network.events.send(lan_test::Event::Notification).unwrap();
+                }
                 network.events.send(trigger).unwrap();
             } else {
                 assert_eq!(crate::ask_at(&ctl, "lan-disable").await.unwrap(), "ok");
@@ -3542,7 +3547,8 @@ mod signed_app {
                         assert!(match step {
                             0 => matches!(reason, lan::OffReason::Disabled),
                             1 => matches!(reason, lan::OffReason::NetworkUnknown),
-                            _ => matches!(reason, lan::OffReason::ListenerFailed),
+                            2 => matches!(reason, lan::OffReason::ListenerFailed),
+                            _ => matches!(reason, lan::OffReason::NetworkChanged),
                         });
                         break;
                     }

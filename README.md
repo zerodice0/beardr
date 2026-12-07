@@ -64,9 +64,9 @@ command = "io.github.zerodice0.beardr.phone"
 
 게이트웨이는 같은 LAN에 있는 기기용 접속 경로를 제공하지만, 현재 Android 앱에는 이 경로가 아직 연결되지 않았습니다. 브라우저도 이 주소를 사용할 수 없습니다.
 
-호스트의 **beardr: Phone setup**에서 `Same LAN (app only)`을 선택하고 표시된 사설 IPv4 주소 중 하나를 고르세요. 호스트 터미널에서는 실행 중인 게이트웨이에 `beardr-gateway lan enable <사설 IPv4> [--port <포트>]`로 적용할 수 있습니다. 기본 포트는 `8443`이며 두 방식 모두 `yes`로 확인해야 합니다. 같은 LAN의 다른 기기도 포트에 접근할 수 있으며 방화벽이나 Wi-Fi 단말 간 연결 차단으로 휴대전화가 연결하지 못할 수도 있습니다.
+호스트의 **beardr: Phone setup**에서 `Same LAN (app only)`을 선택하고 표시된 사설 IPv4 주소 중 하나를 고르세요. 호스트 터미널에서는 실행 중인 게이트웨이에 `beardr-gateway lan enable <사설 IPv4> [--port <포트>]`로 적용할 수 있습니다. 기본 포트는 `8443`이며 두 방식 모두 `yes`로 확인해야 합니다. 같은 LAN의 다른 기기도 포트에 접근할 수 있습니다. 여러 IP에서 접속해 연결 한도를 채우면 휴대전화가 새로 연결하거나 재접속하지 못할 수 있습니다. 방화벽이나 Wi-Fi 단말 간 연결 차단도 연결을 막을 수 있습니다.
 
-확인과 페어링 정보 발급에는 `beardr-gateway lan status`, `beardr-gateway doctor`, `beardr-gateway phone --path lan`을 사용하세요. QR을 찍을 수 없다면 `phone --path lan --code`로 주소, TLS 공개키 지문, 6자리 코드를 표시하세요. `beardr-gateway lan disable`은 LAN 연결을 즉시 끊습니다. 게이트웨이가 재시작되거나 호스트의 인터페이스 또는 기본 경로가 바뀌면 LAN을 다시 켜기 전에 `yes`로 확인해야 합니다.
+확인과 페어링 정보 발급에는 `beardr-gateway lan status`, `beardr-gateway doctor`, `beardr-gateway phone --path lan`을 사용하세요. QR을 찍을 수 없다면 `phone --path lan --code`로 주소, TLS 공개키 지문, 6자리 코드를 표시하세요. `beardr-gateway lan disable`은 LAN 연결을 즉시 끊습니다. 게이트웨이가 재시작되거나 호스트의 인터페이스 또는 기본 경로가 바뀌면 LAN을 다시 켜기 전에 `yes`로 확인해야 합니다. 링크나 주소가 그대로인 Wi-Fi 로밍은 감지하지 못할 수 있으므로, 다른 네트워크로 옮기기 전에 LAN을 직접 끄세요. macOS에서 LAN을 끈 직후 같은 포트를 열지 못하면 잠시 기다렸다가 다시 시도하세요.
 
 ### 원격 머신 공유
 

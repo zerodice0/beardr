@@ -29,7 +29,7 @@ use tokio_rustls::TlsAcceptor;
 use crate::{auth::PathKind, proxy, web, App, Config};
 
 pub const DEFAULT_PORT: u16 = 8443;
-pub const RISK: &str = "Other devices on this LAN can reach the port. The phone must be on the same network, and the host firewall or Wi-Fi client isolation can block the connection.";
+pub const RISK: &str = "Other devices on this LAN can reach the port. The phone must be on the same network, and the host firewall or Wi-Fi client isolation can block the connection. Devices using many LAN addresses can fill the shared connection limit and prevent the phone from connecting or reconnecting.";
 const MAX_CONNECTIONS_PER_IP: usize = 8;
 const RENEW_INTERVAL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const USAGE: &str =
@@ -217,9 +217,9 @@ async fn start(app: &Arc<App>, address: SocketAddrV4) -> Result<Endpoint> {
     start_monitored(
         app,
         address,
-        move || {
+        move |watched| {
             let events = events.clone();
-            async move { events.changed().await }
+            async move { events.changed(watched).await }
         },
         move || network::snapshot(*address.ip()),
     )
@@ -229,18 +229,38 @@ async fn start(app: &Arc<App>, address: SocketAddrV4) -> Result<Endpoint> {
 async fn start_monitored<E, S>(
     app: &Arc<App>,
     address: SocketAddrV4,
-    event: impl FnMut() -> E + Send + 'static,
+    mut event: impl FnMut(network::Watched) -> E + Send + 'static,
     mut snapshot: impl FnMut() -> S + Send + 'static,
 ) -> Result<Endpoint>
 where
-    E: Future<Output = Result<()>> + Send + 'static,
+    E: Future<Output = Result<network::Event>> + Send + 'static,
     S: Future<Output = Result<Option<network::Snapshot>>> + Send + 'static,
 {
     let initial = snapshot()
         .await
         .context(crate::diagnostic::LAN_NETWORK)?
         .context("LAN address is not assigned to an active interface")?;
-    launch(app, address, network::monitor(initial, event, snapshot))
+    let watched = initial.watched(*address.ip());
+    launch(
+        app,
+        address,
+        network::monitor(initial, move || event(watched), snapshot),
+    )
+}
+
+fn bind_error(address: SocketAddrV4, kind: io::ErrorKind) -> String {
+    let mut message = format!("could not bind {address}");
+    if kind == io::ErrorKind::AddrInUse {
+        #[cfg(target_os = "macos")]
+        message.push_str(
+            "; if you just disabled LAN, wait a short while and try again on the same port",
+        );
+        message.push_str(&format!(
+            "; if the port remains in use, run `beardr-gateway lan enable {} --port <unused-port>`",
+            address.ip()
+        ));
+    }
+    message
 }
 
 fn launch(
@@ -260,8 +280,9 @@ fn launch(
     // On BSD, SO_REUSEADDR can overlap another process's wildcard listener.
     #[cfg(target_os = "linux")]
     socket.set_reuseaddr(true)?;
-    socket.bind(address.into()).with_context(|| {
-        format!("could not bind {address}; if the port is in use, run `beardr-gateway lan enable {} --port <unused-port>`", address.ip())
+    socket.bind(address.into()).map_err(|error| {
+        let message = bind_error(address, error.kind());
+        anyhow::Error::new(error).context(message)
     })?;
     let listener = socket.listen(proxy::MAX_CONNECTIONS as u32)?;
     let std::net::SocketAddr::V4(address) = listener.local_addr()? else {
@@ -269,11 +290,11 @@ fn launch(
     };
     let (endpoint, tls) = tls::server(address, &key)?;
     let (stop, stopped) = watch::channel(());
+    // Capture before spawn so even abort before the task's first poll signals stop.
     let guard = TaskStop(stop.clone());
     let app = app.clone();
     let live = endpoint.clone();
     let task = tokio::spawn(async move {
-        // Capture before spawn so even abort before the task's first poll signals stop.
         let reason = run(
             listener,
             live,

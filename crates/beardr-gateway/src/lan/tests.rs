@@ -9,6 +9,7 @@ pub(crate) struct TestNetwork {
 
 pub(crate) enum Event {
     Notification,
+    Disconnected,
     Failure,
     Panic,
 }
@@ -25,11 +26,12 @@ pub(crate) async fn fixture(app: &Arc<App>) -> (Endpoint, TestNetwork) {
     let endpoint = start_monitored(
         app,
         address,
-        move || {
+        move |_| {
             let changed = changed.clone();
             async move {
                 match changed.lock().await.recv().await {
-                    Some(Event::Notification) => Ok(()),
+                    Some(Event::Notification) => Ok(network::Event::Recheck),
+                    Some(Event::Disconnected) => Ok(network::Event::Disconnected),
                     Some(Event::Panic) => panic!("test listener panic"),
                     Some(Event::Failure) | None => bail!("test network monitor failed"),
                 }
@@ -85,6 +87,21 @@ fn address_rejects_everything_outside_rfc1918() {
         assert!(private_address(address, DEFAULT_PORT).is_ok(), "{address}");
     }
     assert!(private_address("10.1.2.3", 0).is_err());
+}
+
+#[test]
+fn only_an_address_in_use_error_suggests_a_different_port() {
+    let address = "192.168.0.2:8443".parse().unwrap();
+    let conflict = bind_error(address, io::ErrorKind::AddrInUse);
+    assert!(conflict.contains("lan enable 192.168.0.2 --port <unused-port>"));
+    assert_eq!(
+        conflict.contains("wait a short while"),
+        cfg!(target_os = "macos")
+    );
+    assert_eq!(
+        bind_error(address, io::ErrorKind::AddrNotAvailable),
+        "could not bind 192.168.0.2:8443"
+    );
 }
 
 #[tokio::test]
