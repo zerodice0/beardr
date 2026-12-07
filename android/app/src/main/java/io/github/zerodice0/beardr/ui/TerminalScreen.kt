@@ -98,13 +98,13 @@ internal class TerminalScreen(private val activity: Activity, private val record
                 connection.graphicsResize(GraphicsGeometry(result[0], result[1],
                     (result[2] / density).roundToInt().coerceIn(1, 256), (result[3] / density).roundToInt().coerceIn(1, 256)))
                 connection.resize(result[0], result[1])
-            }, { input.cursor(it) }, { event ->
+            }, { input.cursorChanged() }, { event ->
                 record(event)
                 if (event == "NATIVE_RENDER_ERROR") {
                     connection.rendererFailed()
                     status = TerminalStatus(event.lowercase(), "네이티브 렌더러가 화면을 그리지 못했습니다.", true)
                 }
-            }, connection::graphicsContextLost)
+            }, connection::rendererContextLost)
             input = TerminalInputView(activity, surface, connection::text, connection::keys, connection::scroll,
                 { pinchFont = it }, setFont, connection::interact, onLink) { copyTerminalText(activity, it) }
             input.setImeReady(false)

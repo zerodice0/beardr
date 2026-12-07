@@ -42,9 +42,14 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
         visibility = GONE
     }
     private var connection: TerminalConnection? = null
-    private var cursor = intArrayOf(-1, -1, 0, 0, -1, -1)
-    private var cursorGeneration: Int? = null
     private var imeReady = true
+    private val imeRequest = TerminalImeRequest()
+    private val checkIme = Runnable {
+        imeRequest.run(imeReady, isFocused && hasWindowFocus(), connection?.live() == true,
+            { imm.restartInput(this) }, { imm.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT) })
+    }
+    // Run after the next frame's focus traversal, not during requestFocus or an IMM query.
+    private val afterFocusTraversal = Runnable { post(checkIme) }
     private val selection = TerminalTouchSelection(this, surface, onCopy)
     var cellSize = intArrayOf(1, 1)
         set(value) {
@@ -88,46 +93,56 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         clearSelection()
-        if (preedit.text.isNotEmpty()) updateCursor()
+        if (surface.observeCursor) cursorChanged()
     }
-    override fun onDetachedFromWindow() { clearSelection(); super.onDetachedFromWindow() }
-    fun cursor(rect: IntArray) {
-        cursor = rect
-        cursorGeneration = surface.generation
-        updateCursor()
+    override fun onDetachedFromWindow() {
+        cancelImeCheck()
+        clearSelection()
+        super.onDetachedFromWindow()
+    }
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (hasWindowFocus && isFocused && imeReady) scheduleImeCheck(showKeyboard = false)
+    }
+    fun cursorChanged() {
+        val anchor = if (surface.observeCursor) preeditAnchor(surface.cursorPositions(), width, height) else null
+        preedit.visibility = if (anchor != null) VISIBLE else GONE
+        preedit.translationX = (anchor?.x ?: 0).toFloat()
+        preedit.translationY = (anchor?.y ?: 0).toFloat()
     }
     private fun updateCursor() {
         val editor = connection?.takeIf { it.live() }
         val composition = editor?.preedit().orEmpty()
-        val anchor = preeditAnchor(cursor, cursorGeneration, surface.generation, width, height)
-        preedit.text = composition
-        preedit.visibility = if (composition.isNotEmpty() && anchor != null) VISIBLE else GONE
-        preedit.translationX = (anchor?.x ?: 0).toFloat()
-        preedit.translationY = (anchor?.y ?: 0).toFloat()
+        surface.observeCursor = composition.isNotEmpty()
+        if (preedit.text != composition) preedit.text = composition
+        cursorChanged()
         editor?.publish()
     }
     fun setImeReady(ready: Boolean) {
         if (imeReady == ready) return
         imeReady = ready
-        if (ready) restartImeIfNeeded() else updateCursor()
+        if (ready) {
+            if (isFocused && hasWindowFocus()) scheduleImeCheck(showKeyboard = false)
+        } else {
+            cancelImeCheck()
+            updateCursor()
+        }
     }
-    private fun restartImeIfNeeded() {
-        fun needsRestart() = shouldRestartTerminalIme(imeReady, isFocused && hasWindowFocus(),
-            connection?.takeIf { it.live() }?.generation, surface.generation)
-        if (!needsRestart()) return
-        // Checking the served view also lets Android finish a normal focus handoff.
-        // Restart only if that handoff did not already create a healthy connection.
-        imm.isActive(this)
-        if (needsRestart()) imm.restartInput(this)
+    private fun scheduleImeCheck(showKeyboard: Boolean) {
+        if (imeRequest.schedule(showKeyboard)) postOnAnimation(afterFocusTraversal)
+    }
+    private fun cancelImeCheck() {
+        removeCallbacks(afterFocusTraversal)
+        removeCallbacks(checkIme)
+        imeRequest.cancel()
     }
     fun showKeyboard() {
         if (!imeReady) return
         isFocusableInTouchMode = true
-        requestFocus()
-        restartImeIfNeeded()
-        imm.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+        if (requestFocus()) scheduleImeCheck(showKeyboard = true)
     }
     fun closeEditor() {
+        cancelImeCheck()
         clearSelection()
         pinch?.let { cancelPreview(it) }
         connection?.discard(); connection = null
@@ -143,8 +158,11 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
         connection?.discard()
         return TerminalConnection(surface.generation).also { connection = it }
     }
-    private fun insideCursor(x: Float, y: Float) = cursor[0] >= 0 && x >= cursor[0] && x <= cursor[0] + cursor[2] &&
-        y >= cursor[1] && y <= cursor[1] + cursor[3]
+    private fun insideCursor(x: Float, y: Float): Boolean {
+        val cursor = surface.cursorPositions() ?: return false
+        return cursor[2] > 0 && x >= cursor[0] && x <= cursor[0] + cursor[2] &&
+            y >= cursor[1] && y <= cursor[1] + cursor[3]
+    }
 
     private fun readTapTarget(x: Float, y: Float, result: (TerminalLink?, Boolean) -> Unit) =
         tapTargets.readTapTarget(x, y, cellSize[0], cellSize[1], insideCursor(x, y), ::caretVisibleAt, result)
@@ -360,7 +378,7 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
 
 
         init { Selection.setSelection(buffer, 0) }
-        fun live() = valid && connection === this && imeReady && generation == surface.generation
+        fun live() = terminalImeBindingLive(valid, connection === this, imeReady, generation, surface.generation)
         private fun adopt() = live()
         fun isEditing() = operationDepth > 0 || batchDepth > 0
         fun publish() {
@@ -440,6 +458,7 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
             batchDelivery = null
             clearContext()
             if (connection === this) {
+                surface.observeCursor = false
                 preedit.text = ""
                 preedit.visibility = GONE
             }

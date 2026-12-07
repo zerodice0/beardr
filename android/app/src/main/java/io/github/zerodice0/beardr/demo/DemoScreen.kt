@@ -122,7 +122,7 @@ private class DemoTerminal(context: Context, keys: DemoKeys) : WorkbenchTerminal
         }
     }
 
-    private fun cursor(value: IntArray) { if (!closed) input.cursor(value) }
+    private fun cursor() { if (!closed) input.cursorChanged() }
     private fun diagnostic(code: String) {
         if (!closed && code == "NATIVE_RENDER_ERROR") {
             playback.close()
@@ -130,9 +130,10 @@ private class DemoTerminal(context: Context, keys: DemoKeys) : WorkbenchTerminal
             status = TerminalStatus("demo_render_failed", "데모 터미널을 그리지 못했습니다.", false)
         }
     }
-    private fun contextLost() {
-        if (closed) return
+    private fun contextLost(terminalLost: Boolean) {
+        if (closed || !terminalLost) return
         // The next size callback runs after the new renderer grid exists.
+        input.closeEditor()
         surface.generation++
         playback.close()
         inputReady = false

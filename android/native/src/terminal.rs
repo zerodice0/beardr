@@ -323,7 +323,7 @@ impl Terminal {
             self.invalidate_rows = true;
             self.frame.width = width;
             self.frame.height = height;
-            self.frame.caret = cursor.viewport_has_value.then_some((cursor.viewport_x, cursor.viewport_y));
+            self.frame.caret = cursor.viewport_has_value.then(|| (cursor.viewport_x, cursor.viewport_y));
             self.frame.cursor = current;
             self.frame.background = background;
             self.frame.cursor_color = cursor_color;
@@ -427,6 +427,33 @@ mod tests {
         let hidden = terminal.text_grid().unwrap();
         assert!(terminal.frame.cursor.is_none());
         assert_eq!(&hidden[..8], &[12, 0, 5, 0, 4, 0, 2, 0]);
+    }
+
+    #[test]
+    fn viewport_caret_stays_in_the_wide_cell_tail_regardless_of_cursor_visibility() {
+        let mut terminal = terminal(12, 5);
+        terminal.consume("a한\x1b[1;3H\x1b[?25h".as_bytes());
+        terminal.snapshot().unwrap();
+        assert_eq!(terminal.frame.viewport_caret(), Some((2, 0)));
+        assert_eq!(terminal.frame.cursor.as_ref().map(|c| (c.x, c.y)), Some((1, 0)));
+
+        terminal.consume(b"\x1b[?25l");
+        terminal.snapshot().unwrap();
+        assert_eq!(terminal.frame.viewport_caret(), Some((2, 0)));
+        assert!(terminal.frame.cursor.is_none());
+        assert_eq!(&terminal.text_grid().unwrap()[4..8], &[2, 0, 0, 0]);
+    }
+
+    #[test]
+    fn viewport_caret_rejects_positions_outside_the_grid() {
+        let mut terminal = terminal(12, 5);
+        terminal.snapshot().unwrap();
+        for caret in [None, Some((12, 0)), Some((0, 5))] {
+            terminal.frame.caret = caret;
+            assert_eq!(terminal.frame.viewport_caret(), None);
+        }
+        terminal.frame.caret = Some((0, 0));
+        assert_eq!(terminal.frame.viewport_caret(), Some((0, 0)));
     }
 
     #[test]

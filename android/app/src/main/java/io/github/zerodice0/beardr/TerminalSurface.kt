@@ -4,6 +4,7 @@ import android.content.Context
 import android.opengl.GLSurfaceView
 import android.os.SystemClock
 import io.github.zerodice0.beardr.connection.GraphicsFrame
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 
@@ -21,8 +22,8 @@ internal object NativeBridge {
 }
 
 internal class TerminalSurface(context: Context, private val onSize: (IntArray, Int) -> Unit,
-    private val onCursor: (IntArray) -> Unit, private val onDiagnostic: (String) -> Unit,
-    private val onGraphicsContextLost: () -> Unit) : GLSurfaceView(context) {
+    private val onCursor: () -> Unit, private val onDiagnostic: (String) -> Unit,
+    private val onContextLost: (terminalLost: Boolean) -> Unit) : GLSurfaceView(context) {
     @Volatile var generation = 0
     @Volatile private var graphicsEpoch = 0L
     private val graphics = TerminalGraphics()
@@ -68,10 +69,19 @@ internal class TerminalSurface(context: Context, private val onSize: (IntArray, 
     private var longest = 0L
     private var lastReport = SystemClock.elapsedRealtime()
     @Volatile private var failed = false
-    private var lastCursor = IntArray(6)
-    private var lastCursorGeneration: Int? = null
-    private var snapshotGeneration: Int? = null
-    private var rendererThread: Thread? = null
+    private val cursorFrames = TerminalCursorFrames()
+    private val cursorUpdatePosted = AtomicBoolean()
+    @Volatile var observeCursor = false
+    fun cursorPositions(): IntArray? = cursorFrames.positions(generation)
+
+    private fun notifyCursorChanged() {
+        if (!observeCursor || !cursorUpdatePosted.compareAndSet(false, true)) return
+        if (!post {
+            cursorUpdatePosted.set(false)
+            if (observeCursor) onCursor()
+        }) cursorUpdatePosted.set(false)
+    }
+
     @Volatile var observeText = false
     var onTextChanged: ((TerminalTextGrid?) -> Unit)? = null
     private var checkTextAfterDraw = false
@@ -79,7 +89,8 @@ internal class TerminalSurface(context: Context, private val onSize: (IntArray, 
     fun readTextGrid(result: (TerminalTextGrid?) -> Unit) {
         val epoch = generation
         queueEvent {
-            val grid = if (epoch != generation || failed) null else snapshotText()
+            val grid = if (epoch == generation && !failed && cursorFrames.ownsRenderer(Thread.currentThread()) &&
+                cursorFrames.hasSnapshot(epoch)) snapshotText() else null
             post { result(grid.takeIf { epoch == generation }) }
         }
     }
@@ -89,7 +100,8 @@ internal class TerminalSurface(context: Context, private val onSize: (IntArray, 
     fun readTapTarget(col: Int, row: Int, pi: Boolean, cursorHit: Boolean, result: (TerminalTapTarget) -> Unit) {
         val epoch = generation
         queueEvent {
-            if (epoch != generation || failed) return@queueEvent
+            if (epoch != generation || failed || !cursorFrames.ownsRenderer(Thread.currentThread()) ||
+                !cursorFrames.hasSnapshot(epoch)) return@queueEvent
             val link = TerminalLinks.decode(NativeBridge.linkGrid(col, row), col)
             val target = terminalTapTarget(col, row, pi, cursorHit, graphicsScroll == 0L, link, ::snapshotText)
             post { if (epoch == generation) result(target) }
@@ -104,18 +116,12 @@ internal class TerminalSurface(context: Context, private val onSize: (IntArray, 
         setRenderer(object : Renderer {
             override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) = guard {
                 NativeBridge.create()
-                // NativeBridge keeps the terminal in thread-local storage across EGL context recreation.
-                val thread = Thread.currentThread()
-                if (rendererThread !== thread) {
-                    rendererThread = thread
-                    snapshotGeneration = null
-                    lastCursorGeneration = null
-                    val frameGeneration = generation
-                    if (hadContext) post { if (frameGeneration == generation) onCursor(IntArray(6) { -1 }) }
-                }
+                // Recreating EGL on the same thread does not reset the native terminal.
+                val terminalLost = cursorFrames.rendererCreated(Thread.currentThread())
                 if (hadContext) {
                     graphics.clear(delete = false)
-                    post(onGraphicsContextLost)
+                    post { onContextLost(terminalLost) }
+                    if (terminalLost) notifyCursorChanged()
                 }
                 hadContext = true
             }
@@ -134,17 +140,8 @@ internal class TerminalSurface(context: Context, private val onSize: (IntArray, 
                 val frameGeneration = generation
                 val scroll = graphicsScroll
                 val rect = NativeBridge.draw(zoom.scale, zoom.x, zoom.y, scroll.coerceIn(0, Int.MAX_VALUE.toLong()).toInt())
-                if (scroll > 0) {
-                    rect[4] = -1; rect[5] = -1
-                } else if (rect[4] >= 0 && rect[5] >= 0) {
-                    rect[4] = (zoom.x + (rect[4] - zoom.x) * zoom.scale).toInt()
-                    rect[5] = (zoom.y + (rect[5] - zoom.y) * zoom.scale).toInt()
-                }
-                // A frame drawn before the next pane's snapshot still belongs to the old pane.
-                if (snapshotGeneration == frameGeneration && (lastCursorGeneration != frameGeneration || !lastCursor.contentEquals(rect))) {
-                    lastCursor = rect; lastCursorGeneration = frameGeneration
-                    post { if (frameGeneration == generation) onCursor(rect) }
-                }
+                projectTerminalCursor(rect, zoom.scale, zoom.x, zoom.y, scroll > 0)
+                if (cursorFrames.publish(frameGeneration, rect)) notifyCursorChanged()
                 if (checkTextAfterDraw) {
                     checkTextAfterDraw = false
                     if (observeText) {
@@ -169,15 +166,18 @@ internal class TerminalSurface(context: Context, private val onSize: (IntArray, 
     fun configurationChanged() {
         val w = width; val h = height
         if (w <= 0 || h <= 0) return
-        queueEvent { guard { resizeNative(w, h) } }
+        queueEvent { guard { if (cursorFrames.ownsRenderer(Thread.currentThread())) resizeNative(w, h) } }
         requestRender()
     }
     fun receive(epoch: Int, bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) {
         queueEvent { guard {
-            if (epoch != generation) return@guard
+            // GLSurfaceView can run queued events before creating a replacement renderer.
+            // The context-loss callback will reattach rather than applying these bytes to an empty terminal.
+            if (epoch != generation || !cursorFrames.ownsRenderer(Thread.currentThread()) ||
+                (!snapshot && !cursorFrames.hasSnapshot(epoch))) return@guard
             if (snapshot) NativeBridge.reset()
             NativeBridge.feed(bytes)
-            if (snapshot) snapshotGeneration = epoch
+            if (snapshot) cursorFrames.receivedSnapshot(epoch)
             checkTextAfterDraw = true
             consume()
         } }

@@ -85,7 +85,14 @@ internal class TerminalConnection(private val listener: Listener) {
 
     fun graphicsEnabled(value: Boolean) = graphics.enabled(value)
     fun graphicsResize(geometry: GraphicsGeometry) = graphics.resize(geometry)
-    fun graphicsContextLost() = graphics.contextLost()
+    fun rendererContextLost(terminalLost: Boolean) {
+        if (terminalLost && (session != null || attaching?.isActive == true)) {
+            // An attach begins with a complete snapshot; deltas alone cannot restore a new terminal.
+            retry()
+        } else {
+            graphics.contextLost()
+        }
+    }
     fun interact() = graphics.interact()
 
     fun text(text: String) { interact(); session?.text(text) }
