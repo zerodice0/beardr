@@ -195,7 +195,12 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
 
     // A connected client has already checked its session and gateway version. Poll only the list APIs.
     internal suspend fun listPanes(): List<Pane> = withContext(Dispatchers.IO) {
-        send(http, builder("/api/panes").authenticated()).use(::parsePanes)
+        try {
+            send(http, builder("/api/panes").authenticated()).use(::parsePanes)
+        } catch (failure: GatewayFailure) {
+            // When herdr stops, its panes are gone rather than temporarily unreadable.
+            if (failure.code == "herdr_unavailable") emptyList() else throw failure
+        }
     }
 
     internal suspend fun listHosts(): List<PaneHost> = withContext(Dispatchers.IO) {

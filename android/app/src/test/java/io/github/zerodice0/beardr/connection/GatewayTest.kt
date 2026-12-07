@@ -22,6 +22,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.withTimeout
 import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -337,6 +339,38 @@ class GatewayTest {
         assertFalse(listing.allows("ssh:remote"))
         assertEquals("/api/panes", takeProtected()?.path)
         assertEquals("/api/hosts", takeProtected()?.path)
+    }
+
+    @Test fun workbenchRefreshClearsRowsOnlyWhenHerdrIsUnavailable() = Fixture.run {
+        nextSession()
+        next("""{"id":"${"a".repeat(64)}"}""")
+        next("""[{"host":{"id":"local"},"paneId":"p1","terminalId":"t1","label":"Active"}]""")
+        next("""[{"id":"local","status":"local","stale":false}]""")
+        val initial = gateway.list(null) {}
+        val selected = initial.visiblePanes.single()
+
+        coroutineScope {
+            val updates = Channel<Pair<PaneCatalog, Boolean>>(Channel.UNLIMITED)
+            PaneRefresh(this, initial, gateway::listPanes, gateway::listHosts) { catalog, fresh ->
+                updates.trySend(catalog to fresh)
+            }.use { refresh ->
+                refresh.start(refreshNow = false)
+                next("""{"error":{"code":"app_auth_unavailable"}}""", 503)
+                next("""[{"id":"local","status":"local","stale":false}]""")
+                refresh.refresh()
+                val (retained, failedReadWasFresh) = withTimeout(5_000) { updates.receive() }
+                assertFalse(failedReadWasFresh)
+                assertEquals(listOf(selected), retained.visiblePanes)
+
+                next("""{"error":{"code":"herdr_unavailable"}}""", 503)
+                next("""[{"id":"local","status":"local_unavailable","stale":false}]""")
+                refresh.refresh()
+                val (cleared, unavailableReadWasFresh) = withTimeout(5_000) { updates.receive() }
+                assertTrue(unavailableReadWasFresh)
+                assertTrue(cleared.visiblePanes.isEmpty())
+                assertSame(selected, cleared.updateSelection(selected))
+            }
+        }
     }
 
     @Test fun diagnosesUnknownStatusAndKnownCredentialErrorAtAuthentication() {

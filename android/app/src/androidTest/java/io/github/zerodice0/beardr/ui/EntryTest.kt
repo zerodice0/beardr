@@ -14,6 +14,8 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.unit.dp
 import io.github.zerodice0.beardr.connection.Pairing
+import io.github.zerodice0.beardr.connection.Pane
+import io.github.zerodice0.beardr.connection.PaneCatalog
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -66,6 +68,35 @@ class EntryTest {
         ui.runOnIdle { assertEquals(1, opened) }
         ui.runOnIdle { showPolicy.value = false }
         link.assertDoesNotExist()
+    }
+
+    @Test fun settingsKeepsChosenProfileAndEditorDuringPaneRefresh() {
+        val original = Pane("local", "t1", "Active", "p1", agent = "pi", agentStatus = "working")
+        val pane = mutableStateOf<Pane?>(original)
+        ui.setContent {
+            BeardrTheme {
+                val context = LocalContext.current
+                SettingsScreen(remember(context) { KeyPreferences(context) }, pane.value, false, CrashConsent.OFF,
+                    {}, {}, {}, {}, {}, false, "", {}, PiBindings(), "", null, false,
+                    false, emptyMap(), emptyList(), false, { _, _ -> }, privacyPolicy = null)
+            }
+        }
+        val profile = ui.onNodeWithContentDescription("프로필")
+        profile.performClick()
+        ui.onNodeWithText(KeyProfile.CODEX.title).performClick()
+        ui.runOnIdle {
+            pane.value = PaneCatalog(listOf(original.copy(agentStatus = "done", summary = "Finished")))
+                .updateSelection(pane.value)
+        }
+        ui.onNodeWithText(KeyProfile.CODEX.title).assertExists()
+        ui.onNodeWithText("키 바 편집").performClick()
+        val title = ui.onNodeWithText("${KeyProfile.CODEX.title} 키 바 편집")
+        title.assertExists()
+        ui.runOnIdle {
+            pane.value = PaneCatalog(listOf(original.copy(agentStatus = "idle", agent = "claude")))
+                .updateSelection(pane.value)
+        }
+        title.assertExists()
     }
 
     @Test fun privacyPolicyRowIsShownOnlyWhenConfigured() {

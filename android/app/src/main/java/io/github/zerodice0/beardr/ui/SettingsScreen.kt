@@ -190,8 +190,8 @@ internal fun SettingsScreen(keys: KeyPreferences, pane: Pane?, available: Boolea
     pushPermitted: Boolean, pushStatus: Map<String, PushStatus>, pushHosts: List<HostIdentity>, pushBusy: Boolean,
     changePush: (HostIdentity, Boolean) -> Unit, privacyPolicy: (() -> Unit)?) {
     var imageDetails by remember { mutableStateOf(false) }
-    var profile by remember(pane) { mutableStateOf(KeyProfile.forPane(pane)) }
-    var editor by remember { mutableStateOf(false) }
+    var profile by remember(pane?.host, pane?.terminal) { mutableStateOf(KeyProfile.forPane(pane)) }
+    var editingProfile by remember { mutableStateOf<KeyProfile?>(null) }
     Page("설정", back) {
         notice()
         Section("키 바 단축키") {
@@ -200,7 +200,7 @@ internal fun SettingsScreen(keys: KeyPreferences, pane: Pane?, available: Boolea
                 Select("프로필", profile.title, KeyProfile.entries.map { it.title }, Modifier.weight(1f), showLabel = false) { name ->
                     profile = KeyProfile.entries.first { it.title == name }
                 }
-                Action("키 바 편집") { editor = true }
+                Action("키 바 편집") { editingProfile = profile }
             }
         }
         Seam()
@@ -270,7 +270,7 @@ internal fun SettingsScreen(keys: KeyPreferences, pane: Pane?, available: Boolea
             Action("개인정보처리방침", onClick = privacyPolicy)
         }
     }
-    if (editor) EditKeys(keys, profile, bindingPath, bindings, reloadBindings) { editor = false }
+    editingProfile?.let { EditKeys(keys, it, bindingPath, bindings, reloadBindings) { editingProfile = null } }
 }
 
 private fun PushBlock.guidance() = when (this) {
