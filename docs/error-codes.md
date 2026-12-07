@@ -11,6 +11,9 @@
 | `gateway_fingerprint_mismatch` | 실행 중인 게이트웨이에 다른 빌드가 쓰였거나 지문을 확인할 수 없습니다. herdr에서 **beardr: Stop gateway**를 실행하고 중지된 뒤 **beardr: Start gateway**를 실행하세요. 소스 체크아웃에서 직접 실행했다면 현재 실행 파일로 `stop`을 실행한 뒤 `start`를 실행하세요. |
 | `owner_auth_storage_unavailable` | 소유자 자동 인증 설정이나 이전 자동 인증 기기의 푸시 구독 정리를 저장하지 못했습니다. 켜기 요청은 실행 중인 정책에 반영하지 않습니다. 끄기 요청은 실행 중인 정책에 반영하지만 재시작하면 예전 설정으로 돌아갈 수 있습니다. 상태 디렉터리 권한과 여유 공간을 확인하고 재시작 전에 `owner-auth disable`을 다시 실행하세요. |
 | `owner_required` | 웹 기기 목록 및 해지 권한이 없습니다. 호스트에서 `beardr-gateway devices promote <기기 ID>`로 관리자 표시를 붙이거나 `devices list`·`devices revoke <기기 ID>`를 사용하세요. |
+| `proxy_settings_invalid` | 비공개 상태 디렉터리의 권한과 설정을 확인한 뒤 `beardr-gateway proxy enable`로 다시 설정하세요. |
+| `proxy_listener_unavailable` | `beardr-gateway proxy status`와 `gateway.log`에서 업스트림 소켓이나 포트를 열지 못한 원인을 확인하세요. |
+| `proxy_https_probe_failed` | 공개 DNS와 HTTPS 인증서를 확인하세요. 프록시의 업스트림, 실행 UID, 상위 디렉터리 탐색 권한과 `Host`·쿼리 전달을 확인하세요. |
 | `frontend_build_missing` | 프런트엔드 빌드를 찾을 수 없습니다. 플러그인 디렉터리에서 `./scripts/install-plugin.sh`를 다시 실행하거나 플러그인을 재설치하세요. 소스 체크아웃에서 직접 게이트웨이를 실행한다면 `frontend/`에서 `npm ci`와 `npm run build`를 실행하세요. |
 | `machine_policy_invalid` | 원격 머신 공유 정책이 유효하지 않습니다. `machines.json`(`0600`), `BEARDR_ALLOWED_MACHINES`와 실행 중인 게이트웨이 상태를 확인하세요. |
 | `machine_herdr_unsupported` | 원격 herdr 버전이 0.9.5가 아니거나 프로토콜이 맞지 않습니다. 원격에 herdr 0.9.5를 설치하고 서버를 다시 시작하세요. |
