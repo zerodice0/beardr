@@ -1,0 +1,12 @@
+# GitHub Pages publishes this folder only for the app privacy policies.
+# The other Markdown files are repository documents: excluding them keeps them
+# off the site and out of Liquid processing. `include` matches file names, so
+# it brings back just the two policy pages under play/.
+exclude:
+  - "*.md"
+  - play/icon-512.png
+include:
+  - privacy.ko.md
+  - privacy.en.md
+optional_front_matter:
+  remove_originals: true

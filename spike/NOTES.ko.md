@@ -55,7 +55,7 @@ cargo build --locked --manifest-path spike/Cargo.toml
 SPIKE_PWCLI=/path/to/playwright-cli SPIKE_CHROME=/path/to/chromium python3 spike/run.py
 ```
 
-실제 실행은 저장소 루트에서 사용자 `systemd-run --user --slice=ally-jobs.slice -p MemoryMax=3G -p MemorySwapMax=1G`로 제한했다. `PATH`, `SPIKE_PWCLI`, `SPIKE_CHROME`, 작업 디렉터리를 서비스에 명시했다.
+실제 실행은 저장소 루트에서 사용자 `systemd-run --user --slice=<별도 slice> -p MemoryMax=3G -p MemorySwapMax=1G`로 제한했다. `PATH`, `SPIKE_PWCLI`, `SPIKE_CHROME`, 작업 디렉터리를 서비스에 명시했다.
 
 ## gen-1 그래픽과 직접 attach 스파이크
 
@@ -95,4 +95,4 @@ python3 -m py_compile spike/gen1_graphics{,_wire,_vt}.py
 python3 spike/gen1_graphics.py       # Linux, PATH에 herdr 0.9.5가 필요하다
 ```
 
-이 호스트에서는 `systemd-run --user --slice=ally-jobs.slice -p MemoryMax=512M -p MemorySwapMax=128M --wait --pipe` 아래에서 실행했다. 최종 증거는 `spike/output/gen1-graphics/run-jhjapnzn/`에 있다. `timeline.jsonl`에는 PTY 크기, API 포커스·레이아웃, 연결 상태가, `screens.jsonl`에는 `attach.pty.bin`과 `tui.pty.bin`을 재생한 화면과 TUI 강조가 있다. 브리지별 `*.jsonl`에는 디코딩한 scene이, `*.frames.bin`에는 원래 프레임이 있다. 정상 실행과 SIGTERM 중단 실행(`run-0yoyma2a/`) 모두 `cleanup.jsonl`에 남은 PID `[]`와 소켓 없음이 기록됐다. 산출물은 Git에서 제외했다.
+이 호스트에서는 `systemd-run --user --slice=<별도 slice> -p MemoryMax=512M -p MemorySwapMax=128M --wait --pipe` 아래에서 실행했다. 최종 증거는 `spike/output/gen1-graphics/run-jhjapnzn/`에 있다. `timeline.jsonl`에는 PTY 크기, API 포커스·레이아웃, 연결 상태가, `screens.jsonl`에는 `attach.pty.bin`과 `tui.pty.bin`을 재생한 화면과 TUI 강조가 있다. 브리지별 `*.jsonl`에는 디코딩한 scene이, `*.frames.bin`에는 원래 프레임이 있다. 정상 실행과 SIGTERM 중단 실행(`run-0yoyma2a/`) 모두 `cleanup.jsonl`에 남은 PID `[]`와 소켓 없음이 기록됐다. 산출물은 Git에서 제외했다.
