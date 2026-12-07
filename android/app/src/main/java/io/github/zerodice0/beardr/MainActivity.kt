@@ -594,6 +594,7 @@ class MainActivity : ComponentActivity() {
         }
         BackHandler(route != Route.HOSTS || settings || dialog != null, ::back)
         val showNotice: @Composable () -> Unit = { notice?.let { Notice(it.first, it.second) } }
+        val privacyPolicy = if (BuildConfig.PRIVACY_POLICY_URL.isNotEmpty()) ::showPrivacyPolicy else null
         val client = gateway
         val bindingHost = selected?.host
         val bindingScope = currentHost?.let { host -> bindingHost?.let { "${host.origin}:$it" } }
@@ -637,7 +638,8 @@ class MainActivity : ComponentActivity() {
                 Route.LOADING -> Unit
                 Route.HOSTS -> HostList(savedHosts, { connect(it, null) }, ::manageHost, ::showAdd, ::showSettings, showNotice)
                 Route.ADD -> HostAdd(savedHosts.isEmpty(), addAddress, ::requestScan,
-                    { showManual(addAddress, external = addAddress != null) }, { navigate(Route.HELP) }, ::showDemo, ::back, showNotice)
+                    { showManual(addAddress, external = addAddress != null) }, { navigate(Route.HELP) }, ::showDemo, ::back,
+                    privacyPolicy = privacyPolicy, notice = showNotice)
                 Route.DEMO -> Unit // Handled before constructing the real workbench state.
                 Route.SCAN -> ScanScreen(resumed, ::scanResult, { showAdd(); setStatus("pairing_input_invalid", "카메라를 열 수 없습니다. 직접 입력으로 연결하세요.") }, ::back, showNotice)
                 Route.MANUAL -> ManualPair(manualHost, manualExternal, ::confirm, ::back, showNotice)
@@ -666,7 +668,7 @@ class MainActivity : ComponentActivity() {
                         { licenses = true }, ::share, ::back, showNotice, inlineImages, terminal.graphicsMessage, ::changeInlineImages,
                         bindings, bindingPath, reloadBindings, push.available, pushPermitted,
                         push.status.collectAsState().value, savedHosts, pushBusy, ::changePush,
-                        privacyPolicy = if (BuildConfig.PRIVACY_POLICY_URL.isNotEmpty()) ::showPrivacyPolicy else null)
+                        privacyPolicy = privacyPolicy)
                 }
             }
             dialog?.invoke()

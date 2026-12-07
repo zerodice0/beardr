@@ -13,6 +13,7 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -27,6 +28,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import io.github.zerodice0.beardr.R
 import io.github.zerodice0.beardr.connection.LAN_ANDROID_VERSION_GUIDANCE
@@ -98,7 +100,7 @@ internal fun HostList(hosts: List<HostIdentity>, connect: (HostIdentity) -> Unit
 
 @Composable
 internal fun HostAdd(first: Boolean, prefill: HostIdentity?, scan: () -> Unit, manual: () -> Unit,
-    help: () -> Unit, demo: () -> Unit, back: () -> Unit, notice: @Composable () -> Unit) {
+    help: () -> Unit, demo: () -> Unit, back: () -> Unit, privacyPolicy: (() -> Unit)?, notice: @Composable () -> Unit) {
     val body: @Composable ColumnScope.() -> Unit = {
         Copy("호스트의 Phone setup에 표시된 QR을 스캔하거나 주소와 직접 입력 코드를 입력하세요.", color = Ink.dim)
         if (prefill != null) {
@@ -110,6 +112,13 @@ internal fun HostAdd(first: Boolean, prefill: HostIdentity?, scan: () -> Unit, m
         Action("직접 입력", Modifier.fillMaxWidth(), onClick = manual)
         Action("설치 안내", Modifier.fillMaxWidth(), onClick = help)
         Action("데모 보기", Modifier.fillMaxWidth(), onClick = demo)
+        if (privacyPolicy != null) {
+            Tap(Modifier.align(Alignment.CenterHorizontally).padding(top = 8.dp), onClick = privacyPolicy) { pressed ->
+                Text("개인정보처리방침", Modifier.padding(horizontal = 8.dp),
+                    style = lettering(12), color = if (pressed) Ink.glyph else Ink.dim,
+                    textDecoration = TextDecoration.Underline, maxLines = 1)
+            }
+        }
     }
     if (first) Entry("호스트 추가", body) else Page("호스트 추가", back, body)
 }
