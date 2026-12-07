@@ -1,5 +1,5 @@
 import { hashCapability, hex, isBase64url, protectToken, recoverToken, registrationBucket } from "./encoding";
-import { deliverFcm, fcmConfigured } from "./fcm";
+import { deliverFcm, fcmConfigured, warmFcmCache } from "./fcm";
 import { BodyError, boundedJson, error, json } from "./http";
 import { ipPrefix } from "./ip";
 import { registrationLimits, type RegistrationLimits } from "./registration-limits";
@@ -248,5 +248,6 @@ export default {
         )
       `).bind(day, cleanupBatch),
     ]));
+    await warmFcmCache(env);
   },
 } satisfies ExportedHandler<Env>;

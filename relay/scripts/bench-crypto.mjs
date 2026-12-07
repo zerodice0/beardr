@@ -14,7 +14,10 @@ const { privateKey } = generateKeyPairSync("rsa", {
   privateKeyEncoding: { type: "pkcs8", format: "pem" },
   publicKeyEncoding: { type: "spki", format: "pem" },
 });
-const env = { FCM_CLIENT_EMAIL: "bench@example.invalid", FCM_PROJECT_ID: "bench-project", FCM_PRIVATE_KEY: privateKey };
+const env = {
+  FCM_CLIENT_EMAIL: "bench@example.invalid", FCM_PROJECT_ID: "bench-project", FCM_PRIVATE_KEY: privateKey,
+  FCM_REGISTRATION_KEYS: JSON.stringify({ v1: "01".repeat(32) }), FCM_REGISTRATION_KEY_VERSION: "v1",
+};
 const now = Date.now();
 const samples = 100;
 let oauthCalls = 0;
@@ -49,7 +52,25 @@ if (process.argv[2] === "sign") {
   }
   console.log(JSON.stringify({ unit: "ms", samples, importAndSign: stats(sign) }, null, 2));
 } else if (process.argv[2] === "forward") {
+  // This measures the application path, not D1 or deployed Worker CPU.
+  let row;
+  const db = {
+    prepare(sql) {
+      if (sql.startsWith("SELECT")) return { first: async () => row ?? null };
+      if (!sql.trimStart().startsWith("INSERT")) throw new Error("Unexpected cache write");
+      return { bind: (revision, expires_at, ciphertext) => ({ run: async () => {
+        if (row) return { meta: { changes: 0 } };
+        row = { revision, expires_at, ciphertext };
+        return { meta: { changes: 1 } };
+      } }) };
+    },
+  };
+  const account = { ...env, DB: db };
+  const originalLog = console.log;
+  const cold = [];
+  const cached = [];
   try {
+    console.log = () => {}; // Omit synthetic refresh events from the benchmark output.
     globalThis.fetch = async (url) => {
       if (url === "https://oauth2.googleapis.com/token") {
         oauthCalls++;
@@ -64,18 +85,17 @@ if (process.argv[2] === "sign") {
       const result = await deliverFcm(account, "test-registration", "A".repeat(4000), "a".repeat(32));
       if (result.kind !== "accepted") throw new Error("Benchmark failed");
     }
-    const cold = [];
-    const cached = [];
     for (let i = 0; i < samples; i++) {
-      const account = { ...env, FCM_CLIENT_EMAIL: `bench-${i}@example.invalid` };
+      row = undefined;
       cold.push(await time(() => forward(account)));
       cached.push(await time(() => forward(account)));
     }
     if (oauthCalls !== samples) throw new Error("Expected one OAuth request per cold sample");
-    console.log(JSON.stringify({ unit: "ms", samples, oauthCalls, coldFcm: stats(cold), cachedFcm: stats(cached) }, null, 2));
   } finally {
     globalThis.fetch = originalFetch;
+    console.log = originalLog;
   }
+  console.log(JSON.stringify({ unit: "ms", samples, oauthCalls, coldFcm: stats(cold), cachedFcm: stats(cached) }, null, 2));
 } else {
   throw new Error("Expected sign or forward mode");
 }

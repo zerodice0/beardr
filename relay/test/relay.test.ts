@@ -45,6 +45,7 @@ beforeAll(async () => {
 beforeEach(async () => {
   await env.DB.batch([
     env.DB.prepare("DELETE FROM registrations"), env.DB.prepare("DELETE FROM registration_budgets"),
+    env.DB.prepare("DELETE FROM oauth_cache"),
   ]);
   testEnv = {
     DB: env.DB,
@@ -66,13 +67,16 @@ function accessToken() {
   return Response.json({ access_token: "fake-google-access-token", token_type: "Bearer", expires_in: 3600 });
 }
 
-function stubFcm(reply = (_init: RequestInit) => Response.json({ name: "fake-message-id" }), token = accessToken) {
+function stubFcm(
+  reply = (_init: RequestInit) => Response.json({ name: "fake-message-id" }),
+  token: () => Response | Promise<Response> = accessToken,
+) {
   const fetch = vi.fn(async (url: string, init: RequestInit) => {
     const request = new Request(url, init);
     expect(request.method).toBe("POST");
     expect(request.redirect).toBe("manual");
     if (url === oauth) return token();
-    if (url === fcm) return reply(init);
+    if (url === `https://fcm.googleapis.com/v1/projects/${testEnv.FCM_PROJECT_ID}/messages:send`) return reply(init);
     throw new Error(`Unexpected outbound URL: ${url}`);
   });
   vi.stubGlobal("fetch", fetch);
@@ -144,6 +148,111 @@ describe("push relay", () => {
     const outbound = fetch.mock.calls[1][1];
     expect(new Headers(outbound.headers).get("Authorization")).toBe("Bearer fake-google-access-token");
     expect(JSON.parse(String(outbound.body))).toEqual({ message: { token: fcmToken, data: { ...message, registration_id }, android: { ttl: "300s", priority: "high" } } });
+  });
+
+  it("uses the shared ciphertext on a hit without signing another JWT", async () => {
+    const { send_token } = await register();
+    const sign = vi.spyOn(crypto.subtle, "sign");
+    expect((await send(send_token)).status).toBe(202);
+    expect(sign).toHaveBeenCalledTimes(1);
+    const stored = await env.DB.prepare("SELECT * FROM oauth_cache").first();
+    expect(stored).not.toBeNull();
+    expect(JSON.stringify(stored)).not.toContain("fake-google-access-token");
+    // A usable D1 entry does not need the RSA key, even in a new request context.
+    testEnv = { ...testEnv, FCM_PRIVATE_KEY: "not a signing key" };
+    const hit = stubFcm();
+    expect((await send(send_token)).status).toBe(202);
+    expect(hit.mock.calls.map(([url]) => url)).toEqual([fcm]);
+    expect(sign).toHaveBeenCalledTimes(1);
+    expect(await env.DB.prepare("SELECT * FROM oauth_cache").first()).toEqual(stored);
+  });
+
+  it.each(["ciphertext", "expiry", "project", "email", "version"] as const)(
+    "rejects an OAuth cache entry when its %s changes and replaces it with a fresh token", async (field) => {
+      const { send_token } = await register();
+      expect((await send(send_token)).status).toBe(202);
+      const stored = await env.DB.prepare("SELECT revision, ciphertext FROM oauth_cache").first<{
+        revision: string; ciphertext: string;
+      }>();
+      if (field === "ciphertext") {
+        const [iv, payload] = stored!.ciphertext.split(".");
+        const changed = `${iv}.${payload[0] === "A" ? "B" : "A"}${payload.slice(1)}`;
+        await env.DB.prepare("UPDATE oauth_cache SET ciphertext = ?1").bind(changed).run();
+      } else if (field === "expiry") {
+        await env.DB.prepare("UPDATE oauth_cache SET expires_at = expires_at + 3600").run();
+      } else if (field === "project") {
+        testEnv.FCM_PROJECT_ID = "other-project";
+      } else if (field === "email") {
+        testEnv.FCM_CLIENT_EMAIL = "other@example.invalid";
+      } else {
+        // Same key bytes isolate the version check in AAD from a key-material change.
+        testEnv.FCM_REGISTRATION_KEYS = JSON.stringify({ v1: key1, v2: key1 });
+        testEnv.FCM_REGISTRATION_KEY_VERSION = "v2";
+      }
+      const refreshed = stubFcm();
+      expect((await send(send_token)).status).toBe(202);
+      expect(refreshed.mock.calls.map(([url]) => url)).toEqual([
+        oauth, `https://fcm.googleapis.com/v1/projects/${testEnv.FCM_PROJECT_ID}/messages:send`,
+      ]);
+      expect(await env.DB.prepare("SELECT revision FROM oauth_cache").first("revision")).not.toBe(stored!.revision);
+    },
+  );
+
+  it.each(["empty", "expiring"] as const)("publishes one shared refresh when concurrent senders see an %s cache", async (state) => {
+    const { send_token } = await register();
+    if (state === "expiring") {
+      const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+      const start = Date.now();
+      expect((await send(send_token)).status).toBe(202);
+      clock.mockReturnValue(start + 3_540_000);
+    }
+    const firstEntered = Promise.withResolvers<void>();
+    const secondEntered = Promise.withResolvers<void>();
+    const releaseFirst = Promise.withResolvers<Response>();
+    const releaseSecond = Promise.withResolvers<Response>();
+    let issues = 0;
+    stubFcm(undefined, () => {
+      if (++issues === 1) {
+        firstEntered.resolve();
+        return releaseFirst.promise;
+      }
+      secondEntered.resolve();
+      return releaseSecond.promise;
+    });
+    const first = send(send_token);
+    await firstEntered.promise;
+    const second = send(send_token);
+    await secondEntered.promise;
+    releaseFirst.resolve(accessToken());
+    expect((await first).status).toBe(202);
+    const published = await env.DB.prepare("SELECT * FROM oauth_cache").first();
+    expect(published).not.toBeNull();
+    releaseSecond.resolve(accessToken());
+    expect((await second).status).toBe(202);
+    expect(issues).toBe(2);
+    expect(await env.DB.prepare("SELECT * FROM oauth_cache").first()).toEqual(published);
+    const hit = stubFcm();
+    expect((await send(send_token)).status).toBe(202);
+    expect(hit.mock.calls.map(([url]) => url)).toEqual([fcm]);
+  });
+
+  it("Cron warms an empty cache, skips a fresh token and refreshes within ten minutes of expiry", async () => {
+    const start = Date.UTC(2026, 11, 1, 12, 7);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    const tick = () => worker.scheduled(createScheduledController({ cron: "7 * * * *", scheduledTime: Date.now() }), testEnv);
+    const fetch = stubFcm();
+    await tick();
+    const loaded = await env.DB.prepare("SELECT revision FROM oauth_cache").first("revision");
+    expect(loaded).not.toBeNull();
+    clock.mockReturnValue(start + 3_000_000 - 1);
+    await tick();
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([oauth]);
+    clock.mockReturnValue(start + 3_000_000);
+    await tick();
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([oauth, oauth]);
+    expect(await env.DB.prepare("SELECT revision FROM oauth_cache").first("revision")).not.toBe(loaded);
+    expect((await send((await register()).send_token)).status).toBe(202);
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([oauth, oauth, fcm]);
   });
 
   it("requires the app credential for refresh and allows both parties to revoke their grant", async () => {
