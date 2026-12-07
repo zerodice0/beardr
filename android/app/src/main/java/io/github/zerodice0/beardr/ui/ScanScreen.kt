@@ -15,11 +15,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.ResultPoint
+import com.google.zxing.client.android.Intents
 import com.journeyapps.barcodescanner.BarcodeCallback
 import com.journeyapps.barcodescanner.BarcodeResult
 import com.journeyapps.barcodescanner.BarcodeView
 import com.journeyapps.barcodescanner.CameraPreview
 import com.journeyapps.barcodescanner.DefaultDecoderFactory
+
+// A light terminal foreground can render the QR's dark modules as light pixels.
+internal fun pairingQrDecoderFactory() =
+    DefaultDecoderFactory(listOf(BarcodeFormat.QR_CODE), null, null, Intents.Scan.MIXED_SCAN)
 
 @Composable
 internal fun ScanScreen(resumed: Boolean, result: (String) -> Unit, failed: () -> Unit, back: () -> Unit,
@@ -37,7 +42,7 @@ internal fun ScanScreen(resumed: Boolean, result: (String) -> Unit, failed: () -
             BarcodeView(context).apply {
                 setUseTextureView(true)
                 framingRectSize = com.journeyapps.barcodescanner.Size(1_000, 1_000)
-                decoderFactory = DefaultDecoderFactory(listOf(BarcodeFormat.QR_CODE))
+                decoderFactory = pairingQrDecoderFactory()
                 addStateListener(object : CameraPreview.StateListener {
                     override fun previewSized() = Unit
                     override fun previewStarted() = Unit
