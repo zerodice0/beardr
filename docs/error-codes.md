@@ -14,6 +14,10 @@
 | `proxy_settings_invalid` | 비공개 상태 디렉터리의 권한과 설정을 확인한 뒤 `beardr-gateway proxy enable`로 다시 설정하세요. |
 | `proxy_listener_unavailable` | `beardr-gateway proxy status`와 `gateway.log`에서 업스트림 소켓이나 포트를 열지 못한 원인을 확인하세요. |
 | `proxy_https_probe_failed` | 공개 DNS와 HTTPS 인증서를 확인하세요. 프록시의 업스트림, 실행 UID, 상위 디렉터리 탐색 권한과 `Host`·쿼리 전달을 확인하세요. |
+| `lan_address_unavailable` | 호스트에서 사용할 수 있는 사설 IPv4 주소가 없거나 리스너가 해당 주소를 더는 사용할 수 없습니다. 휴대전화와 같은 LAN에 연결한 뒤 **Phone setup**에 표시된 주소를 선택하세요. |
+| `lan_network_unavailable` | 호스트의 네트워크 인터페이스 또는 IPv4 기본 경로를 읽거나 감시할 수 없습니다. 호스트의 네트워크 상태를 확인한 뒤 LAN을 다시 켜세요. |
+| `lan_listener_unavailable` | 실행 중인 게이트웨이에서 LAN 리스너를 확인할 수 없습니다. `beardr-gateway lan status`를 실행하고 LAN을 지원하는 게이트웨이 버전인지 확인하세요. |
+| `lan_tls_probe_failed` | 호스트에서 리스너에 접속하지 못했거나 TLS 공개키 지문이 맞지 않습니다. `lan status`에서 주소, 포트, 지문을 확인하세요. 호스트에서 접속되더라도 방화벽이나 Wi-Fi 단말 간 연결 차단 때문에 휴대전화에서 연결되지 않을 수 있습니다. |
 | `frontend_build_missing` | 프런트엔드 빌드를 찾을 수 없습니다. 플러그인 디렉터리에서 `./scripts/install-plugin.sh`를 다시 실행하거나 플러그인을 재설치하세요. 소스 체크아웃에서 직접 게이트웨이를 실행한다면 `frontend/`에서 `npm ci`와 `npm run build`를 실행하세요. |
 | `machine_policy_invalid` | 원격 머신 공유 정책이 유효하지 않습니다. `machines.json`(`0600`), `BEARDR_ALLOWED_MACHINES`와 실행 중인 게이트웨이 상태를 확인하세요. |
 | `machine_herdr_unsupported` | 원격 herdr 버전이 0.9.5가 아니거나 프로토콜이 맞지 않습니다. 원격에 herdr 0.9.5를 설치하고 서버를 다시 시작하세요. |

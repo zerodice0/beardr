@@ -60,6 +60,14 @@ command = "io.github.zerodice0.beardr.phone"
 
 연결되지 않으면 PC 터미널에서 `beardr-gateway doctor`를 실행하세요. 실패한 점검마다 [오류 코드와 해결 방법](docs/error-codes.md)을 보여 줍니다. 이미 설정된 접속 주소와 `phone` 명령의 전체 경로는 herdr의 **beardr: Gateway status** 동작 또는 `beardr-gateway status`에서 확인할 수 있습니다. 실행 파일이 `PATH`에 없다면 `status`가 안내하는 전체 경로를 사용하세요. herdr 0.9.5의 설치 명령은 성공한 빌드의 출력을 표시하지 않습니다.
 
+### 같은 LAN에서 앱으로 연결
+
+게이트웨이는 같은 LAN에 있는 기기용 접속 경로를 제공하지만, 현재 Android 앱에는 이 경로가 아직 연결되지 않았습니다. 브라우저도 이 주소를 사용할 수 없습니다.
+
+호스트의 **beardr: Phone setup**에서 `Same LAN (app only)`을 선택하고 표시된 사설 IPv4 주소 중 하나를 고르세요. 호스트 터미널에서는 실행 중인 게이트웨이에 `beardr-gateway lan enable <사설 IPv4> [--port <포트>]`로 적용할 수 있습니다. 기본 포트는 `8443`이며 두 방식 모두 `yes`로 확인해야 합니다. 같은 LAN의 다른 기기도 포트에 접근할 수 있으며 방화벽이나 Wi-Fi 단말 간 연결 차단으로 휴대전화가 연결하지 못할 수도 있습니다.
+
+확인과 페어링 정보 발급에는 `beardr-gateway lan status`, `beardr-gateway doctor`, `beardr-gateway phone --path lan`을 사용하세요. QR을 찍을 수 없다면 `phone --path lan --code`로 주소, TLS 공개키 지문, 6자리 코드를 표시하세요. `beardr-gateway lan disable`은 LAN 연결을 즉시 끊습니다. 게이트웨이가 재시작되거나 호스트의 인터페이스 또는 기본 경로가 바뀌면 LAN을 다시 켜기 전에 `yes`로 확인해야 합니다.
+
 ### 원격 머신 공유
 
 호스트에서 `beardr-gateway machines list`를 실행하면 herdr에 저장한 머신의 공유 상태, 공유 출처와 SSH 준비 조건을 확인할 수 있습니다. `beardr-gateway machines share <이름 또는 ID>`와 `beardr-gateway machines unshare <이름 또는 ID>`로 공유를 켜고 끄세요. 공유를 켜면 **페어링된 모든 기기가 해당 머신의 셸에 접근할 수 있습니다.** 이전 `BEARDR_ALLOWED_MACHINES`로 허용한 머신을 다시 승인해도 상태 파일에 공유를 추가하지 않습니다. 이 허용을 끄려면 이전 설정에서 ID를 빼세요. 공유한 SSH 대상이나 이름 있는 세션이 바뀌면 새 대상을 확인한 뒤 공유를 다시 켜야 합니다.
