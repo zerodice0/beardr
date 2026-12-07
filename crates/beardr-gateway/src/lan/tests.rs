@@ -141,7 +141,7 @@ async fn start_checks_assigned_private_address_and_port_through_real_monitor() {
     drop(occupied);
     let endpoint = start(&app, address).await.unwrap();
     let verified = tls::probe(&endpoint).await;
-    app.lan.lock().unwrap().shutdown(&app);
+    shutdown(&app).await;
     verified.unwrap();
 }
 
@@ -193,7 +193,7 @@ async fn running_listener_renews_the_certificate_without_changing_its_pin() {
     let before = certificate(&endpoint).await;
     tokio::time::advance(RENEW_INTERVAL).await;
     let after = certificate(&endpoint).await;
-    app.lan.lock().unwrap().shutdown(&app);
+    shutdown(&app).await;
     assert_ne!(before, after);
 }
 
@@ -213,7 +213,7 @@ async fn lan_times_out_a_tls_client_that_does_not_complete_http_headers() {
         stream.read(&mut [0; 1]),
     )
     .await;
-    app.lan.lock().unwrap().shutdown(&app);
+    shutdown(&app).await;
     assert!(!result.unwrap().is_ok_and(|bytes| bytes > 0));
 }
 
@@ -316,12 +316,17 @@ fn loopback(address: SocketAddrV4) -> SocketAddrV4 {
     SocketAddrV4::new(Ipv4Addr::LOCALHOST, address.port())
 }
 
+async fn wait_for_shutdown(mut stop: watch::Receiver<()>) -> Option<OffReason> {
+    let _ = stop.changed().await;
+    None
+}
+
 async fn boot(app: &Arc<App>, current: Result<Option<restart::Identity>>) {
     restore_with(
         app,
         async |ip| {
             assert_eq!(ip, *saved(DEFAULT_PORT).address.ip());
-            Ok(current?.map(|id| (id, std::future::pending())))
+            Ok(current?.map(|id| (id, wait_for_shutdown)))
         },
         |address, monitor| launch(app, loopback(address), monitor, Activation::Restore),
     )
@@ -354,14 +359,14 @@ async fn verified_restart_uses_the_saved_port_and_tls_key() {
     let endpoint = launch(
         &before,
         loopback(saved.address),
-        std::future::pending(),
+        wait_for_shutdown,
         Activation::Manual {
             saved: &saved,
             generation: 0,
         },
     )
     .unwrap();
-    before.lan.lock().unwrap().shutdown(&before);
+    shutdown(&before).await;
     tokio::time::timeout(Duration::from_secs(1), async {
         while TcpStream::connect(endpoint.address).await.is_ok() {
             tokio::task::yield_now().await;
@@ -506,7 +511,7 @@ async fn observed_network_change_clears_consent_before_the_next_restart() {
     })
     .await
     .unwrap();
-    app.lan.lock().unwrap().shutdown(&app);
+    shutdown(&app).await;
     assert!(restart::load(dir.path()).unwrap().is_none());
     let next = web::tests::app(dir.path(), socket);
     boot(&next, Ok(Some(identity()))).await;
@@ -557,6 +562,9 @@ async fn restart_rejects_insecure_corrupt_or_invalid_state() {
         fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
         0o600
     );
+    fs::write(&path, vec![b' '; 4097]).unwrap();
+    boot(&app, Ok(Some(identity()))).await;
+    expect_blocked(&app, Blocked::State);
     fs::write(&path, "{unfinished").unwrap();
     boot(&app, Ok(Some(identity()))).await;
     expect_blocked(&app, Blocked::State);
@@ -572,4 +580,139 @@ async fn restart_rejects_insecure_corrupt_or_invalid_state() {
     symlink(&moved, &path).unwrap();
     boot(&app, Ok(Some(identity()))).await;
     expect_blocked(&app, Blocked::State);
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_waits_for_a_debounced_network_change_before_leaving() {
+    use tokio::sync::mpsc;
+    let dir = tempfile::tempdir().unwrap();
+    let app = web::tests::app(dir.path(), dir.path().join("herdr.sock"));
+    let state = saved(DEFAULT_PORT);
+    let (event, read_event) = mpsc::unbounded_channel();
+    let read_event = Arc::new(tokio::sync::Mutex::new(read_event));
+    let (observed, mut observation) = mpsc::unbounded_channel();
+    let (snapshots, next_snapshot) = mpsc::unbounded_channel();
+    let next_snapshot = Arc::new(tokio::sync::Mutex::new(next_snapshot));
+    snapshots.send(1).unwrap();
+    start_monitored(
+        &app,
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+        move |_| {
+            let (read_event, observed) = (read_event.clone(), observed.clone());
+            async move {
+                let event = read_event.lock().await.recv().await.unwrap();
+                observed.send(()).unwrap();
+                Ok(event)
+            }
+        },
+        move || {
+            let next_snapshot = next_snapshot.clone();
+            async move {
+                next_snapshot
+                    .lock()
+                    .await
+                    .recv()
+                    .await
+                    .map(network::test_snapshot)
+                    .map(Some)
+                    .context("test snapshot unavailable")
+            }
+        },
+    )
+    .await
+    .unwrap();
+    snapshots.send(1).unwrap();
+    restart::save(dir.path(), &state).unwrap();
+    event.send(network::Event::Recheck).unwrap();
+    observation.recv().await.unwrap();
+    let stopping = {
+        let app = app.clone();
+        tokio::spawn(async move { shutdown(&app).await })
+    };
+    tokio::task::yield_now().await;
+    assert!(!stopping.is_finished());
+    snapshots.send(2).unwrap();
+    stopping.await.unwrap();
+    assert!(restart::load(dir.path()).unwrap().is_none());
+    assert!(matches!(
+        app.lan.lock().unwrap().status(),
+        Status::Off(OffReason::NetworkChanged)
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_retries_a_failed_removal_after_a_network_change() {
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let app = web::tests::app(dir.path(), dir.path().join("herdr.sock"));
+    let (endpoint, network) = fixture(&app).await;
+    let path = dir.path().join("lan-restart.json");
+    fs::create_dir(&path).unwrap();
+    assert!(app.lan.lock().unwrap().running.is_some());
+    network.events.send(Event::Disconnected).unwrap();
+    timeout(Duration::from_secs(1), async {
+        loop {
+            if matches!(
+                app.lan.lock().unwrap().status(),
+                Status::Off(OffReason::ConsentRemovalFailed)
+            ) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(TcpStream::connect(endpoint.address).await.is_err());
+    fs::remove_dir(path).unwrap();
+    restart::save(dir.path(), &saved(endpoint.address.port())).unwrap();
+    shutdown(&app).await;
+    assert!(restart::load(dir.path()).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn enable_cannot_record_consent_after_a_concurrent_disable_or_failed_save() {
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let app = web::tests::app(dir.path(), dir.path().join("herdr.sock"));
+    let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
+    let state = saved(DEFAULT_PORT);
+    let first_generation = app.lan.lock().unwrap().generation;
+    assert_eq!(control(&app, "lan-disable\n").await.as_deref(), Some("ok"));
+    let result = launch(
+        &app,
+        addr,
+        wait_for_shutdown,
+        Activation::Manual {
+            saved: &state,
+            generation: first_generation,
+        },
+    );
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("disabled during enable"));
+    assert!(restart::load(dir.path()).unwrap().is_none());
+
+    let path = dir.path().join("lan-restart.json");
+    fs::create_dir(&path).unwrap();
+    let generation = app.lan.lock().unwrap().generation;
+    let result = launch(
+        &app,
+        addr,
+        wait_for_shutdown,
+        Activation::Manual {
+            saved: &state,
+            generation,
+        },
+    );
+    assert!(result.unwrap_err().to_string().contains("save LAN consent"));
+    assert!(matches!(
+        app.lan.lock().unwrap().status(),
+        Status::Off(OffReason::ConsentRemovalFailed)
+    ));
+    assert!(app.lan.lock().unwrap().running.is_none());
+    fs::remove_dir(&path).unwrap();
+    shutdown(&app).await;
+    assert!(restart::load(dir.path()).unwrap().is_none());
 }

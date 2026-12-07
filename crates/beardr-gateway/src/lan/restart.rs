@@ -101,7 +101,7 @@ impl Blocked {
             }
             Self::GatewayMacUnknown => "could not verify the default gateway MAC",
             Self::NetworkUnknown => "could not verify the current network",
-            Self::State => "could not read saved LAN consent",
+            Self::State => "could not read saved LAN consent; run lan disable to clear it",
             Self::PortInUse => "saved LAN port is already in use",
             Self::Listener => "could not start the saved LAN listener",
         }
@@ -109,6 +109,10 @@ impl Blocked {
 }
 
 pub(super) fn load(dir: &Path) -> Result<Option<Saved>> {
+    load_for_owner(dir, geteuid().as_raw())
+}
+
+fn load_for_owner(dir: &Path, owner: u32) -> Result<Option<Saved>> {
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -122,7 +126,7 @@ pub(super) fn load(dir: &Path) -> Result<Option<Saved>> {
     ensure!(
         metadata.is_file()
             && metadata.mode() & 0o7777 == 0o600
-            && metadata.uid() == geteuid().as_raw()
+            && metadata.uid() == owner
             && metadata.len() <= LIMIT as u64,
         "saved LAN consent must be a user-owned regular file with mode 0600"
     );
@@ -157,5 +161,30 @@ pub(super) fn clear(dir: &Path) -> Result<()> {
             .context("sync LAN consent removal"),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error).context("remove saved LAN consent"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_rejects_another_owner_even_with_secure_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        save(
+            dir.path(),
+            &Saved {
+                address: SocketAddrV4::new(Ipv4Addr::new(192, 168, 42, 2), 8443),
+                network: Identity {
+                    interface: "fixture".into(),
+                    netmask: None,
+                    gateway: None,
+                    mac: None,
+                },
+            },
+        )
+        .unwrap();
+        assert!(load(dir.path()).unwrap().is_some());
+        assert!(load_for_owner(dir.path(), geteuid().as_raw().wrapping_add(1)).is_err());
     }
 }

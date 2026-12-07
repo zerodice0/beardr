@@ -627,7 +627,7 @@ async fn run(config: Config) -> Result<()> {
         result = check_bindings([&backend_path, &control_path]) => result,
     };
     request_stop.send_replace(true);
-    app.lan.lock().unwrap().shutdown(&app);
+    lan::shutdown(&app).await;
     app.proxy.lock().unwrap().shutdown();
     server.abort();
     ctl_task.abort();

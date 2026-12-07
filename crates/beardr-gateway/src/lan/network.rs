@@ -7,6 +7,7 @@ use std::{collections::BTreeSet, net::Ipv4Addr, time::Duration};
 #[cfg(any(test, target_os = "macos"))]
 use anyhow::Context;
 use anyhow::{ensure, Result};
+use futures_util::FutureExt;
 use nix::{
     ifaddrs::getifaddrs,
     net::if_::{if_nametoindex, InterfaceFlags},
@@ -225,7 +226,8 @@ pub(super) async fn monitor<E, S>(
     initial: Snapshot,
     mut event: impl FnMut() -> E,
     mut snapshot: impl FnMut() -> S,
-) -> OffReason
+    mut stop: tokio::sync::watch::Receiver<()>,
+) -> Option<OffReason>
 where
     E: std::future::Future<Output = Result<Event>>,
     S: std::future::Future<Output = Result<Option<Snapshot>>>,
@@ -233,14 +235,16 @@ where
     let mut checks = tokio::time::interval(CHECK_INTERVAL);
     checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        let recheck = tokio::select! {
+        let already_stopping = stop.has_changed().unwrap_or(true);
+        let (recheck, stopping) = tokio::select! {
             biased;
             event = event() => match event {
-                Ok(Event::Recheck) => true,
-                Ok(Event::Disconnected) => return OffReason::NetworkChanged,
-                Err(_) => return OffReason::NetworkUnknown,
+                Ok(Event::Recheck) => (true, already_stopping),
+                Ok(Event::Disconnected) => return Some(OffReason::NetworkChanged),
+                Err(_) => return Some(OffReason::NetworkUnknown),
             },
-            _ = checks.tick() => false,
+            _ = stop.changed() => (false, true),
+            _ = checks.tick() => (false, false),
         };
         if recheck {
             // Drain bursts without extending the deadline or overlooking a broken event source.
@@ -252,8 +256,8 @@ where
                     _ = &mut deadline => break,
                     event = event() => match event {
                         Ok(Event::Recheck) => (),
-                        Ok(Event::Disconnected) => return OffReason::NetworkChanged,
-                        Err(_) => return OffReason::NetworkUnknown,
+                        Ok(Event::Disconnected) => return Some(OffReason::NetworkChanged),
+                        Err(_) => return Some(OffReason::NetworkUnknown),
                     },
                 }
             }
@@ -261,8 +265,16 @@ where
         }
         match snapshot().await {
             Ok(Some(current)) if current == initial => (),
-            Ok(_) => return OffReason::NetworkChanged,
-            Err(_) => return OffReason::NetworkUnknown,
+            Ok(_) => return Some(OffReason::NetworkChanged),
+            Err(_) => return Some(OffReason::NetworkUnknown),
+        }
+        if stopping {
+            // An event queued during the final snapshot is newer than the check.
+            return match event().now_or_never() {
+                Some(Ok(_)) => Some(OffReason::NetworkChanged),
+                Some(Err(_)) => Some(OffReason::NetworkUnknown),
+                None => None,
+            };
         }
     }
 }
@@ -283,6 +295,27 @@ pub(super) fn test_snapshot(index: u32) -> Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gateway_requires_one_default_route_on_the_bound_interface() {
+        let gateway = Ipv4Addr::new(192, 168, 42, 1);
+        #[cfg(target_os = "macos")]
+        let encoded = gateway.to_string();
+        #[cfg(target_os = "linux")]
+        let encoded = format!("{:08X}", u32::from_ne_bytes(gateway.octets()));
+        let mut snapshot = test_snapshot(7);
+        assert_eq!(snapshot.gateway(), None);
+        snapshot
+            .default_routes
+            .insert(("other".into(), encoded.clone()));
+        assert_eq!(snapshot.gateway(), None);
+        snapshot
+            .default_routes
+            .insert(("fixture".into(), encoded.clone()));
+        assert_eq!(snapshot.gateway(), None);
+        snapshot.default_routes.remove(&("other".into(), encoded));
+        assert_eq!(snapshot.gateway(), Some(gateway));
+    }
 
     #[test]
     fn compare_active_default_route_identity_not_metadata() {

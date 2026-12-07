@@ -7,7 +7,7 @@ use super::Mac;
 
 pub(super) async fn resolve(source: Ipv4Addr, index: u32, gateway: Ipv4Addr) -> Option<Mac> {
     tokio::time::timeout(Duration::from_millis(1200), async {
-        if let Some(mac) = lookup(index, gateway).await? {
+        if let Some(mac) = lookup(index, gateway, true).await? {
             return Ok::<_, anyhow::Error>(Some(mac));
         }
         // An empty UDP datagram to the discard port lets the kernel populate ARP
@@ -16,7 +16,7 @@ pub(super) async fn resolve(source: Ipv4Addr, index: u32, gateway: Ipv4Addr) -> 
         socket.send_to(&[], (gateway, 9)).await?;
         loop {
             tokio::time::sleep(Duration::from_millis(150)).await;
-            if let Some(mac) = lookup(index, gateway).await? {
+            if let Some(mac) = lookup(index, gateway, false).await? {
                 return Ok(Some(mac));
             }
         }
@@ -28,7 +28,7 @@ pub(super) async fn resolve(source: Ipv4Addr, index: u32, gateway: Ipv4Addr) -> 
 }
 
 #[cfg(target_os = "linux")]
-async fn lookup(index: u32, gateway: Ipv4Addr) -> Result<Option<Mac>> {
+async fn lookup(index: u32, gateway: Ipv4Addr, allow_permanent: bool) -> Result<Option<Mac>> {
     use std::os::fd::AsRawFd;
 
     use anyhow::ensure;
@@ -69,13 +69,18 @@ async fn lookup(index: u32, gateway: Ipv4Addr) -> Result<Option<Mac>> {
             })
             .await?;
         if sender.is_some_and(|source| source.pid() == 0) {
-            return parse_linux(&reply[..len], index, gateway);
+            return parse_linux(&reply[..len], index, gateway, allow_permanent);
         }
     }
 }
 
 #[cfg(target_os = "linux")]
-fn parse_linux(reply: &[u8], index: u32, gateway: Ipv4Addr) -> Result<Option<Mac>> {
+fn parse_linux(
+    reply: &[u8],
+    index: u32,
+    gateway: Ipv4Addr,
+    allow_permanent: bool,
+) -> Result<Option<Mac>> {
     use anyhow::ensure;
 
     ensure!(reply.len() >= 16, "short IPv4 neighbor response");
@@ -107,14 +112,7 @@ fn parse_linux(reply: &[u8], index: u32, gateway: Ipv4Addr) -> Result<Option<Mac
         "IPv4 neighbor resolved on a different interface"
     );
     let state = u16::from_ne_bytes(reply[24..26].try_into()?);
-    if !matches!(
-        state,
-        libc::NUD_REACHABLE
-            | libc::NUD_STALE
-            | libc::NUD_DELAY
-            | libc::NUD_PROBE
-            | libc::NUD_PERMANENT
-    ) {
+    if !(state == libc::NUD_REACHABLE || allow_permanent && state == libc::NUD_PERMANENT) {
         return Ok(None);
     }
     let mut fields = &reply[28..];
@@ -155,8 +153,15 @@ fn parse_linux(reply: &[u8], index: u32, gateway: Ipv4Addr) -> Result<Option<Mac
 }
 
 #[cfg(target_os = "macos")]
-async fn lookup(index: u32, gateway: Ipv4Addr) -> Result<Option<Mac>> {
-    tokio::task::spawn_blocking(move || parse_macos(&arp_table()?, index, gateway)).await?
+async fn lookup(index: u32, gateway: Ipv4Addr, _allow_permanent: bool) -> Result<Option<Mac>> {
+    tokio::task::spawn_blocking(move || {
+        let bytes = arp_table()?;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+        // XNU exports rmx_expire as signed seconds since the Unix epoch.
+        // Treat an out-of-range clock as unverifiable, not as an unexpired entry.
+        parse_macos(&bytes, index, gateway, i32::try_from(now.as_secs())?)
+    })
+    .await?
 }
 
 #[cfg(target_os = "macos")]
@@ -203,42 +208,82 @@ fn arp_table() -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+// Darwin's wire layout is explicit so the same parser can be exercised on Linux.
+#[cfg(any(test, target_os = "macos"))]
+mod darwin {
+    pub const HEADER: usize = 92;
+    pub const FLAGS: usize = 8;
+    pub const ADDRS: usize = 12;
+    pub const EXPIRE: usize = 48;
+    pub const IPV4: usize = 4;
+    pub const LINK_INDEX: usize = 2;
+    pub const LINK_NAME: usize = 5;
+    pub const LINK_ADDR_LEN: usize = 6;
+    pub const LINK_DATA: usize = 8;
+    pub const VERSION: u8 = 5;
+    pub const UP: i32 = 1;
+    pub const REJECT: i32 = 8;
+    pub const PROXY: i32 = 0x0800_0000;
+    pub const DST_AND_GATEWAY: i32 = 3;
+    pub const AF_LINK: u8 = 18;
+}
+
 #[cfg(target_os = "macos")]
-fn parse_macos(mut bytes: &[u8], index: u32, gateway: Ipv4Addr) -> Result<Option<Mac>> {
+const _: () = {
     use std::mem::{offset_of, size_of};
 
+    use darwin::*;
+    use libc::{rt_metrics, rt_msghdr, sockaddr_dl, sockaddr_in};
+    assert!(HEADER == size_of::<rt_msghdr>());
+    assert!(FLAGS == offset_of!(rt_msghdr, rtm_flags));
+    assert!(ADDRS == offset_of!(rt_msghdr, rtm_addrs));
+    assert!(EXPIRE == offset_of!(rt_msghdr, rtm_rmx) + offset_of!(rt_metrics, rmx_expire));
+    assert!(IPV4 == offset_of!(sockaddr_in, sin_addr));
+    assert!(LINK_INDEX == offset_of!(sockaddr_dl, sdl_index));
+    assert!(LINK_NAME == offset_of!(sockaddr_dl, sdl_nlen));
+    assert!(LINK_ADDR_LEN == offset_of!(sockaddr_dl, sdl_alen));
+    assert!(LINK_DATA == offset_of!(sockaddr_dl, sdl_data));
+    assert!(VERSION as i32 == libc::RTM_VERSION && AF_LINK as i32 == libc::AF_LINK);
+    assert!(UP == libc::RTF_UP && REJECT == libc::RTF_REJECT && PROXY == libc::RTF_PROXY);
+    assert!(DST_AND_GATEWAY == (libc::RTA_DST | libc::RTA_GATEWAY));
+};
+
+#[cfg(any(test, target_os = "macos"))]
+fn parse_macos(mut bytes: &[u8], index: u32, gateway: Ipv4Addr, now: i32) -> Result<Option<Mac>> {
     use anyhow::{ensure, Context};
-    use libc::{rt_msghdr, sockaddr_dl, sockaddr_in};
+    use darwin::*;
 
     let mut found = None;
     while !bytes.is_empty() {
-        ensure!(
-            bytes.len() >= size_of::<rt_msghdr>(),
-            "short IPv4 neighbor route"
-        );
+        ensure!(bytes.len() >= HEADER, "short IPv4 neighbor route");
         let length = usize::from(u16::from_ne_bytes(bytes[..2].try_into()?));
         ensure!(
-            (size_of::<rt_msghdr>()..=bytes.len()).contains(&length),
+            (HEADER..=bytes.len()).contains(&length),
             "truncated IPv4 neighbor route"
         );
         let (message, rest) = bytes.split_at(length);
         bytes = rest;
         ensure!(
-            i32::from(message[2]) == libc::RTM_VERSION,
+            message[2] == VERSION,
             "unrecognized routing message version"
         );
         let word = |offset| i32::from_ne_bytes(message[offset..offset + 4].try_into().unwrap());
-        let flags = word(offset_of!(rt_msghdr, rtm_flags));
-        if flags & (libc::RTF_REJECT | libc::RTF_PROXY) != 0 || flags & libc::RTF_UP == 0 {
+        let flags = word(FLAGS);
+        if flags & (REJECT | PROXY) != 0 || flags & UP == 0 {
             continue;
         }
-        let addrs = word(offset_of!(rt_msghdr, rtm_addrs));
-        if addrs & (libc::RTA_DST | libc::RTA_GATEWAY) != (libc::RTA_DST | libc::RTA_GATEWAY) {
+        let addrs = word(ADDRS);
+        if addrs & DST_AND_GATEWAY != DST_AND_GATEWAY {
+            continue;
+        }
+        let expires = word(EXPIRE);
+        // Zero denotes a permanent ARP entry; incomplete entries still need a valid MAC.
+        if expires != 0 && expires <= now {
             continue;
         }
         // RTAX_DST and RTAX_GATEWAY are the first two slots. Darwin's routing
         // socket aligns each sockaddr to sizeof(uint32_t), including on arm64.
-        let fields = &message[size_of::<rt_msghdr>()..];
+        let fields = &message[HEADER..];
         let dst_len = usize::from(
             *fields
                 .first()
@@ -247,9 +292,8 @@ fn parse_macos(mut bytes: &[u8], index: u32, gateway: Ipv4Addr) -> Result<Option
         let dst = fields
             .get(..dst_len)
             .context("truncated IPv4 neighbor destination")?;
-        let ip = offset_of!(sockaddr_in, sin_addr);
         if dst.get(1) != Some(&(libc::AF_INET as u8))
-            || dst.get(ip..ip + 4) != Some(&gateway.octets())
+            || dst.get(IPV4..IPV4 + 4) != Some(&gateway.octets())
         {
             continue;
         }
@@ -260,17 +304,14 @@ fn parse_macos(mut bytes: &[u8], index: u32, gateway: Ipv4Addr) -> Result<Option
         let link = link
             .get(..link_len)
             .context("truncated IPv4 neighbor link address")?;
-        let idx = offset_of!(sockaddr_dl, sdl_index);
-        let addr_len = offset_of!(sockaddr_dl, sdl_alen);
-        if link.get(1) != Some(&(libc::AF_LINK as u8)) || link.get(addr_len) != Some(&6) {
+        if link.get(1) != Some(&AF_LINK) || link.get(LINK_ADDR_LEN) != Some(&6) {
             continue;
         }
-        let link_index = u16::from_ne_bytes(link[idx..idx + 2].try_into()?);
+        let link_index = u16::from_ne_bytes(link[LINK_INDEX..LINK_INDEX + 2].try_into()?);
         if u32::from(link_index) != index {
             continue;
         }
-        let start = offset_of!(sockaddr_dl, sdl_data)
-            + usize::from(link[offset_of!(sockaddr_dl, sdl_nlen)]);
+        let start = LINK_DATA + usize::from(link[LINK_NAME]);
         let mac: Mac = link
             .get(start..start + 6)
             .context("truncated IPv4 neighbor MAC")?
@@ -284,4 +325,124 @@ fn parse_macos(mut bytes: &[u8], index: u32, gateway: Ipv4Addr) -> Result<Option
         }
     }
     Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const INDEX: u32 = 7;
+    const GATEWAY: Ipv4Addr = Ipv4Addr::new(192, 168, 42, 1);
+    const MAC: Mac = [2, 3, 4, 5, 6, 7];
+    const INVALID_MACS: [Mac; 2] = [[0; 6], [1, 2, 3, 4, 5, 6]];
+
+    #[cfg(target_os = "linux")]
+    fn linux_neighbor(state: u16, index: u32, mac: Mac) -> Vec<u8> {
+        let mut reply = vec![0; 48];
+        reply[..4].copy_from_slice(&48_u32.to_ne_bytes());
+        reply[4..6].copy_from_slice(&libc::RTM_NEWNEIGH.to_ne_bytes());
+        reply[8..12].copy_from_slice(&1_u32.to_ne_bytes());
+        reply[16] = libc::AF_INET as u8;
+        reply[20..24].copy_from_slice(&index.to_ne_bytes());
+        reply[24..26].copy_from_slice(&state.to_ne_bytes());
+        reply[28..32].copy_from_slice(&[8_u16.to_ne_bytes(), libc::NDA_DST.to_ne_bytes()].concat());
+        reply[32..36].copy_from_slice(&GATEWAY.octets());
+        reply[36..40]
+            .copy_from_slice(&[10_u16.to_ne_bytes(), libc::NDA_LLADDR.to_ne_bytes()].concat());
+        reply[40..46].copy_from_slice(&mac);
+        reply
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn netlink_reply_requires_reachability_and_a_valid_mac() {
+        let parse = |reply: &[u8], permanent| parse_linux(reply, INDEX, GATEWAY, permanent);
+        let reply = |state| linux_neighbor(state, INDEX, MAC);
+        assert_eq!(
+            parse(&reply(libc::NUD_REACHABLE), false).unwrap(),
+            Some(MAC)
+        );
+        assert_eq!(parse(&reply(libc::NUD_PERMANENT), true).unwrap(), Some(MAC));
+        assert_eq!(parse(&reply(libc::NUD_PERMANENT), false).unwrap(), None);
+        for state in [
+            libc::NUD_STALE,
+            libc::NUD_DELAY,
+            libc::NUD_PROBE,
+            libc::NUD_FAILED,
+        ] {
+            assert_eq!(parse(&reply(state), true).unwrap(), None);
+        }
+        assert!(parse(&linux_neighbor(libc::NUD_REACHABLE, INDEX + 1, MAC), true).is_err());
+        for mac in INVALID_MACS {
+            assert_eq!(
+                parse(&linux_neighbor(libc::NUD_REACHABLE, INDEX, mac), true).unwrap(),
+                None
+            );
+        }
+        let mut error = reply(libc::NUD_REACHABLE);
+        error[4..6].copy_from_slice(&(libc::NLMSG_ERROR as u16).to_ne_bytes());
+        error[16..20].copy_from_slice(&(-libc::ENOENT).to_ne_bytes());
+        assert_eq!(parse(&error, true).unwrap(), None);
+        error[16..20].copy_from_slice(&(-libc::EIO).to_ne_bytes());
+        assert!(parse(&error, true).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn netlink_reply_rejects_duplicate_and_truncated_attributes() {
+        let parse = |reply: &[u8]| parse_linux(reply, INDEX, GATEWAY, true);
+        let mut reply = linux_neighbor(libc::NUD_REACHABLE, INDEX, MAC);
+        let malformed = &mut reply[..45];
+        assert!(parse(malformed).is_err());
+        malformed[..4].copy_from_slice(&45_u32.to_ne_bytes());
+        assert!(parse(malformed).is_err());
+        reply.extend_from_within(36..48);
+        reply[..4].copy_from_slice(&60_u32.to_ne_bytes());
+        assert!(parse(&reply).is_err());
+    }
+
+    fn darwin_neighbor(index: u16, expires: i32, mac: Mac) -> Vec<u8> {
+        // 92-byte rt_msghdr; a 13-byte IPv4 sockaddr and a 17-byte named
+        // link sockaddr start at offsets 92 and 108, on 4-byte boundaries.
+        let mut reply = vec![0; 128];
+        reply[..2].copy_from_slice(&128_u16.to_ne_bytes());
+        reply[2] = 5;
+        reply[8..12].copy_from_slice(&1_i32.to_ne_bytes());
+        reply[12..16].copy_from_slice(&3_i32.to_ne_bytes());
+        reply[48..52].copy_from_slice(&expires.to_ne_bytes());
+        reply[92..94].copy_from_slice(&[13, 2]);
+        reply[96..100].copy_from_slice(&GATEWAY.octets());
+        reply[108..110].copy_from_slice(&[17, 18]);
+        reply[110..112].copy_from_slice(&index.to_ne_bytes());
+        reply[113..115].copy_from_slice(&[3, 6]);
+        reply[116..119].copy_from_slice(b"en0");
+        reply[119..125].copy_from_slice(&mac);
+        reply
+    }
+
+    #[test]
+    fn darwin_reply_honors_sockaddr_alignment_index_and_expiration() {
+        let now = 1000;
+        let parse = |reply: &[u8]| parse_macos(reply, INDEX, GATEWAY, now);
+        let reply = |expires, mac| darwin_neighbor(INDEX as u16, expires, mac);
+        assert_eq!(parse(&reply(now + 1, MAC)).unwrap(), Some(MAC));
+        assert_eq!(parse(&reply(0, MAC)).unwrap(), Some(MAC));
+        assert_eq!(parse(&reply(now, MAC)).unwrap(), None);
+        assert_eq!(parse(&reply(now - 1, MAC)).unwrap(), None);
+        assert_eq!(
+            parse(&darwin_neighbor(INDEX as u16 + 1, 0, MAC)).unwrap(),
+            None
+        );
+        for mac in INVALID_MACS {
+            assert_eq!(parse(&reply(0, mac)).unwrap(), None);
+        }
+        let mut ambiguous = reply(now + 1, MAC);
+        ambiguous.extend(reply(now + 1, [2, 3, 4, 5, 6, 8]));
+        assert!(parse(&ambiguous).is_err());
+        let mut truncated = reply(0, MAC);
+        truncated.truncate(124);
+        assert!(parse(&truncated).is_err());
+        truncated[..2].copy_from_slice(&124_u16.to_ne_bytes());
+        assert!(parse(&truncated).is_err());
+    }
 }

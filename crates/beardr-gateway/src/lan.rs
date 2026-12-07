@@ -23,7 +23,7 @@ use hyper_util::service::TowerToHyperService;
 use serde::{Deserialize, Serialize};
 use tokio::{
     net::TcpListener,
-    sync::{watch, OwnedSemaphorePermit, Semaphore},
+    sync::{oneshot, watch, OwnedSemaphorePermit, Semaphore},
     task::JoinHandle,
     time::timeout,
 };
@@ -164,6 +164,7 @@ struct Running {
     endpoint: Endpoint,
     restored: bool,
     stop: watch::Sender<()>,
+    finished: Option<oneshot::Receiver<()>>,
     task: JoinHandle<()>,
 }
 
@@ -234,19 +235,44 @@ impl Runtime {
         }
     }
 
-    fn finish(&mut self, app: &App, stopped: &watch::Receiver<()>, reason: OffReason) {
+    fn finish(&mut self, app: &App, stopped: &watch::Receiver<()>, reason: Option<OffReason>) {
         if self
             .running
             .as_ref()
             .is_some_and(|running| stopped.same_channel(&running.stop.subscribe()))
         {
-            self.disable_and_warn(app, reason);
+            if let Some(reason) = reason {
+                self.disable_and_warn(app, reason);
+            } else {
+                self.stop(app, OffReason::GatewayStarted);
+            }
         }
     }
+}
 
-    pub fn shutdown(&mut self, app: &App) {
-        self.reap(app);
-        self.stop(app, OffReason::GatewayStarted);
+pub async fn shutdown(app: &App) {
+    let finished = {
+        let mut runtime = app.lan.lock().unwrap();
+        runtime.reap(app);
+        runtime.running.as_mut().and_then(|running| {
+            running.stop.send_replace(());
+            running.finished.take()
+        })
+    };
+    // Wait for the monitor to finish any network check and revoke consent before exit.
+    if let Some(finished) = finished {
+        let _ = finished.await;
+    }
+    let retry = {
+        let runtime = app.lan.lock().unwrap();
+        matches!(runtime.reason, OffReason::ConsentRemovalFailed).then_some(runtime.generation)
+    };
+    if let Some(generation) = retry {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut runtime = app.lan.lock().unwrap();
+        if runtime.generation == generation {
+            runtime.disable_and_warn(app, OffReason::Disabled);
+        }
     }
 }
 
@@ -272,7 +298,7 @@ async fn start(app: &Arc<App>, address: SocketAddrV4) -> Result<Endpoint> {
     launch(
         app,
         address,
-        monitor(events, initial, *address.ip()),
+        |stop| monitor(events, initial, *address.ip(), stop),
         Activation::Manual {
             saved: &saved,
             generation,
@@ -280,11 +306,12 @@ async fn start(app: &Arc<App>, address: SocketAddrV4) -> Result<Endpoint> {
     )
 }
 
-fn monitor(
+async fn monitor(
     events: network::Events,
     initial: network::Snapshot,
     ip: Ipv4Addr,
-) -> impl Future<Output = OffReason> + Send + 'static {
+    stop: watch::Receiver<()>,
+) -> Option<OffReason> {
     let watched = initial.watched(ip);
     let events = Arc::new(events);
     network::monitor(
@@ -294,7 +321,9 @@ fn monitor(
             async move { events.changed(watched).await }
         },
         move || network::snapshot(ip),
+        stop,
     )
+    .await
 }
 
 pub async fn restore_at_start(app: &Arc<App>) {
@@ -302,9 +331,9 @@ pub async fn restore_at_start(app: &Arc<App>) {
         app,
         async |ip| {
             let events = network::Events::subscribe()?;
-            Ok(network::identify(ip)
-                .await?
-                .map(|(initial, current)| (current, monitor(events, initial, ip))))
+            Ok(network::identify(ip).await?.map(|(initial, current)| {
+                (current, move |stop| monitor(events, initial, ip, stop))
+            }))
         },
         |address, monitor| launch(app, address, monitor, Activation::Restore),
     )
@@ -366,7 +395,7 @@ where
     launch(
         app,
         address,
-        network::monitor(initial, move || event(watched), snapshot),
+        |stop| network::monitor(initial, move || event(watched), snapshot, stop),
         Activation::Fixture,
     )
 }
@@ -396,10 +425,10 @@ enum Activation<'a> {
     Fixture,
 }
 
-fn launch(
+fn launch<M: Future<Output = Option<OffReason>> + Send + 'static>(
     app: &Arc<App>,
     address: SocketAddrV4,
-    monitor: impl Future<Output = OffReason> + Send + 'static,
+    monitor: impl FnOnce(watch::Receiver<()>) -> M,
     activation: Activation<'_>,
 ) -> Result<Endpoint> {
     let restored = matches!(activation, Activation::Restore);
@@ -439,6 +468,8 @@ fn launch(
         }
     }
     let (stop, stopped) = watch::channel(());
+    let (done, finished) = oneshot::channel();
+    let monitor = monitor(stopped.clone());
     // Capture before spawn so even abort before the task's first poll signals stop.
     let guard = TaskStop(stop.clone());
     let app = app.clone();
@@ -456,15 +487,16 @@ fn launch(
         let reason = AssertUnwindSafe(reason)
             .catch_unwind()
             .await
-            .unwrap_or(OffReason::ListenerFailed);
+            .unwrap_or(Some(OffReason::ListenerFailed));
         drop(guard);
-        let mut runtime = app.lan.lock().unwrap();
-        runtime.finish(&app, &stopped, reason);
+        app.lan.lock().unwrap().finish(&app, &stopped, reason);
+        let _ = done.send(());
     });
     runtime.running = Some(Running {
         endpoint: endpoint.clone(),
         restored,
         stop,
+        finished: Some(finished),
         task,
     });
     Ok(endpoint)
@@ -525,10 +557,10 @@ async fn run(
     endpoint: Endpoint,
     key: rcgen::KeyPair,
     mut tls: TlsAcceptor,
-    stopped: watch::Receiver<()>,
+    mut stopped: watch::Receiver<()>,
     router: Router,
-    monitor: impl Future<Output = OffReason>,
-) -> OffReason {
+    monitor: impl Future<Output = Option<OffReason>>,
+) -> Option<OffReason> {
     // Each connection adds only the listener-owned endpoint and the kernel peer address.
     let router = router.layer(Extension(ConnectInfo(web::Ingress::Lan)));
     let mut connections = ConnectionLimits::default();
@@ -538,10 +570,14 @@ async fn run(
         let accepted = tokio::select! {
             biased;
             reason = &mut monitor => return reason,
+            _ = stopped.changed() => {
+                drop(listener);
+                return monitor.await;
+            }
             _ = &mut renewal => {
                 match tls::server(endpoint.address, &key) {
                     Ok((renewed, acceptor)) if renewed == endpoint => tls = acceptor,
-                    _ => return OffReason::RenewalFailed,
+                    _ => return Some(OffReason::RenewalFailed),
                 }
                 renewal.as_mut().reset(tokio::time::Instant::now() + RENEW_INTERVAL);
                 continue;
@@ -554,10 +590,14 @@ async fn run(
                 tokio::select! {
                     biased;
                     reason = &mut monitor => return reason,
+                    _ = stopped.changed() => {
+                        drop(listener);
+                        return monitor.await;
+                    }
                     _ = tokio::time::sleep(Duration::from_millis(100)) => continue,
                 }
             }
-            Err(_) => return OffReason::ListenerFailed,
+            Err(_) => return Some(OffReason::ListenerFailed),
         };
         let Some(permit) = connections.admit(peer.ip()) else {
             continue;

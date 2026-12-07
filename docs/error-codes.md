@@ -77,7 +77,7 @@ Android는 성공한 단계를 `dns_ok`, `tcp_ok`, `tls_ok`, `auth_ok`, `version
 | `pairing_qr_legacy` | 웹 QR에 구형 6자리 코드가 들어 있습니다. 게이트웨이를 업데이트한 뒤 새 QR을 발급하세요. |
 | `lan_android_version_unsupported` | LAN에는 TLS 1.3을 지원하는 Android 10 이상이 필요합니다. Tailscale이나 사용자 도메인 경로를 쓰세요. |
 | `lan_tls_failed` | LAN의 TLS 1.3 연결을 열지 못했습니다. Phone setup의 주소와 게이트웨이 상태를 확인하세요. |
-| `lan_connection_failed` | LAN 연결이 끊겼거나 열리지 않았습니다. 같은 네트워크인지 확인하고, 게이트웨이를 재시작했거나 네트워크가 바뀌었다면 Phone setup에서 LAN을 다시 켜세요. |
+| `lan_connection_failed` | LAN 연결이 끊겼거나 열리지 않았습니다. 게이트웨이를 다시 시작해도 같은 네트워크로 확인되면 LAN이 자동으로 다시 켜집니다. 연결되지 않으면 기기와 호스트가 같은 네트워크에 있는지 확인하고, Phone setup에서 LAN 상태를 확인하세요. |
 | `dns_failed`, `tcp_failed`, `tls_failed` | 각각 주소 해석, 접속, 인증서 확인에 실패했습니다. 주소와 네트워크, 방화벽, 인증서와 기기 시간을 차례로 확인하세요. |
 | `gateway_version_unsupported` | 앱이 기대하는 게이트웨이 응답 형식과 다릅니다. 앱과 게이트웨이 버전을 확인하세요. |
 | `gateway_request_failed`, `connection_failed` | HTTP 교환이 중단되었거나 예상하지 못한 연결 오류가 발생했습니다. 호스트 상태를 확인한 뒤 다시 시도하세요. |

@@ -50,6 +50,6 @@ internal fun lanTransportFailure(error: Throwable): GatewayFailure? {
     if (error is SSLException || error is UnknownServiceException) return GatewayFailure("lan_tls_failed",
         "LAN TLS 1.3 연결을 확인하지 못했습니다. 호스트의 LAN 상태와 기기의 Android 버전을 확인하세요.")
     if (error is IOException && error !is GatewayFailure) return GatewayFailure("lan_connection_failed",
-        "기기와 호스트가 같은 LAN에 있는지 확인하세요. 게이트웨이를 다시 시작했거나 네트워크가 바뀌면 LAN이 꺼집니다. 호스트의 LAN 상태를 확인하고 필요하면 다시 켜세요.")
+        "기기와 호스트가 같은 LAN에 있는지 확인하세요. 게이트웨이를 다시 시작하면 같은 네트워크에서는 LAN이 자동으로 다시 켜집니다. 호스트에서 LAN 상태를 확인하고, 꺼져 있으면 필요할 때 다시 켜세요.")
     return null
 }
