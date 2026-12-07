@@ -68,7 +68,10 @@ internal class TerminalSurface(context: Context, private val onSize: (IntArray, 
     private var longest = 0L
     private var lastReport = SystemClock.elapsedRealtime()
     @Volatile private var failed = false
-    private var lastCursor = IntArray(4)
+    private var lastCursor = IntArray(6)
+    private var lastCursorGeneration: Int? = null
+    private var snapshotGeneration: Int? = null
+    private var rendererThread: Thread? = null
     @Volatile var observeText = false
     var onTextChanged: ((TerminalTextGrid?) -> Unit)? = null
     private var checkTextAfterDraw = false
@@ -101,6 +104,15 @@ internal class TerminalSurface(context: Context, private val onSize: (IntArray, 
         setRenderer(object : Renderer {
             override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) = guard {
                 NativeBridge.create()
+                // NativeBridge keeps the terminal in thread-local storage across EGL context recreation.
+                val thread = Thread.currentThread()
+                if (rendererThread !== thread) {
+                    rendererThread = thread
+                    snapshotGeneration = null
+                    lastCursorGeneration = null
+                    val frameGeneration = generation
+                    if (hadContext) post { if (frameGeneration == generation) onCursor(IntArray(6) { -1 }) }
+                }
                 if (hadContext) {
                     graphics.clear(delete = false)
                     post(onGraphicsContextLost)
@@ -119,8 +131,20 @@ internal class TerminalSurface(context: Context, private val onSize: (IntArray, 
                     pending.consumed(runCatching { graphics.apply(pending.frame) }.getOrNull())
                 }
                 val zoom = preview
-                val rect = NativeBridge.draw(zoom.scale, zoom.x, zoom.y, graphicsScroll.coerceIn(0, Int.MAX_VALUE.toLong()).toInt())
-                if (!lastCursor.contentEquals(rect)) { lastCursor = rect; post { onCursor(rect) } }
+                val frameGeneration = generation
+                val scroll = graphicsScroll
+                val rect = NativeBridge.draw(zoom.scale, zoom.x, zoom.y, scroll.coerceIn(0, Int.MAX_VALUE.toLong()).toInt())
+                if (scroll > 0) {
+                    rect[4] = -1; rect[5] = -1
+                } else if (rect[4] >= 0 && rect[5] >= 0) {
+                    rect[4] = (zoom.x + (rect[4] - zoom.x) * zoom.scale).toInt()
+                    rect[5] = (zoom.y + (rect[5] - zoom.y) * zoom.scale).toInt()
+                }
+                // A frame drawn before the next pane's snapshot still belongs to the old pane.
+                if (snapshotGeneration == frameGeneration && (lastCursorGeneration != frameGeneration || !lastCursor.contentEquals(rect))) {
+                    lastCursor = rect; lastCursorGeneration = frameGeneration
+                    post { if (frameGeneration == generation) onCursor(rect) }
+                }
                 if (checkTextAfterDraw) {
                     checkTextAfterDraw = false
                     if (observeText) {
@@ -153,6 +177,7 @@ internal class TerminalSurface(context: Context, private val onSize: (IntArray, 
             if (epoch != generation) return@guard
             if (snapshot) NativeBridge.reset()
             NativeBridge.feed(bytes)
+            if (snapshot) snapshotGeneration = epoch
             checkTextAfterDraw = true
             consume()
         } }

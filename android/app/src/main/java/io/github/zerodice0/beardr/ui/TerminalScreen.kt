@@ -52,6 +52,7 @@ internal class TerminalScreen(private val activity: Activity, private val record
         override fun status(code: String, guidance: String, retry: Boolean) {
             if (retry || code in setOf("unauthenticated", "device_key_unavailable")) {
                 inputReady = false; canAttachImage = false
+                input.setImeReady(false)
             }
             this@TerminalScreen.status = TerminalStatus(code.lowercase(), guidance, retry)
             record(code)
@@ -60,6 +61,7 @@ internal class TerminalScreen(private val activity: Activity, private val record
         override fun inputReady(canAttachImage: Boolean) {
             this@TerminalScreen.inputReady = true
             this@TerminalScreen.canAttachImage = canAttachImage
+            input.setImeReady(true)
         }
 
         override fun scrollOffset(offset: Long) {
@@ -81,6 +83,7 @@ internal class TerminalScreen(private val activity: Activity, private val record
             canAttachImage = false
             surface.generation = generation
             surface.graphicsScroll = 0
+            input.setImeReady(false)
             input.closeEditor()
         }
     })
@@ -104,6 +107,7 @@ internal class TerminalScreen(private val activity: Activity, private val record
             }, connection::graphicsContextLost)
             input = TerminalInputView(activity, surface, connection::text, connection::keys, connection::scroll,
                 { pinchFont = it }, setFont, connection::interact, onLink) { copyTerminalText(activity, it) }
+            input.setImeReady(false)
         }
         open = true
         status = TerminalStatus("ws_connecting", "연결 중", false)

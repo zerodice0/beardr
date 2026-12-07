@@ -25,6 +25,11 @@ pub struct Frame {
     pub row_revisions: Vec<u64>,
     caret: Option<(u16, u16)>,
 }
+impl Frame {
+    pub fn viewport_caret(&self) -> Option<(u16, u16)> {
+        self.caret.filter(|&(x, y)| x < self.width && y < self.height)
+    }
+}
 
 // All handles and their borrowed iterator data stay on the GLSurfaceView thread.
 pub struct Terminal {
@@ -265,12 +270,12 @@ impl Terminal {
     }
     pub fn text_grid(&mut self) -> Result<Vec<u8>, String> {
         self.snapshot()?;
-        let Frame { width, height, cells, caret, .. } = &self.frame;
+        let Frame { width, height, cells, .. } = &self.frame;
         let mut data = Vec::with_capacity(8 + usize::from(*height) + cells.len() * 4);
         data.extend(width.to_le_bytes());
         data.extend(height.to_le_bytes());
         // Keep the viewport caret even when the TUI hides the drawn cursor.
-        let (x, y) = caret.unwrap_or((u16::MAX, u16::MAX));
+        let (x, y) = self.frame.viewport_caret().unwrap_or((u16::MAX, u16::MAX));
         data.extend(x.to_le_bytes());
         data.extend(y.to_le_bytes());
         for y in 0..usize::from(*height) {

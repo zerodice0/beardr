@@ -107,7 +107,8 @@ extern "system" fn Java_io_github_zerodice0_beardr_NativeBridge_textGrid(env: JN
 #[no_mangle]
 extern "system" fn Java_io_github_zerodice0_beardr_NativeBridge_draw(mut env: JNIEnv, _: JClass,
     scale: jfloat, pivot_x: jfloat, pivot_y: jfloat, scroll: jint) -> jintArray {
-    let mut rect = [-1; 4];
+    // The drawn cursor and logical caret can differ when a TUI hides the cursor.
+    let mut positions = [-1; 6];
     let result = surface(|s| {
         s.renderer.preview_zoom = [scale, pivot_x, pivot_y];
         s.renderer.graphics_scroll = scroll;
@@ -115,11 +116,17 @@ extern "system" fn Java_io_github_zerodice0_beardr_NativeBridge_draw(mut env: JN
         if s.terminal.frame.width == 0 { s.renderer.redraw(BACKGROUND); return Ok(()); }
         s.renderer.render(&s.terminal.frame)?;
         let [_, _, w, h] = s.size;
-        if let Some(c) = &s.terminal.frame.cursor { rect = [i32::from(c.x) * w, i32::from(c.y) * h, w, h]; }
+        if let Some(c) = &s.terminal.frame.cursor {
+            positions[..4].copy_from_slice(&[i32::from(c.x) * w, i32::from(c.y) * h, w, h]);
+        }
+        if let Some((x, y)) = s.terminal.frame.viewport_caret() {
+            positions[4] = i32::from(x) * w;
+            positions[5] = i32::from(y) * h;
+        }
         Ok(())
     });
     report(&mut env, result);
-    ints(&env, &rect)
+    ints(&env, &positions)
 }
 fn ints(env: &JNIEnv, values: &[jint]) -> jintArray {
     env.new_int_array(values.len() as i32).and_then(|a| {

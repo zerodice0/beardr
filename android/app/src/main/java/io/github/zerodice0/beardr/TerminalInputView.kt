@@ -42,7 +42,9 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
         visibility = GONE
     }
     private var connection: TerminalConnection? = null
-    private var cursor = intArrayOf(-1, -1, 0, 0)
+    private var cursor = intArrayOf(-1, -1, 0, 0, -1, -1)
+    private var cursorGeneration: Int? = null
+    private var imeReady = true
     private val selection = TerminalTouchSelection(this, surface, onCopy)
     var cellSize = intArrayOf(1, 1)
         set(value) {
@@ -86,20 +88,43 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         clearSelection()
+        if (preedit.text.isNotEmpty()) updateCursor()
     }
     override fun onDetachedFromWindow() { clearSelection(); super.onDetachedFromWindow() }
-    fun cursor(rect: IntArray) { cursor = rect; updateCursor() }
+    fun cursor(rect: IntArray) {
+        cursor = rect
+        cursorGeneration = surface.generation
+        updateCursor()
+    }
     private fun updateCursor() {
-        val composition = connection?.preedit().orEmpty()
+        val editor = connection?.takeIf { it.live() }
+        val composition = editor?.preedit().orEmpty()
+        val anchor = preeditAnchor(cursor, cursorGeneration, surface.generation, width, height)
         preedit.text = composition
-        preedit.visibility = if (composition.isNotEmpty() && cursor[0] >= 0) VISIBLE else GONE
-        preedit.translationX = cursor[0].coerceAtLeast(0).toFloat()
-        preedit.translationY = cursor[1].coerceAtLeast(0).toFloat()
-        connection?.publish()
+        preedit.visibility = if (composition.isNotEmpty() && anchor != null) VISIBLE else GONE
+        preedit.translationX = (anchor?.x ?: 0).toFloat()
+        preedit.translationY = (anchor?.y ?: 0).toFloat()
+        editor?.publish()
+    }
+    fun setImeReady(ready: Boolean) {
+        if (imeReady == ready) return
+        imeReady = ready
+        if (ready) restartImeIfNeeded() else updateCursor()
+    }
+    private fun restartImeIfNeeded() {
+        fun needsRestart() = shouldRestartTerminalIme(imeReady, isFocused && hasWindowFocus(),
+            connection?.takeIf { it.live() }?.generation, surface.generation)
+        if (!needsRestart()) return
+        // Checking the served view also lets Android finish a normal focus handoff.
+        // Restart only if that handoff did not already create a healthy connection.
+        imm.isActive(this)
+        if (needsRestart()) imm.restartInput(this)
     }
     fun showKeyboard() {
+        if (!imeReady) return
         isFocusableInTouchMode = true
         requestFocus()
+        restartImeIfNeeded()
         imm.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
     }
     fun closeEditor() {
@@ -110,12 +135,13 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
         clearFocus()
     }
     override fun onCheckIsTextEditor() = true
-    override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
+    override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
+        if (!imeReady) return null
         outAttrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
         outAttrs.initialSelStart = 0; outAttrs.initialSelEnd = 0
         connection?.discard()
-        return TerminalConnection().also { connection = it }
+        return TerminalConnection(surface.generation).also { connection = it }
     }
     private fun insideCursor(x: Float, y: Float) = cursor[0] >= 0 && x >= cursor[0] && x <= cursor[0] + cursor[2] &&
         y >= cursor[1] && y <= cursor[1] + cursor[3]
@@ -318,7 +344,7 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
     }
     override fun dispatchKeyEvent(event: KeyEvent): Boolean = handleKey(event) || super.dispatchKeyEvent(event)
 
-    private inner class TerminalConnection : BaseInputConnection(this@TerminalInputView, true) {
+    private inner class TerminalConnection(val generation: Int) : BaseInputConnection(this@TerminalInputView, true) {
         private val buffer = SpannableStringBuilder()
         // The known remote suffix, not a queue: retaining it must never resend it.
         private var delivered = ""
@@ -334,7 +360,7 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
 
 
         init { Selection.setSelection(buffer, 0) }
-        private fun live() = valid && connection === this
+        fun live() = valid && connection === this && imeReady && generation == surface.generation
         private fun adopt() = live()
         fun isEditing() = operationDepth > 0 || batchDepth > 0
         fun publish() {
@@ -664,7 +690,7 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
             true
         }
 
-        override fun sendKeyEvent(event: KeyEvent): Boolean = handleKey(event)
+        override fun sendKeyEvent(event: KeyEvent): Boolean = live() && handleKey(event)
         override fun performEditorAction(editorAction: Int): Boolean = edit {
             if (!duplicate("action", "\n")) {
                 val chord = softKeyChord("enter", keyLatches(), isComposing())
