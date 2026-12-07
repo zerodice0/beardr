@@ -33,6 +33,8 @@ export async function withGateway<T>(evidence: string, run: (fixture: {
   if (process.getuid === undefined) throw new Error('The gateway fixture requires Unix sockets');
   const repo = fileURLToPath(new URL('../../', import.meta.url));
   await mkdir(evidence, { recursive: true });
+  // Keep the failed execution's child logs when a fixture is retried.
+  const logs = await mkdtemp(join(evidence, 'run-'));
   const root = await mkdtemp(join(temporaryDirectory, 'beardr-e2e-'));
   const config = join(root, 'config/herdr');
   const paneCwd = join(root, '한글 work');
@@ -60,7 +62,7 @@ export async function withGateway<T>(evidence: string, run: (fixture: {
   });
   let proxy: ReturnType<typeof https> | undefined;
   function start(label: string, command: string, args: string[]) {
-    const log = openSync(join(evidence, `${label}.log`), 'w');
+    const log = openSync(join(logs, `${label}.log`), 'wx');
     const child = spawn(command, args, { cwd: repo, env, stdio: ['ignore', log, log] });
     child.on('error', error => console.error(`${label}:`, error.message));
     children.push({ child, log });
@@ -171,8 +173,14 @@ print('\\r\\n19048375')
     let gateway: ChildProcess;
     let runs = 0;
     async function startGateway() {
-      gateway = start(runs++ ? `gateway-${runs}` : 'gateway', gatewayBin, ['run']);
-      await waitForSocket(backend, gateway);
+      const label = runs++ ? `gateway-${runs}` : 'gateway';
+      gateway = start(label, gatewayBin, ['run']);
+      try {
+        await waitForSocket(backend, gateway);
+      } catch (cause) {
+        const controlExists = await stat(control).then(value => value.isSocket(), () => false);
+        throw new Error(`Gateway ${label} failed to start (pid=${gateway.pid}, exit=${gateway.exitCode}, signal=${gateway.signalCode}, control=${controlExists}). Log: ${join(logs, `${label}.log`)}`, { cause });
+      }
     }
     async function killGateway() {
       const exited = once(gateway, 'exit');
