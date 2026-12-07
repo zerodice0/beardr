@@ -51,8 +51,10 @@ use app_dispatch::GatewayAccess;
 pub struct App {
     pub app_auth: Mutex<Apps>,
     pub app_admission: IdentityLimit,
+    pub lan_app_admission: IdentityLimit,
     pub proxy_app_admission: ProxyAppAdmission,
     pub auth: Mutex<Auth>,
+    pub lan: Mutex<crate::lan::Runtime>,
     pub proxy: Mutex<crate::proxy::Runtime>,
     pub owner_auth: OwnerAuth,
     pub local: LocalApi,
@@ -109,8 +111,6 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for TimedJson<T> {
 #[derive(Clone, Copy)]
 pub(crate) enum Ingress {
     Tailscale,
-    // The app-only LAN listener is not implemented yet.
-    #[allow(dead_code)]
     Lan,
     Proxy,
 }
@@ -356,6 +356,9 @@ impl App {
         &self,
         request: &IngressRequest,
     ) -> Result<(Option<NodeIdentity>, Access), IdentityError> {
+        if request.ingress.path == PathKind::Lan {
+            return Err(IdentityError::Unknown);
+        }
         if request.ingress.path == PathKind::Proxy {
             let access = request.device_token().and_then(|token| {
                 self.auth
@@ -677,8 +680,39 @@ async fn accept_ingress(mut req: axum::extract::Request, next: Next) -> Response
             });
             next.run(req).await
         }
-        // Never inspect Tailscale forwarding headers on a different listener.
-        Some(ConnectInfo(Ingress::Lan)) | None => rejection(),
+        Some(ConnectInfo(Ingress::Lan)) => {
+            let Some(peer) = req.extensions().get::<crate::lan::Peer>() else {
+                return rejection();
+            };
+            let headers = req.headers();
+            let authority = peer.listener.authority();
+            if one(headers, "host") != Some(authority.as_str())
+                || req.uri().scheme().is_some()
+                || req.uri().authority().is_some()
+                || headers.keys().any(|key| {
+                    let key = key.as_str();
+                    key == "forwarded"
+                        || key.starts_with("x-forwarded-")
+                        || key.starts_with("tailscale-")
+                })
+            {
+                return rejection();
+            }
+            if headers.contains_key(header::ORIGIN) || headers.contains_key(header::COOKIE) {
+                return Failure::Origin.response();
+            }
+            if !app_dispatch::marked(&req) {
+                return rejection();
+            }
+            let ingress = RequestIngress {
+                path: PathKind::Lan,
+                address: peer.ip,
+                authority,
+            };
+            req.extensions_mut().insert(ingress);
+            next.run(req).await
+        }
+        None => rejection(),
     }
 }
 

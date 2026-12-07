@@ -146,11 +146,11 @@ async fn signed(app: &App, req: Request, next: Next) -> Result<Response, Failure
     }
     let path = ingress.path;
     let now = Instant::now();
-    let mut serve_permit = None;
+    let mut source_permit = None;
     let mut proxy_permit = None;
     let binding = match path {
         PathKind::Tailscale => {
-            serve_permit = Some(
+            source_permit = Some(
                 app.app_admission
                     .admit(ingress.address, now)
                     .ok_or(Failure::Limited(1))?,
@@ -170,6 +170,20 @@ async fn signed(app: &App, req: Request, next: Next) -> Result<Response, Failure
             Binding::Tailscale {
                 origin: origin.clone(),
                 node,
+            }
+        }
+        PathKind::Lan => {
+            let peer = parts
+                .extensions
+                .get::<crate::lan::Peer>()
+                .ok_or(Failure::Unauthorized)?;
+            source_permit = Some(
+                app.lan_app_admission
+                    .admit(peer.ip, now)
+                    .ok_or(Failure::Limited(1))?,
+            );
+            Binding::Lan {
+                spki: peer.listener.spki.clone(),
             }
         }
         PathKind::Proxy => {
@@ -240,7 +254,7 @@ async fn signed(app: &App, req: Request, next: Next) -> Result<Response, Failure
     if signed.route != Route::Image {
         signed.verify_digest(&bytes)?;
     }
-    drop((serve_permit, proxy_permit));
+    drop((source_permit, proxy_permit));
     match signed.route {
         Route::Challenge => {
             let auth = (scope.device.is_none()).then(|| app.auth.lock().unwrap());

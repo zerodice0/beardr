@@ -37,9 +37,9 @@ use crate::{auth::PathKind, web, App, BoundPath, Config};
 pub const RISKS: &str = "Anyone on the public internet can reach the configured HTTPS route. Only enable it if you intend to expose it. The reverse proxy that terminates TLS, including a third-party service, can read and alter keystrokes and terminal output.";
 
 pub const TCP_RISK: &str = "Use TCP only on a host with no other local users. Another user can bind this port while the gateway is down and intercept session cookies. Disable the reverse proxy route before stopping the gateway, or use a Unix socket with --proxy-user.";
-const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_CONNECTIONS: usize = 128;
-const MAX_PENDING_UPGRADES: usize = 16;
+pub(crate) const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const MAX_CONNECTIONS: usize = 128;
+pub(crate) const MAX_PENDING_UPGRADES: usize = 16;
 
 #[derive(Clone)]
 pub struct Endpoint {
@@ -361,7 +361,7 @@ impl Listener {
     }
 }
 
-async fn limit_pending_upgrades(
+pub(crate) async fn limit_pending_upgrades(
     State(limit): State<Arc<Semaphore>>,
     req: Request,
     next: Next,
@@ -393,17 +393,24 @@ async fn serve(listener: Listener, stop: watch::Receiver<()>, router: Router) {
         let service = service.clone();
         tokio::spawn(async move {
             // The connection owns the permit through HTTP keep-alive and upgrades.
-            let _ = hyper::server::conn::http1::Builder::new()
-                .timer(TokioTimer::new())
-                .header_read_timeout(HEADER_TIMEOUT)
-                .serve_connection(TokioIo::new(stream), service)
-                .with_upgrades()
-                .await;
+            let _ = serve_http(stream, service).await;
         });
     }
 }
 
-trait Stream: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
+pub(crate) async fn serve_http(
+    stream: Connection,
+    service: TowerToHyperService<Router>,
+) -> hyper::Result<()> {
+    hyper::server::conn::http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(HEADER_TIMEOUT)
+        .serve_connection(TokioIo::new(stream), service)
+        .with_upgrades()
+        .await
+}
+
+pub(crate) trait Stream: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> Stream for T {}
 
 type Closed = Option<Pin<Box<dyn Future<Output = ()> + Send>>>;
@@ -419,15 +426,15 @@ fn is_closed(future: &mut Closed, cx: &mut TaskContext<'_>) -> bool {
     true
 }
 
-struct Connection {
-    stream: Box<dyn Stream>,
+pub(crate) struct Connection {
+    stream: Option<Box<dyn Stream>>,
     read_closed: Closed,
     write_closed: Closed,
     _permit: OwnedSemaphorePermit,
 }
 
 impl Connection {
-    fn new(
+    pub(crate) fn new(
         stream: Box<dyn Stream>,
         stop: &watch::Receiver<()>,
         permit: OwnedSemaphorePermit,
@@ -438,7 +445,7 @@ impl Connection {
             }))
         }
         Self {
-            stream,
+            stream: Some(stream),
             read_closed: closed(stop.clone()),
             write_closed: closed(stop.clone()),
             _permit: permit,
@@ -453,9 +460,12 @@ impl AsyncRead for Connection {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         if is_closed(&mut self.read_closed, cx) {
-            return Poll::Ready(Ok(()));
+            self.stream.take();
         }
-        Pin::new(&mut self.stream).poll_read(cx, buf)
+        match &mut self.stream {
+            Some(stream) => Pin::new(stream).poll_read(cx, buf),
+            None => Poll::Ready(Ok(())),
+        }
     }
 }
 
@@ -466,18 +476,27 @@ impl AsyncWrite for Connection {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         if is_closed(&mut self.write_closed, cx) {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            self.stream.take();
         }
-        Pin::new(&mut self.stream).poll_write(cx, buf)
+        match &mut self.stream {
+            Some(stream) => Pin::new(stream).poll_write(cx, buf),
+            None => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+        }
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         if is_closed(&mut self.write_closed, cx) {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            self.stream.take();
         }
-        Pin::new(&mut self.stream).poll_flush(cx)
+        match &mut self.stream {
+            Some(stream) => Pin::new(stream).poll_flush(cx),
+            None => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+        }
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(cx)
+        match &mut self.stream {
+            Some(stream) => Pin::new(stream).poll_shutdown(cx),
+            None => Poll::Ready(Ok(())),
+        }
     }
 }
 
@@ -546,7 +565,7 @@ impl Runtime {
         ensure!(!*app.stop.borrow(), "gateway is stopping");
         let Some(setup) = setup else {
             self.shutdown();
-            app.auth.lock().unwrap().reset_proxy_pairing();
+            app.auth.lock().unwrap().reset_pairing(PathKind::Proxy);
             return save(&app.state_dir, None).context(
                 "the live proxy listener is closed, but it may be enabled again on restart; could not save the disabled state",
             );
@@ -563,7 +582,7 @@ impl Runtime {
         }
         let bound = bind(&app.state_dir, &setup)?;
         save(&app.state_dir, Some(&setup))?;
-        app.auth.lock().unwrap().reset_proxy_pairing();
+        app.auth.lock().unwrap().reset_pairing(PathKind::Proxy);
         self.0 = Some(Running::start(app, setup, bound)?);
         Ok(())
     }

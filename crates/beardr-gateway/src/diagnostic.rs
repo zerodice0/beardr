@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{ensure, Context, Result};
 
-use crate::{host::Herdr, machines, plugin, proxy};
+use crate::{host::Herdr, lan, machines, plugin, proxy};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Issue {
@@ -92,6 +92,22 @@ pub const PROXY_LISTENER: Issue = Issue::new(
 pub const PROXY_VERIFY: Issue = Issue::new(
     "proxy_https_probe_failed",
     "Check public DNS and the HTTPS certificate. Ensure the reverse proxy points to the reported upstream, preserves Host and query, and runs as the configured UID for Unix sockets.",
+);
+pub const LAN_ADDRESS: Issue = Issue::new(
+    "lan_address_unavailable",
+    "Connect the host to the same LAN as the phone and select an assigned private IPv4 address.",
+);
+pub const LAN_NETWORK: Issue = Issue::new(
+    "lan_network_unavailable",
+    "Check the host interfaces and IPv4 default routes before enabling LAN access again.",
+);
+pub const LAN_LISTENER: Issue = Issue::new(
+    "lan_listener_unavailable",
+    "Check beardr-gateway lan status and whether the running gateway supports app-only LAN access.",
+);
+pub const LAN_VERIFY: Issue = Issue::new(
+    "lan_tls_probe_failed",
+    "Check the reported address and TLS fingerprint. The host firewall or Wi-Fi isolation may block the phone even if the host probe succeeds.",
 );
 pub const FRONTEND: Issue = Issue::new(
     "frontend_build_missing",
@@ -323,6 +339,53 @@ pub(crate) async fn doctor_with(
         MACHINES,
     );
 
+    let addresses = lan::addresses();
+    match &addresses {
+        Ok(addresses) if !addresses.is_empty() => {
+            let addresses = addresses
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            writeln!(checks.output, "lan_addresses: {addresses}").unwrap();
+        }
+        Ok(_) => writeln!(checks.output, "lan_addresses: warning: {LAN_ADDRESS}").unwrap(),
+        Err(_) => writeln!(checks.output, "lan_addresses: warning: {LAN_NETWORK}").unwrap(),
+    }
+    let mut lan_enabled = false;
+    if let Some(state) = state.as_ref().filter(|_| running.is_some()) {
+        match lan::status_at(&state.join("ctl.sock")).await {
+            Ok(status) => {
+                writeln!(checks.output, "lan_listener: {status}").unwrap();
+                if let lan::Status::On(endpoint) = status {
+                    lan_enabled = true;
+                    writeln!(checks.output, "lan_reachability: warning: {}", lan::RISK).unwrap();
+                    checks.report(
+                        "lan_address",
+                        (|| {
+                            ensure!(
+                                addresses.as_ref().is_ok_and(
+                                    |addresses| addresses.contains(endpoint.address.ip())
+                                ),
+                                LAN_ADDRESS
+                            );
+                            Ok(())
+                        })(),
+                        LAN_ADDRESS,
+                    );
+                    checks.report("lan_tls_probe", endpoint.probe().await, LAN_VERIFY);
+                }
+            }
+            Err(_) => writeln!(checks.output, "lan_listener: warning: {LAN_LISTENER}").unwrap(),
+        }
+    } else {
+        writeln!(
+            checks.output,
+            "lan_listener: disabled (gateway is not running or not reachable)"
+        )
+        .unwrap();
+    }
+
     let custom = state.as_ref().and_then(|state| match proxy::load(state) {
         Ok(None) => {
             writeln!(checks.output, "proxy_listener: disabled").unwrap();
@@ -374,8 +437,9 @@ pub(crate) async fn doctor_with(
                 PROXY_VERIFY,
             );
         }
-        // Tailscale is optional when this installation uses a custom domain.
-        // If a Serve route is also configured, diagnose it independently.
+    }
+    if let Some(state) = state.as_ref().filter(|_| custom.is_some() || lan_enabled) {
+        // Tailscale is optional when LAN or a custom domain is active.
         let have_serve = match plugin::ServeAddressConfig::load(&get) {
             Ok(serve) => plugin::lookup_listener(&serve, &state.join("http.sock"))
                 .await
@@ -385,9 +449,14 @@ pub(crate) async fn doctor_with(
             Err(_) => false,
         };
         if !have_serve {
+            let path = if custom.is_some() {
+                "a proxy path"
+            } else {
+                "the LAN path"
+            };
             writeln!(
                 checks.output,
-                "tailscale_serve: not detected (optional with a proxy path)"
+                "tailscale_serve: not detected (optional with {path})"
             )
             .unwrap();
             return checks;

@@ -1095,6 +1095,7 @@ async fn configured_address_line(serve: &ServeAddressConfig, backend: &Path) -> 
 pub enum PhonePath {
     Tailscale,
     Proxy,
+    Lan,
 }
 
 pub async fn phone(
@@ -1109,7 +1110,7 @@ pub async fn phone(
     }
     let mut input = io::stdin().lock();
     let mut output = io::stdout();
-    let configured_proxy = if matches!(path, Some(PhonePath::Tailscale)) {
+    let configured_proxy = if matches!(path, Some(PhonePath::Tailscale | PhonePath::Lan)) {
         None
     } else {
         match proxy::load(&config.state) {
@@ -1124,22 +1125,32 @@ pub async fn phone(
             }
         }
     };
+    let configured_lan = if path.is_none() {
+        matches!(
+            crate::lan::status_at(&config.control()).await,
+            Ok(crate::lan::Status::On(_))
+        )
+    } else {
+        false
+    };
     let path = match path {
         Some(path) => path,
-        None if setup_pane || configured_proxy.is_some() => {
+        None if setup_pane || configured_proxy.is_some() || configured_lan => {
             let tailscale = lookup_listener(&config.serve, &config.backend())
                 .await
                 .ok()
                 .flatten();
-            match (tailscale, &configured_proxy, setup_pane) {
-                (None, Some(_), false) => PhonePath::Proxy,
+            match (tailscale, &configured_proxy, configured_lan, setup_pane) {
+                (None, Some(_), false, false) => PhonePath::Proxy,
+                (None, None, true, false) => PhonePath::Lan,
                 _ => {
-                    let answer = prompt(&mut input, &mut output, "Connection path: 1) Tailscale Serve  2) Custom domain (advanced)  [1/2, Enter cancels]: ")?;
+                    let answer = prompt(&mut input, &mut output, "Connection path: 1) Tailscale Serve  2) Same LAN (app only)  3) Custom domain (advanced)  [1/2/3, Enter cancels]: ")?;
                     match answer.trim() {
                         "1" => PhonePath::Tailscale,
-                        "2" => PhonePath::Proxy,
+                        "2" => PhonePath::Lan,
+                        "3" => PhonePath::Proxy,
                         "" => return Ok(()),
-                        _ => bail!("select 1 or 2"),
+                        _ => bail!("select 1, 2 or 3"),
                     }
                 }
             }
@@ -1156,6 +1167,9 @@ pub async fn phone(
             &mut output,
         )
         .await;
+    }
+    if matches!(path, PhonePath::Lan) {
+        return phone_lan(config, manual_code, setup_pane, &mut input, &mut output).await;
     }
     phone_with_io(
         config,
@@ -1239,6 +1253,113 @@ async fn phone_with_io(
     }
     writeln!(output, "\nOpen {url} on a device connected to Tailscale. New devices need to pair unless you explicitly enabled Tailscale owner auto-auth.")?;
     show_pairing(config, manual_code, setup_pane, input, output, &url, "").await
+}
+
+async fn phone_lan(
+    config: &Config,
+    manual_code: bool,
+    setup_pane: bool,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> Result<()> {
+    use crate::lan::{self, Status};
+    let status = if ask(config, "status")
+        .await
+        .is_ok_and(|status| is_running(&status))
+    {
+        lan::status_at(&config.control()).await?
+    } else {
+        Status::Off(lan::OffReason::GatewayStarted)
+    };
+    writeln!(output, "LAN: {status}")?;
+    let endpoint = match status {
+        Status::On(endpoint) => endpoint,
+        Status::Off(_) if !setup_pane => bail!(
+            "Open Phone setup or run beardr-gateway lan enable <private IPv4> [--port <port>]."
+        ),
+        Status::Off(_) => {
+            let addresses = lan::addresses().context(crate::diagnostic::LAN_NETWORK)?;
+            ensure!(!addresses.is_empty(), crate::diagnostic::LAN_ADDRESS);
+            let choices = addresses
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            writeln!(output, "Detected private IPv4 addresses: {choices}")?;
+            let answer = prompt(
+                input,
+                output,
+                "Choose a private IPv4 address (Enter cancels): ",
+            )?;
+            if answer.trim().is_empty() {
+                return Ok(());
+            }
+            let address = lan::private_address(answer.trim(), lan::DEFAULT_PORT)?;
+            ensure!(
+                addresses.contains(address.ip()),
+                "choose one of the detected private IPv4 addresses"
+            );
+            if !lan::confirm(address, input, output)? {
+                writeln!(output, "LAN settings were not changed.")?;
+                prompt(input, output, "Press Enter to close. ")?;
+                return Ok(());
+            }
+            start_phone_gateway(config).await?;
+            lan::enable(config, address).await?
+        }
+    };
+    start_phone_gateway(config).await?;
+    writeln!(output, "Warning: {}", lan::RISK)?;
+    endpoint.probe().await?;
+    let origin = endpoint.origin();
+    writeln!(
+        output,
+        "\nPhone address: {origin}\nTLS SPKI SHA-256 fingerprint: {}",
+        endpoint.spki
+    )?;
+    let scope = format!("{origin} {}", endpoint.spki);
+    if manual_code {
+        return print_manual_code(config, output, &scope, "lan-").await;
+    }
+    let secret = ask(config, &format!("lan-qr {scope}")).await?;
+    ensure!(
+        crate::auth::qr_secret_well_formed(&secret),
+        "gateway did not provide a LAN QR secret"
+    );
+    let shown = async {
+        let qr = QrCode::new(endpoint.qr(&secret))?;
+        writeln!(
+            output,
+            "{}\nScan with the beardr app within 10 minutes. The QR code can only be used once.",
+            qr.render::<unicode::Dense1x2>().build()
+        )?;
+        if setup_pane {
+            let answer = prompt(
+                input,
+                output,
+                "Type code for manual entry, or press Enter to close and revoke this QR: ",
+            )?;
+            if answer.trim() == "code" {
+                print_manual_code(config, output, &scope, "lan-").await?;
+                prompt(input, output, "Press Enter to close. ")?;
+            }
+        } else {
+            writeln!(
+                output,
+                "For manual entry, run beardr-gateway phone --path lan --code."
+            )?;
+        }
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    if setup_pane || shown.is_err() {
+        let revoke = ask(config, &format!("qr-revoke {secret}")).await;
+        shown?;
+        ensure!(revoke? == "ok", "could not revoke the unused LAN QR secret");
+    } else {
+        shown?;
+    }
+    Ok(())
 }
 
 async fn phone_proxy(

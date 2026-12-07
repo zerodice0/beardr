@@ -132,6 +132,7 @@ pub enum PathKind {
     #[default]
     Tailscale,
     Proxy,
+    Lan,
 }
 
 pub enum WebBinding {
@@ -152,6 +153,7 @@ pub struct Auth {
     devices: Vec<Stored>,
     tailscale: Pairing,
     proxy: Pairing,
+    lan: Pairing,
     probes: HashMap<String, (Instant, String, PathKind)>,
 }
 
@@ -167,6 +169,7 @@ impl Auth {
             devices,
             tailscale: Pairing::default(),
             proxy: Pairing::default(),
+            lan: Pairing::default(),
             probes: HashMap::new(),
         })
     }
@@ -175,6 +178,7 @@ impl Auth {
         match path {
             PathKind::Tailscale => &self.tailscale,
             PathKind::Proxy => &self.proxy,
+            PathKind::Lan => &self.lan,
         }
     }
 
@@ -182,6 +186,7 @@ impl Auth {
         match path {
             PathKind::Tailscale => &mut self.tailscale,
             PathKind::Proxy => &mut self.proxy,
+            PathKind::Lan => &mut self.lan,
         }
     }
 
@@ -231,7 +236,7 @@ impl Auth {
             return;
         }
         let hash = digest(secret);
-        for pairing in [&mut self.tailscale, &mut self.proxy] {
+        for pairing in [&mut self.tailscale, &mut self.proxy, &mut self.lan] {
             if pairing
                 .qr
                 .as_ref()
@@ -285,12 +290,13 @@ impl Auth {
                 .is_some_and(|row| row.origin.as_deref() == Some(origin) && now < row.expires)
     }
 
-    pub fn reset_proxy_pairing(&mut self) {
+    pub fn reset_pairing(&mut self, path: PathKind) {
         // Keep accumulated failures when the operator changes the endpoint.
-        self.proxy.pending = None;
-        self.proxy.qr = None;
+        let pairing = self.pairing_mut(path);
+        pairing.pending = None;
+        pairing.qr = None;
         self.probes
-            .retain(|_, (_, _, path)| *path != PathKind::Proxy);
+            .retain(|_, (_, _, probe_path)| *probe_path != path);
     }
 
     #[cfg(test)]
@@ -362,10 +368,9 @@ impl Auth {
                 Ok(result)
             }
             Credential::Code(ip, code) => {
-                // Anonymous Proxy traffic must not build a cooldown before a
-                // code opens, even while an unrelated QR is available.
-                if path == PathKind::Proxy
-                    && !self.proxy.pending.as_ref().is_some_and(|row| {
+                // Don't count guesses before a code opens, even if a QR is available.
+                if matches!(path, PathKind::Proxy | PathKind::Lan)
+                    && !self.pairing(path).pending.as_ref().is_some_and(|row| {
                         row.origin.as_deref() == Some(origin) && now < row.expires
                     })
                 {
@@ -604,22 +609,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn proxy_and_serve_do_not_share_pairing_failure_limits() {
+    fn pairing_failure_limits_are_separate_for_every_path() {
         let dir = tempfile::tempdir().unwrap();
         let mut auth = Auth::load(dir.path().join("devices.json")).unwrap();
         let origin = "https://example.test";
         let now = Instant::now();
         let ip = IpAddr::from([127, 0, 0, 1]);
-        for blocked in [PathKind::Proxy, PathKind::Tailscale] {
-            let other = if blocked == PathKind::Proxy {
-                PathKind::Tailscale
-            } else {
-                PathKind::Proxy
-            };
+        let paths = [PathKind::Proxy, PathKind::Tailscale, PathKind::Lan];
+        for blocked in paths {
             auth = Auth::load(auth.path.clone()).unwrap();
             auth.issue_for(blocked, now, Some(origin.into()));
-            let code = auth.issue_for(other, now, Some(origin.into()));
-            let attempt = |auth: &mut Auth, path, addr, code| {
+            let other_codes: Vec<_> = paths
+                .into_iter()
+                .filter(|&other| other != blocked)
+                .map(|other| (other, auth.issue_for(other, now, Some(origin.into()))))
+                .collect();
+            let attempt = |auth: &mut Auth, path, addr, code: &str| {
                 auth.pair_with(
                     path,
                     Credential::Code(addr, code),
@@ -660,7 +665,9 @@ mod tests {
                 attempt(&mut auth, blocked, IpAddr::from([100, 64, 0, 51]), "wrong"),
                 Err(PairFailure::Credential(PairError::RateLimited(_)))
             ));
-            assert!(attempt(&mut auth, other, ip, &code).is_ok());
+            for (other, code) in other_codes {
+                assert!(attempt(&mut auth, other, ip, &code).is_ok());
+            }
         }
     }
 

@@ -433,6 +433,10 @@ async fn doctor_verifies_https_and_warns_about_write_permission_only_on_a_health
                     format!("running {fingerprint}\nTailscale owner auto-auth: enabled")
                 }
                 "status\n" => format!("running {fingerprint}\nTailscale owner auto-auth: disabled"),
+                "lan-status\n" => serde_json::to_string(&crate::lan::Status::Off(
+                    crate::lan::OffReason::GatewayStarted,
+                ))
+                .unwrap(),
                 "probe\n" => registered
                     .lock()
                     .unwrap()
@@ -539,11 +543,16 @@ async fn doctor_verifies_https_and_warns_about_write_permission_only_on_a_health
 
     let report = run().await;
     assert_eq!(report.exit_code(), 0, "{}", report.output);
-    assert_eq!(report.output.lines().count(), 17, "{}", report.output);
+    assert_eq!(report.output.lines().count(), 19, "{}", report.output);
     assert!(report.output.contains("owner_auto_auth: disabled"));
     assert!(report.output.contains("proxy_listener: disabled"));
+    assert!(report
+        .output
+        .contains("lan_listener: disabled: off by default after gateway start or restart"));
     assert!(
         report.output.lines().all(|line| line.ends_with(": ok")
+            || line.starts_with("lan_addresses: ")
+            || line.starts_with("lan_listener: disabled: ")
             || matches!(
                 line,
                 "owner_auto_auth: disabled" | "proxy_listener: disabled"

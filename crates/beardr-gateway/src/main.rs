@@ -4,6 +4,7 @@ mod diagnostic;
 mod graphics;
 mod host;
 mod image;
+mod lan;
 mod machine_cli;
 mod machines;
 mod owner_auth;
@@ -66,7 +67,10 @@ impl Config {
         let status_only = command == "status";
         let home = absolute(env::var_os("HOME").context("missing HOME")?, "HOME")?;
         let executable = resolved_executable();
-        let maintenance = matches!(command, "machines" | "devices" | "owner-auth" | "proxy");
+        let maintenance = matches!(
+            command,
+            "machines" | "devices" | "owner-auth" | "proxy" | "lan"
+        );
         let installed_root = (command == "phone" || maintenance)
             .then(|| executable.as_deref().and_then(plugin::installed_root))
             .flatten();
@@ -437,6 +441,8 @@ async fn control(listener: UnixListener, app: Arc<App>, status: String) {
             }
             let response = if let Some(response) = machine_cli::control(&app, &command).await {
                 response
+            } else if let Some(response) = lan::control(&app, &command).await {
+                response
             } else if let Some(response) = proxy::control(&app, &command) {
                 response
             } else {
@@ -551,8 +557,10 @@ async fn run(config: Config) -> Result<()> {
     let app = Arc::new(App {
         app_auth: Mutex::new(app_auth::Apps::load(&config.state)),
         app_admission: Default::default(),
+        lan_app_admission: Default::default(),
         proxy_app_admission: Default::default(),
         auth: Mutex::new(auth),
+        lan: Default::default(),
         proxy: Default::default(),
         owner_auth,
         local: config.serve.local,
@@ -609,6 +617,7 @@ async fn run(config: Config) -> Result<()> {
         result = check_bindings([&backend_path, &control_path]) => result,
     };
     request_stop.send_replace(true);
+    app.lan.lock().unwrap().shutdown(&app);
     app.proxy.lock().unwrap().shutdown();
     server.abort();
     ctl_task.abort();
@@ -641,7 +650,17 @@ async fn ask_at(socket: &Path, command: &str) -> Result<String> {
         );
         stream.write_all(format!("{command}\n").as_bytes()).await?;
         let mut response = String::new();
-        if matches!(command, "status" | "proxy-status" | "proxy-disable")
+        if command.starts_with("lan-") {
+            const LAN_LIMIT: u64 = 4096;
+            stream
+                .take(LAN_LIMIT + 1)
+                .read_to_string(&mut response)
+                .await?;
+            ensure!(
+                (response.len() as u64) <= LAN_LIMIT,
+                "LAN response too large"
+            );
+        } else if matches!(command, "status" | "proxy-status" | "proxy-disable")
             || command.starts_with("proxy-enable ")
             || management
         {
@@ -682,7 +701,7 @@ async fn main() -> Result<()> {
     let mut manual_code = false;
     let mut phone_path = None;
     if command == "phone" {
-        const USAGE: &str = "usage: beardr-gateway phone [--code] [--path proxy|tailscale]";
+        const USAGE: &str = "usage: beardr-gateway phone [--code] [--path proxy|tailscale|lan]";
         let mut options = env::args().skip(2);
         while let Some(option) = options.next() {
             match option.as_str() {
@@ -691,6 +710,7 @@ async fn main() -> Result<()> {
                     phone_path = Some(match options.next().as_deref() {
                         Some("proxy") => plugin::PhonePath::Proxy,
                         Some("tailscale") => plugin::PhonePath::Tailscale,
+                        Some("lan") => plugin::PhonePath::Lan,
                         _ => bail!(USAGE),
                     })
                 }
@@ -753,6 +773,9 @@ async fn main() -> Result<()> {
                     println!("Warning: {message}");
                 }
             }
+            if let Ok(state) = lan::status_at(&config.control()).await {
+                println!("LAN: {state}");
+            }
             plugin::report_address(&config.serve, &config.backend()).await;
             Ok(())
         }
@@ -761,10 +784,11 @@ async fn main() -> Result<()> {
         "machines" => machine_cli::machines(&config, env::args().skip(2)).await,
         "devices" => machine_cli::devices(&config, env::args().skip(2)).await,
         "proxy" => proxy::cli(&config, env::args().skip(2)).await,
+        "lan" => lan::cli(&config, env::args().skip(2)).await,
         "owner-auth" => machine_cli::owner_auth(&config, env::args().skip(2)).await,
         "app-clock" => machine_cli::app_clock(&config, env::args().skip(2)).await,
         _ => bail!(
-            "usage: beardr-gateway [run|start|stop|status|phone [--code] [--path proxy|tailscale]|doctor|machines|devices|owner-auth|proxy|app-clock]"
+            "usage: beardr-gateway [run|start|stop|status|phone [--code] [--path proxy|tailscale|lan]|doctor|machines|devices|owner-auth|proxy|lan|app-clock]"
         ),
     }
 }

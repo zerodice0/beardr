@@ -66,8 +66,10 @@ pub(crate) fn default_app(dir: &Path, socket: PathBuf) -> Arc<App> {
     Arc::new(App {
         app_auth: Mutex::new(crate::app_auth::Apps::load(dir)),
         app_admission: Default::default(),
+        lan_app_admission: Default::default(),
         proxy_app_admission: Default::default(),
         auth: Mutex::new(Auth::load(dir.join("devices.json")).unwrap()),
+        lan: Default::default(),
         proxy: Default::default(),
         owner_auth: OwnerAuth::load(dir),
         local: LocalApi(dir.join("local.sock")),
@@ -789,14 +791,19 @@ fn ws_request_path(addr: std::net::SocketAddr, origin: &str, path: &str) -> Requ
 
 type Browser = WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
 
-async fn write(browser: &mut Browser, message: Value) {
+async fn write<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    browser: &mut WebSocketStream<S>,
+    message: Value,
+) {
     browser
         .send(WsMessage::Text(message.to_string().into()))
         .await
         .unwrap();
 }
 
-async fn read(browser: &mut Browser) -> Value {
+async fn read<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    browser: &mut WebSocketStream<S>,
+) -> Value {
     let message = timeout(Duration::from_secs(6), browser.next())
         .await
         .expect("browser message timed out")
@@ -3041,6 +3048,8 @@ mod signed_app {
         spki: String,
         keyid: String,
         token: Option<String>,
+        origin: String,
+        authority: Option<String>,
     }
 
     impl Client {
@@ -3059,7 +3068,13 @@ mod signed_app {
                     .into(),
                 keyid: fixture["keyid"].as_str().unwrap().into(),
                 token: None,
+                origin: ORIGIN.into(),
+                authority: None,
             }
+        }
+        fn at(&mut self, endpoint: &crate::lan::Endpoint) {
+            self.origin = endpoint.origin();
+            self.authority = Some(endpoint.authority());
         }
         fn headers(
             &self,
@@ -3094,7 +3109,7 @@ mod signed_app {
                 ("@method", Some(method)),
                 ("@path", Some(path)),
                 ("@query", Some(query.as_str())),
-                ("beardr-origin", Some(ORIGIN)),
+                ("beardr-origin", Some(self.origin.as_str())),
                 ("beardr-host-id", Some(&host)),
                 ("content-digest", Some(&digest)),
                 ("authorization", authorization.as_deref()),
@@ -3143,9 +3158,15 @@ mod signed_app {
             nonce: &str,
             tag: &str,
         ) -> Request<Body> {
-            let mut request = req(method, path, OWNER)
-                .body(Body::from(payload.to_vec()))
-                .unwrap();
+            let builder = if let Some(authority) = &self.authority {
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header(header::HOST, authority)
+            } else {
+                req(method, path, OWNER)
+            };
+            let mut request = builder.body(Body::from(payload.to_vec())).unwrap();
             request
                 .headers_mut()
                 .extend(self.headers(method, path, payload, nonce, tag, 0));
@@ -3187,6 +3208,332 @@ mod signed_app {
             .as_str()
             .unwrap()
             .into()
+    }
+
+    fn lan_router(app: Arc<App>, endpoint: &crate::lan::Endpoint) -> Router {
+        router(app)
+            .layer(Extension(crate::lan::Peer {
+                listener: endpoint.clone(),
+                ip: "192.168.0.7".parse().unwrap(),
+            }))
+            .layer(Extension(ConnectInfo(Ingress::Lan)))
+    }
+
+    async fn lan_http(
+        http: &mut hyper::client::conn::http1::SendRequest<Body>,
+        request: Request<Body>,
+    ) -> Response {
+        http.send_request(request).await.unwrap().map(Body::new)
+    }
+
+    #[tokio::test]
+    async fn lan_app_pins_tls_pairs_attaches_and_closes_on_network_change() {
+        use crate::lan::{self, tests as lan_test};
+        use hyper_util::rt::TokioIo;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("herdr.sock");
+        let mut app = app(dir.path(), sock.clone());
+        std::fs::write(dir.path().join("index.html"), "beardr fixture").unwrap();
+        let attach = dir.path().join("attach");
+        std::fs::write(
+            &attach,
+            "#!/bin/sh\nstty raw -echo\nprintf '\\033[?2026h'\nexec cat\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&attach, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Arc::get_mut(&mut app).unwrap().herdr.binary = attach.into();
+        let fake = UnixListener::bind(sock).unwrap();
+        let cwd = dir.path().join("pane cwd");
+        std::fs::create_dir(&cwd).unwrap();
+        let rpc_cwd = cwd.clone();
+        let (sent, pasted) = tokio::sync::oneshot::channel();
+        let api = tokio::spawn(async move {
+            for _ in 0..2 {
+                rpc_reply(
+                    rpc_expect(&fake, "pane.list", json!({})).await,
+                    pane_list("p1", "w1"),
+                )
+                .await;
+            }
+            for _ in 0..2 {
+                let mut result = pane_get_result(0);
+                result["result"]["pane"]["foreground_cwd"] = json!(rpc_cwd);
+                rpc_reply(
+                    rpc_expect(&fake, "pane.get", json!({"pane_id":"p1"})).await,
+                    result,
+                )
+                .await;
+            }
+            let (mut conn, _) = fake.accept().await.unwrap();
+            let mut line = String::new();
+            use tokio::io::{AsyncBufReadExt, BufReader};
+            BufReader::new(&mut conn)
+                .read_line(&mut line)
+                .await
+                .unwrap();
+            let message: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(message["method"], "pane.send_text");
+            sent.send(message["params"]["text"].as_str().unwrap().to_owned())
+                .unwrap();
+            rpc_reply(conn, json!({"result":{}})).await;
+        });
+        let (endpoint, change) = lan_test::fixture(&app).await;
+        let mut wrong = endpoint.clone();
+        wrong.spki = "00".repeat(32);
+        assert!(lan_test::connect(&wrong).await.is_err());
+        let tls = lan_test::connect(&endpoint).await.unwrap();
+        assert_eq!(
+            tls.get_ref().1.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+        let (mut http, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+            .await
+            .unwrap();
+        let conn = tokio::spawn(conn);
+        let command = |verb| format!("lan-{verb} {} {}\n", endpoint.origin(), endpoint.spki);
+        let secret = lan::control(&app, &command("qr")).await.unwrap();
+        let mut client = Client::new();
+        client.at(&endpoint);
+        let pair_nonce = json(
+            lan_http(&mut http, client.challenge(170)).await,
+            StatusCode::OK,
+        )
+        .await;
+        let payload =
+            serde_json::to_vec(&json!({"secret":secret,"public_key":client.spki})).unwrap();
+        let request = client.request(
+            "POST",
+            "/api/app/v1/pair",
+            &payload,
+            pair_nonce["nonce"].as_str().unwrap(),
+            "pair",
+        );
+        let paired = json(lan_http(&mut http, request).await, StatusCode::CREATED).await;
+        client.token = Some(paired["token"].as_str().unwrap().into());
+        let get_nonce = |index| client.challenge(index);
+        let build_nonce = json(lan_http(&mut http, get_nonce(171)).await, StatusCode::OK).await;
+        let build = client.request(
+            "GET",
+            "/api/build",
+            b"",
+            build_nonce["nonce"].as_str().unwrap(),
+            "http",
+        );
+        assert_eq!(lan_http(&mut http, build).await.status(), StatusCode::OK);
+        let mut sockets = Vec::new();
+        for (index, path) in [(172, "/api/ws"), (173, "/api/graphics")] {
+            let nonce = json(lan_http(&mut http, get_nonce(index)).await, StatusCode::OK).await;
+            let mut request = format!("wss://{}{}", endpoint.authority(), path)
+                .into_client_request()
+                .unwrap();
+            request.headers_mut().extend(client.headers(
+                "GET",
+                path,
+                b"",
+                nonce["nonce"].as_str().unwrap(),
+                "ws",
+                0,
+            ));
+            let (ws, _) = tokio_tungstenite::client_async(
+                request,
+                lan_test::connect(&endpoint).await.unwrap(),
+            )
+            .await
+            .unwrap();
+            sockets.push(ws);
+        }
+        let terminal = &mut sockets[0];
+        write(
+            terminal,
+            json!({"type":"attach","hostId":"local","terminalId":"t1","cols":80,"rows":24}),
+        )
+        .await;
+        let image_token = loop {
+            let msg = read(terminal).await;
+            match msg["type"].as_str() {
+                Some("input-ready") => break msg["imageToken"].as_str().unwrap().to_owned(),
+                Some("snapshot" | "pty-data") => {
+                    write(terminal, json!({"type":"pty-ack","offset":msg["offset"]})).await
+                }
+                _ => panic!("unexpected message: {msg}"),
+            }
+        };
+        let target = "/api/pane/image?hostId=local&terminalId=t1";
+        let gif = b"GIF89a fixture";
+        for (index, body, status) in [
+            (174, &b"GIF89a altered"[..], StatusCode::BAD_REQUEST),
+            (175, &gif[..], StatusCode::OK),
+        ] {
+            let nonce = json(lan_http(&mut http, get_nonce(index)).await, StatusCode::OK).await;
+            let mut req = Request::post(target)
+                .header(header::HOST, endpoint.authority())
+                .body(Body::from(body))
+                .unwrap();
+            req.headers_mut().extend(client.headers_for(
+                "POST",
+                target,
+                gif,
+                nonce["nonce"].as_str().unwrap(),
+                ("http", Some(&image_token)),
+                0,
+            ));
+            let response = lan_http(&mut http, req).await;
+            let result = json(response, status).await;
+            if status == StatusCode::OK {
+                let path = result["path"].as_str().unwrap();
+                assert!(Path::new(path).starts_with(&cwd));
+                assert_eq!(std::fs::read(path).unwrap(), gif);
+                assert_eq!(pasted.await.unwrap(), format!("@\"{path}\" "));
+                break;
+            }
+            assert_eq!(result["error"]["code"], "app_body_digest_mismatch");
+        }
+        api.await.unwrap();
+        change.send(()).unwrap();
+        timeout(Duration::from_secs(2), conn)
+            .await
+            .unwrap()
+            .unwrap()
+            .ok();
+        for mut socket in sockets {
+            timeout(Duration::from_secs(2), async {
+                while let Some(Ok(message)) = socket.next().await {
+                    if message.is_close() {
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        }
+        assert!(TcpStream::connect(endpoint.address).await.is_err());
+        assert!(lan::control(&app, &command("code"))
+            .await
+            .unwrap()
+            .contains("LAN is disabled"));
+        let status: lan::Status =
+            serde_json::from_str(&lan::control(&app, "lan-status\n").await.unwrap()).unwrap();
+        assert!(matches!(
+            status,
+            lan::Status::Off(lan::OffReason::NetworkChanged)
+        ));
+        app.stop.send_replace(true);
+        app.terminals.wait_for_exit().await;
+    }
+
+    #[tokio::test]
+    async fn lan_app_rejects_browser_headers_wrong_origin_and_other_ingresses() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path(), dir.path().join("herdr.sock"));
+        std::fs::write(dir.path().join("index.html"), "beardr fixture").unwrap();
+        let a = crate::lan::Endpoint {
+            address: "192.168.0.3:8443".parse().unwrap(),
+            spki: "a1".repeat(32),
+        };
+        let b = crate::lan::Endpoint {
+            address: "192.168.0.4:9443".parse().unwrap(),
+            spki: a.spki.clone(),
+        };
+        let wrong_key = crate::lan::Endpoint {
+            spki: "b2".repeat(32),
+            ..b.clone()
+        };
+        let routes = lan_router(app.clone(), &a);
+        let mut client = Client::new();
+        client.at(&a);
+        let code =
+            app.auth
+                .lock()
+                .unwrap()
+                .issue_for(PathKind::Lan, Instant::now(), Some(a.origin()));
+        let send = |request| routes.clone().oneshot(request);
+        for header in [
+            "origin",
+            "cookie",
+            "x-forwarded-host",
+            "x-forwarded-unknown",
+            "forwarded",
+            "tailscale-user-login",
+            "tailscale-unknown",
+            "host",
+            "beardr-origin",
+        ] {
+            let mut request = client.challenge(90);
+            request
+                .headers_mut()
+                .insert(header, HeaderValue::from_static("https://wrong.example"));
+            assert!(
+                send(request).await.unwrap().status().is_client_error(),
+                "{header}"
+            );
+        }
+        for path in [
+            "/",
+            "/api/session",
+            "/api/build",
+            "/api/devices/pair",
+            "/api/ws",
+            "/api/graphics",
+            "/api/pane/image",
+        ] {
+            let request = Request::builder()
+                .uri(path)
+                .header("host", a.authority())
+                .body(Body::empty())
+                .unwrap();
+            assert!(
+                send(request).await.unwrap().status().is_client_error(),
+                "{path}"
+            );
+        }
+        let pair_nonce = nonce(&routes, &client, 90).await;
+        let payload = serde_json::to_vec(&json!({"code":code,"public_key":client.spki})).unwrap();
+        let response =
+            send(client.request("POST", "/api/app/v1/pair", &payload, &pair_nonce, "pair"))
+                .await
+                .unwrap();
+        client.token = Some(
+            json(response, StatusCode::CREATED).await["token"]
+                .as_str()
+                .unwrap()
+                .into(),
+        );
+        let stale = nonce(&routes, &client, 91).await;
+        client.at(&b);
+        let moved = lan_router(app.clone(), &b);
+        let build = |nonce: &str| client.request("GET", "/api/build", b"", nonce, "http");
+        assert_eq!(
+            moved.clone().oneshot(build(&stale)).await.unwrap().status(),
+            401
+        );
+        assert_eq!(
+            lan_router(app.clone(), &wrong_key)
+                .oneshot(client.challenge(92))
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        let fresh = nonce(&moved, &client, 93).await;
+        assert_eq!(moved.oneshot(build(&fresh)).await.unwrap().status(), 200);
+        client.origin = ORIGIN.into();
+        client.authority = None;
+        assert_eq!(
+            proxy_test_router(app.clone())
+                .oneshot(client.challenge(94))
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        let proxy = proxy_test_router(app.clone());
+        let (mut proxy_client, _) = pair_proxy(&app, &proxy, 95).await;
+        proxy_client.at(&a);
+        assert_eq!(
+            send(proxy_client.challenge(96)).await.unwrap().status(),
+            401
+        );
     }
 
     async fn pair_by_code(app: &App, router: &Router, index: u8) -> (Client, String) {
