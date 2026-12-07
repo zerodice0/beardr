@@ -29,6 +29,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.material3.Icon
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -36,6 +37,7 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -223,7 +225,7 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
                             Box(Modifier.size(width = 32.dp, height = 22.dp)
                                 .background(if (pressed) Ink.key else Ink.bezel.copy(alpha = .75f), shape)
                                 .border(1.dp, Ink.edge, shape), contentAlignment = Alignment.Center) {
-                                Chevron(up = true, color = Ink.glyph)
+                                Icon(KeyBarIcons.Chevron, contentDescription = null, modifier = Modifier.rotate(180f), tint = Ink.glyph)
                             }
                         }
                     }
@@ -471,10 +473,10 @@ private fun TerminalBar(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: 
                 scope.launch { scroll.scrollTo((scroll.value + scroll.viewportSize).coerceAtMost(scroll.maxValue)) }
             }
             Box(Modifier.height(25.dp).width(1.dp).background(Ink.seam))
-            if (attachImage) IconTap("▧", "이미지 첨부", enabled = !images.busy, takeFocus = false, action = images.pick)
-            if (!hardware) IconTap("⌨", "키보드 열기", enabled = enabled, takeFocus = false) { terminal.input.showKeyboard() }
+            if (attachImage) IconTap(KeyBarIcons.Attach, "이미지 첨부", enabled = !images.busy, takeFocus = false, action = images.pick)
+            if (!hardware) IconTap(KeyBarIcons.Keyboard, "키보드 열기", enabled = enabled, takeFocus = false) { terminal.input.showKeyboard() }
             Tap(Modifier.size(48.dp), label = "키 바 접기", takeFocus = false, onClick = { keys.collapse(true) }) { pressed ->
-                Chevron(color = if (pressed) Ink.glyph else Ink.faint)
+                Icon(KeyBarIcons.Chevron, contentDescription = null, tint = if (pressed) Ink.glyph else Ink.faint)
             }
         }
     }

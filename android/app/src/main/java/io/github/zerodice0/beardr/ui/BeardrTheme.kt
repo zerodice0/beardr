@@ -18,6 +18,7 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.semantics.Role
@@ -129,13 +130,28 @@ internal fun Action(text: String, modifier: Modifier = Modifier, primary: Boolea
 @Composable
 internal fun IconTap(symbol: String, label: String, modifier: Modifier = Modifier, enabled: Boolean = true,
     active: Boolean = false, takeFocus: Boolean = true, framed: Boolean = false, action: () -> Unit) {
+    IconTapFace(label, modifier, enabled, active, takeFocus, framed, action) { tint ->
+        Text(symbol, color = tint, style = lettering(20), modifier = Modifier.semantics { }, softWrap = false)
+    }
+}
+
+@Composable
+internal fun IconTap(vector: ImageVector, label: String, enabled: Boolean = true,
+    takeFocus: Boolean = true, action: () -> Unit) {
+    IconTapFace(label, Modifier, enabled, false, takeFocus, false, action) { tint ->
+        Icon(vector, contentDescription = null, tint = tint)
+    }
+}
+
+@Composable
+private fun IconTapFace(label: String, modifier: Modifier, enabled: Boolean, active: Boolean,
+    takeFocus: Boolean, framed: Boolean, action: () -> Unit, content: @Composable (Color) -> Unit) {
     Tap(modifier.size(48.dp), enabled, label, takeFocus = takeFocus, onClick = action) { pressed ->
         val shape = RoundedCornerShape(6.dp)
         if (framed) Box(Modifier.matchParentSize().background(if (enabled || pressed) Ink.key else Color.Transparent, shape)
             .border(1.dp, if (enabled) Ink.edge else Ink.seam, shape))
         else if (pressed || active) Box(Modifier.matchParentSize().background(Ink.key, RoundedCornerShape(8.dp)))
-        Text(symbol, color = if (!enabled) Ink.faint.copy(alpha = .35f) else if (active) Ink.mint else if (pressed) Ink.glyph else Ink.dim,
-            style = lettering(20), modifier = Modifier.semantics { }, softWrap = false)
+        content(if (!enabled) Ink.faint.copy(alpha = .35f) else if (active) Ink.mint else if (pressed) Ink.glyph else Ink.dim)
     }
 }
 
