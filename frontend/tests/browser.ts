@@ -15,7 +15,7 @@ import { checkDesktopLinks as checkKeyboardBranchDesktopLinks, checkKeyboardOpen
 import { checkTerminalFontFallback } from './terminal-font-browser.ts';
 import { checkDesktopLinks, checkMobileLinks, checkMobileSelection } from './terminal-touch-browser.ts';
 
-declare global { interface Window { demoInputs: DemoInput[]; endDemoPane: () => void } }
+declare global { interface Window { demoInputs: DemoInput[]; endDemoPane: () => void; finishDemoBindings: () => void } }
 const root = fileURLToPath(new URL('../', import.meta.url));
 const evidence = fileURLToPath(new URL('../../spike/output/phase1-final/', import.meta.url));
 const server = await createServer({ root, server: { host: '127.0.0.1', port: 0 } });
@@ -123,17 +123,23 @@ async function checkPaneRefresh(page: Page, origin: string) {
 
 // Use the same application with a recording FakeTransport; the production
 // entry does not expose a global or add test events to the application.
-function recordDemoInput(page: Page) {
+function recordDemoInput(page: Page, delayBindings = false) {
   return page.route('**/src/bootstrap.ts', route => route.fulfill({ contentType: 'application/javascript', body: `
     import { FakeTransport } from '/src/fake-transport.ts';
     import { start, showStartupError } from '/src/main.ts';
     window.demoInputs = [];
     for (const id of ['workbench', 'pane-toggle', 'demo-badge']) document.getElementById(id).hidden = false;
     document.getElementById('access-screen').hidden = true;
-    start(new FakeTransport(async input => {
+    const transport = new FakeTransport(async input => {
       window.demoInputs.push(input);
       if (window.holdDemoSend) await window.holdDemoSend;
-    }), { demo: true }).catch(showStartupError);` }));
+    });
+    if (${delayBindings}) {
+      const pending = new Promise(resolve => { window.finishDemoBindings = resolve; });
+      const read = transport.readKeybindings.bind(transport);
+      transport.readKeybindings = async (...args) => { await pending; return read(...args); };
+    }
+    start(transport, { demo: true }).catch(showStartupError);` }));
 }
 
 async function checkMobileIme(page: Page) {
@@ -702,7 +708,7 @@ try {
     } finally { await imePhone.close(); }
     const dpadPhone = await browser.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 1, isMobile: true, hasTouch: true });
     try {
-      await recordDemoInput(dpadPhone);
+      await recordDemoInput(dpadPhone, true);
       await dpadPhone.goto(origin);
       await ready(dpadPhone);
       await checkDpad(dpadPhone);

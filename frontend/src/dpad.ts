@@ -67,6 +67,7 @@ export function bindDpad(panel: HTMLElement, options: {
   panel.addEventListener('keydown', escape);
 
   return {
+    get open() { return !panel.hidden; },
     close,
     configure,
     cancel: () => keys.forEach(cancel => cancel()),

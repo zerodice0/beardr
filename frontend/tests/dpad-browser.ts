@@ -24,6 +24,10 @@ export async function checkDpad(page: Page) {
   await page.screenshot({ path: `${evidence}closed-390x844.png` });
   await pad.tap();
   await expanded(true);
+  assert.equal(await key('줄바꿈').getAttribute('aria-disabled'), 'true');
+  await page.evaluate(() => window.finishDemoBindings());
+  await page.locator('#keybar button[aria-label="줄바꿈"][aria-disabled="false"]').waitFor({ state: 'attached' });
+  await expanded(true);
   await noKeyboard();
   assert.deepEqual(await logical(), []);
   assert.deepEqual(await overlay.getByRole('button').evaluateAll(buttons => buttons.map(button => button.getAttribute('aria-label'))),
@@ -39,6 +43,8 @@ export async function checkDpad(page: Page) {
     const { right, bottom } = el.getBoundingClientRect();
     return el.contains(document.elementFromPoint(right - 20, bottom - 20));
   }), false, 'The empty corner must let taps reach the terminal');
+  const border = () => pad.evaluate(button => getComputedStyle(button, '::before').borderTopColor);
+  const openBorder = await border();
   await page.screenshot({ path: `${evidence}open-390x844.png` });
   await overlay.getByRole('button', { name: '오른쪽', exact: true }).tap();
   assert.deepEqual(await logical(), ['right']);
@@ -78,6 +84,8 @@ export async function checkDpad(page: Page) {
       assert.ok(sent.every(value => value === expected));
     };
     await hold('위', 'up', true);
+    await hold('Esc', 'esc', false);
+    await hold('Tab', 'tab', false);
     await hold('Backspace', 'backspace', true);
     await hold('Enter', 'enter', false);
     await pad.tap();
@@ -92,6 +100,7 @@ export async function checkDpad(page: Page) {
       await page.locator('.dpad-hint').filter({ hasText: '→' }).waitFor();
       assert.equal((await logical())[beforeDrag], 'right');
       await expanded(false);
+      assert.equal(await border(), openBorder, 'Dragging uses the same mint border as the open trigger');
       await page.screenshot({ path: `${evidence}drag-390x844.png` });
       await page.waitForFunction(before => window.demoInputs.flatMap(input => input.kind === 'logical' ? input.keys : []).length >= before + 2,
         beforeDrag, { timeout: 3000 });
@@ -117,10 +126,44 @@ export async function checkDpad(page: Page) {
       await awaitDirection(beforeDrag, 'up');
     } finally { await touch('touchEnd'); }
     await expanded(true);
-    // Chromium may suppress a synthesized click immediately after a swipe.
-    // Exercise the collapse controls here with a precise pointer instead.
-    await page.getByRole('button', { name: '키 바 접기', exact: true }).click();
-    await overlay.waitFor({ state: 'hidden', timeout: 3000 });
+    const collapse = page.getByRole('button', { name: '키 바 접기', exact: true });
+    const target = await collapse.boundingBox();
+    assert.ok(target);
+    const trace = await collapse.evaluateHandle(button => {
+      const controller = new AbortController();
+      const events: { type: string; time: number }[] = [];
+      for (const type of ['pointerdown', 'touchstart', 'pointerup', 'touchend', 'pointercancel', 'click']) {
+        button.addEventListener(type, event => events.push({ type, time: Math.round(event.timeStamp) }),
+          { signal: controller.signal });
+      }
+      return { controller, events };
+    });
+    try {
+      const tapCollapse = async () => {
+        await touch('touchStart', target.x + target.width / 2, target.y + target.height / 2);
+        await touch('touchEnd');
+      };
+      // This is the first native tap following the swipe. No mouse events are injected.
+      await tapCollapse();
+      await page.waitForTimeout(375);
+      if (await overlay.isVisible()) {
+        await tapCollapse();
+        await page.waitForTimeout(375);
+      }
+      const events = await trace.evaluate(state => state.events);
+      console.log('Directional pad: CDP swipe then collapse:', JSON.stringify(events));
+      assert.ok(events.some(event => event.type === 'pointerdown') && events.some(event => event.type === 'pointerup'));
+      if (await overlay.isVisible()) {
+        // Fall back only if the input backend delivered touch events without a click.
+        assert.ok(events.some(event => event.type === 'touchstart') && events.some(event => event.type === 'touchend'));
+        assert.ok(!events.some(event => event.type === 'click'), 'A delivered touch click must collapse the key bar');
+        await collapse.click();
+      }
+      await overlay.waitFor({ state: 'hidden', timeout: 3000 });
+    } finally {
+      await trace.evaluate(state => state.controller.abort());
+      await trace.dispose();
+    }
     await page.getByRole('button', { name: '키 바 펼치기', exact: true }).click();
     await pad.waitFor();
     await expanded(false);
@@ -138,6 +181,24 @@ export async function checkDpad(page: Page) {
   assert.deepEqual(await settings.getByRole('combobox').evaluateAll(selects =>
     selects.map(select => (select as HTMLSelectElement).value)), ['esc', 'backspace', 'tab', '']);
   await page.screenshot({ path: `${evidence}editor-390x844.png` });
+  const choices = (selector: typeof special) => selector.locator('optgroup option').evaluateAll(options =>
+    options.map(option => (option as HTMLOptionElement).value));
+  const cornerChoices = await choices(corner);
+  assert.deepEqual(cornerChoices, (await choices(special)).filter(id => id !== 'dpad'));
+  assert.ok(cornerChoices.includes('clear'));
+  await corner.selectOption('clear');
+  await dialog.getByRole('button', { name: '닫기', exact: true }).click();
+  await closeSettings(page);
+  await pad.tap();
+  const clear = overlay.getByRole('button', { name: 'Clear (전송 불가)', exact: true });
+  assert.equal(await clear.getAttribute('aria-disabled'), 'true');
+  const beforeClear = await page.evaluate(() => window.demoInputs.length);
+  await clear.tap({ force: true });
+  assert.equal(await page.evaluate(() => window.demoInputs.length), beforeClear);
+  await pad.tap();
+  await openSettings(page);
+  await page.getByRole('button', { name: '키 바 편집', exact: true }).click();
+  assert.equal(await corner.inputValue(), 'clear');
   await corner.selectOption('f2');
   await special.selectOption('dpad');
   assert.equal(await dialog.locator('#chord-preview > span').textContent(), '✥');

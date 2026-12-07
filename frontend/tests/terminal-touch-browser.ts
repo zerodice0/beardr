@@ -101,6 +101,14 @@ export async function checkMobileLinks(browser: Browser, origin: string) {
       `\x1b[9;${wrapStart}H${wrapped}\x1b[12;1Hhttps://hard.test/a\r\nnot-part-of-url`);
     await noEditor(page);
     const expected: string[][] = [];
+    const dpad = page.locator('#keybar').getByRole('button', { name: '방향키', exact: true });
+    const padPanel = page.locator('#direction-pad');
+    await dpad.tap();
+    await padPanel.waitFor();
+    await tap(10, 5);
+    await padPanel.waitFor({ state: 'hidden' });
+    assert.deepEqual(await openedLinks(page), [], 'The touch that dismisses the pad must not open a link');
+    await noEditor(page);
     for (const [col, row, url] of [[cols - 12, 3, wrappedOsc], [3, 4, wrappedOsc], [10, 5, oscUrl],
       [4, 6, autoUrl], [2, 8, oscUrl], [oscUrl.length - 6, 8, neighboringUrl],
       [wrapStart + 1, 9, wrapped], [2, 10, wrapped], [3, 12, 'https://hard.test/a']] as const) {
@@ -338,6 +346,15 @@ export async function checkDesktopLinks(browser: Browser, origin: string) {
     await click(osc);
     await click(auto);
     assert.deepEqual(await openedLinks(page), [], 'Plain desktop clicks must not open links');
+    const pad = page.locator('#keybar').getByRole('button', { name: '방향키', exact: true });
+    const padPanel = page.locator('#direction-pad');
+    await pad.click();
+    await padPanel.waitFor();
+    await page.keyboard.down('Control');
+    await click(auto);
+    await page.keyboard.up('Control');
+    await padPanel.waitFor({ state: 'hidden' });
+    assert.deepEqual(await openedLinks(page), [], 'The modifier click that dismisses the pad must not open a link');
     await page.keyboard.down('Control');
     await click(osc);
     await page.keyboard.up('Control');

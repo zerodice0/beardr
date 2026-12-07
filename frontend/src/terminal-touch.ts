@@ -8,7 +8,8 @@ const moved = (a: TerminalPoint, b: TerminalPoint) => Math.hypot(a.clientX - b.c
 
 export function bindTerminalTouch(container: HTMLElement, canvas: HTMLCanvasElement, signal: AbortSignal,
   linkAt: ReturnType<typeof terminalLinkHit>, openLink: (hit: LinkHit) => void, selection: ReturnType<typeof createTerminalSelection>,
-  keyboard: { hit: (point: TerminalPoint) => boolean; open: () => void }, onTap?: () => void) {
+  keyboard: { hit: (point: TerminalPoint) => boolean; open: () => void },
+  dpad: { readonly open: boolean; close: (restoreFocus?: boolean) => void }) {
   type Stroke = { start: Touch; point: Touch; time: number; target: ReturnType<typeof linkAt> | 'cursor';
     cancelled: boolean; held: boolean; dragged: boolean; dismiss: boolean };
   const targetAt = (point: TerminalPoint) => linkAt(point) ?? (keyboard.hit(point) ? 'cursor' : undefined);
@@ -23,20 +24,38 @@ export function bindTerminalTouch(container: HTMLElement, canvas: HTMLCanvasElem
     // Safari can send a plain compatibility MouseEvent after a handled tap.
     return sourceCapabilities?.firesTouchEvents ?? ((pointerType || lastPointerType) === 'touch');
   }
-  container.addEventListener('pointerdown', event => {
-    lastPointerType = event.pointerType;
-    if (event.pointerType === 'mouse') selection.clear();
-  }, capture);
   function claim(event: Event) {
     if (event.cancelable) event.preventDefault();
     event.stopImmediatePropagation();
   }
+  function dismissPointer(event: MouseEvent) {
+    return dpad.open && event.button === 0 && event.target === canvas;
+  }
+  container.addEventListener('pointerdown', event => {
+    lastPointerType = event.pointerType;
+    if (dismissPointer(event) && event.pointerType !== 'touch') claim(event);
+    else if (event.pointerType === 'mouse') selection.clear();
+  }, cancellable);
+  container.addEventListener('pointerup', event => {
+    if (dismissPointer(event) && event.pointerType !== 'touch') claim(event);
+  }, cancellable);
   const suppressTouchMouse = (event: MouseEvent) => {
-    if (event.timeStamp - handledTouch < 800 && touchMouse(event)) claim(event);
+    if (event.timeStamp - handledTouch >= 800 || !touchMouse(event)) return false;
+    claim(event);
+    return true;
   };
-  container.addEventListener('mousedown', suppressTouchMouse, cancellable);
+  for (const type of ['mousedown', 'mouseup'] as const) {
+    container.addEventListener(type, event => {
+      if (!suppressTouchMouse(event) && dismissPointer(event)) claim(event);
+    }, cancellable);
+  }
   container.addEventListener('click', event => {
-    suppressTouchMouse(event);
+    if (suppressTouchMouse(event)) return;
+    if (dismissPointer(event)) {
+      claim(event);
+      dpad.close(true);
+      return;
+    }
     if (event.defaultPrevented || event.button !== 0 || (!event.ctrlKey && !event.metaKey)) return;
     if (event.target !== canvas) return;
     // Keep Ghostty's built-in modifier click from bypassing the OSC 8 check.
@@ -56,12 +75,13 @@ export function bindTerminalTouch(container: HTMLElement, canvas: HTMLCanvasElem
     handledTouch = -Infinity;
     lastPointerType = 'touch';
     const dismiss = selection.visible();
-    selection.clear();
+    if (!dpad.open) selection.clear();
     const candidate: Stroke = { start, point: start, time: event.timeStamp, target: dismiss ? undefined : targetAt(start),
       cancelled: false, held: false, dragged: false, dismiss };
     tap = candidate;
     holdTimer = window.setTimeout(() => {
       if (tap !== candidate || candidate.dragged) return;
+      selection.clear();
       candidate.held = selection.start(candidate.point);
     }, HOLD_TIME);
   }, capture);
@@ -73,7 +93,8 @@ export function bindTerminalTouch(container: HTMLElement, canvas: HTMLCanvasElem
       tap.dragged ||= moved(tap.start, point);
       if (tap.dragged) selection.extend(point);
       claim(event); // The selection drag takes precedence over terminal scrolling.
-    } else if (moved(tap.start, point)) {
+    } else if (!tap.dragged && moved(tap.start, point)) {
+      selection.clear();
       tap.dragged = true;
       window.clearTimeout(holdTimer);
     }
@@ -86,7 +107,12 @@ export function bindTerminalTouch(container: HTMLElement, canvas: HTMLCanvasElem
     const end = Array.from(event.changedTouches).find(touch => touch.identifier === candidate.start.identifier);
     const tapped = !candidate.held && !candidate.dragged && !candidate.cancelled && !!end &&
       event.timeStamp - candidate.time <= TAP_TIME && !moved(candidate.start, end);
-    if (tapped) onTap?.();
+    if (tapped && dpad.open) {
+      handledTouch = event.timeStamp;
+      claim(event);
+      dpad.close(true);
+      return;
+    }
     // A hold on a blank cell is not a keyboard tap, but a drag can still scroll.
     const stationaryHold = !candidate.dragged && event.timeStamp - candidate.time >= HOLD_TIME;
     if (candidate.held || stationaryHold || (candidate.dismiss && !candidate.dragged)) {

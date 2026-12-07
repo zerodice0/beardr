@@ -151,6 +151,13 @@ export async function checkKeyboardOpen(browser: Browser, origin: string) {
     const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd' | 'touchCancel', points: { x: number; y: number }[]) =>
       cdp.send('Input.dispatchTouchEvent', { type, touchPoints: points.map((point, id) => ({ ...point, id })) });
     const cursor = await position(10, 5);
+    const pad = page.locator('#keybar').getByRole('button', { name: '방향키', exact: true });
+    const padPanel = page.locator('#direction-pad');
+    await pad.tap();
+    await padPanel.waitFor();
+    await tap(10, 5);
+    await padPanel.waitFor({ state: 'hidden' });
+    await noEditor('A cursor tap that dismisses the pad must not open the keyboard');
     for (const [dx, dy, label] of [[0, 140, 'scroll'], [0, 12, 'short flick'], [40, 0, 'horizontal drag']] as const) {
       await touch('touchStart', [cursor]);
       await touch('touchMove', [{ x: cursor.x + dx, y: cursor.y + dy }]);

@@ -380,9 +380,7 @@ export async function start(transport: Transport, options: {
     resolve,
     press: pressKey,
   });
-  const closeDpad = () => dpad.close();
-  container.addEventListener('click', closeDpad, true);
-  terminalBottom.addEventListener('click', closeDpad);
+  terminalBottom.addEventListener('click', () => dpad.close());
   const paneButtons = new Map<string, HTMLButtonElement>();
   const keepCompositionFocused = (event: PointerEvent) => {
     // Do not let a pointer move focus before navigation can discard the preedit.
@@ -649,7 +647,8 @@ export async function start(transport: Transport, options: {
     const generation = ++bindingGeneration;
     bindingPending = true;
     bindingError = undefined;
-    renderBar();
+    // Only pi actions depend on these bindings. Keep any active key gestures intact.
+    refreshButtons.forEach(refresh => refresh());
     let result: string;
     try {
       const contents = await transport.readKeybindings(current.pane.host.id, bindingPath || undefined);
@@ -662,7 +661,7 @@ export async function start(transport: Transport, options: {
       result = bindingError = `호스트의 pi 키 설정을 읽지 못했습니다. ${message(error)}`;
     }
     bindingPending = false;
-    renderBar();
+    refreshButtons.forEach(refresh => refresh());
     if (bindingError) showNotice(bindingError);
     return result;
   }
@@ -867,7 +866,7 @@ export async function start(transport: Transport, options: {
           hit: point => session === current && ready && !pinching() && (current.scroll?.atBottom() ?? true) &&
             keyboardTargetHit(terminal, canvas, point, paneProfile(current.pane.agent) === 'pi'),
           open: focusKeyboard,
-        }, closeDpad);
+        }, dpad);
       }
       syncGraphics();
       imageAttachment.setTarget(stream);
