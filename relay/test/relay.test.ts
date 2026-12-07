@@ -68,8 +68,9 @@ function accessToken() {
 
 function stubFcm(reply = (_init: RequestInit) => Response.json({ name: "fake-message-id" }), token = accessToken) {
   const fetch = vi.fn(async (url: string, init: RequestInit) => {
-    expect(init.method).toBe("POST");
-    expect(init.redirect).toBe("error");
+    const request = new Request(url, init);
+    expect(request.method).toBe("POST");
+    expect(request.redirect).toBe("manual");
     if (url === oauth) return token();
     if (url === fcm) return reply(init);
     throw new Error(`Unexpected outbound URL: ${url}`);
@@ -473,6 +474,24 @@ describe("push relay", () => {
     stubFcm(() => invalidToken("The registration token is not a valid FCM registration token"));
     await status(await send(send_token), 410, "invalid_registration");
     await status(await send(send_token), 401, "invalid_token");
+  });
+
+  it.each([
+    ["3xx", () => Response.redirect("https://redirect.example.invalid/", 307)],
+    ["opaque redirect", () => Object.defineProperty(new Response(null), "type", { value: "opaqueredirect" })],
+  ] as const)("rejects a %s from OAuth or FCM without following it or revoking the registration", async (_kind, redirect) => {
+    const { send_token } = await register();
+    const oauthRedirect = stubFcm(undefined, redirect);
+    await status(await send(send_token), 503, "fcm_unavailable");
+    expect(oauthRedirect.mock.calls.map(([url]) => url)).toEqual([oauth]);
+
+    const fcmRedirect = stubFcm(redirect);
+    await status(await send(send_token), 502, "fcm_rejected");
+    expect(fcmRedirect.mock.calls.map(([url]) => url)).toEqual([oauth, fcm]);
+
+    const recovered = stubFcm();
+    expect((await send(send_token)).status).toBe(202);
+    expect(recovered.mock.calls.map(([url]) => url)).toEqual([fcm]);
   });
 
   it("fails without sending on OAuth errors, and remints after FCM rejects the cached token", async () => {

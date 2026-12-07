@@ -15,6 +15,11 @@ interface ServiceAccount {
 let cached: { account: ServiceAccount; value: string; expiresAt: number } | undefined;
 class OAuthConfigurationError extends Error {}
 
+// Some Fetch runtimes return an opaque redirect instead of exposing the 3xx status.
+function isRedirect(response: { readonly type: string; readonly status: number }): boolean {
+  return response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400);
+}
+
 export async function signAssertion(email: string, pem: string, now: number): Promise<string> {
   const match = /^-----BEGIN PRIVATE KEY-----\s+([A-Za-z0-9+/=\s]+)-----END PRIVATE KEY-----\s*$/.exec(pem);
   if (!match || pem.length > 8192) throw new Error("invalid PKCS#8 key");
@@ -43,9 +48,14 @@ async function getAccessToken(account: ServiceAccount): Promise<string> {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion }),
-    redirect: "error",
+    // Manual mode prevents forwarding credentials without relying on a compatibility flag.
+    redirect: "manual",
     signal: AbortSignal.timeout(timeoutMs),
   });
+  if (isRedirect(response)) {
+    await response.body?.cancel();
+    throw new Error("unexpected OAuth redirect");
+  }
   if (!response.ok) {
     if (response.status === 400 || response.status === 401 || response.status === 403) {
       const data = await boundedJson(response, 8192).catch(() => undefined);
@@ -96,9 +106,13 @@ export async function deliverFcm(env: Env, token: string, ciphertext: string, re
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${accessToken}` },
       body: JSON.stringify({ message: { token, data: { ciphertext, registration_id: registrationId }, android: { ttl: "300s", priority: "high" } } }),
-      redirect: "error",
+      redirect: "manual",
       signal,
     });
+    if (isRedirect(response)) {
+      await response.body?.cancel();
+      return { kind: "rejected" };
+    }
     if (response.status === 404 || response.status === 400) {
       const data = await boundedJson(response, 8192).catch(() => undefined);
       signal.throwIfAborted();
