@@ -112,7 +112,8 @@ internal class GraphicsConnection(private val scope: CoroutineScope, private val
             status("다른 창이나 기기에서 인라인 이미지를 사용 중입니다. 이 창을 다시 보거나 터미널을 조작하면 자동으로 가져옵니다.")
             return
         }
-        if (failure?.code in setOf("unauthenticated", "device_key_unavailable", "app_auth_unsupported")) {
+        if (failure?.code in setOf("unauthenticated", "device_key_unavailable", "app_auth_unsupported",
+                "lan_spki_mismatch", "lan_tls_failed", "lan_connection_failed")) {
             attached = false
             status(requireNotNull(failure).guidance)
             return
@@ -174,7 +175,7 @@ internal class GraphicsConnection(private val scope: CoroutineScope, private val
                     } }
 
                     override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                        val failure = socketHandshakeFailure(t, response)
+                        val failure = selection.gateway.graphicsHandshakeFailure(t, response)
                         scope.launch { if (ticket == epoch && socket === webSocket) reopen(failure = failure) }
                     }
                 })

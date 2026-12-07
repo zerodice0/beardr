@@ -55,6 +55,12 @@ internal class TestCredentialStore(keys: TestDeviceKeys) : CredentialStore {
         this.credential = credential
     }
     override fun load(host: HostIdentity) = credential
+    var moved: Pair<HostIdentity, HostIdentity>? = null
+        private set
+    override fun moveLanAddress(previous: HostIdentity, next: HostIdentity, credential: StoredCredential.App) {
+        check(credential === this.credential)
+        moved = previous to next
+    }
 }
 
 class GatewayAuthTest {
@@ -92,7 +98,22 @@ class GatewayAuthTest {
         }
         val lan = auth(HostIdentity.parse("https://10.0.0.1", "ab".repeat(32))!!).apply { restore() }
         assertThrows(IllegalStateException::class.java) {
-            lan.execute(Request.Builder().url("https://10.0.0.1/api/panes").build(), { error("Unexpected challenge") }, { error("Unexpected request") })
+            lan.execute(Request.Builder().url("https://10.0.0.2/api/panes").build(), { error("Unexpected challenge") }, { error("Unexpected request") })
+        }
+    }
+
+    @Test fun moveOnlyPersistsAfterMatchingAppSession() {
+        val previous = HostIdentity.parse("https://10.0.0.1", "ab".repeat(32))!!
+        val next = previous.lanAddress("https://10.0.0.2:8443")!!
+        val auth = SignedGatewayAuth(next, store, keys::signer, previousHost = previous).apply { restore() }
+        val wrong = JSONObject(mapOf("role" to "app_device", "deviceId" to "ff".repeat(16)))
+        assertThrows(GatewayFailure::class.java) { auth.checkSession(wrong) }
+        assertNull(store.moved)
+        auth.checkSession(JSONObject(mapOf("role" to "app_device", "deviceId" to TEST_DEVICE)))
+        assertEquals(previous to next, store.moved)
+        assertEquals(0, keys.newKeys)
+        assertThrows(IllegalArgumentException::class.java) {
+            SignedGatewayAuth(HostIdentity.parse(next.origin, "ef".repeat(32))!!, store, keys::signer, previousHost = previous)
         }
     }
 }

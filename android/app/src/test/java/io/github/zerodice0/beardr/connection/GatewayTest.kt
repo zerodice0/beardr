@@ -4,7 +4,14 @@ import io.github.zerodice0.beardr.diagnostics.Diagnostic
 import io.github.zerodice0.beardr.diagnostics.Stage
 import io.github.zerodice0.beardr.storage.StoredCredential
 import java.io.IOException
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.SocketAddress
+import javax.net.SocketFactory
+import java.security.MessageDigest
 import java.security.SecureRandom
+import io.github.zerodice0.beardr.storage.toHex
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicInteger
@@ -15,9 +22,11 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.awaitCancellation
+import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
+import okhttp3.TlsVersion
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okhttp3.mockwebserver.MockResponse
@@ -32,13 +41,30 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class GatewayTest {
-    private class Fixture(val server: MockWebServer, cert: HeldCertificate) {
-        val host = HostIdentity.parse(server.url("/").toString().trimEnd('/').replace("http:", "https:"))!!
+    private class Fixture(val server: MockWebServer, cert: HeldCertificate, pin: String?, previousAddress: String?) {
+        val host = HostIdentity.parse("https://${if (pin == null) "fixture.example.test" else "192.168.1.2"}:${server.port}", pin)!!
+        val previousHost = previousAddress?.let { host.lanAddress(it)!! }
         val keys = TestDeviceKeys()
         val store = TestCredentialStore(keys)
-        val auth = SignedGatewayAuth(host, store, keys::signer, elapsed = { 0 }, wallSeconds = { 1_700_000_000 })
+        val auth = SignedGatewayAuth(host, store, keys::signer, elapsed = { 0 }, wallSeconds = { 1_700_000_000 }, previousHost = previousHost)
         private val trusted = HandshakeCertificates.Builder().addTrustedCertificate(cert.certificate).build()
         fun gatewayWith(auth: GatewayAuth) = Gateway(host, auth, OkHttpClient.Builder()
+            .dns(object : Dns { override fun lookup(hostname: String) = listOf(InetAddress.getLoopbackAddress()) })
+            .apply {
+                if (host.fingerprint != null) socketFactory(object : SocketFactory() {
+                    override fun createSocket() = object : Socket() {
+                        override fun connect(endpoint: SocketAddress, timeout: Int) {
+                            val address = endpoint as InetSocketAddress
+                            check(address.hostString == "192.168.1.2" && address.port == server.port)
+                            super.connect(InetSocketAddress(InetAddress.getLoopbackAddress(), address.port), timeout)
+                        }
+                    }
+                    override fun createSocket(host: String?, port: Int): Socket = error("Unbound sockets only")
+                    override fun createSocket(host: String?, port: Int, local: InetAddress?, localPort: Int): Socket = error("Unbound sockets only")
+                    override fun createSocket(host: InetAddress?, port: Int): Socket = error("Unbound sockets only")
+                    override fun createSocket(host: InetAddress?, port: Int, local: InetAddress?, localPort: Int): Socket = error("Unbound sockets only")
+                })
+            }
             .sslSocketFactory(trusted.sslSocketFactory(), trusted.trustManager).build())
         val gateway = gatewayWith(auth)
         private val count = AtomicInteger()
@@ -68,13 +94,55 @@ class GatewayTest {
         }
 
         companion object {
-            fun run(block: suspend Fixture.() -> Unit) = MockWebServer().use { server ->
-                // Build the origin only after installing the fixture TLS socket factory.
-                val cert = HeldCertificate.Builder().addSubjectAlternativeName("localhost").build()
+            fun run(pin: String? = null, cert: HeldCertificate = HeldCertificate.Builder()
+                .addSubjectAlternativeName("fixture.example.test").build(), previousAddress: String? = null,
+                block: suspend Fixture.() -> Unit) = MockWebServer().use { server ->
                 server.useHttps(HandshakeCertificates.Builder().heldCertificate(cert).build().sslSocketFactory(), false)
-                val fixture = Fixture(server, cert)
+                val fixture = Fixture(server, cert, pin, previousAddress)
                 fixture.gateway.use { runBlocking { fixture.block() } }
             }
+        }
+    }
+
+    @Test fun sameLanKeyWorksAfterCertificateRenewalAndAddressChange() {
+        val original = HeldCertificate.Builder().commonName("original").build()
+        val renewed = HeldCertificate.Builder().commonName("renewed").keyPair(original.keyPair).build()
+        val pin = MessageDigest.getInstance("SHA-256").digest(original.keyPair.public.encoded).toHex()
+        Fixture.run(pin, renewed, "https://192.168.1.1:8443") {
+            nextSession()
+            next("""{"id":"${"a".repeat(64)}"}""")
+            next("[]")
+            next("[]")
+            gateway.list(null) {}
+            assertEquals(previousHost to host, store.moved)
+            val session = takeProtected()!!
+            assertEquals(TlsVersion.TLS_1_3, session.handshake?.tlsVersion)
+            assertEquals(host.origin, session.getHeader("Beardr-Origin"))
+            assertEquals(TEST_HOST_ID, session.getHeader("Beardr-Host-Id"))
+            assertEquals("Beardr $TEST_TOKEN", session.getHeader("Authorization"))
+        }
+    }
+
+    @Test fun wrongLanKeyBlocksEvenATrustedCertificateBeforeCredentialsOrAddressUpdate() =
+        Fixture.run(pin = "ab".repeat(32), previousAddress = "https://192.168.1.1:8443") {
+            val diagnostics = mutableListOf<Diagnostic>()
+            val error = runCatching { gateway.list(null, diagnostics::add) }.exceptionOrNull() as GatewayFailure
+            assertEquals("lan_spki_mismatch", error.code)
+            assertEquals(Stage.TLS, diagnostics.last().stage)
+            assertNull(store.moved)
+            assertEquals(0, server.requestCount)
+        }
+
+    @Test fun lanAddressDoesNotMoveWhenGatewayDoesNotRecognizeRegistration() {
+        val cert = HeldCertificate.Builder().build()
+        val pin = MessageDigest.getInstance("SHA-256").digest(cert.keyPair.public.encoded).toHex()
+        Fixture.run(pin, cert, "https://192.168.1.1:8443") {
+            challengeOverrides.add(MockResponse().setResponseCode(401).addHeader("WWW-Authenticate", "Beardr")
+                .setBody("""{"error":{"code":"unauthenticated"}}"""))
+            val failure = runCatching { gateway.list(null) {} }.exceptionOrNull() as GatewayFailure
+            assertEquals("unauthenticated", failure.code)
+            assertTrue(failure.guidance.contains("새 QR"))
+            assertNull(store.moved)
         }
     }
 
@@ -645,7 +713,17 @@ class GatewayTest {
         assertNull(server.takeRequest(200, TimeUnit.MILLISECONDS))
     }
 
-    @Test fun socketsUseFreshChallengesEvenWithAResponseNonceAvailable() = Fixture.run {
+    @Test fun publicOriginSocketsUseFreshChallengesEvenWithAResponseNonceAvailable() = Fixture.run {
+        checkSignedSockets()
+    }
+
+    @Test fun lanSocketsUseTheSamePinnedTlsAsHttp() {
+        val cert = HeldCertificate.Builder().build()
+        val pin = MessageDigest.getInstance("SHA-256").digest(cert.keyPair.public.encoded).toHex()
+        Fixture.run(pin, cert) { checkSignedSockets() }
+    }
+
+    private suspend fun Fixture.checkSignedSockets() {
         val httpNonce = AppSignature.b64url(ByteArray(24) { 72 })
         server.enqueue(MockResponse().setBody("""{"text":"{}"}""").setHeader(AppSignature.NEXT_NONCE, httpNonce))
         gateway.readKeybindings("local", null)
@@ -672,6 +750,9 @@ class GatewayTest {
                 assertEquals(AppSignature.CHALLENGE, server.takeRequest(2, SECONDS)?.path)
                 val request = server.takeRequest(2, SECONDS)!!
                 assertEquals(path, request.path)
+                assertEquals(host.origin, request.getHeader("Beardr-Origin"))
+                assertNull(request.getHeader("Origin"))
+                if (host.fingerprint != null) assertEquals(TlsVersion.TLS_1_3, request.handshake?.tlsVersion)
                 val input = request.getHeader("Signature-Input")!!
                 assertTrue(input.endsWith("tag=\"beardr-app-ws-v1\""))
                 assertFalse(input.contains(httpNonce))
@@ -682,6 +763,17 @@ class GatewayTest {
         next("""{"text":"{}"}""")
         gateway.readKeybindings("local", null)
         assertTrue(server.takeRequest(2, SECONDS)!!.getHeader("Signature-Input")!!.contains(httpNonce))
+    }
+
+    @Test fun publicOriginPreservesPairingAndProxyErrorCodes() = Fixture.run {
+        for ((status, code) in listOf(409 to "pairing_not_open", 403 to "invalid_origin", 408 to "request_body_timeout")) {
+            next("""{"error":{"code":"$code"}}""", status)
+            val input = Pairing.manual(host.origin, "012345")!!
+            val failure = runCatching { gateway.list(input) {} }.exceptionOrNull() as GatewayFailure
+            assertEquals(code, failure.code)
+            assertEquals(status, failure.httpStatus)
+            assertEquals(AppSignature.PAIR, takeProtected()?.path)
+        }
     }
 
     @Test fun reportsUnsupportedChallengeAndLostPairingResponseWithoutResending() = Fixture.run {

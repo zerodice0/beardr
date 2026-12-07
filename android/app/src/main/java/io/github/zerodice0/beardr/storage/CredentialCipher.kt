@@ -9,11 +9,12 @@ import javax.crypto.spec.GCMParameterSpec
 internal object CredentialCipher {
     // Preserve host filenames and saved pane references during the authentication migration.
     fun id(host: HostIdentity) = MessageDigest.getInstance("SHA-256")
-        .digest("beardr:v2\u0000${host.origin}\u0000${host.fingerprint.orEmpty()}".encodeToByteArray()).toHex()
+        .digest((host.fingerprint?.let { "beardr:lan\u0000$it" }
+            ?: "beardr:v2\u0000${host.origin}\u0000").encodeToByteArray()).toHex()
 
     private fun scope(host: HostIdentity, hostId: String): ByteArray {
-        val path = if (host.fingerprint == null) "tailscale" else "lan"
-        return "beardr:app-v1\u0000$hostId\u0000$path\u0000${host.origin}\u0000${host.fingerprint.orEmpty()}".encodeToByteArray()
+        val peer = host.fingerprint?.let { "lan\u0000$it" } ?: "tailscale\u0000${host.origin}\u0000"
+        return "beardr:app-v1\u0000$hostId\u0000$peer".encodeToByteArray()
     }
 
     fun seal(key: SecretKey, host: HostIdentity, hostId: String, value: ByteArray): Pair<ByteArray, ByteArray> {

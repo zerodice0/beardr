@@ -80,7 +80,7 @@ internal object AppSignature {
             return values.singleOrNull()
         }
         val origin = requireNotNull(field("beardr-origin"))
-        require(origin.length <= 300 && HostIdentity.parse(origin)?.origin == origin)
+        require(origin.length <= 300 && HostIdentity.isCanonicalOrigin(origin))
         val hostId = requireNotNull(field("beardr-host-id"))
         require(hex(hostId, 32) && hex(keyId, 64) && created in 0..999_999_999_999_999L)
         require(nonce(nonce, if (route.path == CHALLENGE) 16 else 24))

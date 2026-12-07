@@ -27,6 +27,7 @@ sealed interface StoredCredential {
 interface CredentialStore {
     fun save(host: HostIdentity, credential: StoredCredential.App)
     fun load(host: HostIdentity): StoredCredential?
+    fun moveLanAddress(previous: HostIdentity, next: HostIdentity, credential: StoredCredential.App)
 }
 
 class IdentityStore(context: Context) : CredentialStore {
@@ -82,7 +83,10 @@ class IdentityStore(context: Context) : CredentialStore {
         val target = file(host)
         if (!target.baseFile.exists()) return null
         val saved = read(target)
-        legacyMarker(host, saved)?.let { write(target, it); return StoredCredential.Legacy }
+        // LAN filenames follow the pin, not the address. This also finds a registration when re-pairing at a new address.
+        val savedHost = if (host.fingerprint == null) host else HostIdentity.parse(saved.getString("origin"), host.fingerprint)
+        check(savedHost != null)
+        legacyMarker(savedHost, saved)?.let { write(target, it); return StoredCredential.Legacy }
         if (saved.optString("version") == LEGACY_REMOVED) return StoredCredential.Legacy
         check(saved.getString("version") == "app-v1")
         val hostId = saved.getString("hostId")
@@ -94,6 +98,17 @@ class IdentityStore(context: Context) : CredentialStore {
             val app = JSONObject(plaintext.decodeToString())
             StoredCredential.App(hostId, app.getString("deviceId"), app.getString("keyId"), app.getString("token"))
         } finally { plaintext.fill(0) }
+    }
+
+    @Synchronized override fun moveLanAddress(previous: HostIdentity, next: HostIdentity, credential: StoredCredential.App) {
+        check(previous.fingerprint != null && previous.fingerprint == next.fingerprint)
+        val target = file(previous)
+        val saved = read(target)
+        check(saved.getString("origin") == previous.origin)
+        val current = load(previous) as? StoredCredential.App
+        check(current != null && current.hostId == credential.hostId && current.deviceId == credential.deviceId &&
+            current.keyId == credential.keyId && current.token == credential.token)
+        write(target, saved.put("origin", next.origin))
     }
 
     @Synchronized fun remove(host: HostIdentity) {

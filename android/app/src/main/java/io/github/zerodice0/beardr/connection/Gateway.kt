@@ -52,7 +52,8 @@ data class Pane(val host: String, val terminal: String, val label: String, val i
 class Gateway internal constructor(private val host: HostIdentity, private val auth: GatewayAuth,
     transport: OkHttpClient = OkHttpClient()) : AutoCloseable {
     private val base = host.origin.toHttpUrl()
-    private val policy = transport.newBuilder().followRedirects(false).followSslRedirects(false)
+    private val policy = transport.newBuilder().apply { if (host.fingerprint != null) lanTls(host) }
+        .followRedirects(false).followSslRedirects(false)
         .retryOnConnectionFailure(false).authenticator(Authenticator.NONE).proxyAuthenticator(Authenticator.NONE)
         .cookieJar(CookieJar.NO_COOKIES).cache(null).callTimeout(10, TimeUnit.SECONDS).pingInterval(15, TimeUnit.SECONDS)
         .addNetworkInterceptor { chain ->
@@ -115,7 +116,6 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
     suspend fun list(input: PairingInput?, notify: (Diagnostic) -> Unit): List<Pane> = withContext(Dispatchers.IO) {
         var stage = Stage.DNS
         try {
-            if (host.fingerprint != null) throw GatewayFailure("lan_not_supported", "LAN 연결은 아직 지원하지 않습니다. 다른 경로의 QR을 사용하세요.")
             val monitor = object : EventListener() {
                 fun advance(next: Stage) {
                     while (stage.ordinal < next.ordinal) {
@@ -196,9 +196,11 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             notify(Diagnostic(Stage.HERDR))
             listed
         } catch (error: Exception) {
-            val failure = when (error) {
-                is CancellationException -> throw error
-                is GatewayFailure -> error
+            if (error is CancellationException) throw error
+            val failure = (if (host.fingerprint != null) lanTransportFailure(error) else null) ?: when (error) {
+                is GatewayFailure -> if (host.fingerprint != null && error.code == "unauthenticated")
+                    GatewayFailure(error.code, "이 호스트에서 기존 기기 등록을 확인하지 못했습니다. Phone setup에서 새 QR로 페어링하세요.", error.httpStatus)
+                else error
                 is UnknownHostException -> GatewayFailure("dns_failed", "주소를 확인하세요. Tailscale 주소라면 기기가 같은 tailnet에 연결되어 있는지 확인하세요.")
                 is SSLException -> GatewayFailure("tls_failed", "인증서가 주소와 일치하는지, 기기 시간이 맞는지 확인하세요.")
                 is JSONException -> versionFailure()
@@ -210,7 +212,8 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                 }
                 else -> GatewayFailure("connection_failed", "연결 정보를 확인하고 다시 시도하세요.")
             }
-            if (failure.code == "app_auth_unsupported") stage = Stage.VERSION
+            if (failure.code in setOf("lan_spki_mismatch", "lan_tls_failed")) stage = Stage.TLS
+            else if (failure.code == "app_auth_unsupported") stage = Stage.VERSION
             else if (failure.code in setOf("device_key_unavailable", "credential_store_failed", "app_repair_required")) stage = Stage.AUTH
             notify(Diagnostic(stage, failure.code, failure.guidance, failure.httpStatus))
             throw failure
@@ -240,8 +243,12 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
     // upgrade once, but the gateway accepts its nonce at most once. Recheck this on OkHttp upgrades.
     suspend fun attach(pane: Pane, cols: Int, rows: Int, callbacks: Session.Callbacks, takeOver: Boolean = false): Session {
         check(!closed.get())
-        return Session(pane, cols, rows, callbacks, takeOver).also { it.start(http, builder("/api/ws").authenticated()) }
+        return Session(pane, cols, rows, callbacks, takeOver, host.fingerprint != null)
+            .also { it.start(http, builder("/api/ws").authenticated()) }
     }
+
+    internal fun graphicsHandshakeFailure(error: Throwable, response: Response?): GatewayFailure =
+        socketHandshakeFailure(error, response, lan = host.fingerprint != null)
 
     internal suspend fun graphics(listener: WebSocketListener): WebSocket {
         check(!closed.get())
@@ -301,7 +308,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
     }
 
     class Session(private val pane: Pane, private var cols: Int, private var rows: Int,
-        private val callbacks: Callbacks, private val takeOver: Boolean) : WebSocketListener(), AutoCloseable {
+        private val callbacks: Callbacks, private val takeOver: Boolean, private val lan: Boolean = false) : WebSocketListener(), AutoCloseable {
         interface Callbacks {
             fun output(bytes: ByteArray, snapshot: Boolean, consume: () -> Unit)
             fun status(code: String, guidance: String)
@@ -455,7 +462,8 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                 is Input.Image -> {
                     uploading = next
                     next.call.enqueue(object : Callback {
-                        override fun onFailure(call: Call, e: IOException) = finishImage(next, Result.failure(e))
+                        override fun onFailure(call: Call, e: IOException) =
+                            finishImage(next, Result.failure((if (lan) lanTransportFailure(e) else null) ?: e))
                         override fun onResponse(call: Call, response: Response) = finishImage(next, runCatching {
                             response.use {
                                 if (!it.isSuccessful && gatewayError(it) != null) expectResponse(it, Stage.AUTH)
@@ -510,7 +518,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             }
         }
         @Synchronized override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-            val failure = socketHandshakeFailure(t, response)
+            val failure = socketHandshakeFailure(t, response, lan)
             finish(failure.code, failure.guidance)
         }
         private fun endReason(reason: String, exitCode: Int? = null) = when (reason) {
@@ -579,11 +587,12 @@ internal fun socketAuthFailure(code: Int, reason: String): GatewayFailure? = whe
     else -> null
 }
 
-internal fun socketHandshakeFailure(error: Throwable, response: Response?): GatewayFailure = when {
+internal fun socketHandshakeFailure(error: Throwable, response: Response?, lan: Boolean = false): GatewayFailure = when {
     error is GatewayFailure -> error
-    error is SSLException -> GatewayFailure("TLS_WS", "웹소켓의 HTTPS 인증서를 확인하세요.")
     response != null && !response.isSuccessful -> responseFailure(response, Stage.AUTH)
-    else -> GatewayFailure("WS_CONNECT", "웹소켓에 연결하지 못했습니다.")
+    else -> (if (lan) lanTransportFailure(error) else null) ?: if (error is SSLException)
+        GatewayFailure("TLS_WS", "웹소켓의 HTTPS 인증서를 확인하세요.")
+    else GatewayFailure("WS_CONNECT", "웹소켓에 연결하지 못했습니다.")
 }
 
 internal fun gatewayError(response: Response): JSONObject? = runCatching {
@@ -608,8 +617,10 @@ private fun responseFailure(response: Response, stage: Stage): GatewayFailure {
         }
         "invalid_pairing_credential" -> failure(code, "호스트와 앱을 업데이트한 뒤 새 QR이나 코드를 발급하세요.")
         "unauthenticated" -> failure(code, REPAIR_GUIDANCE)
-        "invalid_origin", "owner_required" -> failure(code, "게이트웨이 주소와 접속 경로를 확인하세요.")
-        "pairing_not_open" -> failure(code, "호스트에서 새 QR이나 코드를 발급한 뒤 다시 시도하세요.")
+        "invalid_origin" -> failure(code, "Phone setup의 HTTPS 주소와 포트를 확인하세요. 리버스 프록시를 사용한다면 설정한 공개 주소와 Host 전달을 확인하세요.")
+        "owner_required" -> failure(code, "게이트웨이 주소와 소유자 권한을 확인하세요.")
+        "pairing_not_open" -> failure(code, "이 주소에서 페어링을 시작하지 않았거나 시간이 지났습니다. Phone setup에서 같은 접속 경로의 새 QR이나 코드를 발급하세요.")
+        "request_body_timeout" -> failure(code, "게이트웨이가 제한 시간 안에 요청을 받지 못했습니다. 네트워크와 프록시의 요청 전달 상태를 확인하세요.")
         "invalid_app_request", "invalid_device_key", "app_body_digest_mismatch" -> failure(code,
             "앱과 게이트웨이 버전을 확인하고 프록시가 요청을 바꾸지 않는지 확인하세요.")
         "app_nonce_invalid" -> failure(code, "인증 요청이 만료되었습니다. 다시 연결하세요.")

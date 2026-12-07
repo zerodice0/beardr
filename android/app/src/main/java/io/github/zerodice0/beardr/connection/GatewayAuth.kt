@@ -57,7 +57,9 @@ internal class SignedGatewayAuth(
     private val elapsed: () -> Long = SystemClock::elapsedRealtime,
     private val wallSeconds: () -> Long = { System.currentTimeMillis() / 1000 },
     private val random: SecureRandom = SecureRandom(),
+    private val previousHost: HostIdentity? = null,
 ) : GatewayAuth {
+    init { require(previousHost == null || (host.fingerprint != null && host.fingerprint == previousHost.fingerprint)) }
     private class Identity(val hostId: String, val signer: DeviceSigner, val spki: String, val keyId: String)
     private class Registration(val identity: Identity, val credential: StoredCredential.App)
     private data class Nonce(val value: String, val start: Long)
@@ -71,7 +73,7 @@ internal class SignedGatewayAuth(
 
     override fun restore() = synchronized(lock) {
         if (registration != null) return@synchronized
-        val credential = when (val saved = storage { store.load(host) }) {
+        val credential = when (val saved = storage { store.load(previousHost ?: host) }) {
             is StoredCredential.App -> saved
             StoredCredential.Legacy -> throw GatewayFailure("app_repair_required",
                 "앱 인증 방식이 바뀌었습니다. 호스트를 업데이트한 뒤 새 QR이나 코드로 다시 페어링하세요. 사용하지 않는 이전 등록은 호스트의 기기 목록에서 해지할 수 있습니다.")
@@ -84,18 +86,19 @@ internal class SignedGatewayAuth(
 
     override fun checkSession(body: JSONObject) {
         if (body.opt("role") != "app_device") throw appUnsupported()
-        val deviceId = body.opt("deviceId") as? String
-        if (deviceId == null || deviceId != synchronized(lock) { registration?.credential?.deviceId }) {
+        val current = synchronized(lock) { registration?.credential }
+        if (current == null || body.opt("deviceId") != current.deviceId) {
             throw GatewayFailure("unauthenticated", REPAIR_GUIDANCE)
         }
+        if (previousHost != null && previousHost != host) storage { store.moveLanAddress(previousHost, host, current) }
     }
 
     override fun pair(input: PairingInput, send: (Request) -> Response) {
-        check(input.host == host && host.fingerprint == null)
+        check(input.host == host && previousHost == null)
         val field = when (input.kind) {
             PairingKind.CODE -> "code"
-            PairingKind.WEB_QR -> "secret"
-            PairingKind.LAN_QR -> error("LAN transport is not enabled")
+            PairingKind.WEB_QR -> { check(host.fingerprint == null); "secret" }
+            PairingKind.LAN_QR -> { check(host.fingerprint != null); "secret" }
         }
         val old = runCatching { store.load(host) as? StoredCredential.App }.getOrNull()
         val identity = newIdentity()
@@ -104,7 +107,11 @@ internal class SignedGatewayAuth(
             val payload = JSONObject(mapOf(field to input.secret, "label" to "beardr Android", "public_key" to identity.spki))
             val request = jsonRequest(AppSignature.PAIR, payload)
             val result = withNonce(identity, null, request, send, fresh = true) { signed ->
-                try { send(signed) } catch (_: IOException) { throw pairingUnknown() }
+                try { send(signed) } catch (error: IOException) {
+                    if (host.fingerprint != null) lanTransportFailure(error)
+                        ?.takeIf { it.code == "lan_spki_mismatch" || it.code == "lan_tls_failed" }?.let { throw it }
+                    throw pairingUnknown()
+                }
             }
             result.use {
                 expectResponse(it, Stage.AUTH)
@@ -243,7 +250,7 @@ internal class SignedGatewayAuth(
 
     private fun checkOrigin(request: Request) {
         val url = request.url
-        check(host.fingerprint == null && url.isHttps && url.host == base.host && url.port == base.port &&
+        check(url.isHttps && url.host == base.host && url.port == base.port &&
             url.username.isEmpty() && url.password.isEmpty() && url.fragment == null)
     }
 

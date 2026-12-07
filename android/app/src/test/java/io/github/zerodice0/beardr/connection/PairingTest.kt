@@ -2,14 +2,16 @@ package io.github.zerodice0.beardr.connection
 
 import org.junit.Assert.*
 import org.junit.Test
-import java.net.URLEncoder
+import org.json.JSONObject
 import java.util.Base64
 
 class PairingTest {
     private val secret = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(16) { it.toByte() })
     private val pin = "ab".repeat(32)
-    private fun lan(address: String, value: String = secret, fp: String = pin) =
-        "beardr://pair?v=1&u=${URLEncoder.encode(address, "UTF-8")}&c=$value&fp=$fp"
+    private val lanSecret = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(24) { it.toByte() })
+    private fun lanPayload(body: String) = "BEARDR-LAN1 " + Base64.getUrlEncoder().withoutPadding().encodeToString(body.encodeToByteArray())
+    private fun lan(address: String, value: String = lanSecret, fp: String = pin) =
+        lanPayload(JSONObject(mapOf("u" to address, "c" to value, "fp" to fp)).toString())
 
     @Test fun scansWebAndCanonicalizesOrigin() {
         val scan = Pairing.scan("https://Example.test:443/#pair=$secret")!!
@@ -31,16 +33,41 @@ class PairingTest {
     }
 
     @Test fun acceptsLanOnlyForPrivateCanonicalV4AndValidPin() {
-        assertEquals(pin, Pairing.scan(lan("https://192.168.0.1:8443", fp = pin.uppercase()))?.host?.fingerprint)
+        val input = requireNotNull(Pairing.scan(lan("https://192.168.0.1:8443")))
+        assertEquals("https://192.168.0.1:8443", input.host.origin)
+        assertEquals(pin, input.host.fingerprint)
+        assertEquals(lanSecret, input.secret)
+        assertEquals(PairingKind.LAN_QR, input.kind)
+        assertFalse(input.external)
         assertNotNull(Pairing.scan(lan("https://172.16.0.1")))
         assertNotNull(Pairing.scan(lan("https://10.0.0.1")))
         listOf("https://172.32.0.1", "https://100.64.0.1", "https://127.0.0.1", "https://169.254.0.1",
-            "https://010.0.0.1", "https://[fc00::1]", "https://host.test", "http://10.0.0.1").forEach {
+            "https://010.0.0.1", "https://[fc00::1]", "https://host.local", "http://10.0.0.1",
+            "https://10.0.0.1/", "https://10.0.0.1?q=1", "https://10.0.0.1#f", "https://a@10.0.0.1",
+            " https://10.0.0.1", "https://10.0.0.1:", "https://10.0.0.1:0").forEach {
             assertNull(it, Pairing.scan(lan(it)))
         }
         assertNull(Pairing.scan(lan("https://10.0.0.1", fp = "broken")))
+        assertNull(Pairing.scan(lan("https://10.0.0.1", fp = pin.uppercase())))
         assertNull(Pairing.scan(lan("https://10.0.0.1", value = "012345")))
-        assertNull(Pairing.scan(lan("https://10.0.0.1") + "&c=$secret"))
+        assertNull(Pairing.scan(lan("https://10.0.0.1", value = "X".repeat(31) + "+")))
+    }
+
+    @Test fun lanSchemaRejectsMissingExtraOrDuplicateFieldsAndMalformedEncoding() {
+        val valid = "\"u\":\"https://10.0.0.1\",\"c\":\"$lanSecret\",\"fp\":\"$pin\""
+        listOf("{$valid,\"extra\":\"x\"}", "{$valid,\"c\":\"$lanSecret\"}",
+            "{\"u\":\"https://10.0.0.1\",\"c\":\"$lanSecret\",\"\\u0063\":\"$lanSecret\"}",
+            "{${valid.substringBefore(",\"fp\"")}}", "{${valid.replace("\"$lanSecret\"", "123")}}",
+            "{$valid,}", "{$valid}{}", "[{$valid}]", "{$valid //comment\n}").forEach {
+            assertNull(Pairing.scan(lanPayload(it)))
+        }
+        val qr = lanPayload("{$valid}")
+        assertNotNull(Pairing.scan(qr))
+        listOf("$qr=", "$qr\n", qr.replace("LAN1 ", "LAN1  "), "BEARDR-LAN1 _w",
+            "beardr://pair?v=1&u=https%3A%2F%2F10.0.0.1&c=$lanSecret&fp=$pin").forEach {
+            assertNull(Pairing.scan(it))
+            assertNull(Pairing.addLink(it))
+        }
     }
 
     @Test fun deepLinkCannotCarrySecrets() {
@@ -55,5 +82,8 @@ class PairingTest {
         assertNull(Pairing.manual("https://example.test", "0123456"))
         assertNull(Pairing.manual("https://example.test", "０１２３４５"))
         assertNull(Pairing.manual("http://example.test", "012345"))
+        assertEquals(pin, Pairing.manual("https://10.0.0.1:8443", "012345", fingerprint = pin)?.host?.fingerprint)
+        assertNull(Pairing.manual("https://10.0.0.1", "012345"))
+        assertNull(Pairing.manual("https://example.test", "012345", fingerprint = pin))
     }
 }
