@@ -17,10 +17,10 @@ class TestSocket extends EventTarget {
   }
   receive(data: object) { this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(data) })); }
 }
-function attach(type: 'attach' | 'take-over' = 'attach') {
+function attach(type: 'attach' | 'take-over' = 'attach', focus?: false) {
   const socket = new TestSocket();
   const stream = webSocketStream(socket as unknown as WebSocket,
-    { type, hostId: 'local', terminalId: 'term-1', cols: 80, rows: 24 });
+    { type, hostId: 'local', terminalId: 'term-1', cols: 80, rows: 24, focus });
   return { socket, stream };
 }
 
@@ -57,6 +57,18 @@ test('attachment waits for input-ready; raw and logical input share a host-confi
   await next;
   stream.close();
   assert.deepEqual(await stream.ended, { kind: 'normal' });
+});
+
+test('automatic reconnect opts out of focus; explicit open and takeover omit the field', () => {
+  for (const type of ['attach', 'take-over'] as const) {
+    for (const focus of [false, undefined] as const) {
+      const { socket, stream } = attach(type, focus);
+      socket.open();
+      assert.deepEqual(socket.sent[0], { type, hostId: 'local', terminalId: 'term-1', cols: 80, rows: 24,
+        ...(focus === false ? { focus: false } : {}) });
+      stream.close();
+    }
+  }
 });
 
 test('scroll requests share the input FIFO, and bottom/position return the acknowledged offset', async () => {

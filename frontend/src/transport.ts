@@ -109,7 +109,7 @@ export interface Transport {
   listPanes(): Promise<PaneInfo[]>;
   listHosts?(): Promise<HostStatus[]>;
   attach(hostId: string, terminalId: string, cols: number, rows: number,
-    opts: { takeover?: boolean }): Stream;
+    opts: { takeover?: boolean; focus?: false }): Stream;
   /** Read errors reject; a missing file resolves to null. */
   readKeybindings(hostId: string, path?: string): Promise<string | null>;
 }

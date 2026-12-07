@@ -1239,6 +1239,81 @@ async fn closing_or_revoking_a_view_cancels_its_pending_focus() {
     }
 }
 
+#[tokio::test]
+async fn reconnect_can_skip_initial_focus_without_disabling_promotion_focus() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = dir.path().join("herdr.sock");
+    let mut app = app(dir.path(), socket.clone());
+    let script = dir.path().join("attach");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nstty raw -echo\nprintf '\\033[?2026h'\nexec cat\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    Arc::get_mut(&mut app).unwrap().herdr.binary = script.into();
+    let local = fake_local(&app.local.0).await;
+    let fake = UnixListener::bind(socket).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let web = tokio::spawn(axum::serve(listener, tailscale_test_router(app.clone())).into_future());
+    let connect = || async {
+        tokio_tungstenite::connect_async(ws_request(addr, ORIGIN))
+            .await
+            .unwrap()
+            .0
+    };
+    let mut writer = connect().await;
+    let mut observer = connect().await;
+    let open = |kind| json!({"type":kind,"hostId":"local","terminalId":"t1","cols":80,"rows":24});
+    let mut reconnect = open("take-over");
+    reconnect["focus"] = json!(false);
+    write(&mut writer, reconnect).await;
+    rpc_reply(
+        rpc_expect(&fake, "pane.list", json!({})).await,
+        pane_list("p1", "w1"),
+    )
+    .await;
+    assert_eq!(read(&mut writer).await["role"], "writer");
+    while read(&mut writer).await["type"] != "input-ready" {}
+
+    let mut reconnect = open("attach");
+    reconnect["focus"] = json!(false);
+    write(&mut observer, reconnect).await;
+    assert_eq!(read(&mut observer).await["role"], "observer");
+    assert!(
+        timeout(Duration::from_millis(50), fake.accept())
+            .await
+            .is_err(),
+        "a reconnect requested initial tab focus"
+    );
+    write(&mut writer, json!({"type":"detach"})).await;
+    while read(&mut observer).await["type"] != "input-ready" {}
+    rpc_reply(rpc_expect(&fake, "session.snapshot", json!({})).await,
+        json!({"result":{"snapshot":{"focused_tab_id":"other","panes":[{"terminal_id":"t1","tab_id":"tab1"}]}}})).await;
+    rpc_reply(
+        rpc_expect(&fake, "tab.focus", json!({"tab_id":"tab1"})).await,
+        json!({"result":{}}),
+    )
+    .await;
+
+    // A new request omitting the flag keeps the original focus behavior.
+    let mut manual = connect().await;
+    write(&mut manual, open("take-over")).await;
+    assert_eq!(read(&mut manual).await["role"], "writer");
+    expect_focused_view(&fake).await;
+    assert!(timeout(Duration::from_millis(50), fake.accept())
+        .await
+        .is_err());
+    app.stop.send_replace(true);
+    app.terminals.wait_for_exit().await;
+    web.abort();
+    local.abort();
+}
+
 fn pane_list(pane: &str, workspace: &str) -> Value {
     json!({"result":{"panes":[{"pane_id":pane,"terminal_id":"t1","workspace_id":workspace,"tab_id":"tab1"}]}})
 }

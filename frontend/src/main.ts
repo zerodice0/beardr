@@ -272,7 +272,7 @@ export async function start(transport: Transport, options: {
     cancelReconnect();
     if (session === current) {
       void checkBuild();
-      selectPane(current.pane, false, current.attempt + 1, current.graphicsViewer);
+      selectPane(current.pane, { attempt: current.attempt + 1, graphicsViewer: current.graphicsViewer, focus: false });
     }
   }
   async function scheduleReconnect(current: NonNullable<typeof session>, reason: StreamEnd) {
@@ -339,7 +339,7 @@ export async function start(transport: Transport, options: {
     if (suspended) {
       const { pane, graphicsViewer } = suspended;
       suspended = undefined;
-      selectPane(panes.find(candidate => paneKey(candidate) === paneKey(pane)) ?? pane, false, 0, graphicsViewer);
+      selectPane(panes.find(candidate => paneKey(candidate) === paneKey(pane)) ?? pane, { graphicsViewer, focus: false });
     } else {
       reconnectNow();
     }
@@ -665,7 +665,7 @@ export async function start(transport: Transport, options: {
   function enableConnectionAction(label: string, current: NonNullable<typeof session>, takeover = false) {
     connectionAction.disabled = false;
     connectionAction.textContent = label;
-    connectionAction.onclick = () => { if (session === current) selectPane(current.pane, takeover); };
+    connectionAction.onclick = () => { if (session === current) selectPane(current.pane, { takeover }); };
     connectionAction.hidden = false;
   }
 
@@ -740,7 +740,9 @@ export async function start(transport: Transport, options: {
     }
   }
 
-  function selectPane(pane: PaneInfo, takeover = false, attempt = 0, graphicsViewer?: GraphicsViewer) {
+  function selectPane(pane: PaneInfo, { takeover = false, attempt = 0, graphicsViewer, focus }: {
+    takeover?: boolean; attempt?: number; graphicsViewer?: GraphicsViewer; focus?: false;
+  } = {}) {
     if (session && paneKey(session.pane) === paneKey(pane) && !session.finished && !takeover) return;
     discardComposition();
     detach();
@@ -817,7 +819,7 @@ export async function start(transport: Transport, options: {
         if (!pinching() && !viewportSettling()) fitTerminal();
       };
       fitTerminal();
-      const stream = current.stream = transport.attach(pane.host.id, pane.terminalId, terminal.cols, terminal.rows, { takeover });
+      const stream = current.stream = transport.attach(pane.host.id, pane.terminalId, terminal.cols, terminal.rows, { takeover, focus });
       if (stream.scroll) current.scroll = bindTerminalScroll(container, terminalBottom, {
         grid: () => ({ rect: (canvas ?? container).getBoundingClientRect(), cols: terminal.cols, rows: terminal.rows }),
         active: () => session === current && ready,

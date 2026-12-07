@@ -260,9 +260,10 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
     // OkHttp 4.12 WebSockets bypass SignedWrite's event hook and the HTTP network interceptor.
     // The gateway does not send Retry-After: 0 on 503. If a proxy adds it, OkHttp may resend the
     // upgrade once, but the gateway accepts its nonce at most once. Recheck this on OkHttp upgrades.
-    suspend fun attach(pane: Pane, cols: Int, rows: Int, callbacks: Session.Callbacks, takeOver: Boolean = false): Session {
+    suspend fun attach(pane: Pane, cols: Int, rows: Int, callbacks: Session.Callbacks,
+        takeOver: Boolean = false, focus: Boolean = true): Session {
         check(!closed.get())
-        return Session(pane, cols, rows, callbacks, takeOver, host.fingerprint != null)
+        return Session(pane, cols, rows, callbacks, takeOver, host.fingerprint != null, focus)
             .also { it.start(http, builder("/api/ws").authenticated()) }
     }
 
@@ -375,7 +376,8 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
     }
 
     class Session(private val pane: Pane, private var cols: Int, private var rows: Int,
-        private val callbacks: Callbacks, internal val takeOver: Boolean, private val lan: Boolean = false) : WebSocketListener(), AutoCloseable {
+        private val callbacks: Callbacks, internal val takeOver: Boolean, private val lan: Boolean = false,
+        private val focus: Boolean = true) : WebSocketListener(), AutoCloseable {
         interface Callbacks {
             fun output(bytes: ByteArray, snapshot: Boolean, consume: () -> Unit)
             fun status(code: String, guidance: String)
@@ -417,7 +419,9 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
         @Synchronized override fun onOpen(webSocket: WebSocket, response: Response) {
             if (stopped) return
             open = true
-            send(json("type" to if (takeOver) "take-over" else "attach", "hostId" to pane.host, "terminalId" to pane.terminal, "cols" to cols, "rows" to rows))
+            val attach = json("type" to if (takeOver) "take-over" else "attach", "hostId" to pane.host, "terminalId" to pane.terminal, "cols" to cols, "rows" to rows)
+            if (!focus) attach.put("focus", false)
+            send(attach)
         }
 
         @Synchronized override fun onMessage(webSocket: WebSocket, text: String) {

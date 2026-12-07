@@ -1552,12 +1552,16 @@ enum ClientMessage {
         terminal_id: String,
         cols: u16,
         rows: u16,
+        #[serde(default = "focus_by_default")]
+        focus: bool,
     },
     TakeOver {
         host_id: String,
         terminal_id: String,
         cols: u16,
         rows: u16,
+        #[serde(default = "focus_by_default")]
+        focus: bool,
     },
     Input {
         id: u32,
@@ -1579,6 +1583,10 @@ enum ClientMessage {
         offset: u64,
     },
     Detach,
+}
+
+fn focus_by_default() -> bool {
+    true
 }
 
 fn decode(message: Option<Result<Message, axum::Error>>) -> Result<Option<ClientMessage>, End> {
@@ -1731,19 +1739,21 @@ async fn socket(ws: &mut WebSocket, app: &Shared, access: &Access) -> Result<End
         result = receive => result.map_err(|_| End::Error)??,
     };
     let takeover = matches!(attach, C::TakeOver { .. });
-    let (host_id, terminal_id, cols, rows) = match attach {
+    let (host_id, terminal_id, cols, rows, focus_on_attach) = match attach {
         C::Attach {
             host_id,
             terminal_id,
             cols,
             rows,
+            focus,
         }
         | C::TakeOver {
             host_id,
             terminal_id,
             cols,
             rows,
-        } => (host_id, terminal_id, cols, rows),
+            focus,
+        } => (host_id, terminal_id, cols, rows, focus),
         _ => return Err(End::Error),
     };
     if terminal_id.len() > 128 || !dimensions(cols, rows) {
@@ -1779,7 +1789,7 @@ async fn socket(ws: &mut WebSocket, app: &Shared, access: &Access) -> Result<End
     // A blocked WebSocket send must not stall the shared focus lock. Dropping
     // the set on socket exit cancels the independently polled focus task.
     let mut focus_task = tokio::task::JoinSet::new();
-    let focus = sub.focus_viewed_tab({
+    let focus = sub.focus_viewed_tab(focus_on_attach, {
         let (app, access) = (app.clone(), access.clone());
         move || app.check_access(&access).is_ok()
     });

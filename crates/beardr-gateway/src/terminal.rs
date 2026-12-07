@@ -1184,13 +1184,19 @@ impl Subscription {
 
     pub fn focus_viewed_tab(
         &self,
+        focus_on_attach: bool,
         authorized: impl Fn() -> bool + Send + Sync + 'static,
     ) -> impl Future<Output = ()> + Send + 'static {
+        let writer_on_join = self.writer_on_join;
         let session = self.session.clone();
         let id = self.id;
         let mut updates = self.updates.clone();
         let mut end = self.end.clone();
         async move {
+            // A reconnect that joins as writer has no observer promotion to watch for.
+            if !focus_on_attach && writer_on_join {
+                return;
+            }
             let role = || {
                 let out = session.out.lock().unwrap();
                 (out.ready
@@ -1202,9 +1208,9 @@ impl Subscription {
                 .then_some(out.writer == Some(id))
             };
             let view = async {
-                let mut viewed = false;
+                let mut focus_initial_view = focus_on_attach;
                 loop {
-                    if let Some(writer) = role().filter(|writer| !viewed || *writer) {
+                    if let Some(writer) = role().filter(|writer| focus_initial_view || *writer) {
                         // Wait for a real attach frame. A viewer who gains input
                         // gets a second focus attempt.
                         let result = session
@@ -1219,7 +1225,7 @@ impl Subscription {
                         if writer {
                             return;
                         }
-                        viewed = true;
+                        focus_initial_view = false;
                     } else if updates.changed().await.is_err() {
                         return;
                     }

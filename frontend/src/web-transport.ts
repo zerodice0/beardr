@@ -75,14 +75,14 @@ export class WebSocketTransport implements Transport {
     return (await (await apiRequest(`keybindings?${query}`)).json()).text;
   }
 
-  attach(hostId: string, terminalId: string, cols: number, rows: number, opts: { takeover?: boolean }): Stream {
+  attach(hostId: string, terminalId: string, cols: number, rows: number, opts: { takeover?: boolean; focus?: false }): Stream {
     const url = new URL('/api/ws', location.href);
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
-    return webSocketStream(new WebSocket(url), { type: opts.takeover ? 'take-over' : 'attach', hostId, terminalId, cols, rows });
+    return webSocketStream(new WebSocket(url), { type: opts.takeover ? 'take-over' : 'attach', hostId, terminalId, cols, rows, focus: opts.focus });
   }
 }
 
-type Attach = { type: 'attach' | 'take-over'; hostId: string; terminalId: string; cols: number; rows: number };
+type Attach = { type: 'attach' | 'take-over'; hostId: string; terminalId: string; cols: number; rows: number; focus?: false };
 
 type Input = { type: 'input'; data: string } | { type: 'send-keys'; keys: string[] } | { type: 'scroll'; scroll: TerminalScroll };
 type PendingInput = { id: number; expectOffset: boolean; resolve: (offset?: number) => void; reject: (error: unknown) => void };

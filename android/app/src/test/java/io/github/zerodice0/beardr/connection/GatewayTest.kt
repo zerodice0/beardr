@@ -512,27 +512,17 @@ class GatewayTest {
     @OptIn(ExperimentalCoroutinesApi::class)
     private fun checkRendererRecovery(takeOver: Boolean, closeReason: String) = Fixture.run {
         val dispatcher = StandardTestDispatcher()
-        val frames = LinkedBlockingQueue<String>()
+        val frames = LinkedBlockingQueue<JSONObject>()
         val peer = LinkedBlockingQueue<WebSocket>()
         val statuses = mutableListOf<String>()
         val wsListener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) { peer.add(webSocket) }
-            override fun onMessage(webSocket: WebSocket, text: String) { frames.add(JSONObject(text).getString("type")) }
+            override fun onMessage(webSocket: WebSocket, text: String) { frames.add(JSONObject(text)) }
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
         }
         repeat(2) { server.enqueue(MockResponse().withWebSocketUpgrade(wsListener)) }
         Dispatchers.setMain(dispatcher)
-        val connection = TerminalConnection(object : TerminalConnection.Listener {
-            override fun invalidated(generation: Int) = Unit
-            override fun attaching(pane: Pane) = Unit
-            override fun output(generation: Int, bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) = consume()
-            override fun status(code: String, guidance: String, retry: Boolean) { statuses.add(code) }
-            override fun inputReady(canAttachImage: Boolean) = Unit
-            override fun scrollOffset(offset: Long) = Unit
-            override fun clearGraphics(epoch: Long) = Unit
-            override fun renderGraphics(epoch: Long, frame: GraphicsFrame, consumed: (GraphicsResult?) -> Unit) = Unit
-            override fun graphicsStatus(message: String) = Unit
-        })
+        val connection = testTerminalConnection(statuses)
         try {
             connection.select(gateway, Pane("local", "terminal", "test", "pane"), {}, null)
             connection.setForeground(true)
@@ -541,11 +531,13 @@ class GatewayTest {
             if (takeOver) connection.retry(takeOver = true)
             dispatcher.scheduler.runCurrent()
             val expected = if (takeOver) "take-over" else "attach"
-            assertEquals(expected, frames.poll(2, SECONDS))
+            val initial = frames.poll(2, SECONDS)!!
+            assertEquals(expected, initial.getString("type"))
+            assertFalse(initial.has("focus"))
             val previous = peer.poll(2, SECONDS)!!
             connection.rendererContextLost(terminalLost = true)
             dispatcher.scheduler.runCurrent()
-            assertEquals("detach", frames.poll(2, SECONDS))
+            assertEquals("detach", frames.poll(2, SECONDS)?.getString("type"))
             connection.resize(81, 24)
             connection.rendererContextLost(terminalLost = true)
             dispatcher.scheduler.runCurrent()
@@ -559,8 +551,11 @@ class GatewayTest {
                     dispatcher.scheduler.runCurrent()
                 }
             }
-            if (normal) assertEquals(expected, frames.poll())
-            else {
+            if (normal) {
+                val recovered = frames.poll()!!
+                assertEquals(expected, recovered.getString("type"))
+                assertFalse(recovered.getBoolean("focus"))
+            } else {
                 assertEquals("ws_snapshot_release", statuses.last())
                 connection.resize(82, 24)
                 dispatcher.scheduler.runCurrent()
@@ -572,6 +567,55 @@ class GatewayTest {
             Dispatchers.resetMain()
         }
     }
+
+    @Test @OptIn(ExperimentalCoroutinesApi::class)
+    fun foregroundReconnectDoesNotFocusButManualRetryDoes() = Fixture.run {
+        val dispatcher = StandardTestDispatcher()
+        val frames = LinkedBlockingQueue<JSONObject>()
+        val listener = object : WebSocketListener() {
+            override fun onMessage(webSocket: WebSocket, text: String) { frames.add(JSONObject(text)) }
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
+        }
+        repeat(3) { server.enqueue(MockResponse().withWebSocketUpgrade(listener)) }
+        Dispatchers.setMain(dispatcher)
+        val connection = testTerminalConnection(mutableListOf())
+        fun frame(type: String): JSONObject = frames.poll(2, SECONDS)!!.also { assertEquals(type, it.getString("type")) }
+        try {
+            connection.select(gateway, Pane("local", "terminal", "test", "pane"), {}, { _, _ -> })
+            connection.resize(80, 24)
+            connection.setRendererReady(true)
+            connection.setForeground(true)
+            dispatcher.scheduler.runCurrent()
+            assertFalse(frame("attach").has("focus"))
+            connection.setForeground(false)
+            frame("detach")
+            connection.setForeground(true)
+            dispatcher.scheduler.runCurrent()
+            assertFalse(frame("attach").getBoolean("focus"))
+            connection.retry()
+            dispatcher.scheduler.runCurrent()
+            // The previous socket's detach may arrive after the new socket's attach.
+            val retry = List(2) { frames.poll(2, SECONDS)!! }.single { it.getString("type") == "attach" }
+            assertFalse(retry.has("focus"))
+        } finally {
+            connection.destroy()
+            dispatcher.scheduler.runCurrent()
+            Dispatchers.resetMain()
+        }
+    }
+
+    private fun testTerminalConnection(statuses: MutableList<String>) =
+        TerminalConnection(object : TerminalConnection.Listener {
+            override fun invalidated(generation: Int) = Unit
+            override fun attaching(pane: Pane) = Unit
+            override fun output(generation: Int, bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) = consume()
+            override fun status(code: String, guidance: String, retry: Boolean) { statuses.add(code) }
+            override fun inputReady(canAttachImage: Boolean) = Unit
+            override fun scrollOffset(offset: Long) = Unit
+            override fun clearGraphics(epoch: Long) = Unit
+            override fun renderGraphics(epoch: Long, frame: GraphicsFrame, consumed: (GraphicsResult?) -> Unit) = Unit
+            override fun graphicsStatus(message: String) = Unit
+        })
 
     @Test fun reportsSafeGatewayStreamErrorsAndRevokedSession() = Fixture.run {
         for (code in listOf("attach_busy", "pane_not_found", "machine_auth_required", "unauthenticated", "app_auth_unavailable", "unknown-secret")) {
