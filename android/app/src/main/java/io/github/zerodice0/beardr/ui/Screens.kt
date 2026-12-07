@@ -111,13 +111,15 @@ internal fun HostAdd(first: Boolean, prefill: HostIdentity?, scan: () -> Unit, m
 }
 
 @Composable
-internal fun ManualPair(prefill: HostIdentity?, external: Boolean, confirm: (PairingInput) -> Unit, back: () -> Unit) =
+internal fun ManualPair(prefill: HostIdentity?, external: Boolean, confirm: (PairingInput) -> Unit, back: () -> Unit,
+    notice: @Composable () -> Unit) =
     Page("직접 입력", back) {
         var address by remember(prefill) { mutableStateOf(prefill?.origin.orEmpty()) }
         // Never save the pairing code in Compose's saved-state registry.
         var code by remember { mutableStateOf("") }
         var failed by remember { mutableStateOf(false) }
         val focus = LocalFocusManager.current
+        notice()
         if (external) Copy(ExternalWarning, color = Ink.amber)
         Field("HTTPS 게이트웨이 주소", address, { address = it; failed = false }, error = failed,
             keyboard = KeyboardOptions(keyboardType = KeyboardType.Uri))

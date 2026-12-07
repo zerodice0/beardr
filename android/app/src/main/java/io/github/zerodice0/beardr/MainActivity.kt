@@ -29,11 +29,13 @@ import androidx.compose.ui.unit.dp
 import io.github.zerodice0.beardr.connection.Gateway
 import io.github.zerodice0.beardr.connection.GatewayFailure
 import io.github.zerodice0.beardr.connection.HostIdentity
+import io.github.zerodice0.beardr.connection.HostRemoval
 import io.github.zerodice0.beardr.connection.Pane
 import io.github.zerodice0.beardr.connection.Pairing
 import io.github.zerodice0.beardr.connection.PairingInput
 import io.github.zerodice0.beardr.connection.QrResult
 import io.github.zerodice0.beardr.connection.SignedGatewayAuth
+import io.github.zerodice0.beardr.connection.removeHostCredentials
 import io.github.zerodice0.beardr.diagnostics.Diagnostic
 import io.github.zerodice0.beardr.diagnostics.Diagnostics
 import io.github.zerodice0.beardr.diagnostics.Stage
@@ -55,6 +57,7 @@ class MainActivity : ComponentActivity() {
     private var licenses by mutableStateOf(false)
     private var inlineImages by mutableStateOf(true)
     private var dialog by mutableStateOf<(@Composable () -> Unit)?>(null)
+    private var removingHost by mutableStateOf(false)
     private var notice by mutableStateOf<Pair<String, String>?>(null)
     private var manualHost: HostIdentity? = null
     private var manualExternal = false
@@ -163,14 +166,14 @@ class MainActivity : ComponentActivity() {
 
     private fun manageHost(host: HostIdentity) {
         dialog = {
-            Modal({ dialog = null }) {
+            Modal({ if (!removingHost) dialog = null }) {
                 Heading(host.origin, 15)
-                Copy("이 앱에 저장한 자격만 삭제합니다. 호스트에 등록된 기기를 해지하려면 호스트에서 삭제하세요.", color = Ink.dim)
+                Copy("호스트에서 이 기기의 등록을 해지하고, 이 앱에 저장한 자격을 삭제합니다.", color = Ink.dim)
                 Seam()
-                Action("삭제하고 다시 페어링", Modifier.fillMaxWidth(), primary = true) { dialog = null; forgetHost(host, true) }
+                Action("삭제하고 다시 페어링", Modifier.fillMaxWidth(), primary = true, enabled = !removingHost) { forgetHost(host, true) }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Action("취소") { dialog = null }
-                    Action("삭제") { dialog = null; forgetHost(host, false) }
+                    Action("취소", enabled = !removingHost) { dialog = null }
+                    Action("삭제", enabled = !removingHost) { forgetHost(host, false) }
                 }
             }
         }
@@ -224,11 +227,27 @@ class MainActivity : ComponentActivity() {
         catch (_: SecurityException) { /* The system blocked this handler. */ }
     }
 
-    private fun forgetHost(host: HostIdentity, pairAgain: Boolean) = work.launch {
-        val removed = withContext(Dispatchers.IO) { runCatching { store.remove(host) }.isSuccess }
-        if (!removed) setStatus("credential_store_failed", "기기 인증 정보를 삭제하지 못했습니다.")
-        else if (pairAgain) showManual(host, external = false)
-        else showHosts()
+    private fun forgetHost(host: HostIdentity, pairAgain: Boolean) {
+        if (removingHost) return
+        removingHost = true
+        work.launch {
+            val result = try {
+                removeHostCredentials(
+                    revoke = { Gateway(host, SignedGatewayAuth(host, store)).use { it.revokeDevice() } },
+                    remove = { store.remove(host) },
+                )
+            } finally {
+                removingHost = false
+                dialog = null
+            }
+            if (result == HostRemoval.LOCAL_FAILURE) {
+                setStatus("credential_store_failed", "기기 인증 정보를 삭제하지 못했습니다.")
+                return@launch
+            }
+            if (pairAgain) showManual(host, external = false) else showHosts()
+            if (result == HostRemoval.UNCONFIRMED) setStatus("app_revoke_unconfirmed",
+                "호스트에서 등록 해지를 확인하지 못했습니다. 앱에 저장한 자격은 삭제했습니다. 호스트의 기기 목록에서 이 기기를 해지하세요.")
+        }
     }
 
     private fun showManual(prefill: HostIdentity?, external: Boolean) {
@@ -398,6 +417,7 @@ class MainActivity : ComponentActivity() {
 
     private fun back() {
         when {
+            removingHost -> Unit
             dialog != null -> dialog = null
             licenses -> licenses = false
             settings -> settings = false
@@ -459,7 +479,7 @@ class MainActivity : ComponentActivity() {
                 Route.ADD -> HostAdd(store.hosts().isEmpty(), addAddress, ::requestScan,
                     { showManual(addAddress, external = addAddress != null) }, { navigate(Route.HELP) }, ::back, showNotice)
                 Route.SCAN -> ScanScreen(resumed, ::scanResult, { showAdd(); setStatus("pairing_input_invalid", "카메라를 열 수 없습니다. 직접 입력으로 연결하세요.") }, ::back, showNotice)
-                Route.MANUAL -> ManualPair(manualHost, manualExternal, ::confirm, ::back)
+                Route.MANUAL -> ManualPair(manualHost, manualExternal, ::confirm, ::back, showNotice)
                 Route.CONFIRM -> pairing?.let { input -> ConfirmPair(input, { connect(input.host, input) }, ::back) }
                 Route.HELP -> Install(::back)
                 Route.DIAGNOSIS -> Diagnosis(steps, running, ready, ::openWorkbench, ::share, ::showHosts)

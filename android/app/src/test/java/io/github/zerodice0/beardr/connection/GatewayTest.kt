@@ -12,6 +12,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.awaitCancellation
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -483,6 +484,57 @@ class GatewayTest {
         assertNull(server.takeRequest(200, TimeUnit.MILLISECONDS))
     }
 
+    @Test fun hostRemovalAttemptsSignedRevokeBeforeRemovingLocalCredentials() = Fixture.run {
+        val outcomes = listOf(
+            MockResponse().setResponseCode(204) to HostRemoval.REVOKED,
+            appError(401, "unauthenticated") to HostRemoval.REVOKED,
+            MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST) to HostRemoval.UNCONFIRMED,
+            appError(503, "app_auth_unavailable") to HostRemoval.UNCONFIRMED,
+            appError(401, "app_clock_skew") to HostRemoval.UNCONFIRMED,
+            MockResponse().setResponseCode(401) to HostRemoval.UNCONFIRMED,
+            MockResponse().setResponseCode(401).setHeader("WWW-Authenticate", "Beardr") to HostRemoval.UNCONFIRMED,
+        )
+        for ((response, expected) in outcomes) {
+            server.enqueue(response)
+            var removed = false
+            val outcome = removeHostCredentials(gateway::revokeDevice, remove = {
+                val request = requireNotNull(takeProtected())
+                assertEquals("DELETE", request.method)
+                assertEquals(AppSignature.DEVICE, request.path)
+                assertNotNull(request.getHeader("Signature"))
+                assertFalse(removed)
+                removed = true
+            })
+            assertEquals(expected, outcome)
+            assertTrue(removed)
+        }
+    }
+
+    @Test fun hostRemovalAcceptsAnAlreadyRevokedChallengeWithoutSendingDelete() = Fixture.run {
+        challengeOverrides.add(appError(401, "unauthenticated"))
+        var removed = false
+        assertEquals(HostRemoval.REVOKED, removeHostCredentials(gateway::revokeDevice, remove = { removed = true }))
+        assertTrue(removed)
+        assertEquals(AppSignature.CHALLENGE, server.takeRequest(2, SECONDS)?.path)
+        assertNull(server.takeRequest(200, TimeUnit.MILLISECONDS))
+    }
+
+    @Test fun hostRemovalTimesOutAndStillRemovesLocalCredentials() = runBlocking {
+        val order = mutableListOf<String>()
+        val outcome = removeHostCredentials(
+            revoke = { try { awaitCancellation() } finally { order.add("cancelled") } },
+            remove = { order.add("removed") },
+            timeoutMillis = 100,
+        )
+        assertEquals(HostRemoval.UNCONFIRMED, outcome)
+        assertEquals(listOf("cancelled", "removed"), order)
+    }
+
+    @Test fun hostRemovalDoesNotReportSuccessWhenLocalRemovalFails() = runBlocking {
+        assertEquals(HostRemoval.LOCAL_FAILURE,
+            removeHostCredentials(revoke = {}, remove = { throw IOException("test disk failure") }))
+    }
+
     @Test fun neverFollowsRedirectOrRetriesBodyless503() = Fixture.run {
         server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", "/api/build"))
         assertNotNull(runCatching { gateway.readKeybindings("local", null) }.exceptionOrNull())
@@ -491,6 +543,45 @@ class GatewayTest {
         val hold = runCatching { gateway.readKeybindings("local", null) }.exceptionOrNull() as GatewayFailure
         assertEquals("app_auth_unavailable", hold.code)
         assertEquals("/api/keybindings?hostId=local", takeProtected()?.path)
+        assertNull(server.takeRequest(200, TimeUnit.MILLISECONDS))
+    }
+
+    @Test fun websocketDoesNotReplayAnUpgradeAfterGatewayClockHold() = Fixture.run {
+        server.enqueue(appError(503, "app_auth_unavailable"))
+        val failures = LinkedBlockingQueue<GatewayFailure>()
+        gateway.graphics(object : WebSocketListener() {
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                failures.add(socketHandshakeFailure(t, response))
+            }
+        })
+        assertEquals("app_auth_unavailable", failures.poll(2, SECONDS)?.code)
+        assertEquals(AppSignature.CHALLENGE, server.takeRequest(2, SECONDS)?.path)
+        assertEquals("/api/graphics", server.takeRequest(2, SECONDS)?.path)
+        assertNull(server.takeRequest(200, TimeUnit.MILLISECONDS))
+    }
+
+    @Test fun websocket503ProxyRetryReplaysOnlyOnceAndNonceRejectionReSigns() = Fixture.run {
+        server.enqueue(appError(503, "app_auth_unavailable").setHeader("Retry-After", "0"))
+        server.enqueue(appError(401, "app_nonce_invalid"))
+        server.enqueue(appError(503, "app_auth_unavailable"))
+        val failures = LinkedBlockingQueue<GatewayFailure>()
+        gateway.graphics(object : WebSocketListener() {
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                failures.add(socketHandshakeFailure(t, response))
+            }
+        })
+        assertEquals("app_auth_unavailable", failures.poll(2, SECONDS)?.code)
+        assertEquals(AppSignature.CHALLENGE, server.takeRequest(2, SECONDS)?.path)
+        val first = requireNotNull(server.takeRequest(2, SECONDS))
+        val replay = requireNotNull(server.takeRequest(2, SECONDS))
+        assertEquals("/api/graphics", first.path)
+        assertEquals(first.path, replay.path)
+        assertEquals(first.getHeader("Signature-Input"), replay.getHeader("Signature-Input"))
+        assertEquals(first.getHeader("Signature"), replay.getHeader("Signature"))
+        assertEquals(AppSignature.CHALLENGE, server.takeRequest(2, SECONDS)?.path)
+        val fresh = requireNotNull(server.takeRequest(2, SECONDS))
+        assertEquals(first.path, fresh.path)
+        assertNotEquals(first.getHeader("Signature-Input"), fresh.getHeader("Signature-Input"))
         assertNull(server.takeRequest(200, TimeUnit.MILLISECONDS))
     }
 

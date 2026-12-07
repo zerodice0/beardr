@@ -4,6 +4,7 @@ import java.util.Base64
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import io.github.zerodice0.beardr.diagnostics.Diagnostic
 import io.github.zerodice0.beardr.diagnostics.Stage
@@ -34,6 +35,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLException
+import kotlin.coroutines.resumeWithException
 
 private val HEX = Regex("[a-f0-9]{64}")
 private fun json(vararg values: Pair<String, Any>) = JSONObject(mapOf(*values))
@@ -87,7 +89,13 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             val request = chain.request()
             try {
                 if (request.tag(SignedWrite::class.java) == null || request.header("Signature") != null) chain.proceed(request)
-                else auth.execute(request, { challenge -> send(checked, challenge) }, chain::proceed)
+                else {
+                    val revoking = request.method == "DELETE" && request.url.encodedPath == AppSignature.DEVICE
+                    if (revoking) auth.restore()
+                    auth.execute(request, { challenge ->
+                        send(checked, challenge).also { if (revoking) checkRevokeUnauthorized(it) }
+                    }, chain::proceed)
+                }
             } catch (error: IOException) {
                 throw error
             } catch (_: Exception) {
@@ -240,12 +248,33 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
         return http.newWebSocket(builder("/api/graphics").authenticated(), listener)
     }
 
-    internal suspend fun revokeDevice() = withContext(Dispatchers.IO) {
-        auth.restore()
-        send(http, builder(AppSignature.DEVICE).delete(SignedRequestBody(okio.ByteString.EMPTY, null)).authenticated()).use {
-            expectResponse(it, Stage.AUTH)
-            if (it.code != 204) throw appUnsupported(it.code)
+    // A plain 401 can come from a proxy. Only a recognized app-auth response can confirm revocation.
+    private fun checkRevokeUnauthorized(response: Response) {
+        if (response.code == 401 && (response.headers("WWW-Authenticate") != listOf("Beardr") ||
+                gatewayError(response)?.optString("code") !in setOf("unauthenticated", "app_nonce_invalid", "app_clock_skew"))) {
+            response.close()
+            throw appUnsupported(response.code)
         }
+    }
+
+    internal suspend fun revokeDevice(): Unit = suspendCancellableCoroutine { continuation ->
+        val request = builder(AppSignature.DEVICE).delete(SignedRequestBody(ByteString.EMPTY, null)).authenticated()
+        val call = http.newCall(request)
+        continuation.invokeOnCancellation { call.cancel() }
+        if (closed.get()) call.cancel()
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) = continuation.resumeWithException(e)
+            override fun onResponse(call: Call, response: Response) {
+                val result = runCatching {
+                    response.use {
+                        checkRevokeUnauthorized(it)
+                        expectResponse(it, Stage.AUTH)
+                        if (it.code != 204) throw appUnsupported(it.code)
+                    }
+                }
+                continuation.resumeWith(result)
+            }
+        })
     }
 
     internal suspend fun attachImage(pane: Pane, session: Session, bytes: ByteArray): Boolean {

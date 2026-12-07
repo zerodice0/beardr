@@ -98,11 +98,12 @@ class IdentityStore(context: Context) : CredentialStore {
 
     @Synchronized fun remove(host: HostIdentity) {
         val credential = runCatching { load(host) }.getOrNull() as? StoredCredential.App
+        // A damaged record must still be removable; never delete a key using unauthenticated metadata.
+        // Keep a verified record available for another deletion attempt if Keystore rejects the key deletion.
+        credential?.let { DeviceSigningKey(it.hostId).delete() }
         val file = file(host)
         file.delete()
         check(!file.baseFile.exists())
-        // A damaged record must still be removable; never delete a key using unauthenticated metadata.
-        credential?.let { runCatching { DeviceSigningKey(it.hostId).delete() } }
         if (lastPane.getString("gateway", null) == CredentialCipher.id(host)) lastPane.edit().clear().apply()
     }
 

@@ -25,7 +25,7 @@ internal object DiagnosticReport {
         "gateway_not_running", "frontend_build_missing", "gateway_version_unsupported", "gateway_request_failed",
         "invalid_code", "invalid_qr_secret", "invalid_pairing_credential", "gateway_http_error", "unauthenticated", "invalid_origin", "identity_rate_limited", "rate_limited",
         "pairing_unavailable", "pairing_not_open", "pairing_result_unknown", "credential_store_failed", "device_key_unavailable",
-        "app_auth_unsupported", "app_repair_required", "invalid_app_request", "invalid_device_key", "app_body_digest_mismatch",
+        "app_auth_unsupported", "app_repair_required", "app_revoke_unconfirmed", "invalid_app_request", "invalid_device_key", "app_body_digest_mismatch",
         "app_nonce_invalid", "app_clock_skew", "app_auth_unavailable", "app_rate_limited", "owner_required", "herdr_unavailable", "connection_failed",
         "ws_ready", "ws_observer", "ws_protocol", "ws_gateway_error", "ws_input_rejected", "ws_ended",
         "ws_input_timeout", "ws_input_limit", "ws_send", "ws_closed", "tls_ws", "auth_ws", "ws_connect",
