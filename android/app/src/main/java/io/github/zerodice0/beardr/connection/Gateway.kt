@@ -153,14 +153,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                     throw failure
                 }
             }
-            request("/api/session").use {
-                expectResponse(it, Stage.AUTH)
-                val data = try { JSONObject(body(it, 4096)) } catch (_: JSONException) { throw appUnsupported(it.code) }
-                auth.checkSession(data)
-                capabilities = data.optJSONArray("capabilities")?.let { array ->
-                    (0 until array.length()).mapNotNull { array.opt(it) as? String }.toSet()
-                }.orEmpty()
-            }
+            capabilities = request("/api/session").use(::readCapabilities)
             notify(Diagnostic(Stage.AUTH)); stage = Stage.VERSION
             request("/api/build").use {
                 expectResponse(it, Stage.VERSION)
@@ -200,7 +193,31 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
         }
     }
 
-    // A connected client has already checked its session and gateway version. Poll only the list APIs.
+    private fun readCapabilities(response: Response): Set<String> {
+        expectResponse(response, Stage.AUTH)
+        val data = try { JSONObject(body(response, 4096)) } catch (_: JSONException) { throw appUnsupported(response.code) }
+        auth.checkSession(data)
+        return data.optJSONArray("capabilities")?.let { array ->
+            (0 until array.length()).mapNotNull { array.opt(it) as? String }.toSet()
+        }.orEmpty()
+    }
+
+    internal suspend fun refreshCapabilities() {
+        // A rollback can invalidate the capabilities read when entering the workbench.
+        val next = suspendCancellableCoroutine { continuation ->
+            val call = http.newCall(builder("/api/session").authenticated())
+            continuation.invokeOnCancellation { call.cancel() }
+            if (closed.get()) call.cancel()
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) = continuation.resumeWithException(e)
+                override fun onResponse(call: Call, response: Response) =
+                    continuation.resumeWith(runCatching { response.use(::readCapabilities) })
+            })
+        }
+        capabilities = next
+    }
+
+    // Keep routine list polling separate from session negotiation.
     internal suspend fun listPanes(): List<Pane> = withContext(Dispatchers.IO) {
         try {
             send(http, builder("/api/panes").authenticated()).use(::parsePanes)

@@ -26,7 +26,7 @@ internal class TerminalConnection(private val listener: Listener) {
     }
 
     private data class Target(val gateway: Gateway, val pane: Pane, val viewed: () -> Unit,
-        val restoreFailed: ((String, String) -> Unit)?)
+        val restoreFailed: ((String, String) -> Unit)?, var opened: Boolean = false)
     private data class OpenRequest(val takeOver: Boolean = false, val focus: Boolean = true)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -171,6 +171,7 @@ internal class TerminalConnection(private val listener: Listener) {
                     if (!rendererReady) return@launch
                     snapshotRecovery = null
                 }
+                if (selection.opened) selection.gateway.refreshCapabilities()
                 val (cols, rows) = size ?: return@launch
                 val request = requestedOpen
                 requestedOpen = null
@@ -210,6 +211,7 @@ internal class TerminalConnection(private val listener: Listener) {
                         scope.launch { if (ticket == generation) failed(code, guidance) }
                     }
                 }, takeOver = recovery?.takeOver ?: request?.takeOver ?: false, focus = request?.focus == true)
+                selection.opened = true
                 size?.let { (w, h) -> session?.resize(w, h) }
             } catch (cancelled: CancellationException) {
                 throw cancelled

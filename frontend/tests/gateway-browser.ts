@@ -4,7 +4,7 @@ import { mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as pause } from 'node:timers/promises';
-import { chromium, type Page } from 'playwright';
+import { chromium, type Page, type WebSocketRoute } from 'playwright';
 import type { PaneInfo } from '../src/transport.ts';
 import { withGateway, type PrepareGateway } from './gateway-fixture.ts';
 import { closeSettings, openSettings } from './sidebar-browser.ts';
@@ -154,6 +154,52 @@ await withGateway(lastPaneEvidence, async ({ origin, herdr, root }) => {
     await page.reload();
     await assertAttach(from, last);
     console.log('last pane: reload restored the explicit choice; a push target took priority and became the last pane');
+
+    const rollbackPage = await browser.newPage({ ignoreHTTPSErrors: true, viewport: { width: 1440, height: 900 } });
+    try {
+      let socket: WebSocketRoute | undefined;
+      let probes = 0;
+      let rolledBack = false;
+      const sent: Frame[] = [];
+      await rollbackPage.route('**/api/session', route => {
+        if (!rolledBack) return route.continue();
+        // The gateway is down during the first probe. The next one sees the old session format.
+        if (++probes === 1) return route.fulfill({ status: 503, json: {} });
+        return route.fulfill({ json: { role: 'owner', ownerAutoAuth: true } });
+      });
+      await rollbackPage.routeWebSocket('**/api/ws', ws => {
+        socket = ws;
+        ws.onMessage(async payload => {
+          const frame: Frame = JSON.parse(payload.toString());
+          sent.push(frame);
+          if (rolledBack && (frame.focus !== undefined || frame.type === 'focus-pane')) {
+            ws.send(JSON.stringify({ type: 'error', code: 'error' }));
+            await ws.close({ code: 1011, reason: 'error' });
+          } else if (frame.type === 'attach') {
+            ws.send(JSON.stringify({ type: 'snapshot', data: '', offset: 0, role: 'writer' }));
+            ws.send(JSON.stringify({ type: 'input-ready' }));
+          }
+        });
+      });
+      await rollbackPage.goto(url);
+      await ready(rollbackPage);
+      assert.ok(socket);
+      let navigations = 0;
+      rollbackPage.on('framenavigated', frame => { if (frame === rollbackPage.mainFrame()) navigations++; });
+      rolledBack = true;
+      await socket.close({ code: 1012, reason: 'gateway-stopping' });
+      await until(() => sent.filter(frame => frame.type === 'attach').length >= 3, 'Rolled-back attach was not retried');
+      await ready(rollbackPage);
+      assert.deepEqual(sent.filter(frame => frame.type === 'attach').map(frame => frame.focus), [undefined, false, undefined]);
+      assert.equal(probes, 2);
+      const lastSocket = socket;
+      await rollbackPage.locator('.pane-choice[aria-current="true"]').click();
+      await pause(100);
+      assert.equal(navigations, 0);
+      assert.equal(socket, lastSocket);
+      assert.ok(sent.every(frame => frame.type !== 'focus-pane'));
+      console.log('rollback: an open page recovered from a strict old gateway without reloading or sending another unsupported frame');
+    } finally { await rollbackPage.close(); }
 
     // A second gateway browser joins as observer. A native client makes herdr return attach_busy.
     await page.goto(`${url}api/build`);

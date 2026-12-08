@@ -37,7 +37,8 @@ async function boot() {
   manageDevices();
   showDeviceAccess(access);
   let settingsRefresh: AbortController | undefined;
-  await start(new WebSocketTransport(access.capabilities), {
+  const transport = new WebSocketTransport(access.capabilities);
+  await start(transport, {
     automaticReload,
     onSettingsOpen() {
       settingsRefresh?.abort();
@@ -47,7 +48,11 @@ async function boot() {
         .then(next => { if (settingsRefresh === refresh) showDeviceAccess(next); });
     },
     async checkAccess() {
-      if (await timedAccess()) return true;
+      const next = await timedAccess();
+      if (next) {
+        transport.updateCapabilities(next.capabilities);
+        return true;
+      }
       markAutomaticReload(history);
       location.reload();
       return false;

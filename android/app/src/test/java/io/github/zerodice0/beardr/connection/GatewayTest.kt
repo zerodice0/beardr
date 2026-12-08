@@ -100,8 +100,11 @@ class GatewayTest {
             next(response.toString())
         }
 
-        suspend fun checkCapabilities(supportsFocus: Boolean) {
+        fun nextFocusSession(supportsFocus: Boolean) =
             nextSession(if (supportsFocus) """["attach-focus","future-feature"]""" else null)
+
+        suspend fun checkCapabilities(supportsFocus: Boolean) {
+            nextFocusSession(supportsFocus)
             next("""{"id":"${"a".repeat(64)}"}""")
             next("[]")
             next("[]")
@@ -524,8 +527,12 @@ class GatewayTest {
 
     @Test fun rendererRecoveryWithV011KeepsTheOldTakeoverFrame() = checkRendererRecovery(true, "normal", supportsFocus = false)
 
+    @Test fun rendererRecoveryAfterRollbackKeepsTheOldTakeoverFrame() =
+        checkRendererRecovery(true, "normal", reconnectSupportsFocus = false)
+
     @OptIn(ExperimentalCoroutinesApi::class)
-    private fun checkRendererRecovery(takeOver: Boolean, closeReason: String, supportsFocus: Boolean = true) = Fixture.run {
+    private fun checkRendererRecovery(takeOver: Boolean, closeReason: String, supportsFocus: Boolean = true,
+        reconnectSupportsFocus: Boolean = supportsFocus) = Fixture.run {
         checkCapabilities(supportsFocus)
         val dispatcher = StandardTestDispatcher()
         val frames = LinkedBlockingQueue<JSONObject>()
@@ -536,7 +543,11 @@ class GatewayTest {
             override fun onMessage(webSocket: WebSocket, text: String) { frames.add(JSONObject(text)) }
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
         }
-        repeat(2) { server.enqueue(MockResponse().withWebSocketUpgrade(wsListener)) }
+        server.enqueue(MockResponse().withWebSocketUpgrade(wsListener))
+        if (closeReason == "normal") {
+            nextFocusSession(reconnectSupportsFocus)
+            server.enqueue(MockResponse().withWebSocketUpgrade(wsListener))
+        }
         Dispatchers.setMain(dispatcher)
         val connection = testTerminalConnection(statuses)
         try {
@@ -570,7 +581,7 @@ class GatewayTest {
             if (normal) {
                 val recovered = frames.poll()!!
                 assertEquals(expected, recovered.getString("type"))
-                if (supportsFocus) assertFalse(recovered.getBoolean("focus"))
+                if (reconnectSupportsFocus) assertFalse(recovered.getBoolean("focus"))
                 else assertFalse(recovered.has("focus"))
             } else {
                 assertEquals("ws_snapshot_release", statuses.last())
@@ -591,8 +602,12 @@ class GatewayTest {
 
     @Test fun foregroundReconnectWithV011OmitsUnknownMessagesAndFields() = checkFocusFrames(false, initialFocus = true)
 
+    @Test fun foregroundReconnectAfterRollbackOmitsUnknownMessagesAndFields() =
+        checkFocusFrames(true, initialFocus = true, reconnectSupportsFocus = false)
+
     @OptIn(ExperimentalCoroutinesApi::class)
-    private fun checkFocusFrames(supportsFocus: Boolean, initialFocus: Boolean) = Fixture.run {
+    private fun checkFocusFrames(supportsFocus: Boolean, initialFocus: Boolean,
+        reconnectSupportsFocus: Boolean = supportsFocus) = Fixture.run {
         checkCapabilities(supportsFocus)
         val dispatcher = StandardTestDispatcher()
         val frames = LinkedBlockingQueue<JSONObject>()
@@ -600,10 +615,21 @@ class GatewayTest {
             override fun onMessage(webSocket: WebSocket, text: String) { frames.add(JSONObject(text)) }
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
         }
-        repeat(3) { server.enqueue(MockResponse().withWebSocketUpgrade(listener)) }
+        server.enqueue(MockResponse().withWebSocketUpgrade(listener))
+        repeat(2) {
+            nextFocusSession(reconnectSupportsFocus)
+            server.enqueue(MockResponse().withWebSocketUpgrade(listener))
+        }
         Dispatchers.setMain(dispatcher)
         val connection = testTerminalConnection(mutableListOf())
-        fun frame(type: String): JSONObject = frames.poll(2, SECONDS)!!.also { assertEquals(type, it.getString("type")) }
+        suspend fun nextFrame(): JSONObject = withTimeout(2_000) {
+            while (frames.isEmpty()) {
+                dispatcher.scheduler.runCurrent()
+                if (frames.isEmpty()) delay(10)
+            }
+            frames.poll()!!
+        }
+        suspend fun frame(type: String): JSONObject = nextFrame().also { assertEquals(type, it.getString("type")) }
         try {
             connection.select(gateway, Pane("local", "terminal", "test", "pane"), {}, { _, _ -> }, focus = initialFocus)
             connection.resize(80, 24)
@@ -621,12 +647,15 @@ class GatewayTest {
             connection.setForeground(true)
             dispatcher.scheduler.runCurrent()
             val reconnect = frame("attach")
-            if (supportsFocus) assertFalse(reconnect.getBoolean("focus"))
+            if (reconnectSupportsFocus) assertFalse(reconnect.getBoolean("focus"))
             else assertFalse(reconnect.has("focus"))
+            connection.focusPane()
+            if (reconnectSupportsFocus) assertEquals(1, frame("focus-pane").length())
+            else assertNull(frames.poll(100, TimeUnit.MILLISECONDS))
             connection.retry()
             dispatcher.scheduler.runCurrent()
             // The previous socket's detach may arrive after the new socket's attach.
-            val retry = List(2) { frames.poll(2, SECONDS)!! }.single { it.getString("type") == "attach" }
+            val retry = List(2) { nextFrame() }.single { it.getString("type") == "attach" }
             assertFalse(retry.has("focus"))
         } finally {
             connection.destroy()

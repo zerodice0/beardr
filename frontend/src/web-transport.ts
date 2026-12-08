@@ -65,9 +65,13 @@ export async function apiRequest(path: string, init?: RequestInit): Promise<Resp
 }
 
 export class WebSocketTransport implements Transport {
-  private readonly supportsFocus: boolean;
+  private supportsFocus = false;
 
   constructor(capabilities?: readonly string[]) {
+    this.updateCapabilities(capabilities);
+  }
+
+  updateCapabilities(capabilities?: readonly string[]) {
     this.supportsFocus = Array.isArray(capabilities) && capabilities.includes('attach-focus');
   }
 
