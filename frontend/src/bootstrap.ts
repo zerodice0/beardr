@@ -1,5 +1,6 @@
 import { byId } from './editor.ts';
 import { showStartupError, start } from './main.ts';
+import { markAutomaticReload, takeAutomaticReload } from './reload-intent.ts';
 import { currentAccess, manageDevices, showDeviceAccess, takePairSecret, waitForPairing } from './web-access.ts';
 import { WebSocketTransport } from './web-transport.ts';
 
@@ -19,6 +20,7 @@ async function timedAccess(controller = new AbortController()) {
 }
 
 async function boot() {
+  const automaticReload = takeAutomaticReload(history);
   const qrSecret = takePairSecret();
   const mode = new URLSearchParams(location.search).get('transport');
   const demo = mode === 'fake' || (import.meta.env.DEV && mode !== 'websocket');
@@ -35,7 +37,8 @@ async function boot() {
   manageDevices();
   showDeviceAccess(access);
   let settingsRefresh: AbortController | undefined;
-  await start(new WebSocketTransport(), {
+  await start(new WebSocketTransport(access.capabilities), {
+    automaticReload,
     onSettingsOpen() {
       settingsRefresh?.abort();
       const refresh = new AbortController();
@@ -45,6 +48,7 @@ async function boot() {
     },
     async checkAccess() {
       if (await timedAccess()) return true;
+      markAutomaticReload(history);
       location.reload();
       return false;
     },

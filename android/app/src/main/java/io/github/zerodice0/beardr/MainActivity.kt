@@ -508,7 +508,7 @@ class MainActivity : ComponentActivity() {
             if (started) {
                 applyPendingPush()
                 deferredRestore?.take(if (freshPanes) next.panes else emptyList(), SystemClock.elapsedRealtime())
-                    ?.let { showTerminal(it, updatePanels = false) }
+                    ?.let { showTerminal(it, updatePanels = false, focus = false) }
             }
         }.also { if (started) it.start(refreshNow = pendingPush != null) }
     }
@@ -525,7 +525,8 @@ class MainActivity : ComponentActivity() {
         target.find(catalog.panes)?.let(::choosePane)
     }
 
-    private fun showTerminal(pane: Pane, restoring: Boolean = false, openPanel: Boolean = false, updatePanels: Boolean = true) {
+    private fun showTerminal(pane: Pane, restoring: Boolean = false, openPanel: Boolean = false,
+        updatePanels: Boolean = true, focus: Boolean = true) {
         val client = gateway ?: return
         val host = currentHost ?: return
         if (!pane.selectable) return
@@ -539,7 +540,9 @@ class MainActivity : ComponentActivity() {
                 previous = selected
                 selected = pane
                 terminal.open(client, pane, viewed = { store.remember(host, pane.host, pane.id) },
-                    initialFailure = if (restoring) ::failure else null)
+                    initialFailure = if (restoring) ::failure else null, focus = focus)
+            } else if (focus) {
+                terminal.focusPane()
             }
             if (updatePanels) {
                 drawer = openPanel

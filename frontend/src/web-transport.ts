@@ -65,6 +65,12 @@ export async function apiRequest(path: string, init?: RequestInit): Promise<Resp
 }
 
 export class WebSocketTransport implements Transport {
+  private readonly supportsFocus: boolean;
+
+  constructor(capabilities?: readonly string[]) {
+    this.supportsFocus = Array.isArray(capabilities) && capabilities.includes('attach-focus');
+  }
+
   async listPanes(): Promise<PaneInfo[]> { return (await apiRequest('panes')).json(); }
 
   async listHosts(): Promise<HostStatus[]> { return (await apiRequest('hosts')).json(); }
@@ -78,7 +84,7 @@ export class WebSocketTransport implements Transport {
   attach(hostId: string, terminalId: string, cols: number, rows: number, opts: { takeover?: boolean; focus?: false }): Stream {
     const url = new URL('/api/ws', location.href);
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
-    return webSocketStream(new WebSocket(url), { type: opts.takeover ? 'take-over' : 'attach', hostId, terminalId, cols, rows, focus: opts.focus });
+    return webSocketStream(new WebSocket(url), { type: opts.takeover ? 'take-over' : 'attach', hostId, terminalId, cols, rows, focus: opts.focus }, this.supportsFocus);
   }
 }
 
@@ -115,7 +121,7 @@ function endReason(reason: unknown, exitCode?: unknown): StreamEnd | undefined {
 }
 
 /** Each socket owns its output offsets and pending inputs; reconnect creates a fresh stream. */
-export function webSocketStream(socket: WebSocket, attach: Attach): Stream {
+export function webSocketStream(socket: WebSocket, { focus, ...attach }: Attach, supportsFocus: boolean): Stream {
   let controller!: ReadableStreamDefaultController<OutputChunk>;
   let reportReady!: (value: boolean) => void;
   let reportEnd!: (reason: StreamEnd) => void;
@@ -132,7 +138,13 @@ export function webSocketStream(socket: WebSocket, attach: Attach): Stream {
   let imageToken: string | undefined;
   const uploads = new AbortController();
   let size = dimensions(attach.cols, attach.rows);
+  let pendingFocus = false;
   const send = (message: object) => socket.send(JSON.stringify(message));
+  function focusPane() {
+    if (closed || !supportsFocus) return;
+    pendingFocus = socket.readyState === WebSocket.CONNECTING;
+    if (socket.readyState === WebSocket.OPEN) send({ type: 'focus-pane' });
+  }
 
   function finish(reason: StreamEnd) {
     if (closed) return;
@@ -152,7 +164,10 @@ export function webSocketStream(socket: WebSocket, attach: Attach): Stream {
 
   socket.addEventListener('open', () => {
     if (closed) return;
-    try { send({ ...attach, ...size }); } catch (error) { fail(error); }
+    try {
+      send({ ...attach, ...size, focus: supportsFocus ? focus : undefined });
+      if (pendingFocus) focusPane();
+    } catch (error) { fail(error); }
   });
   socket.addEventListener('close', event => {
     const reason = event.code === 4008 ? endReason('flow-control') : event.code === 4009 ? endReason('takeover')
@@ -245,7 +260,7 @@ export function webSocketStream(socket: WebSocket, attach: Attach): Stream {
         } finally { reader.releaseLock(); }
       },
     },
-    inputReady, ended,
+    inputReady, ended, focusPane,
     write: data => input({ type: 'input', data }).then(() => {}),
     sendKeys: keys => input({ type: 'send-keys', keys: [...keys] }).then(() => {}),
     scroll: scroll => input({ type: 'scroll', scroll }),

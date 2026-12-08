@@ -18,7 +18,7 @@ const fontEvidence = fileURLToPath(new URL('../../spike/output/font/', import.me
 const pasteEvidence = fileURLToPath(new URL('../../spike/output/paste/', import.meta.url));
 const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jaxsAAAAASUVORK5CYII=', 'base64');
 type Frame = { type: string; id?: number; offset?: number; data?: string; keys?: string[]; cols?: number; rows?: number; role?: string;
-  hostId?: string; terminalId?: string; code?: string; scroll?: { action: string; steps?: number } };
+  hostId?: string; terminalId?: string; focus?: boolean; code?: string; scroll?: { action: string; steps?: number } };
 const ready = (page: Page) => page.locator('#connection-indicator[data-ready="true"]').waitFor();
 const observe = (page: Page) => {
   const sent: Frame[] = [], received: Frame[] = [];
@@ -104,10 +104,10 @@ await withGateway(lastPaneEvidence, async ({ origin, herdr, root }) => {
     assert.equal(panes.length, 2);
     const [first, last] = panes;
     const attachments = (from: number) => frames.sent.slice(from).filter(frame => frame.type === 'attach' || frame.type === 'take-over')
-      .map(({ type, hostId, terminalId }) => ({ type, hostId, terminalId }));
-    const expectedAttach = (pane: PaneInfo) => ({ type: 'attach', hostId: pane.host.id, terminalId: pane.terminalId });
-    async function assertAttach(from: number, pane: PaneInfo, waitForState = () => ready(page)) {
-      const expected = expectedAttach(pane);
+      .map(({ type, hostId, terminalId, focus }) => ({ type, hostId, terminalId, focus }));
+    const expectedAttach = (pane: PaneInfo, focus?: false) => ({ type: 'attach', hostId: pane.host.id, terminalId: pane.terminalId, focus });
+    async function assertAttach(from: number, pane: PaneInfo, waitForState = () => ready(page), focus?: false) {
+      const expected = expectedAttach(pane, focus);
       try {
         await until(() => attachments(from).length, 'No pane attachment was sent');
         await waitForState();
@@ -126,6 +126,18 @@ await withGateway(lastPaneEvidence, async ({ origin, herdr, root }) => {
     let from = frames.sent.length;
     await page.locator('.pane-choice[aria-current="false"]').click();
     await assertAttach(from, last);
+    from = frames.sent.length;
+    const sockets = frames.sockets;
+    await page.locator('.pane-choice[aria-current="true"]').click();
+    await until(() => frames.sent.slice(from).some(frame => frame.type === 'focus-pane'), 'Reselect did not request focus');
+    assert.equal(frames.sockets, sockets);
+    assert.deepEqual(attachments(from), []);
+
+    from = frames.sent.length;
+    // Simulate the history marker an automatic reload leaves for the next boot.
+    await page.evaluate(() => history.replaceState({ ...history.state, beardrAutomaticReload: true }, ''));
+    await page.reload();
+    await assertAttach(from, last, undefined, false);
     from = frames.sent.length;
     await page.reload();
     await assertAttach(from, last);

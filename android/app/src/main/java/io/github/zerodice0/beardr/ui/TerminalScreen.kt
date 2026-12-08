@@ -88,7 +88,7 @@ internal class TerminalScreen(private val activity: Activity, private val record
         }
     })
 
-    fun open(gateway: Gateway, pane: Pane, viewed: () -> Unit, initialFailure: ((String, String) -> Unit)?) {
+    fun open(gateway: Gateway, pane: Pane, viewed: () -> Unit, initialFailure: ((String, String) -> Unit)?, focus: Boolean) {
         if (!::input.isInitialized) {
             surface = TerminalSurface(activity, { result, font ->
                 input.cellSize = result.copyOfRange(2, 4)
@@ -111,7 +111,7 @@ internal class TerminalScreen(private val activity: Activity, private val record
         }
         open = true
         status = TerminalStatus("ws_connecting", "연결 중", false)
-        connection.select(gateway, pane, viewed, initialFailure)
+        connection.select(gateway, pane, viewed, initialFailure, focus)
         // The next AndroidView layout reports the grid before any first attach.
         if (input.isAttachedToWindow) connection.start()
     }
@@ -119,6 +119,8 @@ internal class TerminalScreen(private val activity: Activity, private val record
     override fun font(size: Int) { if (::surface.isInitialized) surface.setTerminalFontSize(size) }
     fun graphicsEnabled(enabled: Boolean) = connection.graphicsEnabled(enabled)
     fun closeEditor() { if (open) input.closeEditor() }
+    fun focusPane() = connection.focusPane()
+
     override fun retry() = connection.retry()
     override fun takeOver() = connection.retry(takeOver = true)
     fun imageTarget() = connection.imageTarget()

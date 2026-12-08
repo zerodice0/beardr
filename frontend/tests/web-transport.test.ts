@@ -17,10 +17,10 @@ class TestSocket extends EventTarget {
   }
   receive(data: object) { this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(data) })); }
 }
-function attach(type: 'attach' | 'take-over' = 'attach', focus?: false) {
+function attach(type: 'attach' | 'take-over' = 'attach', focus?: false, supportsFocus = true) {
   const socket = new TestSocket();
   const stream = webSocketStream(socket as unknown as WebSocket,
-    { type, hostId: 'local', terminalId: 'term-1', cols: 80, rows: 24, focus });
+    { type, hostId: 'local', terminalId: 'term-1', cols: 80, rows: 24, focus }, supportsFocus);
   return { socket, stream };
 }
 
@@ -69,6 +69,26 @@ test('automatic reconnect opts out of focus; explicit open and takeover omit the
       stream.close();
     }
   }
+});
+
+test('reselecting a pane sends only focus-pane on the same supported socket', () => {
+  const { socket, stream } = attach('attach', false);
+  stream.focusPane!();
+  assert.equal(socket.sent.length, 0);
+  socket.open();
+  assert.deepEqual(socket.sent.map(frame => frame.type), ['attach', 'focus-pane']);
+  stream.focusPane!();
+  assert.deepEqual(socket.sent.at(-1), { type: 'focus-pane' });
+  stream.close();
+});
+
+test('older gateways receive neither the focus flag nor focus-pane', () => {
+  const { socket, stream } = attach('attach', false, false);
+  stream.focusPane!();
+  socket.open();
+  stream.focusPane!();
+  assert.deepEqual(socket.sent, [{ type: 'attach', hostId: 'local', terminalId: 'term-1', cols: 80, rows: 24 }]);
+  stream.close();
 });
 
 test('scroll requests share the input FIFO, and bottom/position return the acknowledged offset', async () => {

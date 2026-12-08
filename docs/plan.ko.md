@@ -144,7 +144,7 @@ Ovis 설계에서 터미널에 필요한 부분만 가져온다.
   - ACK 흐름 제어: 미확인 256 KiB에서 PTY 읽기 정지, 64 KiB 이하에서 재개, ACK가 2초 이상 멈춘 클라이언트는 4008로 종료, 재접속 때 최근 128 KiB 재전송
   - 정할 것(2026-12-05 검토): 1단계 프런트엔드는 ghostty-web의 write callback 뒤에 ACK를 보낸다. 이 callback은 `requestAnimationFrame`으로 불리므로 탭이나 WebView가 숨겨지면 ACK가 멈추고 4008로 끊길 수 있다. 게이트웨이를 만들 때 wasm에 동기로 쓴 직후 ACK하거나 `document.hidden`일 때의 ACK 방식을 정한다
   - 출력이 멈춘 동안에도 입력과 Ctrl+C는 전달한다
-- WebSocket 메시지는 `attach`, `detach`, `input`, `resize`, `pty-ack`, `take-over` / `snapshot`, `pty-data`, `pty-exit`, `input-ready`, `error`로 한정한다.
+- WebSocket 메시지는 `attach`, `detach`, `input`, `resize`, `pty-ack`, `take-over`, `focus-pane` / `snapshot`, `pty-data`, `pty-exit`, `input-ready`, `error`로 한정한다.
 - Rust로 작성한다. PTY 라이브러리(예: portable-pty)는 출력 읽기를 멈출 수 있어야 한다. Ovis가 Bun.Terminal 대신 node-pty를 쓴 이유도 출력 pause였다.
 
 ### 한글 입력부
@@ -214,7 +214,7 @@ pi의 주요 단축키는 수식키가 붙은 Enter·Tab·화살표다(Shift+Ent
 - IME 조합 글자의 표시 위치는 실제 커서 위치에 의존한다. pi는 기본적으로 자체 커서를 그리므로, attach 스트림의 커서 위치가 입력 위치와 맞는지 확인한다. 맞지 않으면 `PI_HARDWARE_CURSOR=1`(pi `docs/terminal-setup.md`)을 안내한다.
 - 인라인 이미지: herdr는 Kitty 그래픽 질의에 직접 OK로 답하지만 attach 스트림에는 그래픽을 넣지 않는다(herdr-terminal-android `docs/feasibility.ko.md`, herdrdev/herdr#5408). 그래서 gen-1 연결을 하나 더 열어 `SurfaceGraphicsScene`만 받는다(2026-12-05 사용자 결정).
   - 스파이크 결과(`spike/NOTES.ko.md`, herdr 0.9.5): 비활성 연결에는 그래픽이 오지 않는다. 활성화하면 `tab.focus` 없이도 공유 레이아웃 크기가 선언한 크기로 바뀌고, 배경 탭에 `tab.focus`를 부르면 API 포커스와 옆 pane의 PTY 크기도 바뀐다. attach의 크기와 연결은 유지된다. 작은 크기를 선언하면 pane 표시 영역이 잘려 이미지가 scene에서 빠진다.
-  - 로컬과 허용된 원격 pane에서 기본으로 이미지를 표시하되, 설정에서 위 부작용을 알리고 기능을 끌 수 있게 한다. 비활성 탭에서도 원격으로 보는 pane의 이미지를 볼 수 있도록, 웹과 Android에서 pane을 직접 열거나 그 pane의 입력권을 가져오면 herdr에서 해당 탭에 포커스를 맞춘다. 2026-12-08 사용자 결정 57a는 탭을 자동으로 바꾸지 않던 이전 결정을 바꿨고, 결정 61b는 자동 재연결 때 탭을 바꾸지 않도록 범위를 좁혔다. pane 선택, 실행·새로고침 직후 마지막 pane 복원, 다시 시도 버튼과 관찰자 승격은 포커스를 맞춘다. 소켓 재연결, 백그라운드 복귀에 따른 재연결, 렌더러 복구에서는 탭을 바꾸지 않는다. 이미지 표시를 꺼도 적용한다. 데스크톱 탭과 옆 pane의 PTY 크기가 바뀔 수 있으며, 여러 클라이언트가 다른 탭의 pane을 직접 열면 마지막으로 연 쪽이 포커스를 가져간다.
+  - 로컬과 허용된 원격 pane에서 기본으로 이미지를 표시하되, 설정에서 위 부작용을 알리고 기능을 끌 수 있게 한다. 비활성 탭에서도 원격으로 보는 pane의 이미지를 볼 수 있도록, 웹과 Android에서 pane을 직접 열거나 그 pane의 입력권을 가져오면 herdr에서 해당 탭에 포커스를 맞춘다. 2026-12-08 사용자 결정 57a는 탭을 자동으로 바꾸지 않던 이전 결정을 바꿨고, 결정 61b는 자동 재연결 때 탭을 바꾸지 않도록 범위를 좁혔다. pane을 직접 고르거나 다시 시도하거나 입력권을 직접 가져오면 포커스를 맞춘다. 같은 pane을 다시 고르면 연결을 유지한 채 포커스만 맞춘다. 앱 실행·수동 새로고침 직후 마지막 pane을 복원하거나 대체 pane을 처음 열 때도 포커스를 맞춘다. 자동 소켓 재연결, 백그라운드 복귀, 렌더러 복구, 원격 머신이 늦게 허용되어 이뤄지는 복원, 웹 자동 새로고침 뒤 복원에서는 탭을 바꾸지 않는다. 포커스를 허용한 연결만 관찰자가 자동 승격될 때 탭을 바꾼다. 앱은 게이트웨이가 `attach-focus` 지원을 알렸을 때만 포커스 제어를 요청한다. 이미지 표시를 꺼도 적용한다. 데스크톱 탭과 옆 pane의 PTY 크기가 바뀔 수 있으며, 여러 클라이언트가 다른 탭의 pane을 직접 열면 마지막으로 연 쪽이 포커스를 가져간다.
   - placement는 탭 surface 좌표이므로 `panes[].inner_rect` 원점을 빼서 attach 좌표로 바꾼다. scrollback은 서버가 이미 반영한다.
   - 구현 때 정할 것: 켤 때 선언할 surface 크기(기존 레이아웃 크기를 그대로 선언하면 바뀌지 않는지), ghostty-web에 밖에서 받은 이미지와 배치를 그리는 API, 웹 게이트웨이의 그래픽 메시지.
 

@@ -53,20 +53,20 @@ function control(root: string, command: string): Promise<{ result?: unknown; err
 
 async function testLastRemotePane(browser: Browser, base: string, local: PaneInfo, remote: PaneInfo) {
   const page = await browser.newPage({ ignoreHTTPSErrors: true, viewport: { width: 1200, height: 800 } });
-  const attachments: { type: string; hostId: string; terminalId: string }[] = [];
+  const attachments: { type: string; hostId: string; terminalId: string; focus?: boolean }[] = [];
   page.on('websocket', ws => {
     if (new URL(ws.url()).pathname !== '/api/ws') return;
     ws.on('framesent', ({ payload }) => {
-      const { type, hostId, terminalId } = JSON.parse(payload.toString());
-      if (type === 'attach' || type === 'take-over') attachments.push({ type, hostId, terminalId });
+      const { type, hostId, terminalId, focus } = JSON.parse(payload.toString());
+      if (type === 'attach' || type === 'take-over') attachments.push({ type, hostId, terminalId, focus });
     });
   });
   const ready = page.locator('#connection-indicator[data-ready="true"]');
   const remoteChoice = page.locator('.host').filter({ has: page.getByText(sharedLabel, { exact: true }) }).locator('.pane-choice');
   const localChoice = page.locator('.host').filter({ has: page.getByText(local.host.label, { exact: true }) }).locator('.pane-choice');
-  const assertAttach = async (index: number, pane: PaneInfo) => {
+  const assertAttach = async (index: number, pane: PaneInfo, focus?: false) => {
     await until(async () => attachments[index], `No attachment to ${pane.host.id} at index ${index}`, 150);
-    assert.deepEqual(attachments[index], { type: 'attach', hostId: pane.host.id, terminalId: pane.terminalId });
+    assert.deepEqual(attachments[index], { type: 'attach', hostId: pane.host.id, terminalId: pane.terminalId, focus });
     await ready.waitFor({ timeout: 8000 });
   };
   try {
@@ -86,7 +86,7 @@ async function testLastRemotePane(browser: Browser, base: string, local: PaneInf
     await page.reload();
     await assertAttach(3, local);
     connecting = false;
-    await assertAttach(4, remote);
+    await assertAttach(4, remote, false);
     await remoteChoice.and(page.locator('[aria-current="true"]')).waitFor();
 
     // Explicitly choosing even the current local pane supersedes the pending restore.
@@ -124,7 +124,8 @@ await withGateway(evidence, async ({ root, origin, issueCode }) => {
   const cert = new X509Certificate(await readFile(join(root, 'cert.pem')));
   const spki = createHash('sha256').update(cert.publicKey.export({ type: 'spki', format: 'der' })).digest('base64');
   const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH || undefined,
-    args: [`--ignore-certificate-errors-spki-list=${spki}`, '--no-proxy-server', '--host-resolver-rules=MAP *.beardr.test.ts.net 127.0.0.1'] });
+    args: [`--ignore-certificate-errors-spki-list=${spki}`, '--no-proxy-server', '--host-resolver-rules=MAP *.beardr.test.ts.net 127.0.0.1', ...(process.platform === 'linux'
+      ? ['--use-gl=angle', '--use-angle=gl-egl', '--ignore-gpu-blocklist', '--enable-gpu-rasterization'] : [])] });
   try {
     const page = await browser.newPage({ ignoreHTTPSErrors: true });
     page.setDefaultTimeout(8000);
@@ -186,7 +187,7 @@ await withGateway(evidence, async ({ root, origin, issueCode }) => {
     await until(async () => (await masters()).length === 0 || undefined, 'SSH master survived unshare', 30);
     console.log('Unshare: the active attach and SSH master closed, and the remote pane disappeared');
 
-    const code = await issueCode();
+    const code = await issueCode('owner');
     const paired = await page.evaluate(async code => (await fetch('/api/devices/pair', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, label: 'Machine admin test' }),
     })).status, code);

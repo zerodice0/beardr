@@ -4,6 +4,7 @@ import { apiRequest, GatewayError } from './web-transport.ts';
 export type Access = ({ role: 'owner' } | { role: 'device'; deviceId: string }) & {
   ownerAutoAuth?: boolean;
   canManageDevices?: boolean;
+  capabilities?: string[];
 };
 interface Device {
   id: string;

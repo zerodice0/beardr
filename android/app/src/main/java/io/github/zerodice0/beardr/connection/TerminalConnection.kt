@@ -27,12 +27,12 @@ internal class TerminalConnection(private val listener: Listener) {
 
     private data class Target(val gateway: Gateway, val pane: Pane, val viewed: () -> Unit,
         val restoreFailed: ((String, String) -> Unit)?)
-    private data class OpenRequest(val takeOver: Boolean = false)
+    private data class OpenRequest(val takeOver: Boolean = false, val focus: Boolean = true)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val graphics = GraphicsConnection(scope, listener::clearGraphics, listener::renderGraphics, listener::graphicsStatus)
     private var target: Target? = null
-    // Keep an explicit open pending while the surface is not ready; resuming an attempted open does not focus again.
+    // Keep the open intent pending while the surface is not ready.
     private var requestedOpen: OpenRequest? = null
     private var restorePending = false
     private var rePairRequired = false
@@ -49,10 +49,10 @@ internal class TerminalConnection(private val listener: Listener) {
     private var rendererReady = false
     private var rendererFailed = false
 
-    fun select(gateway: Gateway, pane: Pane, viewed: () -> Unit, restoreFailed: ((String, String) -> Unit)?) {
+    fun select(gateway: Gateway, pane: Pane, viewed: () -> Unit, restoreFailed: ((String, String) -> Unit)?, focus: Boolean = true) {
         if (target != null) detach()
         target = Target(gateway, pane, viewed, restoreFailed)
-        requestedOpen = OpenRequest()
+        requestedOpen = OpenRequest(focus = focus)
         graphics.select(gateway, pane)
         rePairRequired = false
         restorePending = restoreFailed != null
@@ -128,6 +128,18 @@ internal class TerminalConnection(private val listener: Listener) {
         }
     }
 
+    fun focusPane() {
+        val attached = session
+        if (attached != null && !attached.isClosed()) {
+            attached.focusPane()
+            return
+        }
+        if (rePairRequired) return
+        if (attached != null) detach()
+        requestedOpen = (requestedOpen ?: OpenRequest()).copy(focus = true)
+        start()
+    }
+
     fun retry(takeOver: Boolean = false) {
         detach()
         requestedOpen = OpenRequest(takeOver)
@@ -197,7 +209,7 @@ internal class TerminalConnection(private val listener: Listener) {
                     override fun ended(code: String, guidance: String) {
                         scope.launch { if (ticket == generation) failed(code, guidance) }
                     }
-                }, takeOver = recovery?.takeOver ?: request?.takeOver ?: false, focus = request != null)
+                }, takeOver = recovery?.takeOver ?: request?.takeOver ?: false, focus = request?.focus == true)
                 size?.let { (w, h) -> session?.resize(w, h) }
             } catch (cancelled: CancellationException) {
                 throw cancelled

@@ -256,6 +256,7 @@ async fn proxy_web_pairing_build_probe_and_cookie_never_need_localapi() {
         serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
     assert_eq!(session["role"], "device");
     assert_eq!(session["ownerAutoAuth"], false);
+    assert_eq!(session["capabilities"], json!(["attach-focus"]));
     assert_eq!(get("/api/build", cookie).await.unwrap().status(), 200);
     assert_eq!(
         get("/api/push/vapid-public-key", cookie)
@@ -1240,7 +1241,7 @@ async fn closing_or_revoking_a_view_cancels_its_pending_focus() {
 }
 
 #[tokio::test]
-async fn reconnect_can_skip_initial_focus_without_disabling_promotion_focus() {
+async fn focus_opt_out_skips_attach_and_promotion_but_allows_explicit_focus() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
@@ -1290,8 +1291,7 @@ async fn reconnect_can_skip_initial_focus_without_disabling_promotion_focus() {
             .is_err(),
         "a reconnect requested initial tab focus"
     );
-    write(&mut writer, json!({"type":"detach"})).await;
-    while read(&mut observer).await["type"] != "input-ready" {}
+    write(&mut observer, json!({"type":"focus-pane"})).await;
     rpc_reply(rpc_expect(&fake, "session.snapshot", json!({})).await,
         json!({"result":{"snapshot":{"focused_tab_id":"other","panes":[{"terminal_id":"t1","tab_id":"tab1"}]}}})).await;
     rpc_reply(
@@ -1300,10 +1300,26 @@ async fn reconnect_can_skip_initial_focus_without_disabling_promotion_focus() {
     )
     .await;
 
-    // A new request omitting the flag keeps the original focus behavior.
+    write(&mut writer, json!({"type":"detach"})).await;
+    while read(&mut observer).await["type"] != "input-ready" {}
+    assert!(
+        timeout(Duration::from_millis(50), fake.accept())
+            .await
+            .is_err(),
+        "a reconnect requested tab focus on automatic promotion"
+    );
+
+    // Omitting the flag keeps focus on takeover, ordinary attach and promotion.
     let mut manual = connect().await;
     write(&mut manual, open("take-over")).await;
     assert_eq!(read(&mut manual).await["role"], "writer");
+    expect_focused_view(&fake).await;
+    let mut eligible = connect().await;
+    write(&mut eligible, open("attach")).await;
+    assert_eq!(read(&mut eligible).await["role"], "observer");
+    expect_focused_view(&fake).await;
+    write(&mut manual, json!({"type":"detach"})).await;
+    while read(&mut eligible).await["type"] != "input-ready" {}
     expect_focused_view(&fake).await;
     assert!(timeout(Duration::from_millis(50), fake.accept())
         .await
@@ -3172,6 +3188,7 @@ async fn device_management_requires_a_paired_admin_with_either_owner_policy() {
             assert_eq!(session["role"], role);
             assert_eq!(session["ownerAutoAuth"], enabled);
             assert_eq!(session["canManageDevices"], admin);
+            assert_eq!(session["capabilities"], json!(["attach-focus"]));
         } else {
             assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         }
@@ -4730,7 +4747,7 @@ mod signed_app {
             .to_owned();
         assert_eq!(
             json(ok, StatusCode::OK).await,
-            json!({"role":"app_device","deviceId":id})
+            json!({"role":"app_device","deviceId":id,"capabilities":["attach-focus"]})
         );
         assert_eq!(replay.headers()[header::WWW_AUTHENTICATE], "Beardr");
         assert_eq!(

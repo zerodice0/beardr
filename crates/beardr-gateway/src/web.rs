@@ -769,6 +769,8 @@ async fn headers(req: axum::extract::Request, next: Next) -> Response {
     response
 }
 
+const CAPABILITIES: &[&str] = &["attach-focus"];
+
 async fn session(
     State(app): State<Shared>,
     GatewayAccess { access, .. }: GatewayAccess,
@@ -776,15 +778,16 @@ async fn session(
     node: Option<Extension<NodeIdentity>>,
 ) -> Response {
     if let Access::AppDevice(id) = access {
-        return Json(json!({"role":"app_device","deviceId":id})).into_response();
+        return Json(json!({"role":"app_device","deviceId":id,"capabilities":CAPABILITIES}))
+            .into_response();
     }
     let access = browser_identity(&app, &request, node.as_ref().map(|node| &node.0), access);
     let can_manage_devices = access.admin(&app.auth.lock().unwrap());
     if access.owner(&app) {
-        Json(json!({"role":"owner", "ownerAutoAuth":true, "canManageDevices":can_manage_devices}))
+        Json(json!({"role":"owner", "ownerAutoAuth":true, "canManageDevices":can_manage_devices, "capabilities":CAPABILITIES}))
             .into_response()
     } else if let Some(id) = access.device {
-        Json(json!({"role":"device", "deviceId":id, "ownerAutoAuth":request.ingress.path == PathKind::Tailscale && app.owner_auth.enabled(), "canManageDevices":can_manage_devices})).into_response()
+        Json(json!({"role":"device", "deviceId":id, "ownerAutoAuth":request.ingress.path == PathKind::Tailscale && app.owner_auth.enabled(), "canManageDevices":can_manage_devices,"capabilities":CAPABILITIES})).into_response()
     } else {
         unauth()
     }
@@ -1582,6 +1585,7 @@ enum ClientMessage {
     PtyAck {
         offset: u64,
     },
+    FocusPane,
     Detach,
 }
 
@@ -1789,18 +1793,9 @@ async fn socket(ws: &mut WebSocket, app: &Shared, access: &Access) -> Result<End
     // A blocked WebSocket send must not stall the shared focus lock. Dropping
     // the set on socket exit cancels the independently polled focus task.
     let mut focus_task = tokio::task::JoinSet::new();
-    let focus = sub.focus_viewed_tab(focus_on_attach, {
-        let (app, access) = (app.clone(), access.clone());
-        move || app.check_access(&access).is_ok()
-    });
-    let (focus_app, focus_access) = (app.clone(), access.clone());
-    focus_task.spawn(async move {
-        tokio::select! {
-            biased;
-            _ = focus_app.unauthorized(&focus_access) => {},
-            _ = focus => {},
-        }
-    });
+    if focus_on_attach {
+        spawn_view_focus(&mut focus_task, app, access, &sub, true);
+    }
     let result = tokio::select! {
         biased;
         failure = app.unauthorized(access) => Err(authorization_end(failure)),
@@ -1812,9 +1807,30 @@ async fn socket(ws: &mut WebSocket, app: &Shared, access: &Access) -> Result<End
     result
 }
 
+fn spawn_view_focus(
+    tasks: &mut tokio::task::JoinSet<()>,
+    app: &Shared,
+    access: &Access,
+    sub: &Subscription,
+    watch_promotion: bool,
+) {
+    let (app, access) = (app.clone(), access.clone());
+    let focus = sub.focus_viewed_tab(watch_promotion, {
+        let (app, access) = (app.clone(), access.clone());
+        move || app.check_access(&access).is_ok()
+    });
+    tasks.spawn(async move {
+        tokio::select! {
+            biased;
+            _ = app.unauthorized(&access) => {},
+            _ = focus => {},
+        }
+    });
+}
+
 async fn attached_socket(
     ws: &mut WebSocket,
-    app: &App,
+    app: &Shared,
     access: &Access,
     sub: &Subscription,
 ) -> Result<End, End> {
@@ -1823,6 +1839,7 @@ async fn attached_socket(
         "role":if sub.writer_on_join { "writer" } else { "observer" }})).await?;
     let mut updates = sub.updates.clone();
     let mut ready = false;
+    let mut explicit_focus = tokio::task::JoinSet::new();
     let mut heartbeat = time::interval_at(time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
     heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     let mut ping: Option<(Bytes, time::Instant)> = None;
@@ -1877,6 +1894,14 @@ async fn attached_socket(
                     C::Detach => {
                         sub.detach();
                         return Ok(End::Normal);
+                    },
+                    C::FocusPane => {
+                        // Repeated selection needs at most one pending focus operation.
+                        while explicit_focus.try_join_next().is_some() {}
+                        if explicit_focus.is_empty() {
+                            spawn_view_focus(&mut explicit_focus, app, access, sub, false);
+                        }
+                        None
                     },
                     C::PtyAck { offset } => {
                         if !sub.ack(offset) { return Err(End::Error); }

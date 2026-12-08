@@ -71,6 +71,9 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             } else response
         }.build()
     private val closed = AtomicBoolean()
+    @Volatile private var capabilities: Set<String> = emptySet()
+
+    internal fun supports(capability: String): Boolean = capability in capabilities
     private val http = client()
 
     private fun client(listener: EventListener? = null): OkHttpClient {
@@ -154,6 +157,9 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                 expectResponse(it, Stage.AUTH)
                 val data = try { JSONObject(body(it, 4096)) } catch (_: JSONException) { throw appUnsupported(it.code) }
                 auth.checkSession(data)
+                capabilities = data.optJSONArray("capabilities")?.let { array ->
+                    (0 until array.length()).mapNotNull { array.opt(it) as? String }.toSet()
+                }.orEmpty()
             }
             notify(Diagnostic(Stage.AUTH)); stage = Stage.VERSION
             request("/api/build").use {
@@ -263,7 +269,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
     suspend fun attach(pane: Pane, cols: Int, rows: Int, callbacks: Session.Callbacks,
         takeOver: Boolean = false, focus: Boolean = true): Session {
         check(!closed.get())
-        return Session(pane, cols, rows, callbacks, takeOver, host.fingerprint != null, focus)
+        return Session(pane, cols, rows, callbacks, takeOver, host.fingerprint != null, focus, supports("attach-focus"))
             .also { it.start(http, builder("/api/ws").authenticated()) }
     }
 
@@ -377,7 +383,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
 
     class Session(private val pane: Pane, private var cols: Int, private var rows: Int,
         private val callbacks: Callbacks, internal val takeOver: Boolean, private val lan: Boolean = false,
-        private val focus: Boolean = true) : WebSocketListener(), AutoCloseable {
+        private val focus: Boolean = true, private val supportsFocus: Boolean = false) : WebSocketListener(), AutoCloseable {
         interface Callbacks {
             fun output(bytes: ByteArray, snapshot: Boolean, consume: () -> Unit)
             fun status(code: String, guidance: String)
@@ -389,6 +395,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
         private var snapshotRelease: CompletableDeferred<Boolean>? = null
         private var stopped = false
         private var open = false
+        private var pendingFocus = false
         private var ready = false
         private var snapshotSeen = false
         private var received = 0L
@@ -420,8 +427,15 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             if (stopped) return
             open = true
             val attach = json("type" to if (takeOver) "take-over" else "attach", "hostId" to pane.host, "terminalId" to pane.terminal, "cols" to cols, "rows" to rows)
-            if (!focus) attach.put("focus", false)
+            if (supportsFocus && !focus) attach.put("focus", false)
             send(attach)
+            if (pendingFocus) focusPane()
+        }
+
+        @Synchronized internal fun focusPane() {
+            if (!supportsFocus || stopped) return
+            pendingFocus = !open
+            if (open) send(json("type" to "focus-pane"))
         }
 
         @Synchronized override fun onMessage(webSocket: WebSocket, text: String) {

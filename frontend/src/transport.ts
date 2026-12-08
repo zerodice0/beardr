@@ -99,6 +99,8 @@ export interface Stream {
   /** Local web panes only. Saves an image and inserts its path, without submitting. */
   attachImage?(file: Blob): Promise<{ usedFallback: boolean }>;
   resize(cols: number, rows: number): void;
+  /** Focus the tab of this attachment without reopening the terminal. */
+  focusPane?(): void;
   /** Acknowledge this stream's rendered output, not just received bytes. */
   ack(offset: number): void;
   /** Idempotent local detach; it does not overwrite a previously reported end reason. */

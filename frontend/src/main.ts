@@ -147,6 +147,7 @@ function message(error: unknown): string {
 
 export async function start(transport: Transport, options: {
   demo?: boolean;
+  automaticReload?: boolean;
   checkAccess?: () => Promise<boolean>;
   onSettingsOpen?: () => void;
 } = {}) {
@@ -1154,7 +1155,7 @@ export async function start(transport: Transport, options: {
       if (!hidden) {
         if (pendingPush) applyPush();
         const restored = deferred?.take(nextPanes ?? [], hosts, performance.now());
-        if (restored) selectPane(restored);
+        if (restored) selectPane(restored, { focus: false });
       }
     } finally { refreshing = false; }
   }
@@ -1224,7 +1225,8 @@ export async function start(transport: Transport, options: {
     if (!selected) return;
     deferred?.cancel();
     rememberPane(lastPaneStorage, selected);
-    selectPane(selected);
+    if (session && paneKey(session.pane) === paneKey(selected) && !session.finished) session.stream?.focusPane?.();
+    else selectPane(selected);
     sidebar.closeDrawer();
   }
   const chips = byId('pane-chips');
@@ -1258,7 +1260,7 @@ export async function start(transport: Transport, options: {
       pendingPush = undefined;
       rememberPane(lastPaneStorage, firstPane);
     }
-    selectPane(firstPane);
+    selectPane(firstPane, { focus: options.automaticReload && !fromPush ? false : undefined });
   } else setStatus('선택할 pane이 없습니다.');
   if (hidden) hideTab();
   const openMachines = options.demo ? undefined : bindMachineSettings();

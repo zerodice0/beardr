@@ -94,7 +94,20 @@ class GatewayTest {
 
         fun next(body: String, status: Int = 200) { server.enqueue(MockResponse().setResponseCode(status).setBody(body)) }
         fun nextPair() = next("""{"device_id":"$TEST_DEVICE","token":"$TEST_TOKEN","idle_timeout_seconds":7776000}""", 201)
-        fun nextSession() = next("""{"role":"app_device","deviceId":"$TEST_DEVICE"}""")
+        fun nextSession(capabilities: String? = null) {
+            val response = JSONObject().put("role", "app_device").put("deviceId", TEST_DEVICE)
+            if (capabilities != null) response.put("capabilities", org.json.JSONArray(capabilities))
+            next(response.toString())
+        }
+
+        suspend fun checkCapabilities(supportsFocus: Boolean) {
+            nextSession(if (supportsFocus) """["attach-focus","future-feature"]""" else null)
+            next("""{"id":"${"a".repeat(64)}"}""")
+            next("[]")
+            next("[]")
+            gateway.list(null) {}
+            assertEquals(supportsFocus, gateway.supports("attach-focus"))
+        }
         fun takeProtected(): RecordedRequest? {
             while (true) {
                 val request = server.takeRequest(2, SECONDS) ?: return null
@@ -509,8 +522,11 @@ class GatewayTest {
 
     @Test fun rendererRecoveryDoesNotReattachWithoutNormalClose() = checkRendererRecovery(true, "gateway-stopping")
 
+    @Test fun rendererRecoveryWithV011KeepsTheOldTakeoverFrame() = checkRendererRecovery(true, "normal", supportsFocus = false)
+
     @OptIn(ExperimentalCoroutinesApi::class)
-    private fun checkRendererRecovery(takeOver: Boolean, closeReason: String) = Fixture.run {
+    private fun checkRendererRecovery(takeOver: Boolean, closeReason: String, supportsFocus: Boolean = true) = Fixture.run {
+        checkCapabilities(supportsFocus)
         val dispatcher = StandardTestDispatcher()
         val frames = LinkedBlockingQueue<JSONObject>()
         val peer = LinkedBlockingQueue<WebSocket>()
@@ -554,7 +570,8 @@ class GatewayTest {
             if (normal) {
                 val recovered = frames.poll()!!
                 assertEquals(expected, recovered.getString("type"))
-                assertFalse(recovered.getBoolean("focus"))
+                if (supportsFocus) assertFalse(recovered.getBoolean("focus"))
+                else assertFalse(recovered.has("focus"))
             } else {
                 assertEquals("ws_snapshot_release", statuses.last())
                 connection.resize(82, 24)
@@ -568,8 +585,15 @@ class GatewayTest {
         }
     }
 
-    @Test @OptIn(ExperimentalCoroutinesApi::class)
-    fun foregroundReconnectDoesNotFocusButManualRetryDoes() = Fixture.run {
+    @Test fun foregroundReconnectDoesNotFocusButManualRetryDoes() = checkFocusFrames(true, initialFocus = true)
+
+    @Test fun deferredOpenDoesNotFocusButSelectingItAgainDoes() = checkFocusFrames(true, initialFocus = false)
+
+    @Test fun foregroundReconnectWithV011OmitsUnknownMessagesAndFields() = checkFocusFrames(false, initialFocus = true)
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun checkFocusFrames(supportsFocus: Boolean, initialFocus: Boolean) = Fixture.run {
+        checkCapabilities(supportsFocus)
         val dispatcher = StandardTestDispatcher()
         val frames = LinkedBlockingQueue<JSONObject>()
         val listener = object : WebSocketListener() {
@@ -581,17 +605,24 @@ class GatewayTest {
         val connection = testTerminalConnection(mutableListOf())
         fun frame(type: String): JSONObject = frames.poll(2, SECONDS)!!.also { assertEquals(type, it.getString("type")) }
         try {
-            connection.select(gateway, Pane("local", "terminal", "test", "pane"), {}, { _, _ -> })
+            connection.select(gateway, Pane("local", "terminal", "test", "pane"), {}, { _, _ -> }, focus = initialFocus)
             connection.resize(80, 24)
             connection.setRendererReady(true)
             connection.setForeground(true)
             dispatcher.scheduler.runCurrent()
-            assertFalse(frame("attach").has("focus"))
+            val attach = frame("attach")
+            if (supportsFocus && !initialFocus) assertFalse(attach.getBoolean("focus"))
+            else assertFalse(attach.has("focus"))
+            connection.focusPane()
+            if (supportsFocus) assertEquals(1, frame("focus-pane").length())
+            else assertNull(frames.poll(100, TimeUnit.MILLISECONDS))
             connection.setForeground(false)
             frame("detach")
             connection.setForeground(true)
             dispatcher.scheduler.runCurrent()
-            assertFalse(frame("attach").getBoolean("focus"))
+            val reconnect = frame("attach")
+            if (supportsFocus) assertFalse(reconnect.getBoolean("focus"))
+            else assertFalse(reconnect.has("focus"))
             connection.retry()
             dispatcher.scheduler.runCurrent()
             // The previous socket's detach may arrive after the new socket's attach.
