@@ -127,7 +127,8 @@ export function createPaneShortcuts(chips: HTMLElement, recent: HTMLElement, cho
       neighbors = workspacePanes(reachable, current);
       active = current && paneKey(current);
       const names = chipNames(neighbors);
-      chips.hidden = neighbors.length === 0 || (!close?.enabled() && neighbors.length === 1);
+      chips.hidden = neighbors.length <= 1;
+      chips.classList.toggle('chips-with-close', Boolean(close?.enabled()));
       if (render(strip, chips.hidden ? [] : neighbors, (_, index) => [names[index]!])) {
         const current = strip.querySelector<HTMLButtonElement>('[aria-current]');
         if (current) {

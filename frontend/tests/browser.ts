@@ -67,6 +67,11 @@ async function softKey(page: Page, key: 'Unidentified' | 'Process', data: string
   }, { key, data });
 }
 
+function bindingsWorkspace(page: Page, host: string) {
+  return page.locator('#pane-tree .host').filter({ has: page.locator('.host-name').getByText(host, { exact: true }) })
+    .getByRole('button', { name: '키 설정', exact: true });
+}
+
 async function checkPaneRefresh(page: Page, origin: string) {
   await page.clock.install();
   await page.route('**/src/bootstrap.ts', route => route.fulfill({ contentType: 'application/javascript', body: `
@@ -406,12 +411,12 @@ try {
     assert.deepEqual(await desktop.evaluate(() => window.demoInputs.flatMap(input =>
       input.kind === 'raw' && !input.data.startsWith('\x1b[?') ? [input.data] : [])),
       ['\x1b[5~', '\x1b[5;5~', '\x1b[3;2~']);
-    await desktop.getByRole('button', { name: 'pi · 키 변경', exact: true }).click();
+    await bindingsWorkspace(desktop, 'review').click();
     await ready(desktop);
     // A saved machine is named before the workspace; an unnamed tab is not shown.
     assert.deepEqual(await heading(), ['대기', 'review›키 설정', 'pi · 키 변경', '키 설정을 바꾼 호스트']);
     await key(desktop, '생각 수준').click();
-    await desktop.getByRole('button', { name: 'pi · 빈 목록', exact: true }).click();
+    await bindingsWorkspace(desktop, 'quiet').click();
     await ready(desktop);
     await desktop.waitForFunction(() => document.querySelector('#keybar button[aria-label="생각 수준"]')?.getAttribute('aria-disabled') === 'true');
     assert.deepEqual(await keyDescription(desktop, '생각 수준'), { visible: '생각 수준',
@@ -421,7 +426,7 @@ try {
     await desktop.locator('#key-notice').filter({ hasText: '호스트 키 설정에서 이 동작을 빈 목록으로' }).waitFor();
     const logical = () => desktop.evaluate(() => window.demoInputs.flatMap(input => input.kind === 'logical' ? input.keys : []));
     assert.deepEqual(await logical(), ['shift+tab', 'ctrl+shift+x']);
-    await desktop.getByRole('button', { name: 'pi · WSL', exact: true }).click();
+    await bindingsWorkspace(desktop, 'wsl').click();
     await ready(desktop);
     await key(desktop, '후속 메시지').click();
     assert.equal((await logical()).at(-1), 'ctrl+q');
@@ -658,7 +663,7 @@ try {
     const chooser = phone.locator('#pane-toggle');
     await chooser.tap();
     assert.equal(await chooser.getAttribute('aria-expanded'), 'true');
-    await phone.getByRole('button', { name: 'pi · 빈 목록', exact: true }).tap();
+    await bindingsWorkspace(phone, 'quiet').tap();
     await phone.locator('#pane-drawer').waitFor({ state: 'hidden' });
     assert.equal(await chooser.getAttribute('aria-expanded'), 'false');
     await phone.waitForFunction(() => document.querySelector('#keybar button[aria-label="생각 수준"]')?.getAttribute('title')?.includes('빈 목록'));

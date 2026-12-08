@@ -21,6 +21,7 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+#pane-chips.chips-with-close button { min-height: calc(var(--touch) + 2px); }
 #pane-chips button[aria-current='true'] { border-color: var(--mint); color: var(--glyph); }
 
 #recent-panes { padding-block: 0 8px; border-bottom: 1px solid var(--seam); }

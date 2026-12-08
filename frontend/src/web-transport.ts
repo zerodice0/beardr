@@ -39,6 +39,8 @@ const errorText: Record<string, string> = {
   close_target_not_found: '닫으려는 pane 또는 탭이 이미 사라졌습니다.',
   close_target_changed: '확인한 대상이 바뀌었습니다. 목록에서 다시 확인하세요.',
   close_requires_herdr: '이 작업은 다른 worktree도 닫을 수 있습니다. herdr에서 직접 닫으세요.',
+  close_confirmation_required: 'herdr에서 추가 확인을 요구합니다. PC의 herdr에서 직접 확인하세요.',
+  close_snapshot_failed: 'herdr 목록을 읽지 못해 닫기 요청을 보내지 않았습니다.',
   herdr_close_failed: 'herdr에서 닫혔는지 확인하지 못했습니다. 목록을 확인하세요.',
   unauthenticated: '이 기기를 다시 페어링하세요.',
   owner_required: '이 기기에서 관리하려면 호스트에서 관리자 표시를 붙이세요.',
@@ -125,6 +127,7 @@ export function uploadAttachment(query: URLSearchParams, token: string, file: Fi
 export class WebSocketTransport implements Transport {
   private supportsFocus = false;
   closeTarget?: (target: CloseTarget) => Promise<void>;
+  closePrograms?: (target: CloseTarget) => Promise<Record<string, string>>;
 
   constructor(capabilities?: readonly string[]) {
     this.updateCapabilities(capabilities);
@@ -133,8 +136,18 @@ export class WebSocketTransport implements Transport {
   updateCapabilities(capabilities?: readonly string[]) {
     this.supportsFocus = Array.isArray(capabilities) && capabilities.includes('attach-focus');
     this.closeTarget = Array.isArray(capabilities) && capabilities.includes('pane-close') ? async target => {
-      await apiRequest('close', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(target) });
+      try { await this.requestClose('close', target); }
+      catch (error) {
+        if (error instanceof GatewayError) throw error;
+        throw new GatewayError('herdr_close_failed');
+      }
     } : undefined;
+    this.closePrograms = this.closeTarget && capabilities?.includes('pane-close-programs') ? async target =>
+      (await (await this.requestClose('close/preview', target)).json()).programs : undefined;
+  }
+
+  private requestClose(path: string, target: CloseTarget) {
+    return apiRequest(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(target) });
   }
 
   async listPanes(): Promise<PaneInfo[]> { return (await apiRequest('panes')).json(); }

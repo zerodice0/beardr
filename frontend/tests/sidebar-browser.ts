@@ -190,25 +190,21 @@ export async function checkSidebar(browser: Browser, origin: string) {
     const panel = desktop.locator('#pane-panel');
     assert.equal(await panel.isVisible(), true);
     assert.equal(await desktop.locator('#pane-menu').isVisible(), false);
-    // Linked worktrees remain inside the parent surface; unrelated workspaces start a new one.
+    // The linked workspace and the unrelated workspace each merge with their only pane.
     const spaces = panel.locator('.host').first().locator(':scope > ul > .space');
     assert.equal(await spaces.count(), 2);
     const parent = spaces.first();
     const linked = parent.locator(':scope > .worktrees > .worktree');
-    assert.equal(await linked.locator('.ws-label').textContent(), 'linked');
-    assert.equal(await linked.evaluate(el => getComputedStyle(el).backgroundColor), 'rgba(0, 0, 0, 0)');
-    assert.notEqual(await parent.evaluate(el => getComputedStyle(el).backgroundColor), 'rgba(0, 0, 0, 0)');
-    const firstBox = (await parent.boundingBox())!;
-    const nextBox = (await spaces.last().boundingBox())!;
-    assert.equal(nextBox.y - firstBox.y - firstBox.height, 6);
-    const choice = linked.getByRole('button', { name: '🟪 Claude Code', exact: true });
-    const other = spaces.last().getByRole('button', { name: 'Codex 🟩', exact: true });
-    assert.equal(await choice.evaluate(el => getComputedStyle(el, '::before').content), 'none');
-    assert.equal(await other.evaluate(el => getComputedStyle(el, '::before').content), '""');
+    const choice = linked.getByRole('button', { name: 'linked', exact: true });
+    const other = spaces.last().getByRole('button', { name: 'other', exact: true });
+    assert.equal(await choice.locator('.choice-summary').textContent(), '🟪 Claude Code · 시험 47개 통과');
+    assert.equal(await choice.locator('.choice-summary svg').count(), 1);
+    assert.equal(await choice.evaluate(el => getComputedStyle(el, '::before').content), '""');
+    assert.equal(await other.evaluate(el => getComputedStyle(el, '::before').content), 'none');
     const box = (await choice.boundingBox())!;
-    const line = (await choice.locator('.choice-line').boundingBox())!;
-    assert.ok(box.height >= 44);
-    assert.equal(line.y - box.y, 6);
+    const glyph = (await choice.locator('.state-glyph').boundingBox())!;
+    assert.ok(box.height >= 42);
+    assert.ok(Math.abs(box.y + box.height / 2 - glyph.y - glyph.height / 2) < 1);
     await parent.getByRole('button', { name: '셸 터미널', exact: true }).focus();
     await desktop.keyboard.press('Tab');
     assert.equal(await choice.evaluate(el => el === document.activeElement && el.matches(':focus-visible')), true);

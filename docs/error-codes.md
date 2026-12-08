@@ -56,6 +56,8 @@ Serve 적용 뒤 HTTPS 확인만 실패했다면 QR이나 직접 입력 코드�
 | 404 `close_target_not_found` | pane이나 탭이 이미 사라졌습니다. 목록을 다시 읽으세요. |
 | 409 `close_target_changed` | 확인한 뒤 닫힐 대상이 바뀌었습니다. 목록을 다시 읽고 닫을 대상을 확인하세요. |
 | 409 `close_requires_herdr` | 요청한 범위 밖의 worktree까지 닫힐 수 있어 멈췄습니다. PC의 herdr에서 대상을 직접 확인하세요. |
+| 409 `close_confirmation_required` | herdr에서 별도로 확인해야 합니다. PC의 herdr에서 대상을 직접 확인하세요. |
+| 502 `close_snapshot_failed` | herdr 목록을 읽지 못해 닫기 요청을 보내지 않았습니다. |
 | 502 `herdr_close_failed` | herdr에서 닫기가 완료됐는지 확인하지 못했습니다. 목록을 다시 읽고 상태를 확인하세요. |
 
 ## 웹 페어링

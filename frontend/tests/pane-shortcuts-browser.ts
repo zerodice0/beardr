@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { Browser, CDPSession, Page } from 'playwright';
+import type { Locator, Browser, CDPSession, Page } from 'playwright';
 
 async function touchHeading(page: Page, cdp: CDPSession, dx = 0, hold = 0) {
   const { x, y, width, height } = (await page.locator('#pane-toggle').boundingBox())!;
@@ -11,6 +11,10 @@ async function touchHeading(page: Page, cdp: CDPSession, dx = 0, hold = 0) {
   if (hold) await page.waitForTimeout(hold);
   if (dx) await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ ...p, x: p.x + dx }] });
   await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+}
+
+function bindingsWorkspace(tree: Locator, host: string) {
+  return tree.locator('.host').filter({ hasText: host }).getByRole('button', { name: '키 설정', exact: true });
 }
 
 export async function checkPaneShortcuts(browser: Browser, origin: string) {
@@ -63,7 +67,7 @@ export async function checkPaneShortcuts(browser: Browser, origin: string) {
       document.getElementById(button.getAttribute('aria-describedby')!)?.textContent), 'lab / beardr');
     assert.equal(await recent.getByRole('button').count(), 2);
     await page.screenshot({ path: join(evidence, 'mobile-recent.png') });
-    await drawer.getByRole('button', { name: 'pi · 키 변경', exact: true }).tap();
+    await bindingsWorkspace(drawer.locator('#pane-tree'), 'review').tap();
     await title('pi · 키 변경');
     assert.equal(await chips.isVisible(), false);
     await touch(75);
@@ -128,8 +132,8 @@ async function checkUnavailableShortcuts(browser: Browser, origin: string) {
     const notice = drawer.locator('#pane-host-notice');
     const choice = (name: string) => tree.getByRole('button', { name, exact: true });
     const local = choice('셸 터미널');
-    const remote = choice('pi · 키 변경');
-    const unreachable = choice('pi · WSL');
+    const remote = bindingsWorkspace(tree, 'review');
+    const unreachable = bindingsWorkspace(tree, 'wsl');
     const chips = page.locator('#pane-chips');
     const recent = drawer.locator('#recent-panes');
     const attachLog = () => page.evaluate(() => window.shortcutFixture.attached);
@@ -153,7 +157,7 @@ async function checkUnavailableShortcuts(browser: Browser, origin: string) {
     await refresh('ready');
     await remote.and(enabled).waitFor();
     assert.equal(await notice.isVisible(), false);
-    assert.equal(await choice('pi · 빈 목록').count(), 0);
+    assert.equal(await bindingsWorkspace(tree, 'quiet').count(), 0);
     await refresh('limited');
     await Promise.all([local, remote, unreachable].map(button => button.and(disabled).waitFor()));
     assert.match(await reason(local), /로컬 herdr에 연결할 수 없음/);

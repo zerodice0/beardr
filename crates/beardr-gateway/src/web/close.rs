@@ -103,7 +103,9 @@ enum Refusal {
     Missing,
     Changed,
     Group,
-    Unavailable,
+    SnapshotUnavailable,
+    ConfirmationRequired,
+    OutcomeUnknown,
 }
 
 impl Refusal {
@@ -112,7 +114,9 @@ impl Refusal {
             Self::Missing => (StatusCode::NOT_FOUND, "close_target_not_found"),
             Self::Changed => (StatusCode::CONFLICT, "close_target_changed"),
             Self::Group => (StatusCode::CONFLICT, "close_requires_herdr"),
-            Self::Unavailable => (StatusCode::BAD_GATEWAY, "herdr_close_failed"),
+            Self::SnapshotUnavailable => (StatusCode::BAD_GATEWAY, "close_snapshot_failed"),
+            Self::ConfirmationRequired => (StatusCode::CONFLICT, "close_confirmation_required"),
+            Self::OutcomeUnknown => (StatusCode::BAD_GATEWAY, "herdr_close_failed"),
         };
         error(status, code)
     }
@@ -170,7 +174,7 @@ impl Snapshot<'_> {
             .tabs
             .iter()
             .find(|tab| tab.tab_id == tab_id)
-            .ok_or(Refusal::Unavailable)?;
+            .ok_or(Refusal::SnapshotUnavailable)?;
         if removes_tab
             && !self
                 .tabs
@@ -181,7 +185,7 @@ impl Snapshot<'_> {
                 .workspaces
                 .iter()
                 .find(|ws| ws.workspace_id == tab.workspace_id)
-                .ok_or(Refusal::Unavailable)?;
+                .ok_or(Refusal::SnapshotUnavailable)?;
             // A last pane/tab can implicitly close a whole workspace group, even when
             // herdr is configured not to ask for confirmation. Never request that here.
             if let Some(parent) = workspace
@@ -217,18 +221,56 @@ fn machine_error(err: MachineError) -> Response {
     error(status, err.code())
 }
 
-fn rpc_error(err: anyhow::Error) -> Response {
-    if let Some(machine) = err.downcast_ref::<MachineError>() {
-        return machine_error(*machine);
-    }
+fn close_rpc_error(err: anyhow::Error) -> Response {
     match err
         .downcast_ref::<HerdrRejected>()
         .map(|reply| reply.code.as_str())
     {
         Some("pane_not_found" | "tab_not_found") => Refusal::Missing.response(),
-        Some("confirmation_required") => Refusal::Group.response(),
-        _ => Refusal::Unavailable.response(),
+        Some("confirmation_required") => Refusal::ConfirmationRequired.response(),
+        _ => Refusal::OutcomeUnknown.response(),
     }
+}
+
+async fn programs(herdr: &Herdr, snapshot: &Snapshot<'_>, target: &Target) -> Value {
+    let terminals = target.terminals();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+    let mut names = serde_json::Map::new();
+    for pane in snapshot
+        .panes
+        .iter()
+        .filter(|pane| terminals.contains(&pane.terminal_id))
+        .take(16)
+    {
+        let Ok(reply) = tokio::time::timeout_at(
+            deadline,
+            herdr.rpc("pane.process_info", json!({"pane_id": pane.pane_id})),
+        )
+        .await
+        else {
+            break;
+        };
+        let Ok(reply) = reply else { continue };
+        let info = &reply["process_info"];
+        if info["pane_id"].as_str() != Some(pane.pane_id) {
+            continue;
+        }
+        let Some(processes) = info["foreground_processes"].as_array() else {
+            continue;
+        };
+        let mut foreground = processes.iter().map(|process| {
+            let name = process["name"].as_str()?;
+            crate::host::display_text(name.rsplit('/').next()?, 48)
+        });
+        if let Some(name) = foreground
+            .next()
+            .flatten()
+            .filter(|name| foreground.all(|other| other.as_ref() == Some(name)))
+        {
+            names.insert(pane.terminal_id.to_owned(), json!(name));
+        }
+    }
+    json!({"programs": names})
 }
 
 pub(super) async fn handle(
@@ -254,22 +296,40 @@ pub(super) async fn handle(
             Err(err) => return machine_error(err),
         }
     };
+    let preview = uri.path() == "/api/close/preview";
     // Serialize snapshot + close for all clients of this herdr connection.
-    let _guard = herdr.tab_focus.lock().await;
-    if let Err(failure) = app.check_access(&access) {
+    let _guard = if preview {
+        None
+    } else {
+        Some(herdr.tab_focus.lock().await)
+    };
+    if let Err(failure) = app.touch(&access) {
         return failure.response();
     }
     if *app.stop.borrow() {
-        return Refusal::Unavailable.response();
+        return Refusal::SnapshotUnavailable.response();
     }
     let reply = match herdr.rpc("session.snapshot", json!({})).await {
         Ok(reply) => reply,
-        Err(err) => return rpc_error(err),
+        Err(_) => return Refusal::SnapshotUnavailable.response(),
     };
     let Ok(snapshot) = Snapshot::deserialize(&reply["snapshot"]) else {
-        return Refusal::Unavailable.response();
+        return Refusal::SnapshotUnavailable.response();
     };
-    let (method, params) = match snapshot.verify(&target) {
+    let verified = snapshot.verify(&target);
+    if preview {
+        return match verified {
+            Ok(_) | Err(Refusal::Group) => {
+                let names = programs(&herdr, &snapshot, &target).await;
+                if let Err(failure) = app.check_access(&access) {
+                    return failure.response();
+                }
+                Json(names).into_response()
+            }
+            Err(reason) => reason.response(),
+        };
+    }
+    let (method, params) = match verified {
         Ok(rpc) => rpc,
         Err(reason) => return reason.response(),
     };
@@ -281,9 +341,9 @@ pub(super) async fn handle(
         }
     }
     if *app.stop.borrow() {
-        return Refusal::Unavailable.response();
+        return Refusal::SnapshotUnavailable.response();
     }
-    if let Err(failure) = app.touch(&access) {
+    if let Err(failure) = app.check_access(&access) {
         return failure.response();
     }
     // Once sent, a timeout cannot tell us whether herdr acted. Do not retry.
@@ -293,7 +353,7 @@ pub(super) async fn handle(
                 .remove_closed_panes(host, &herdr, &target.terminals());
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(err) => rpc_error(err),
+        Err(err) => close_rpc_error(err),
     }
 }
 

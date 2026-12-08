@@ -113,6 +113,7 @@ export type CloseTarget = { kind: 'pane'; hostId: string; paneId: string; termin
 export interface Transport {
   /** Defined only when the gateway advertises pane-close. No attachment is needed. */
   closeTarget?(target: CloseTarget): Promise<void>;
+  closePrograms?(target: CloseTarget): Promise<Record<string, string>>;
   listPanes(): Promise<PaneInfo[]>;
   listHosts?(): Promise<HostStatus[]>;
   attach(hostId: string, terminalId: string, cols: number, rows: number,

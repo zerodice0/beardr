@@ -32,9 +32,10 @@ function button(text: string, cls = '') {
   return node;
 }
 
-export function createPaneClose({ getPanes, close, beforeOpen, restoreFocus }: {
+export function createPaneClose({ getPanes, close, getPrograms, beforeOpen, restoreFocus }: {
   getPanes: () => PaneInfo[];
   close: (target: CloseTarget) => Promise<void>;
+  getPrograms: (target: CloseTarget) => Promise<Record<string, string>> | undefined;
   beforeOpen: () => void;
   restoreFocus: (trigger: HTMLElement) => void;
 }) {
@@ -74,6 +75,12 @@ export function createPaneClose({ getPanes, close, beforeOpen, restoreFocus }: {
     return [displayText(pane.host.label, 80) || pane.host.id, workspaceName(pane.workspace),
       ...(includeTab ? [tabLabel(pane)] : [])].join(' › ');
   }
+  function readPrograms(target: CloseTarget, update: (programs: Record<string, string>) => void) {
+    void getPrograms(target)?.then(programs => { if (programs) update(programs); }).catch(() => {});
+  }
+  function displayedProgram(pane: PaneInfo, programs: Record<string, string>) {
+    return program(pane) || (Object.hasOwn(programs, pane.terminalId) ? displayText(programs[pane.terminalId], 48) : '');
+  }
   function openConfirm(pane: PaneInfo, kind: CloseTarget['kind']) {
     const isTab = kind === 'tab';
     const panes = getPanes();
@@ -83,24 +90,41 @@ export function createPaneClose({ getPanes, close, beforeOpen, restoreFocus }: {
     title.id = 'pane-close-title';
     const targetInfo = element('div', '', 'close-target');
     targetInfo.append(element('b', isTab ? tabLabel(pane) : paneLabel(pane)), element('span', place(pane, !isTab)));
+    const warning = element('p');
+    warning.id = 'pane-close-warning';
+    const programRows: { pane: PaneInfo; name: HTMLElement }[] = [];
     if (isTab) {
       const list = element('ul');
       list.setAttribute('role', 'list');
       for (const member of members) {
         const item = element('li');
-        item.append(element('span', paneLabel(member)));
-        const name = program(member);
-        if (name) item.append(element('span', name, 'close-program'));
+        const name = element('span', '', 'close-program');
+        item.append(element('span', paneLabel(member)), name);
+        programRows.push({ pane: member, name });
         list.append(item);
       }
       targetInfo.append(list);
     }
-    const warning = element('p');
-    warning.id = 'pane-close-warning';
-    if (isTab) warning.append('이 탭의 ', element('strong', `pane ${members.length}개`), '가 모두 닫히고, 안에서 실행 중인 프로그램도 종료됩니다.');
-    else if (program(pane)) warning.append('이 pane에서 실행 중인 ', element('strong', program(pane)), ' 프로그램도 종료됩니다.');
-    else warning.textContent = '이 pane을 닫으면 안에서 실행 중인 프로그램도 종료됩니다.';
-    warning.append(element('span', '되돌릴 수 없습니다.', 'close-irreversible'));
+    function renderPrograms(programs: Record<string, string>) {
+      warning.replaceChildren();
+      if (isTab) {
+        const all = members.length === 1 ? '' : ' 모두';
+        warning.append('이 탭의 ', element('strong', `pane ${members.length}개`), `가${all} 닫히고, 안에서 실행 중인 프로그램도 종료됩니다.`);
+        for (const row of programRows) {
+          row.name.textContent = displayedProgram(row.pane, programs);
+          row.name.hidden = !row.name.textContent;
+        }
+      } else {
+        const name = displayedProgram(pane, programs);
+        if (name) warning.append('이 pane에서 실행 중인 ', element('strong', name), ' 프로그램도 종료됩니다.');
+        else warning.textContent = '이 pane을 닫으면 안에서 실행 중인 프로그램도 종료됩니다.';
+      }
+      warning.append(element('span', '되돌릴 수 없습니다.', 'close-irreversible'));
+    }
+    renderPrograms({});
+    if (members.some(member => !program(member))) readPrograms(target, programs => {
+      if (confirm.open && warning.isConnected) renderPrograms(programs);
+    });
     const cancel = button('취소');
     cancel.onclick = () => dismiss(confirm);
     const submit = button(isTab ? '탭 닫기' : 'pane 닫기', 'close-danger');
@@ -109,7 +133,7 @@ export function createPaneClose({ getPanes, close, beforeOpen, restoreFocus }: {
       sending = true;
       dismiss(confirm);
       void close(target).then(() => notice(isTab ? '탭을 닫았습니다.' : 'pane을 닫았습니다.'),
-        (error: unknown) => notice(`닫지 못했습니다. ${error instanceof Error ? error.message : ''}`.trim()))
+        (error: unknown) => notice(error instanceof Error ? error.message : '닫기 결과를 확인하지 못했습니다. 목록을 확인하세요.'))
         .finally(() => { sending = false; });
     };
     const actions = element('div', '', 'close-buttons');
@@ -132,11 +156,17 @@ export function createPaneClose({ getPanes, close, beforeOpen, restoreFocus }: {
         const name = element('b', paneLabel(current));
         name.id = 'pane-close-sheet-title';
         who.append(name, element('span', place(current, true)));
-        const action = (kind: CloseTarget['kind'], icon: string, label: string, detail: string) => {
+        const paneProgram = element('span', '', 'close-meta');
+        const showProgram = (programName: string) => { paneProgram.textContent = programName ? `${programName} 종료` : ''; };
+        showProgram(program(current));
+        if (!program(current)) readPrograms(confirmedTarget(current, 'pane', getPanes()), programs => {
+          if (sheet.open && paneProgram.isConnected) showProgram(displayedProgram(current, programs));
+        });
+        const action = (kind: CloseTarget['kind'], icon: string, label: string, detail: HTMLElement) => {
           const control = button('', 'close-action');
           const mark = element('span', icon, 'close-icon');
           mark.setAttribute('aria-hidden', 'true');
-          control.append(mark, element('span', label), element('span', detail, 'close-meta'));
+          control.append(mark, element('span', label), detail);
           control.onclick = () => {
             const newest = fresh(current);
             if (newest && (kind === 'pane' || sameTab(current, newest))) openConfirm(newest, kind);
@@ -149,8 +179,8 @@ export function createPaneClose({ getPanes, close, beforeOpen, restoreFocus }: {
         cancel.onclick = () => dismiss(sheet);
         const grab = element('div', '', 'close-grab');
         grab.setAttribute('aria-hidden', 'true');
-        sheet.replaceChildren(grab, who, action('pane', '×', 'pane 닫기', program(current) ? `${program(current)} 종료` : ''),
-          action('tab', '▣', '탭 닫기', `${tabLabel(current)} · pane ${count}개`), cancel);
+        sheet.replaceChildren(grab, who, action('pane', '×', 'pane 닫기', paneProgram),
+          action('tab', '▣', '탭 닫기', element('span', `${tabLabel(current)} · pane ${count}개`, 'close-meta')), cancel);
         sheet.showModal();
         cancel.focus();
       } else openConfirm(current, 'pane');

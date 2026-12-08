@@ -209,18 +209,19 @@ button:not(:disabled):hover { border-color: rgba(255, 255, 255, .24); }
 .empty-workspace { display: block; padding-inline: 8px; }
 .tab-row { display: block; min-height: 26px; padding-block: 4px; color: var(--dim); font-size: var(--text-meta); overflow-wrap: anywhere; }
 .pane-choice { border-color: transparent; background: transparent; color: var(--dim); }
-.pane-choice[aria-haspopup='dialog'] { touch-action: pan-y; user-select: none; }
+.pane-choice-closable { touch-action: pan-y; user-select: none; }
 .pane-choice:not(:disabled):hover { border-color: transparent; background: var(--key); }
 .pane-choice:disabled { opacity: .55; }
 .pane-choice[aria-current='true'] { background: var(--key); }
-.choice-line { display: flex; flex-direction: row-reverse; align-items: center; gap: 8px; min-width: 0; padding-inline-end: 3px; }
+.tree .pane-choice { padding-inline-end: 25px; }
+.choice-line { display: flex; min-width: 0; }
+.choice-line .state-glyph { position: absolute; inset-inline-end: 7px; inset-block-start: calc(50% - 5px); }
+:is(.space-meta, .choice-summary) svg { width: 11px; height: 11px; margin-inline-end: 4px; vertical-align: -.1em; fill: none; stroke: currentColor; stroke-width: 1.5; }
 .choice-line .state-glyph[data-state='terminal'] { color: var(--faint); }
 .choice-line .state-glyph[data-state='terminal'] svg { display: block; width: 100%; height: 100%; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
 .pane-choice:disabled .state-glyph[data-state='terminal'] { color: var(--dim); }
 .choice-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--glyph); }
-.pane-choice[aria-current='true'] .choice-name { font-weight: 650; }
 .choice-summary { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--faint); font-size: var(--text-meta); }
-.pane-choice:is([aria-current='true'], :not(:disabled):hover) .choice-summary { color: #809395; }
 /* herdr's agent colour, as a short tick at the row's edge. */
 .pane-choice[data-color]::after { content: ''; position: absolute; left: 0; top: 10px; bottom: 10px; width: 2px; border-radius: 1px; background: var(--tick); opacity: .85; }
 .pane-choice[data-color='red'] { --tick: #f7768e; }
@@ -392,7 +393,7 @@ input, select { min-height: 36px; padding: 6px 8px; width: 100%; min-width: 0; b
   .key-controls { --key-edge: 8px; }
 }
 @media (min-width: 1024px) {
-  .workbench { grid-template-columns: 264px minmax(0, 1fr); }
+  .workbench { grid-template-columns: 280px minmax(0, 1fr); }
   #pane-rail { grid-row: 1 / -1; grid-column: 1; min-height: 0; border-right: 1px solid var(--seam); }
   #pane-menu, #close-drawer { display: none; }
   #pane-rail :is(.space-row, .pane-choice) { min-height: 42px; }
@@ -402,6 +403,9 @@ input, select { min-height: 36px; padding: 6px 8px; width: 100%; min-width: 0; b
 }
 @media (hover: hover) {
   #keybar .keycap:not([aria-disabled='true']):hover, .scroll-keys:not([aria-disabled='true']):hover { color: var(--glyph); }
+}
+@media (min-width: 1024px) and (pointer: coarse) {
+  #pane-rail :is(.space-row, .pane-choice) { min-height: var(--touch); }
 }
 @media (min-width: 1024px) and (pointer: fine) {
   #keybar .keycap { min-width: 36px; }
@@ -429,7 +433,7 @@ input, select { min-height: 36px; padding: 6px 8px; width: 100%; min-width: 0; b
 .close-target ul { display: grid; gap: 4px; margin: 6px 0 0; padding: 8px 0 0; border-top: 1px solid var(--seam); list-style: none; }
 .close-target li { display: flex; justify-content: space-between; gap: 12px; font-size: var(--text-body); }
 .close-program { flex: none; color: var(--dim); font: var(--text-meta) var(--mono); }
-.pane-close-confirm p { margin: 14px 0 0; color: var(--dim); font-size: var(--text-body); text-wrap: pretty; }
+.pane-close-confirm p { margin: 14px 0 0; color: var(--dim); font-size: var(--text-body); text-wrap: pretty; word-break: keep-all; overflow-wrap: anywhere; }
 .pane-close-confirm strong { color: var(--glyph); font-weight: 600; }
 .close-irreversible { display: block; margin-top: 14px; color: var(--glyph); }
 .close-buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }

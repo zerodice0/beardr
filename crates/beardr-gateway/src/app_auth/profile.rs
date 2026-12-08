@@ -46,7 +46,7 @@ impl Route {
                 (Self::Read, &[], &[])
             }
             ("GET", "/api/keybindings") => (Self::Read, &["hostId", "path"], &["hostId"]),
-            ("POST", "/api/close") => (Self::Close, &[], &[]),
+            ("POST", "/api/close" | "/api/close/preview") => (Self::Close, &[], &[]),
             ("POST", "/api/pane/image") => (
                 Self::Image,
                 &["hostId", "terminalId", "kind"],

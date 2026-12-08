@@ -1006,8 +1006,28 @@ export async function start(transport: Transport, options: {
   };
   let treeVersion = '';
   const leadingColorSquare = /^[\u{1F7E5}-\u{1F7EB}\u2B1B\u2B1C]/u;
+  function worktreeDetail(label: string, worktree: boolean, cls: string) {
+    const detail = span(cls, label);
+    if (worktree) {
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      svg.setAttribute('viewBox', '0 0 16 16');
+      svg.setAttribute('aria-hidden', 'true');
+      const path = document.createElementNS(svg.namespaceURI, 'path');
+      path.setAttribute('d', 'M4.5 5.1v5.8m7-3.8c0 2.5-2.2 3-5.6 4');
+      svg.append(path);
+      for (const [x, y] of [[4.5, 3.5], [4.5, 12.5], [11.5, 5.5]]) {
+        const dot = document.createElementNS(svg.namespaceURI, 'circle');
+        dot.setAttribute('cx', String(x));
+        dot.setAttribute('cy', String(y));
+        dot.setAttribute('r', '1.6');
+        svg.append(dot);
+      }
+      detail.prepend(svg);
+    }
+    return detail;
+  }
   // State and summary describe the button without becoming part of its name.
-  function paneChoice(pane: PaneInfo, disabledReasonId: string | undefined, selected: string | undefined, depth: number, merged?: string) {
+  function paneChoice(pane: PaneInfo, disabledReasonId: string | undefined, selected: string | undefined, depth: number, merged?: string, worktree = false) {
     const li = document.createElement('li');
     const button = document.createElement('button');
     const key = paneKey(pane);
@@ -1021,8 +1041,9 @@ export async function start(transport: Transport, options: {
     const terminalName = terminal ? span('visually-hidden', '터미널') : undefined;
     if (terminalName) terminalName.id = `pane-kind-${ids}`;
     const stateName = state ? span('visually-hidden', statusNames[state]) : undefined;
-    const detailLine = merged ? [terminal?.name ?? label, summary || displayText(pane.agent, 48)].filter(Boolean).join(' · ') : summary;
-    const summaryLine = detailLine ? span('choice-summary', detailLine) : undefined;
+    const subtitle = summary || (terminal ? '셸' : displayText(pane.agent, 48));
+    const detailLine = merged ? [terminal?.name ?? label, subtitle].filter(Boolean).join(' · ') : subtitle;
+    const summaryLine = detailLine ? worktreeDetail(detailLine, worktree, 'choice-summary') : undefined;
     const line = document.createElement('span');
     line.className = 'choice-line';
     line.append(glyph(terminal ? 'terminal' : state), name, ...terminalName ? [terminalName] : [], ...stateName ? [stateName] : []);
@@ -1040,15 +1061,16 @@ export async function start(transport: Transport, options: {
     if (color && !leadingColorSquare.test(label)) button.dataset.color = color;
     button.setAttribute('aria-labelledby', terminalName ? `${name.id} ${terminalName.id}` : name.id);
     const descriptionIds = [...disabledReasonId ? [disabledReasonId] : [], ...details.map(detail => detail.id)];
-    if (descriptionIds.length) button.setAttribute('aria-describedby', descriptionIds.join(' '));
     button.disabled = disabledReasonId !== undefined;
     button.setAttribute('aria-current', String(selected === key));
     button.addEventListener('pointerdown', keepCompositionFocused);
     if (paneClose && transport.closeTarget && !button.disabled) {
-      button.setAttribute('aria-haspopup', 'dialog');
+      button.classList.add('pane-choice-closable');
+      descriptionIds.push('pane-close-help');
       button.setAttribute('aria-keyshortcuts', 'Shift+F10');
       bindPaneCloseGesture(button, () => paneClose.open(pane, button, true));
     }
+    if (descriptionIds.length) button.setAttribute('aria-describedby', descriptionIds.join(' '));
     button.addEventListener('click', () => choosePane(pane));
     paneButtons.set(key, button);
     li.append(button);
@@ -1114,18 +1136,19 @@ export async function start(transport: Transport, options: {
           spaces.append(space);
         }
         const depth = Number(workspace.indented);
+        const isWorktree = workspace.name.worktree?.isLinkedWorktree === true;
         const label = workspaceName(workspace.name);
         const lone = workspace.items.length === 1 ? workspace.items[0] : undefined;
         if (lone) {
-          space.append(...paneChoice(lone, disabledReasonId, selected, depth, label).childNodes);
+          space.append(...paneChoice(lone, disabledReasonId, selected, depth, label, isWorktree).childNodes);
           continue;
         }
         const tabs = [...groups(workspace.items, pane => pane.tab)];
         const row = document.createElement('div');
         row.className = 'space-row';
         treeDepth(row, depth);
-        row.append(span('ws-label', label), span('space-meta', tabs.length
-          ? `탭 ${tabs.length}개 · pane ${workspace.items.length}개` : '열 수 있는 pane 없음'));
+        row.append(span('ws-label', label), worktreeDetail(tabs.length
+          ? `탭 ${tabs.length}개 · pane ${workspace.items.length}개` : '열 수 있는 pane 없음', isWorktree, 'space-meta'));
         space.append(row);
         if (!tabs.length) continue;
         const list = document.createElement('ul');
@@ -1277,6 +1300,7 @@ export async function start(transport: Transport, options: {
   const paneClose = !options.demo ? createPaneClose({
     getPanes: () => transport.closeTarget ? panes.filter(pane => hostAllowsPane(pane.host.id, hosts)) : [],
     beforeOpen: discardComposition,
+    getPrograms: target => transport.closePrograms?.(target),
     restoreFocus(trigger) {
       (trigger.isConnected ? trigger : sidebarFallback()).focus({ preventScroll: true });
     },

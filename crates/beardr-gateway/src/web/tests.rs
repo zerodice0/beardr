@@ -1162,6 +1162,117 @@ fn close_snapshot(terminal: &str) -> Value {
 }
 
 #[tokio::test]
+async fn paired_web_device_can_preview_and_close_without_owner_or_admin() {
+    async fn json(response: Response, status: StatusCode) -> Value {
+        assert_eq!(response.status(), status);
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("herdr.sock");
+    let app = default_app(dir.path(), socket.clone());
+    let local = fake_local(&app.local.0).await;
+    let router = tailscale_test_router(app.clone());
+    let code = app.auth.lock().unwrap().issue(Instant::now());
+    let pair = router
+        .clone()
+        .oneshot(
+            req("POST", "/api/devices/pair", GUEST)
+                .header("origin", ORIGIN)
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"code":code}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pair.status(), StatusCode::NO_CONTENT);
+    let cookie = pair.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let request = |method, path, body: Body| {
+        router.clone().oneshot(
+            req(method, path, GUEST)
+                .header("origin", ORIGIN)
+                .header("content-type", "application/json")
+                .header("cookie", cookie)
+                .body(body)
+                .unwrap(),
+        )
+    };
+    let session = json(
+        request("GET", "/api/session", Body::empty()).await.unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(session["role"], "device");
+    assert_eq!(session["canManageDevices"], false);
+    assert!(session["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("pane-close-programs")));
+
+    let listener = UnixListener::bind(&socket).unwrap();
+    let rpc = tokio::spawn(async move {
+        let snapshot = rpc_expect(&listener, "session.snapshot", json!({})).await;
+        rpc_reply(snapshot, json!({"error":{"code":"unavailable"}})).await;
+        let snapshot = rpc_expect(&listener, "session.snapshot", json!({})).await;
+        rpc_reply(snapshot, close_snapshot("t1")).await;
+        let info = rpc_expect(&listener, "pane.process_info", json!({"pane_id":"w1:p1"})).await;
+        rpc_reply(
+            info,
+            json!({"result":{"process_info":{"pane_id":"w1:p1","foreground_processes":[
+                {"name":"/usr/bin/vim","argv":["do not expose"],"cwd":"do not expose"}
+            ]}}}),
+        )
+        .await;
+        for code in [Some("confirmation_required"), Some("unexpected"), None] {
+            let snapshot = rpc_expect(&listener, "session.snapshot", json!({})).await;
+            rpc_reply(snapshot, close_snapshot("t1")).await;
+            let close = rpc_expect(&listener, "pane.close", json!({"pane_id":"w1:p1"})).await;
+            rpc_reply(
+                close,
+                code.map_or_else(
+                    || json!({"result":{}}),
+                    |code| json!({"error":{"code":code}}),
+                ),
+            )
+            .await;
+        }
+    });
+    let payload =
+        || Body::from(r#"{"kind":"pane","hostId":"local","paneId":"w1:p1","terminalId":"t1"}"#);
+    let close = || request("POST", "/api/close", payload());
+    assert_eq!(
+        json(close().await.unwrap(), StatusCode::BAD_GATEWAY).await["error"]["code"],
+        "close_snapshot_failed"
+    );
+    assert_eq!(
+        json(
+            request("POST", "/api/close/preview", payload())
+                .await
+                .unwrap(),
+            StatusCode::OK
+        )
+        .await,
+        json!({"programs":{"t1":"vim"}})
+    );
+    assert_eq!(
+        json(close().await.unwrap(), StatusCode::CONFLICT).await["error"]["code"],
+        "close_confirmation_required"
+    );
+    assert_eq!(
+        json(close().await.unwrap(), StatusCode::BAD_GATEWAY).await["error"]["code"],
+        "herdr_close_failed"
+    );
+    assert_eq!(close().await.unwrap().status(), StatusCode::NO_CONTENT);
+    rpc.await.unwrap();
+    local.abort();
+}
+
+#[tokio::test]
 async fn close_checks_origin_permissions_remote_route_and_snapshot() {
     let dir = tempfile::tempdir().unwrap();
     let app = app(dir.path(), dir.path().join("not-local.sock"));

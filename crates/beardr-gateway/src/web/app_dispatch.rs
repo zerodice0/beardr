@@ -40,7 +40,9 @@ pub(super) async fn dispatch(State(app): State<Shared>, mut req: Request, next: 
     }
     let (access_required, origin_required) = match req.uri().path() {
         "/api/session" | "/api/panes" | "/api/hosts" | "/api/keybindings" => (true, false),
-        "/api/ws" | "/api/graphics" | "/api/pane/image" | "/api/close" => (true, true),
+        "/api/ws" | "/api/graphics" | "/api/pane/image" | "/api/close" | "/api/close/preview" => {
+            (true, true)
+        }
         _ => (false, false),
     };
     // Session also checks an explicitly marked web cookie when the owner

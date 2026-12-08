@@ -96,7 +96,7 @@ Serve·Proxy·LAN의 `PUT`, `GET`, `DELETE /api/app/v1/push-registration`에는 
 
 | 메서드·경로 | 요청과 성공 응답 |
 | --- | --- |
-| `GET /api/session` | `role`은 `owner`(자동 인증), `device`(페어링한 브라우저), `app_device`(서명 인증을 사용한 앱) 중 하나다. `device`와 `app_device`에는 `deviceId`가 포함된다. 웹 응답의 `ownerAutoAuth`와 `canManageDevices`는 각각 현재 설정과 기기 관리 권한을 나타내는 불리언 값이다. `canManageDevices`는 유효한 관리자 기기 쿠키가 있을 때만 `true`이며, `role`이 `owner`인 경우에도 같은 규칙을 적용한다. 인증에 성공한 모든 응답에는 지원 기능을 나타내는 최상위 문자열 배열 `capabilities`가 포함된다(예: `["attach-focus", "video-attach", "pane-close"]`). 배열이나 항목이 없으면 미지원으로 처리하고, 모르는 항목은 무시한다. 미인증은 401. |
+| `GET /api/session` | `role`은 `owner`(자동 인증), `device`(페어링한 브라우저), `app_device`(서명 인증을 사용한 앱) 중 하나다. `device`와 `app_device`에는 `deviceId`가 포함된다. 웹 응답의 `ownerAutoAuth`와 `canManageDevices`는 각각 현재 설정과 기기 관리 권한을 나타내는 불리언 값이다. `canManageDevices`는 유효한 관리자 기기 쿠키가 있을 때만 `true`이며, `role`이 `owner`인 경우에도 같은 규칙을 적용한다. 인증에 성공한 모든 응답에는 지원 기능을 나타내는 최상위 문자열 배열 `capabilities`가 포함된다(예: `["attach-focus", "video-attach", "pane-close", "pane-close-programs"]`). 배열이나 항목이 없으면 미지원으로 처리하고, 모르는 항목은 무시한다. 미인증은 401. |
 | `POST /api/devices/pair` | `{"secret":"<secret>","label":"Phone"}`(QR) 또는 `{"code":"012345","label":"Phone"}`(직접 입력). `label`은 선택이다. `secret`과 `code`를 모두 보내거나 둘 다 보내지 않으면 400 `invalid_pairing_credential`이다. 성공하면 204와 `Set-Cookie`를 반환한다. 무효인 QR 비밀은 401 `invalid_qr_secret`, 틀렸거나 만료된 직접 입력 코드는 401 `invalid_code`와 `error.attemptsRemaining`(0이면 새 코드 필요), 직접 입력 제한은 429 `rate_limited`와 `Retry-After`(초)로 응답한다. |
 | `GET /api/devices` | 관리자 표시가 있는 웹 기기만 사용한다. 소유자 자동 인증만으로는 목록이나 해지 API를 쓸 수 없다. `{"devices":[{"id":"…","label":"Phone","createdAt":1750000000,"admin":false,"kind":"app","path":"tailscale","lastUsedAt":1750000000}]}`. `kind`는 `web` 또는 `app`이며, 현재 `path`는 `tailscale`이다. 앱에는 관리자 표시를 붙일 수 없다. `createdAt`과 앱에만 있는 `lastUsedAt`은 Unix 초다. |
 | `DELETE /api/devices/{id}` | 목록과 같은 권한이 필요하다. 성공 204, 없는 기기 404. 호스트 CLI의 `devices list`와 `devices revoke <기기 ID>`로도 관리할 수 있다. |
@@ -116,8 +116,15 @@ Serve·Proxy·LAN의 `PUT`, `GET`, `DELETE /api/app/v1/push-registration`에는 
 - 탭: `{"kind":"tab","hostId":"ssh:0123456789abcdef0123456789abcdef","tabId":"w1:t1","terminalIds":["term-1","term-2"]}`. `terminalIds`에는 사용자가 확인한 모든 pane의 `terminalId`를 중복 없이 넣는다. 순서는 상관없다.
 - 입력이 허용되는 소유자, 페어링한 브라우저 및 앱 기기가 요청할 수 있다. 관리자 권한이나 attach 입력 토큰은 요구하지 않는다. 원격 호스트는 입력과 같은 공유 정책과 현재 연결 경로(`ssh:<profile-id>`)를 사용한다. 저장 머신을 공유한다는 것은 이 게이트웨이에서 입력할 수 있는 기기에 해당 머신의 닫기도 허용한다는 뜻이다.
 - 게이트웨이는 대상 호스트의 최신 `session.snapshot`에서 pane의 ID와 터미널 ID가 일치하는지, 또는 탭의 현재 터미널 ID 집합이 확인 당시와 같은지 대조한다. ID가 재사용되거나 탭에 pane이 추가·제거·이동되어 대상이 바뀌면 닫지 않는다. 대조를 통과하면 `pane.close`(`pane_id`) 또는 `tab.close`(`tab_id`)를 호출한다. herdr 0.9.5는 조건부 닫기 RPC를 제공하지 않으므로 게이트웨이 밖에서 스냅샷 조회와 닫기 RPC 사이에 발생한 변경은 원자적으로 막을 수 없다.
-- 요청이 잘못되면 400 `invalid_close_target`, 대상이 이미 없으면 404 `close_target_not_found`, 확인한 대상과 달라졌으면 409 `close_target_changed`를 반환한다. 요청한 범위를 넘어 worktree 그룹까지 닫힐 수 있는 경우에는 409 `close_requires_herdr`를 반환한다. herdr 조회나 닫기에 실패하면 502 `herdr_close_failed`를 반환한다. 원격 머신 오류는 기존 머신 오류를 쓴다. 실패한 닫기는 자동으로 재시도하지 않는다. 클라이언트는 목록을 다시 읽고, 대상이 달라졌다면 새로 확인한다.
-- 확인 화면에 표시할 프로그램 이름은 `PaneInfo.agent`를 우선 사용한다. 셸 제목은 pane이 정할 수 있으며 실제 전경 프로세스의 이름이 아니다. 알 수 없는 경우에는 특정 프로그램 이름을 단정하지 않는다.
+- 요청이 잘못되면 400 `invalid_close_target`, 대상이 이미 없으면 404 `close_target_not_found`, 확인한 대상과 달라졌으면 409 `close_target_changed`를 반환한다. 요청한 범위를 넘어 worktree 그룹까지 닫힐 수 있는 경우에는 409 `close_requires_herdr`를 반환한다. herdr가 별도 확인을 요구하면 409 `close_confirmation_required`를 반환한다. 스냅샷을 읽지 못해 닫기 RPC를 보내지 않은 경우는 502 `close_snapshot_failed`로, 닫기 결과를 확인할 수 없는 경우는 기존 502 `herdr_close_failed`로 구분한다. 닫기 요청을 보내기 전의 원격 연결 오류는 기존 머신 오류를 쓴다. 실패한 닫기는 자동으로 재시도하지 않는다. 클라이언트는 목록을 다시 읽고, 대상이 달라졌다면 새로 확인한다.
+
+#### 닫기 화면에 표시할 프로그램 이름
+
+`pane-close-programs` capability가 있으면 `POST /api/close/preview`로 전경 프로그램 이름을 조회할 수 있다. 닫기와 같은 JSON 본문·인증·Origin 규칙을 적용한다. 앱은 `/api/close/preview` 경로를 서명한다. 이 요청은 pane이나 탭을 닫지 않는다.
+
+- 대상 ID와 탭의 pane 구성을 스냅샷과 대조한 뒤 herdr의 `pane.process_info`를 호출한다. 응답은 200 `{"programs":{"term-1":"bash","term-2":"vim"}}`이며 키는 요청에서 확인한 `terminalId`다.
+- 최대 16개 pane을 조회하며 프로그램 조회 시간은 총 1.5초로 제한한다. 이름이 하나로 확인되지 않거나 읽을 수 없으면 그 pane을 생략한다. 인자, 명령줄, 경로, PID는 반환하지 않는다. 이름은 조회 시점의 참고 정보이며 닫기 직전에 바뀔 수 있다.
+- 클라이언트는 `PaneInfo.agent`를 우선 표시하고 이름을 알 수 없으면 프로그램 이름 없이 안내한다. capability가 없는 기존 게이트웨이에는 조회하지 않는다. 닫기 API의 성공 응답과 요청 형식은 그대로다.
 
 ### 이미지·영상 첨부
 

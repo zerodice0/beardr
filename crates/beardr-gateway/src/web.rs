@@ -633,6 +633,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/devices/{id}", delete(revoke))
         .route("/api/panes", get(panes))
         .route("/api/close", post(close::handle))
+        .route("/api/close/preview", post(close::handle))
         .route("/api/hosts", get(hosts))
         .route("/api/machines", get(machine_list))
         .route("/api/machines/refresh", post(machine_refresh))
@@ -772,7 +773,12 @@ async fn headers(req: axum::extract::Request, next: Next) -> Response {
 }
 
 /// Optional gateway features that clients may rely on. Unknown entries are ignored by clients.
-const CAPABILITIES: &[&str] = &["attach-focus", "video-attach", "pane-close"];
+const CAPABILITIES: &[&str] = &[
+    "attach-focus",
+    "video-attach",
+    "pane-close",
+    "pane-close-programs",
+];
 
 async fn session(
     State(app): State<Shared>,

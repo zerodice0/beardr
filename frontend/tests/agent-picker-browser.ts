@@ -82,7 +82,7 @@ export async function checkAgentPicker(browser: Browser, origin: string) {
       await connection.waitFor();
       assert.deepEqual(await page.evaluate(() => Reflect.get(window, 'attached')), { host: 'review', terminal: 'vt-p1' });
       assert.equal(await page.locator('#pane-title').textContent(), 'pi · 키 변경');
-      assert.equal(await page.locator('.pane-choice[aria-current="true"] .choice-name').textContent(), 'pi · 키 변경');
+      assert.equal(await page.locator('.pane-choice[aria-current="true"] .choice-name').textContent(), '키 설정');
     } finally { await page.close(); }
   }
   console.log('Agent picker: desktop/mobile entry, keyboard dismissal, both sorts, intersecting filters and exact same-ID remote selection');

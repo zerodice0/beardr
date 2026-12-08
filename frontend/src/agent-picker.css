@@ -3,8 +3,8 @@
   min-height: var(--touch);
   margin: 0 max(8px, env(safe-area-inset-right)) 0 max(8px, env(safe-area-inset-left));
   padding-inline: 8px;
-  border-color: transparent;
-  background: transparent;
+  border-color: var(--seam-strong);
+  background: var(--lift);
   text-align: start;
 }
 #open-agent-picker:hover { background: var(--key); }

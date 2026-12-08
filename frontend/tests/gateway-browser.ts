@@ -734,6 +734,7 @@ await withGateway(evidence, async ({ origin, issueCode, issueQr, revokeQr, issue
       await scrollInput.press('Enter');
       await until(() => deviceFrames.output(outputAt).includes(marker), `Fixture output missing: ${marker}`);
     }
+    const beforeDpadOutput = deviceFrames.received.length;
     await runScrollFixture('beardr-dpad', 'DPAD_CAPTURE_READY');
     const pad = mobile.locator('#keybar').getByRole('button', { name: '방향키', exact: true });
     await pad.scrollIntoViewIfNeeded();
@@ -757,6 +758,9 @@ await withGateway(evidence, async ({ origin, issueCode, issueQr, revokeQr, issue
     await until(() => stat(padInput).then(() => true, () => false), 'The isolated pane did not capture the pad input');
     assert.deepEqual(await readFile(padInput), Buffer.from('\x1b[D\x1b\t\r'));
     console.log('Directional pad: isolated pane received Left, Esc, Tab and Enter bytes');
+    // The capture file is written before the child exits and Bash resumes reading input.
+    await until(() => /DPAD_CAPTURE_READY[\s\S]*BEARDR_READY\$/.test(deviceFrames.output(beforeDpadOutput)),
+      'Shell prompt missing after the directional pad fixture');
     await runScrollFixture('beardr-history', 'SCROLLBACK_FIXTURE_READY');
     const screen = mobile.locator('#terminal canvas');
     const livePixels = await screen.screenshot();
