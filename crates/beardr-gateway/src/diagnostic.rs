@@ -505,7 +505,7 @@ pub(crate) async fn doctor_with(
             checks.failed = true;
             writeln!(checks.output, "{line}").unwrap();
         }
-        let cli = match crate::serve_cli::Cli::select(serve) {
+        let cli = match crate::serve_cli::Cli::select_for_setup(serve, state.as_deref()) {
             Ok(cli) => cli,
             Err(error) => {
                 checks.report::<()>("tailscale_cli", Err(error), TS_CLI);

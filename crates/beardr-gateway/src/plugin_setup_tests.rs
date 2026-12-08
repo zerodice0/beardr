@@ -252,9 +252,10 @@ async fn auto_open_explains_unconfigured_routes_but_skips_the_current_route() {
         local: LocalApi(dir.path().join("local.sock")),
         port: None,
     };
-    assert!(should_auto_open(&serve, &backend).await.unwrap()); // Missing LocalAPI.
+    let cli = || crate::serve_cli::Cli::select_for_setup(&serve, backend.parent());
+    assert!(should_auto_open(&serve, &backend, cli()).await.unwrap()); // Missing LocalAPI.
     drop(UnixListener::bind(&serve.local.0).unwrap()); // Stopped daemon left its socket.
-    assert!(should_auto_open(&serve, &backend).await.unwrap());
+    assert!(should_auto_open(&serve, &backend, cli()).await.unwrap());
     fs::remove_file(&serve.local.0).unwrap();
     let old = configure_free_port(
         Value::Null,
@@ -289,7 +290,7 @@ async fn auto_open_explains_unconfigured_routes_but_skips_the_current_route() {
             );
         let task = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
         assert_eq!(
-            should_auto_open(&serve, &backend).await.unwrap(),
+            should_auto_open(&serve, &backend, cli()).await.unwrap(),
             should_open
         );
         task.abort();

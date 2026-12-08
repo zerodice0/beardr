@@ -120,6 +120,25 @@ impl Cli {
         Self::select_from(config, paths.chain(std::iter::once(bundle)))
     }
 
+    pub fn select_for_setup(
+        config: &ServeAddressConfig,
+        state: Option<&Path>,
+    ) -> Result<Option<Self>> {
+        Self::fallback_without_saved(Self::select(config), state)
+    }
+
+    fn fallback_without_saved(
+        selection: Result<Option<Self>>,
+        state: Option<&Path>,
+    ) -> Result<Option<Self>> {
+        // Without a saved CLI listener, let the existing LocalAPI checks
+        // explain how to install or start Tailscale. Never run an untrusted CLI.
+        match selection {
+            Err(_) if !state.is_some_and(has_saved_setting) => Ok(None),
+            other => other,
+        }
+    }
+
     fn select_from(
         config: &ServeAddressConfig,
         paths: impl IntoIterator<Item = PathBuf>,
@@ -756,6 +775,44 @@ esac
             .unwrap()
             .to_string()
             .contains("No trusted"));
+    }
+
+    #[tokio::test]
+    async fn serve_cli_unavailable_on_first_setup_uses_localapi_install_flow() {
+        let fake = Fake::new();
+        let state = fake.dir.path();
+        let backend = state.join("http.sock");
+        let mut config = ServeAddressConfig::load(&|_| None).unwrap();
+        config.local.0 = state.join("missing.sock");
+        fs::set_permissions(&fake.cli.0, fs::Permissions::from_mode(0o702)).unwrap();
+        let detect = |paths: Vec<PathBuf>| {
+            Cli::fallback_without_saved(Cli::select_from(&config, paths), Some(state))
+        };
+        for candidates in [vec![], vec![fake.cli.0.clone()]] {
+            let selection = detect(candidates);
+            assert!(matches!(&selection, Ok(None)));
+            assert!(plugin::should_auto_open(&config, &backend, selection)
+                .await
+                .unwrap());
+        }
+        save(
+            state,
+            &Setup {
+                origin: format!("https://{HOST}"),
+                backend: 12345,
+            },
+        )
+        .unwrap();
+        let selection = detect(vec![]);
+        assert!(selection
+            .as_ref()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("No trusted"));
+        assert!(!plugin::should_auto_open(&config, &backend, selection)
+            .await
+            .unwrap());
     }
 
     #[test]

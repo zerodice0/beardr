@@ -186,6 +186,12 @@ async fn installed_gateway_diagnoses_bundled_assets_and_hints_at_the_active_path
         report.lines().any(|line| line == "frontend_build: ok"),
         "{report}"
     );
+    assert!(
+        report
+            .lines()
+            .any(|line| line.starts_with("tailscale_localapi: tailscale_not_installed:")),
+        "{report}"
+    );
     fs::remove_file(dist.join("index.html")).unwrap();
     let report = doctor().await;
     let line = report

@@ -395,7 +395,8 @@ pub async fn auto_phone_setup() -> Result<()> {
         return Ok(());
     }
     let (serve, backend) = startup_address_config()?;
-    if !should_auto_open(&serve, &backend).await? {
+    let cli = crate::serve_cli::Cli::select_for_setup(&serve, backend.parent());
+    if !should_auto_open(&serve, &backend, cli).await? {
         return Ok(());
     }
     let mut command = tokio::process::Command::from(phone_open_command()?);
@@ -777,8 +778,12 @@ fn has_current_https_route(cfg: &Value, target: &str) -> Result<bool> {
     Ok(false)
 }
 
-async fn should_auto_open(serve: &ServeAddressConfig, backend: &Path) -> Result<bool> {
-    match crate::serve_cli::Cli::select(serve) {
+pub(crate) async fn should_auto_open(
+    serve: &ServeAddressConfig,
+    backend: &Path,
+    cli: Result<Option<crate::serve_cli::Cli>>,
+) -> Result<bool> {
+    match cli {
         // A failed CLI lookup is not proof that Phone setup is needed.
         Ok(Some(cli)) => {
             return Ok(matches!(
@@ -841,7 +846,7 @@ pub async fn configured_url(
 }
 
 pub async fn lookup_listener(serve: &ServeAddressConfig, backend: &Path) -> Result<Option<String>> {
-    if let Some(cli) = crate::serve_cli::Cli::select(serve)? {
+    if let Some(cli) = crate::serve_cli::Cli::select_for_setup(serve, backend.parent())? {
         // Bound the CLI status/Serve lookup separately from the Unix deadline.
         return cli
             .configured(backend.parent().context(STATE)?, serve.port)
@@ -1294,7 +1299,7 @@ async fn phone_with_io(
         }
     }
     let serve = &config.serve;
-    if let Some(cli) = crate::serve_cli::Cli::select(serve)? {
+    if let Some(cli) = crate::serve_cli::Cli::select_for_setup(serve, Some(&config.state))? {
         let plan = cli.plan(&config.state, serve.port).await?;
         ensure!(config.dist.join("index.html").is_file(), FRONTEND);
         plan.endpoint.check_ips(true)?;
