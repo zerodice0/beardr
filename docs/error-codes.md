@@ -48,6 +48,16 @@
 
 Serve 적용 뒤 HTTPS 확인만 실패했다면 QR이나 직접 입력 코드는 발급하지 않지만, Tailscale에 적용된 Serve 설정은 그대로 남습니다. 수정한 뒤 [PC의 herdr에서 **beardr: Phone setup**을 다시 열면](../README.md#phone-setup을-여는-방법) 기존 경로를 먼저 검사합니다. 추가한 리스너를 지우려면 `tailscale serve status`로 대상을 확인한 다음 해당 포트에만 `tailscale serve --https=<포트> off`를 실행하세요. 다른 리스너까지 지우는 `reset`은 실행하지 마세요.
 
+## pane과 탭 닫기
+
+| HTTP 상태·코드 | 뜻과 해결 방법 |
+| --- | --- |
+| 400 `invalid_close_target` | 닫기 요청의 형식 또는 대상 ID가 올바르지 않습니다. 목록을 다시 읽고 대상을 선택하세요. |
+| 404 `close_target_not_found` | pane이나 탭이 이미 사라졌습니다. 목록을 다시 읽으세요. |
+| 409 `close_target_changed` | 확인한 뒤 닫힐 대상이 바뀌었습니다. 목록을 다시 읽고 닫을 대상을 확인하세요. |
+| 409 `close_requires_herdr` | 요청한 범위 밖의 worktree까지 닫힐 수 있어 멈췄습니다. PC의 herdr에서 대상을 직접 확인하세요. |
+| 502 `herdr_close_failed` | herdr에서 닫기가 완료됐는지 확인하지 못했습니다. 목록을 다시 읽고 상태를 확인하세요. |
+
 ## 웹 페어링
 
 | HTTP 상태·코드 | 뜻과 해결 방법 |
