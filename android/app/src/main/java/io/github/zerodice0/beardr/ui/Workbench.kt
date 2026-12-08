@@ -52,8 +52,6 @@ import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.CustomAccessibilityAction
-import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -74,6 +72,8 @@ import kotlinx.coroutines.launch
 
 private val stateNames = mapOf("blocked" to "응답 필요", "done" to "미확인 완료", "working" to "작업 중", "idle" to "대기", "unknown" to "상태 알 수 없음")
 private val stateColors = mapOf("working" to Ink.amber, "blocked" to Ink.coral, "done" to Ink.mint)
+private val ticks = mapOf("red" to 0xFFF7768E, "orange" to 0xFFFF9E64, "yellow" to 0xFFE0AF68, "green" to 0xFF9ECE6A,
+    "blue" to 0xFF7AA2F7, "purple" to 0xFFBB9AF7, "cyan" to 0xFF7DCFFF, "magenta" to 0xFFFF7AC6)
 private val invisible = Regex("[\\u200b\\u200e\\u200f\\u061c\\ufeff\\u202a-\\u202e\\u2066-\\u2069]")
 private val spaces = Regex("[\\p{Cc}\\s]+")
 internal fun display(value: String, limit: Int = 80): String {
@@ -142,7 +142,7 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
     drawer: Boolean, picking: Boolean, toggleDrawer: () -> Unit, closeDrawer: () -> Unit, openAgents: () -> Unit,
     closeAgents: () -> Unit, choose: (Pane) -> Unit, settings: (() -> Unit)?, notice: @Composable () -> Unit,
     bindings: PiBindings, covered: Boolean, images: ImageAttachment = NoImageAttachment, exitDemo: (() -> Unit)? = null,
-    closePane: ((CloseTarget) -> Unit)? = null) {
+    closePane: ((CloseTarget) -> Unit)? = null, closePreview: ClosePreview? = null) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val rail = maxWidth >= 840.dp
         val wide = maxWidth >= 600.dp
@@ -190,12 +190,12 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
         }
         Row(Modifier.fillMaxSize()) {
             if (rail) {
-                Panel(280.dp, current, panes, choose, openAgents, settings, demo = exitDemo != null, openClose = openClose)
+                Panel(280.dp, current, recent, panes, choose, openAgents, settings, demo = exitDemo != null, openClose = openClose)
                 Box(Modifier.fillMaxHeight().width(1.dp).background(Ink.seam))
             }
             Column(Modifier.weight(1f).fillMaxHeight()) {
                 Header(current, recent, siblings, !rail, toggleDrawer, choose, exitDemo)
-                if (current != null && (siblings.size > 1 || (siblings.isNotEmpty() && closePane != null))) {
+                if (current != null && siblings.size > 1) {
                     ChipStrip(siblings, current, choose,
                         closePane?.let { { target ->
                             terminal.input.closeEditor()
@@ -285,7 +285,7 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
             Box(Modifier.fillMaxSize().background(Ink.curtain).clickable(remember { MutableInteractionSource() }, null,
                 onClickLabel = "pane 목록 닫기", onClick = closeDrawer))
             Row {
-                Panel(drawerWidth, current, panes, choose, openAgents, settings, closeDrawer, demo = exitDemo != null,
+                Panel(drawerWidth, current, recent, panes, choose, openAgents, settings, closeDrawer, demo = exitDemo != null,
                     openClose = openClose, notice = notice)
                 Box(Modifier.fillMaxHeight().width(1.dp).background(Ink.edge))
             }
@@ -293,13 +293,13 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
         if (picking) AgentPicker(panes, current, choose, closeAgents)
         val sheetTarget = sheet?.let { closeTarget(CloseKind.PANE, it, panes) }
         if (!covered && closePane != null && sheetTarget != null) {
-            PaneCloseSheet(sheetTarget, closeTarget(CloseKind.TAB, sheetTarget.pane, panes), { sheet = null }) {
+            PaneCloseSheet(sheetTarget, closeTarget(CloseKind.TAB, sheetTarget.pane, panes), closePreview, { sheet = null }) {
                 sheet = null
                 confirm = it
             }
         }
         if (!covered && closePane != null) confirm?.let { target ->
-            PaneCloseDialog(target, { confirm = null }) {
+            PaneCloseDialog(target, closePreview, { confirm = null }) {
                 confirm = null
                 closePane(target)
             }
@@ -589,7 +589,7 @@ private fun Modifier.workbenchTopInset(): Modifier = windowInsetsPadding(
 )
 
 @Composable
-private fun Panel(width: Dp, selected: Pane?, panes: List<Pane>, choose: (Pane) -> Unit,
+private fun Panel(width: Dp, selected: Pane?, recent: Pane?, panes: List<Pane>, choose: (Pane) -> Unit,
     openAgents: () -> Unit, settings: (() -> Unit)?, close: (() -> Unit)? = null, demo: Boolean = false,
     openClose: ((Pane) -> Unit)? = null, notice: @Composable () -> Unit = {}) {
     Column(Modifier.width(width).fillMaxHeight().background(Ink.bezel)
@@ -610,10 +610,14 @@ private fun Panel(width: Dp, selected: Pane?, panes: List<Pane>, choose: (Pane) 
                 Copy("에이전트 선택", size = 12, weight = Strong)
             }
         }
-        Copy("pane 목록", Modifier.padding(start = 16.dp, top = 10.dp, bottom = 4.dp), size = 12, color = Ink.dim, weight = Strong)
         Box(Modifier.padding(horizontal = 16.dp)) { notice() }
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState())
             .padding(start = 8.dp, end = 8.dp, top = 3.dp, bottom = 8.dp)) {
+            if (recent != null) {
+                Copy("최근 pane", Modifier.padding(start = 8.dp, top = 8.dp), size = 12, color = Ink.dim, weight = FontWeight.SemiBold)
+                TreePaneRow(recent, selected, choose, openClose, 0, recent.drawerName, recent.place)
+                Seam()
+            }
             if (panes.isEmpty()) Copy("열 수 있는 pane 없음", Modifier.padding(8.dp), color = Ink.dim)
             panes.groupBy { it.host }.values.forEach { machine ->
                 val host = machine.first()
@@ -671,7 +675,7 @@ private fun Panel(width: Dp, selected: Pane?, panes: List<Pane>, choose: (Pane) 
 private fun TreeHeading(title: String, subtitle: String, depth: Int, caption: Boolean = false) {
     Column(Modifier.fillMaxWidth().treeBranch(depth, if (caption) 2.dp else 4.dp)
         .heightIn(min = if (caption) 26.dp else 48.dp).padding(end = 24.dp), verticalArrangement = Arrangement.Center) {
-        Copy(title, size = if (caption) 12 else 14, color = if (caption) Ink.dim else Ink.glyph, weight = Strong, lines = 1)
+        Copy(title, size = if (caption) 12 else 14, color = if (caption) Ink.dim else Ink.glyph, lines = 1)
         if (subtitle.isNotEmpty()) Copy(subtitle, size = 12, color = Ink.faint, lines = 1)
     }
 }
@@ -691,15 +695,18 @@ private fun TreePaneRow(p: Pane, current: Pane?, choose: (Pane) -> Unit, openClo
     val active = p.identity == current?.identity
     val shape = RoundedCornerShape(6.dp)
     val close = openClose?.takeIf { p.selectable }?.let { { it(p) } }
-    Tap(Modifier.fillMaxWidth().clip(shape).alpha(if (p.selectable) 1f else .55f).semantics {
-        selected = active
-        if (close != null) customActions = listOf(CustomAccessibilityAction("닫기 메뉴 열기") { close(); true })
-    }, enabled = p.selectable, onClick = { choose(p) }, onLongClick = close) { pressed ->
+    Tap(Modifier.fillMaxWidth().clip(shape).alpha(if (p.selectable) 1f else .55f).semantics { selected = active },
+        enabled = p.selectable, onClick = { choose(p) }, onLongClick = close, onLongClickLabel = "닫기 메뉴 열기") { pressed ->
         val shade = if (pressed) Ink.keyPressed else if (active) Ink.key else Color.Transparent
-        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).background(shade, shape).treeBranch(depth, 4.dp)
-            .padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).background(shade, shape).drawBehind {
+            ticks[p.color]?.let { tick ->
+                val inset = 10.dp.toPx()
+                drawRoundRect(Color(tick).copy(alpha = .85f), Offset(0f, inset),
+                    size.copy(width = 2.dp.toPx(), height = size.height - 2 * inset), CornerRadius(1.dp.toPx()))
+            }
+        }.treeBranch(depth, 4.dp).padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f).padding(vertical = 5.dp)) {
-                Copy(label, size = if (merged) 14 else 13, weight = if (active) Strong else FontWeight.Normal, lines = 1)
+                Copy(label, size = if (merged) 14 else 13, lines = 1)
                 if (secondary.isNotBlank()) Copy(secondary, size = 12, color = Ink.dim, lines = 1)
             }
             Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) { StateGlyph(p.state) }

@@ -17,21 +17,37 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.isTraversalGroup
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.text
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.WindowCompat
 import io.github.zerodice0.beardr.connection.Pane
+import kotlinx.coroutines.CancellationException
 
-internal val Pane.program get() = display(agent).ifEmpty { "프로그램" }
+internal val Pane.program get() = programName(emptyMap())
+internal fun Pane.programName(programs: Map<String, String>) = display(agent).ifEmpty {
+    display(programs[terminal].orEmpty(), limit = 48).ifEmpty { "프로그램" }
+}
+
+internal typealias ClosePreview = suspend (Pane, List<String>?) -> Map<String, String>
+
+// Android can break between Hangul syllables. Keep warning words intact on older releases too.
+private const val WordJoiner = "\u2060"
+private val betweenHangulSyllables = Regex("(?<=[가-힣])(?=[가-힣])")
+internal fun keepKoreanWordsTogether(text: String): String = text.replace(betweenHangulSyllables, WordJoiner)
 
 internal enum class CloseKind(val action: String, val title: String) {
     PANE("pane 닫기", "pane을 닫을까요?"),
@@ -43,10 +59,13 @@ internal data class CloseTarget(val kind: CloseKind, val pane: Pane, val members
     val path get() = listOf(display(pane.machine), pane.place, if (kind == CloseKind.PANE) pane.tabName else "")
         .filter(String::isNotBlank).joinToString(" › ")
     val warningPrefix get() = if (kind == CloseKind.TAB) "이 탭의 " else "이 pane에서 실행 중인 "
-    val warningEmphasis get() = if (kind == CloseKind.TAB) "pane ${members.size}개" else pane.program
-    val warningSuffix get() = if (kind == CloseKind.TAB) "가 모두 닫히고, 안에서 실행 중인 프로그램도 종료됩니다."
-        else "도 함께 종료됩니다."
-    val warning get() = warningPrefix + warningEmphasis + warningSuffix
+    fun warningEmphasis(programs: Map<String, String>) = if (kind == CloseKind.TAB) "pane ${members.size}개" else pane.programName(programs)
+    val warningSuffix get() = when {
+        kind == CloseKind.PANE -> "도 함께 종료됩니다."
+        members.size == 1 -> "가 닫히고, 안에서 실행 중인 프로그램도 종료됩니다."
+        else -> "가 모두 닫히고, 안에서 실행 중인 프로그램도 종료됩니다."
+    }
+    fun warning(programs: Map<String, String> = emptyMap()) = warningPrefix + warningEmphasis(programs) + warningSuffix
 }
 
 internal fun closeTarget(kind: CloseKind, pane: Pane, panes: List<Pane>): CloseTarget? {
@@ -61,9 +80,31 @@ private fun CloseTarget.matches(other: CloseTarget): Boolean = pane.tabId == oth
 
 internal fun CloseTarget.stillMatches(panes: List<Pane>): Boolean = closeTarget(kind, pane, panes)?.let(::matches) == true
 
+@Composable
+private fun closePrograms(target: CloseTarget, preview: ClosePreview?): Map<String, String> {
+    val terminals = if (target.kind == CloseKind.TAB) target.members.map { it.terminal }.distinct().sorted() else null
+    val subject = if (terminals == null) target.pane.id else target.pane.tabId
+    val key = Triple(target.pane.identity, subject, terminals)
+    val load = preview?.takeIf { target.members.any { display(it.agent).isEmpty() } }
+    // Reset between targets, but do not redo a lookup when the pane poll only changes status or summary.
+    var programs by remember(key, load) { mutableStateOf(emptyMap<String, String>()) }
+    LaunchedEffect(key, load) {
+        if (load != null) programs = try {
+            load(target.pane, terminals)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+    return programs
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun PaneCloseSheet(pane: CloseTarget, tab: CloseTarget?, dismiss: () -> Unit, confirm: (CloseTarget) -> Unit) {
+internal fun PaneCloseSheet(pane: CloseTarget, tab: CloseTarget?, preview: ClosePreview?, dismiss: () -> Unit,
+    confirm: (CloseTarget) -> Unit) {
+    val program = pane.pane.programName(closePrograms(pane, preview))
     val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val title = "pane 닫기 메뉴"
     ModalBottomSheet(onDismissRequest = dismiss, sheetState = state, containerColor = Ink.lift, scrimColor = Ink.curtain,
@@ -72,15 +113,25 @@ internal fun PaneCloseSheet(pane: CloseTarget, tab: CloseTarget?, dismiss: () ->
             Box(Modifier.padding(top = 10.dp, bottom = 10.dp).size(36.dp, 4.dp)
                 .background(Ink.edge, RoundedCornerShape(2.dp)))
         }) {
+        val view = LocalView.current
+        SideEffect {
+            // The sheet stays dark when the system uses a light theme.
+            (view.parent as? DialogWindowProvider)?.window?.let { window ->
+                WindowCompat.getInsetsController(window, window.decorView).apply {
+                    isAppearanceLightStatusBars = false
+                    isAppearanceLightNavigationBars = false
+                }
+            }
+        }
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, bottom = 16.dp)
             .semantics { contentDescription = title; isTraversalGroup = true }) {
             Column(Modifier.padding(start = 10.dp, end = 10.dp, bottom = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Copy(pane.name, Modifier.semantics { heading() }, size = 14, weight = Strong)
-                Copy("${pane.path} · ${pane.pane.program}", size = 12, color = Ink.dim)
+                Copy("${pane.path} · $program", size = 12, color = Ink.dim)
             }
             Seam()
             Spacer(Modifier.height(6.dp))
-            CloseSheetAction("×", pane.kind.action, "${pane.pane.program} 종료") { confirm(pane) }
+            CloseSheetAction("×", pane.kind.action, "$program 종료") { confirm(pane) }
             if (tab != null) CloseSheetAction("▤", tab.kind.action, "${tab.name} · pane ${tab.members.size}개") { confirm(tab) }
             Spacer(Modifier.height(6.dp))
             Action("취소", Modifier.fillMaxWidth(), onClick = dismiss)
@@ -96,13 +147,14 @@ private fun CloseSheetAction(icon: String, title: String, detail: String, action
             verticalAlignment = Alignment.CenterVertically) {
             Copy(icon, Modifier.width(20.dp), size = 18, color = Ink.dim)
             Copy(title, Modifier.weight(1f), size = 14)
-            Copy(detail, Modifier.weight(1f, fill = false), size = 12, color = Ink.dim, lines = 2)
+            Copy(detail, Modifier.weight(1f), size = 12, color = Ink.dim, lines = 2, textAlign = TextAlign.End)
         }
     }
 }
 
 @Composable
-internal fun PaneCloseDialog(target: CloseTarget, dismiss: () -> Unit, confirm: () -> Unit) {
+internal fun PaneCloseDialog(target: CloseTarget, preview: ClosePreview?, dismiss: () -> Unit, confirm: () -> Unit) {
+    val programs = closePrograms(target, preview)
     val cancelFocus = remember { FocusRequester() }
     Dialog(dismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         val view = LocalView.current
@@ -132,17 +184,21 @@ internal fun PaneCloseDialog(target: CloseTarget, dismiss: () -> Unit, confirm: 
                         for (member in target.members) {
                             Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Copy(member.name, Modifier.weight(1f), color = Ink.dim)
-                                Copy(member.program, Modifier.weight(1f, fill = false), size = 12, mono = true, color = Ink.dim)
+                                Copy(member.programName(programs), Modifier.weight(1f), size = 12, mono = true, color = Ink.dim,
+                                    textAlign = TextAlign.End)
                             }
                         }
                     }
                 }
                 Spacer(Modifier.height(14.dp))
                 Text(buildAnnotatedString {
-                    append(target.warningPrefix)
-                    withStyle(SpanStyle(color = Ink.glyph, fontWeight = Strong)) { append(target.warningEmphasis) }
-                    append(target.warningSuffix)
-                }, color = Ink.dim, style = lettering())
+                    append(keepKoreanWordsTogether(target.warningPrefix))
+                    withStyle(SpanStyle(color = Ink.glyph, fontWeight = Strong)) {
+                        append(keepKoreanWordsTogether(target.warningEmphasis(programs)))
+                    }
+                    append(WordJoiner)
+                    append(keepKoreanWordsTogether(target.warningSuffix))
+                }, Modifier.clearAndSetSemantics { text = AnnotatedString(target.warning(programs)) }, color = Ink.dim, style = lettering())
                 Spacer(Modifier.height(14.dp))
                 Copy("되돌릴 수 없습니다.")
                 Spacer(Modifier.height(20.dp))

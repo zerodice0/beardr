@@ -35,6 +35,13 @@ internal class PaneCatalog(val entries: List<Pane> = emptyList(), val hosts: Lis
             ?: choices.firstOrNull { it.host == pane.host }
             ?: choices.firstOrNull()
     }
+
+    fun openAfterClose(closed: Pane, open: (pane: Pane, focus: Boolean) -> Unit): Boolean {
+        val replacement = afterClose(closed) ?: return false
+        // A successful user-initiated close is not a passive list refresh.
+        open(replacement, true)
+        return true
+    }
 }
 
 /** The timer and all entry points run on the activity's main dispatcher. */

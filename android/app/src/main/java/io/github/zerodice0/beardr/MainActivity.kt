@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.MotionEvent
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -528,7 +529,6 @@ class MainActivity : ComponentActivity() {
             return
         }
         closingPane = true
-        notice = null
         work.launch {
             fun current() = route == Route.TERMINAL && gateway === client && paneRefresh === refresh
             try {
@@ -540,15 +540,19 @@ class MainActivity : ComponentActivity() {
                     catalog = refresh.forgetClosed(removed)
                     if (previous?.identity in removed) previous = null
                     selected?.takeIf { it.identity in removed }?.let { closed ->
-                        val replacement = catalog.afterClose(closed)
-                        if (replacement != null) showTerminal(replacement, updatePanels = false, focus = false)
-                        else {
+                        val opened = catalog.openAfterClose(closed) { replacement, focus ->
+                            deferredRestore = null
+                            showTerminal(replacement, updatePanels = false, focus = focus)
+                        }
+                        if (!opened) {
                             terminal.close()
                             selected = null
                             drawer = true
                         }
                         previous = null
                     }
+                    val message = if (target.kind == CloseKind.PANE) "pane을 닫았습니다." else "탭을 닫았습니다."
+                    Toast.makeText(this@MainActivity, message, Toast.LENGTH_SHORT).show()
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -759,7 +763,8 @@ class MainActivity : ComponentActivity() {
                     }, closeDrawer = { drawer = false }, openAgents = { terminal.closeEditor(); agentPicker = true; refreshPanes() },
                     closeAgents = { agentPicker = false }, choose = ::choosePane, settings = ::showSettings, notice = showNotice,
                     bindings = bindings, covered = settings || dialog != null, images = rememberImageAttachment(terminal, selected),
-                    closePane = if (gateway?.supportsPaneClose == true) ::closePane else null)
+                    closePane = if (gateway?.supportsPaneClose == true) ::closePane else null,
+                    closePreview = gateway?.takeIf { it.supportsClosePreview }?.let { it::previewClose })
             }
             if (settings) Box(Modifier.fillMaxSize().background(Ink.bezel)) {
                 // Shield otherwise empty areas without consuming the page's own gestures.

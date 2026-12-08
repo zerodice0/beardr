@@ -147,6 +147,16 @@ class PaneRefreshTest {
         }
     }
 
+    @Test fun replacementAfterSuccessfulCloseOpensWithFocus() {
+        val closed = pane.copy(tabId = "tab")
+        val replacement = closed.copy(terminal = "replacement")
+        val opens = mutableListOf<Pair<String, Boolean>>()
+        val open: (Pane, Boolean) -> Unit = { next, focus -> opens += next.terminal to focus }
+        assertTrue(PaneCatalog(listOf(replacement)).openAfterClose(closed, open))
+        assertFalse(PaneCatalog().openAfterClose(closed, open))
+        assertEquals(listOf("replacement" to true), opens)
+    }
+
     @Test fun closingWorkbenchCancelsTheInFlightReadAndRejectsLaterRefreshes() = runTest {
         var requests = 0
         var hostRequests = 0

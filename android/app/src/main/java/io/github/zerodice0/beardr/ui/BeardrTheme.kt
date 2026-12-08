@@ -30,6 +30,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
@@ -89,14 +90,16 @@ internal fun BeardrTheme(content: @Composable () -> Unit) {
 
 @Composable
 internal fun Copy(text: String, modifier: Modifier = Modifier, size: Int = 13, color: Color = Ink.glyph,
-    weight: FontWeight = FontWeight.Normal, mono: Boolean = false, lines: Int = Int.MAX_VALUE) {
-    Text(text, modifier, color = color, style = lettering(size, weight, mono), maxLines = lines, overflow = TextOverflow.Ellipsis)
+    weight: FontWeight = FontWeight.Normal, mono: Boolean = false, lines: Int = Int.MAX_VALUE,
+    textAlign: TextAlign = TextAlign.Start) {
+    Text(text, modifier, color = color, style = lettering(size, weight, mono), maxLines = lines,
+        textAlign = textAlign, overflow = TextOverflow.Ellipsis)
 }
 
 @Composable
 internal fun Tap(modifier: Modifier = Modifier, enabled: Boolean = true, label: String? = null,
     role: Role = Role.Button, takeFocus: Boolean = true, onClick: () -> Unit,
-    onLongClick: (() -> Unit)? = null, content: @Composable BoxScope.(Boolean) -> Unit) {
+    onLongClick: (() -> Unit)? = null, onLongClickLabel: String? = null, content: @Composable BoxScope.(Boolean) -> Unit) {
     val source = remember { MutableInteractionSource() }
     val pressed by source.collectIsPressedAsState()
     val focused by source.collectIsFocusedAsState()
@@ -108,7 +111,7 @@ internal fun Tap(modifier: Modifier = Modifier, enabled: Boolean = true, label: 
         .then(if (takeFocus) Modifier else Modifier.focusProperties { canFocus = false })
         .then(if (onLongClick == null) Modifier.clickable(source, null, enabled, role = role, onClick = onClick)
             else Modifier.combinedClickable(source, null, enabled, role = role, onClick = onClick,
-                onLongClickLabel = "닫기 메뉴 열기", onLongClick = onLongClick)),
+                onLongClickLabel = onLongClickLabel, onLongClick = onLongClick)),
         contentAlignment = Alignment.Center) { content(pressed) }
 }
 

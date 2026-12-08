@@ -10,8 +10,12 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketAddress
 import javax.net.SocketFactory
+import java.security.KeyFactory
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.security.Signature
+import java.security.spec.X509EncodedKeySpec
+import java.util.Base64
 import io.github.zerodice0.beardr.storage.toHex
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
@@ -118,6 +122,34 @@ class GatewayTest {
                 val request = server.takeRequest(2, SECONDS) ?: return null
                 if (request.path != AppSignature.CHALLENGE) return request
             }
+        }
+
+        fun assertSignedCloseRequest(request: RecordedRequest, path: String) {
+            assertEquals("POST", request.method)
+            assertEquals(path, request.path)
+            assertEquals("application/json", request.getHeader("Content-Type"))
+            assertEquals("Beardr $TEST_TOKEN", request.getHeader("Authorization"))
+            assertNull(request.getHeader("X-Beardr-Image-Token"))
+            val body = request.body.clone().readByteString()
+            val digest = "sha-256=:${body.sha256().base64()}:"
+            assertEquals(digest, request.getHeader("Content-Digest"))
+            val components = "\"@method\" \"@path\" \"@query\" \"beardr-origin\" \"beardr-host-id\" " +
+                "\"content-digest\" \"authorization\" \"content-type\""
+            val params = requireNotNull(request.getHeader("Signature-Input")).removePrefix("beardr=")
+            assertTrue(params.startsWith("($components);created="))
+            assertTrue(params.endsWith(";tag=\"beardr-app-http-v1\""))
+            val base = listOf(
+                "\"@method\": POST", "\"@path\": $path", "\"@query\": ?", "\"beardr-origin\": ${host.origin}",
+                "\"beardr-host-id\": $TEST_HOST_ID", "\"content-digest\": $digest", "\"authorization\": Beardr $TEST_TOKEN",
+                "\"content-type\": application/json", "\"@signature-params\": $params",
+            ).joinToString("\n")
+            val raw = Base64.getDecoder().decode(requireNotNull(request.getHeader("Signature")).removePrefix("beardr=:").removeSuffix(":"))
+            val key = KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(keys.signer(TEST_HOST_ID, false).publicKey()))
+            assertTrue(Signature.getInstance("SHA256withECDSA").run {
+                initVerify(key)
+                update(base.encodeToByteArray())
+                verify(AppSignature.rawToDer(raw))
+            })
         }
 
         companion object {
@@ -873,6 +905,68 @@ class GatewayTest {
         assertEquals(requests, server.requestCount)
     }
 
+    @Test fun closePreviewRequiresBothCapabilitiesAndSignsTheTabPayloadOnItsOwnPath() = Fixture.run {
+        val pane = Pane("local", "t1", "shell", "w1:p1", tabId = "w1:t1")
+        for (capabilities in listOf("""["pane-close"]""", """["pane-close-programs"]""")) {
+            nextSession(capabilities)
+            gateway.refreshCapabilities()
+            assertNotNull(takeProtected())
+            val before = server.requestCount
+            assertFalse(gateway.supportsClosePreview)
+            assertTrue(gateway.previewClose(pane, null).isEmpty())
+            assertEquals(before, server.requestCount)
+        }
+        nextSession("""["pane-close","pane-close-programs"]""")
+        gateway.refreshCapabilities()
+        assertNotNull(takeProtected())
+        assertTrue(gateway.supportsClosePreview)
+        next("""{"programs":{"t1":"fish","t2":null,"t3":42,"unrequested":"bash"}}""")
+        assertEquals(mapOf("t1" to "fish"), gateway.previewClose(pane, listOf("t1", "t2", "t3", "t1")))
+        val tab = requireNotNull(takeProtected())
+        assertSignedCloseRequest(tab, "/api/close/preview")
+        val review = JSONObject(tab.body.readUtf8())
+        assertEquals("tab", review.getString("kind"))
+        assertEquals("local", review.getString("hostId"))
+        assertEquals("w1:t1", review.getString("tabId"))
+        assertEquals("""["t1","t2","t3"]""", review.getJSONArray("terminalIds").toString())
+        next("""{"programs":{"t1":"fish"}}""")
+        assertEquals(mapOf("t1" to "fish"), gateway.previewClose(pane, null))
+        val single = requireNotNull(takeProtected())
+        assertSignedCloseRequest(single, "/api/close/preview")
+        val reviewPane = JSONObject(single.body.readUtf8())
+        assertEquals("pane", reviewPane.getString("kind"))
+        assertEquals("w1:p1", reviewPane.getString("paneId"))
+        assertEquals("t1", reviewPane.getString("terminalId"))
+    }
+
+    @Test fun closeDistinguishesNotSentFromUnknownOutcomeWithoutRetrying() = Fixture.run {
+        nextSession("""["pane-close"]""")
+        gateway.refreshCapabilities()
+        assertNotNull(takeProtected())
+        val pane = Pane("local", "t1", "shell", "w1:p1")
+        val errors = listOf(
+            Triple(502, "close_snapshot_failed", "요청을 보내지 않았습니다"),
+            Triple(502, "herdr_close_failed", "완료됐는지 확인하지 못했습니다"),
+            Triple(409, "close_confirmation_required", "별도로 확인"),
+            Triple(409, "close_requires_herdr", "워크트리"),
+        )
+        for ((status, code, guidance) in errors) {
+            next("""{"error":{"code":"$code"}}""", status)
+            val before = server.requestCount
+            val failure = runCatching { gateway.closePane(pane) }.exceptionOrNull() as GatewayFailure
+            assertEquals(code, failure.code)
+            assertTrue(failure.guidance.contains(guidance))
+            assertEquals("/api/close", takeProtected()?.path)
+            assertEquals(2, server.requestCount - before)
+        }
+        for (status in listOf(200, 502)) {
+            next("", status)
+            val failure = runCatching { gateway.closePane(pane) }.exceptionOrNull() as GatewayFailure
+            assertEquals("close_outcome_unknown", failure.code)
+            assertEquals("/api/close", takeProtected()?.path)
+        }
+    }
+
     @Test fun closeSignsExactJsonAndDoesNotRetryChangedTargets() = Fixture.run {
         nextSession("""["pane-close"]""")
         next("""{"id":"${"a".repeat(64)}"}""")
@@ -885,11 +979,7 @@ class GatewayTest {
         next("", 204)
         gateway.closePane(pane)
         val request = requireNotNull(takeProtected())
-        assertEquals("POST", request.method)
-        assertEquals("/api/close", request.path)
-        assertEquals("application/json", request.getHeader("Content-Type"))
-        assertEquals("Beardr $TEST_TOKEN", request.getHeader("Authorization"))
-        assertNull(request.getHeader("X-Beardr-Image-Token"))
+        assertSignedCloseRequest(request, "/api/close")
         val payload = JSONObject(request.body.readUtf8())
         assertEquals(4, payload.length())
         assertEquals("pane", payload.getString("kind"))

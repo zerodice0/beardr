@@ -40,6 +40,8 @@ import javax.net.ssl.SSLException
 import kotlin.coroutines.resumeWithException
 
 internal const val PANE_CLOSE_CAPABILITY = "pane-close"
+private const val PANE_CLOSE_PROGRAMS_CAPABILITY = "pane-close-programs"
+private const val CLOSE_OUTCOME_UNKNOWN = "닫기가 완료됐는지 확인하지 못했습니다. 목록에서 상태를 확인하세요."
 
 private val HEX = Regex("[a-f0-9]{64}")
 private fun json(vararg values: Pair<String, Any>) = JSONObject(mapOf(*values))
@@ -78,6 +80,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
 
     internal fun supports(capability: String): Boolean = capability in capabilities
     internal val supportsPaneClose get() = supports(PANE_CLOSE_CAPABILITY)
+    internal val supportsClosePreview get() = supportsPaneClose && supports(PANE_CLOSE_PROGRAMS_CAPABILITY)
     private val http = client()
     // Images have separate 90 s gateway receive and SSH budgets.
     private val imageHttp = http.newBuilder().callTimeout(200, TimeUnit.SECONDS)
@@ -241,21 +244,55 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
         send(http, builder("/api/hosts").authenticated()).use(::parseHosts)
     }
 
-    internal suspend fun closePane(pane: Pane) = closeTarget(json("kind" to "pane", "hostId" to pane.host,
-        "paneId" to pane.id, "terminalId" to pane.terminal))
+    internal suspend fun closePane(pane: Pane) = closeTarget(pane, null)
 
-    internal suspend fun closeTab(pane: Pane, terminalIds: List<String>) = closeTarget(json("kind" to "tab", "hostId" to pane.host,
-        "tabId" to pane.tabId, "terminalIds" to JSONArray(terminalIds.distinct())))
+    internal suspend fun closeTab(pane: Pane, terminalIds: List<String>) = closeTarget(pane, terminalIds)
 
-    private suspend fun closeTarget(target: JSONObject) = withContext(Dispatchers.IO) {
-        if (!supportsPaneClose) throw GatewayFailure("close_unsupported", "이 게이트웨이는 pane 닫기를 지원하지 않습니다.")
+    private fun closeRequest(path: String, pane: Pane, terminalIds: List<String>?): Request {
+        val target = if (terminalIds == null) json("kind" to "pane", "hostId" to pane.host,
+            "paneId" to pane.id, "terminalId" to pane.terminal)
+        else json("kind" to "tab", "hostId" to pane.host,
+            "tabId" to pane.tabId, "terminalIds" to JSONArray(terminalIds.distinct()))
         val bytes = target.toString().encodeUtf8()
         if (bytes.size > 4096) throw GatewayFailure("invalid_close_target", "닫을 대상이 너무 많습니다. herdr에서 직접 닫으세요.")
-        val request = builder(AppSignature.CLOSE).post(SignedRequestBody(bytes, AppSignature.JSON))
+        return builder(path).post(SignedRequestBody(bytes, AppSignature.JSON))
             .tag(AppPayload::class.java, AppPayload(bytes, AppSignature.JSON)).authenticated()
-        send(http, request).use { response ->
-            expectResponse(response, Stage.HERDR)
-            if (response.code != 204) throw appUnsupported(response.code)
+    }
+
+    private suspend fun closeTarget(pane: Pane, terminalIds: List<String>?) = withContext(Dispatchers.IO) {
+        if (!supportsPaneClose) throw GatewayFailure("close_unsupported", "이 게이트웨이는 pane 닫기를 지원하지 않습니다.")
+        send(http, closeRequest(AppSignature.CLOSE, pane, terminalIds)).use { response ->
+            try {
+                expectResponse(response, Stage.HERDR)
+            } catch (failure: GatewayFailure) {
+                if (failure.code != "gateway_http_error" || response.code < 500) throw failure
+                throw GatewayFailure("close_outcome_unknown", CLOSE_OUTCOME_UNKNOWN, response.code)
+            }
+            if (response.code != 204) throw GatewayFailure("close_outcome_unknown", CLOSE_OUTCOME_UNKNOWN, response.code)
+        }
+    }
+
+    internal suspend fun previewClose(pane: Pane, terminalIds: List<String>?): Map<String, String> {
+        if (!supportsClosePreview) return emptyMap()
+        val requested = (terminalIds ?: listOf(pane.terminal)).toSet()
+        val request = closeRequest(AppSignature.CLOSE_PREVIEW, pane, terminalIds)
+        return suspendCancellableCoroutine { continuation ->
+            val call = http.newCall(request)
+            continuation.invokeOnCancellation { call.cancel() }
+            if (closed.get()) call.cancel()
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) = continuation.resumeWithException(e)
+                override fun onResponse(call: Call, response: Response) = continuation.resumeWith(runCatching {
+                    response.use {
+                        expectResponse(it, Stage.HERDR)
+                        if (it.code != 200) throw versionFailure()
+                        val programs = JSONObject(body(it, 16 * 1024)).getJSONObject("programs")
+                        buildMap {
+                            for (id in requested) (programs.opt(id) as? String)?.let { put(id, it) }
+                        }
+                    }
+                })
+            })
         }
     }
 
@@ -813,8 +850,11 @@ private fun responseFailure(response: Response, stage: Stage): GatewayFailure {
         "push_relay_unavailable" -> failure(code, "게이트웨이에 푸시 중계가 설정되지 않았습니다.")
         "push_registration_unavailable" -> failure(code, "게이트웨이가 알림 등록을 처리할 수 없습니다.")
         "close_target_not_found", "close_target_changed" -> failure(code, "닫을 대상이 바뀌었습니다. 목록에서 대상을 다시 확인하세요.")
-        "close_requires_herdr" -> failure(code, "이 대상은 다른 워크트리에도 영향을 줄 수 있습니다. herdr에서 직접 닫으세요.")
-        "invalid_close_target", "herdr_close_failed" -> failure(code, "닫지 못했습니다. 목록에서 대상을 다시 확인하세요.")
+        "close_requires_herdr" -> failure(code, "이 대상은 다른 워크트리에도 영향을 줄 수 있습니다. PC의 herdr에서 직접 확인하세요.")
+        "close_confirmation_required" -> failure(code, "herdr에서 별도로 확인해야 합니다. PC의 herdr에서 대상을 직접 확인하세요.")
+        "close_snapshot_failed" -> failure(code, "herdr 목록을 읽지 못해 닫기 요청을 보내지 않았습니다.")
+        "herdr_close_failed" -> failure(code, CLOSE_OUTCOME_UNKNOWN)
+        "invalid_close_target" -> failure(code, "닫지 못했습니다. 목록에서 대상을 다시 확인하세요.")
         "image_too_large" -> failure(code, "이미지는 32 MiB 이하만 보낼 수 있습니다.")
         "invalid_image_format" -> failure(code, "지원하지 않는 이미지 형식입니다.")
         "video_too_large" -> failure(code, "영상은 200 MiB 이하만 보낼 수 있습니다.")
