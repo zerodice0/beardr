@@ -29,7 +29,7 @@ TCP 업스트림을 켰다면 `reverse_proxy "127.0.0.1:8080"`으로 바꾸세�
 
 ## nginx
 
-아래 설정은 `http` 블록 안에 넣습니다. 공개 `Host`를 포트까지 그대로 넘기려면 `proxy_set_header Host $http_host;`를 사용하세요. 앱 서명은 요청의 원래 경로와 쿼리를 검증하므로 `proxy_pass`에 `/`를 비롯한 URI를 붙이지 마세요. `client_max_body_size 32m;`은 게이트웨이의 32 MiB 업로드 한도에 맞춘 설정입니다.
+아래 설정은 `http` 블록 안에 넣습니다. 공개 `Host`를 포트까지 그대로 넘기려면 `proxy_set_header Host $http_host;`를 사용하세요. 앱 서명은 요청의 원래 경로와 쿼리를 검증하므로 `proxy_pass`에 `/`를 비롯한 URI를 붙이지 마세요. `client_max_body_size 200m;`은 게이트웨이의 영상 업로드 한도(200 MiB, 이미지는 32 MiB)에 맞춘 설정입니다. 영상을 한 번에 최대 15분 동안 올릴 수 있으므로 `proxy_request_buffering off;`로 본문을 디스크에 모으지 않고 그대로 전달하고, `proxy_read_timeout`과 `proxy_send_timeout`은 1800초 이상으로 두세요.
 
 ```nginx
 map $http_upgrade $beardr_connection {
@@ -42,7 +42,10 @@ server {
     ssl_certificate /path/to/fullchain.pem;
     ssl_certificate_key /path/to/privkey.pem;
     location / {
-        client_max_body_size 32m;
+        client_max_body_size 200m;
+        proxy_request_buffering off;
+        proxy_read_timeout 1800s;
+        proxy_send_timeout 1800s;
         proxy_pass "http://unix:/run/example-gateway-proxy/http.sock";
         proxy_http_version 1.1;
         proxy_set_header Host $http_host;

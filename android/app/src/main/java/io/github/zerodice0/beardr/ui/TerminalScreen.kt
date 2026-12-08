@@ -124,6 +124,7 @@ internal class TerminalScreen(private val activity: Activity, private val record
     override fun retry() = connection.retry()
     override fun takeOver() = connection.retry(takeOver = true)
     fun imageTarget() = connection.imageTarget()
+    fun supportsVideo() = connection.supportsVideo()
     override fun scrollBottom() = connection.scrollBottom()
     fun foreground() { connection.setForeground(true) }
     fun background() { connection.setForeground(false) }

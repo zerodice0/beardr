@@ -88,7 +88,7 @@ PC의 herdr에서 **beardr: Phone setup**을 열고 `Same LAN (app only)`을 고
 
 웹의 **설정 → 원격 머신**에서도 준비 조건을 점검하고 공유를 바꿀 수 있습니다. 공유를 바꾸려면 PC의 herdr에서 **beardr: Phone setup**을 열고, 표시된 QR로 해당 브라우저를 페어링한 뒤, 호스트에서 `beardr-gateway devices list`로 ID를 찾아 `beardr-gateway devices promote <기기 ID>`를 실행하세요. `demote`는 관리자 표시만 뗍니다. 이 표시는 실수로 설정을 바꾸지 않도록 하는 장치이며 셸 접근을 제한하지 않습니다. [자세한 준비 조건과 이전 설정을 옮기는 방법](docs/gateway-protocol.md#저장-머신-공유)도 확인하세요.
 
-연결된 pane에 PNG, JPEG, GIF, WebP 이미지를 첨부하거나 붙여넣을 수 있습니다(최대 32 MiB). 허용된 SSH 머신에서는 원격 pane의 작업 폴더 아래 `.beardr/`에 저장하며, 그곳에 안전하게 저장할 수 없으면 경로를 입력하지 않습니다. 원격 머신의 비대화형 SSH 세션에서 `python3`를 실행할 수 있어야 합니다.
+연결된 pane에 PNG, JPEG, GIF, WebP 이미지(최대 32 MiB)와 MP4, MOV, WebM 영상(최대 200 MiB)을 첨부하거나 붙여넣을 수 있습니다. 영상은 파일 앞부분의 형식 표지로 확인하며 변환하지 않습니다. 허용된 SSH 머신에서는 원격 pane의 작업 폴더 아래 `.beardr/`에 저장하며, 그곳에 안전하게 저장할 수 없으면 경로를 입력하지 않습니다. 원격 머신의 비대화형 SSH 세션에서 `python3`를 실행할 수 있어야 합니다.
 
 포크를 직접 수정해 시험하려면 로컬에서 포크를 빌드한 뒤 `frontend/package.json`의 `@zerodice0/ghostty-web` 버전을 `file:<포크 경로>`로 잠시 바꾸고 `npm install --ignore-scripts`를 실행합니다.
 

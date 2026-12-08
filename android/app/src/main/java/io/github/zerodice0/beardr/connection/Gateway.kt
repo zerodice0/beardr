@@ -24,7 +24,6 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import okio.ByteString.Companion.encodeUtf8
-import okio.ByteString.Companion.toByteString
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
@@ -75,6 +74,9 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
 
     internal fun supports(capability: String): Boolean = capability in capabilities
     private val http = client()
+    // 900 s to receive the video, 900 s for SSH storage, plus 50 s for auth and response overhead.
+    private val videoHttp = http.newBuilder().callTimeout(1850, TimeUnit.SECONDS)
+        .readTimeout(910, TimeUnit.SECONDS).writeTimeout(35, TimeUnit.SECONDS).build()
 
     private fun client(listener: EventListener? = null): OkHttpClient {
         // The challenge uses a plain call with the same TLS and redirect policy as the outer call.
@@ -375,16 +377,24 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
         })
     }
 
-    internal suspend fun attachImage(pane: Pane, session: Session, bytes: ByteArray): Boolean {
-        val token = session.imageToken() ?: throw GatewayFailure("input_not_ready", "터미널에 연결된 뒤 이미지를 첨부하세요.")
-        if (bytes.size > MAX_IMAGE_BYTES) throw GatewayFailure("image_too_large", "이미지는 32 MiB 이하만 보낼 수 있습니다.")
-        val url = base.resolve("/api/pane/image")!!.newBuilder().addQueryParameter("hostId", pane.host)
-            .addQueryParameter("terminalId", pane.terminal).build()
-        val payload = bytes.toByteString()
-        val request = Request.Builder().url(url).header(AppSignature.IMAGE_TOKEN, token)
-            .post(SignedRequestBody(payload, AppSignature.OCTETS))
-            .tag(AppPayload::class.java, AppPayload(payload, AppSignature.OCTETS)).authenticated()
-        return session.enqueueImage(http.newCall(request)).await()
+    internal suspend fun attachImage(pane: Pane, session: Session, upload: AttachmentUpload, progress: (Long, Long) -> Unit): Boolean {
+        val token = session.imageToken() ?: throw GatewayFailure("input_not_ready", "터미널에 연결된 뒤 파일을 첨부하세요.")
+        val url = base.resolve(AppSignature.IMAGE)!!.newBuilder().addQueryParameter("hostId", pane.host)
+            .addQueryParameter("terminalId", pane.terminal)
+        val video = upload.kind == AttachmentKind.Video
+        // v0.1.1 gateways ignore or misjudge kind=video, so never send it without the capability.
+        if (video && !supports(VIDEO_CAPABILITY)) throw videoUnsupported()
+        if (video) url.addQueryParameter("kind", "video")
+        val request = Request.Builder().url(url.build()).header(AppSignature.IMAGE_TOKEN, token)
+            .post(upload.requestBody(progress))
+            .tag(FilePayload::class.java, FilePayload(upload.digest)).authenticated()
+        val call = (if (video) videoHttp else http).newCall(request)
+        val result = session.enqueueImage(call)
+        try {
+            return result.await()
+        } finally {
+            if (!result.isCompleted) call.cancel()
+        }
     }
 
     override fun close() {
@@ -394,8 +404,8 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
     }
 
     companion object {
+        internal const val VIDEO_CAPABILITY = "video-attach"
         private val cleanup = Executors.newSingleThreadScheduledExecutor()
-        internal const val MAX_IMAGE_BYTES = 32 * 1024 * 1024
     }
 
     class Session(private val pane: Pane, private var cols: Int, private var rows: Int,
@@ -575,14 +585,16 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                                 val body = JSONObject(source.readUtf8())
                                 if (!it.isSuccessful) {
                                     val code = when (val value = body.optString("error").ifEmpty { body.optString("code") }) {
-                                        "image_too_large", "invalid_image_format", "image_prefix_pending" -> value
+                                        "image_too_large", "invalid_image_format", "video_too_large", "invalid_video_format", "image_prefix_pending" -> value
                                         else -> "image_attach_failed"
                                     }
                                     val guidance = when (code) {
                                         "image_too_large" -> "이미지는 32 MiB 이하만 보낼 수 있습니다."
                                         "invalid_image_format" -> "지원하지 않는 이미지 형식입니다."
-                                        "image_prefix_pending" -> "터미널 입력을 마친 뒤 이미지를 다시 첨부하세요."
-                                        else -> "이미지를 첨부하지 못했습니다. 연결 상태를 확인하세요."
+                                        "video_too_large" -> "영상은 200 MiB 이하만 보낼 수 있습니다."
+                                        "invalid_video_format" -> "MP4, MOV, WebM만 영상으로 첨부할 수 있습니다."
+                                        "image_prefix_pending" -> "터미널 입력을 마친 뒤 파일을 다시 첨부하세요."
+                                        else -> "파일을 첨부하지 못했습니다. 연결 상태를 확인하세요."
                                     }
                                     throw GatewayFailure(code, guidance, it.code)
                                 }
@@ -770,7 +782,11 @@ private fun responseFailure(response: Response, stage: Stage): GatewayFailure {
         "push_registration_unavailable" -> failure(code, "게이트웨이가 알림 등록을 처리할 수 없습니다.")
         "image_too_large" -> failure(code, "이미지는 32 MiB 이하만 보낼 수 있습니다.")
         "invalid_image_format" -> failure(code, "지원하지 않는 이미지 형식입니다.")
-        "image_prefix_pending" -> failure(code, "터미널 입력을 마친 뒤 이미지를 다시 첨부하세요.")
+        "video_too_large" -> failure(code, "영상은 200 MiB 이하만 보낼 수 있습니다.")
+        "invalid_video_format" -> failure(code, "MP4, MOV, WebM만 영상으로 첨부할 수 있습니다.")
+        "image_upload_timeout" -> failure(code, "파일을 올리는 데 시간이 너무 오래 걸렸습니다.")
+        "image_upload_busy" -> failure(code, "다른 파일을 올리는 중입니다. 잠시 뒤 다시 시도하세요.")
+        "image_prefix_pending" -> failure(code, "터미널 입력을 마친 뒤 파일을 다시 첨부하세요.")
         "app_rate_limited", "rate_limited", "identity_rate_limited" -> {
             val seconds = response.headers("Retry-After").singleOrNull()?.toLongOrNull()?.takeIf { it > 0 }
             GatewayFailure(code, "요청이 너무 많습니다. ${seconds?.let { "${it}초" } ?: "잠시"} 뒤 다시 시도하세요.",

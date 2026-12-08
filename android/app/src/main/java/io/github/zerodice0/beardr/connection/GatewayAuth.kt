@@ -37,6 +37,7 @@ internal class SignedRequestBody(private val bytes: ByteString, private val type
 }
 
 internal class AppPayload(val bytes: ByteString, val type: String?)
+internal class FilePayload(val digest: String)
 
 // OkHttp can otherwise follow an HTTP 503 with Retry-After: 0 even with connection retries disabled.
 // A deliberate auth retry arms the next write only after signing with another nonce.
@@ -254,10 +255,11 @@ internal class SignedGatewayAuth(
         checkOrigin(request)
         val target = request.url.encodedPath + (request.url.encodedQuery?.let { "?$it" } ?: "")
         val payload = request.tag(AppPayload::class.java)
-        val digest = AppSignature.digest(payload?.bytes ?: ByteString.EMPTY)
+        val file = request.tag(FilePayload::class.java)
+        val digest = file?.digest ?: AppSignature.digest(payload?.bytes ?: ByteString.EMPTY)
         val builder = request.newBuilder().header("Beardr-Origin", host.origin).header("Beardr-Host-Id", identity.hostId)
             .header("Content-Digest", digest)
-        payload?.type?.let { builder.header("Content-Type", it) }
+        (if (file != null) AppSignature.OCTETS else payload?.type)?.let { builder.header("Content-Type", it) }
         // OkHttp 4.12 does not redact Authorization in Request.toString(); never log signed requests.
         token?.let { builder.header("Authorization", "Beardr $it") }
         val created = synchronized(lock) { correction?.let { it.seconds + (elapsed() - it.received) / 1000 } ?: wallSeconds() }

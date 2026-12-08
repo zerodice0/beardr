@@ -733,7 +733,7 @@ class GatewayTest {
             assertEquals("pty-ack", frames.poll(2, SECONDS)?.getString("type"))
             assertEquals("resize", frames.poll(2, SECONDS)?.getString("type"))
             coroutineScope {
-                val upload = async(start = CoroutineStart.UNDISPATCHED) { gateway.attachImage(pane, session, bytes) }
+                val upload = async(start = CoroutineStart.UNDISPATCHED) { gateway.attachImage(pane, session, upload(bytes)) { _, _ -> } }
                 val request = requireNotNull(takeProtected())
                 assertEquals("POST", request.method)
                 assertEquals("/api/pane/image?hostId=local&terminalId=t1", request.path)
@@ -747,6 +747,92 @@ class GatewayTest {
                 assertEquals("next", frames.poll(2, SECONDS)?.getString("data"))
             }
         }
+    }
+
+    private fun upload(bytes: ByteArray, kind: AttachmentKind = AttachmentKind.Image): AttachmentUpload {
+        val file = java.io.File.createTempFile("attachment-test", ".upload")
+        file.deleteOnExit()
+        return AttachmentUpload.prepare(file, bytes.inputStream(), kind) {}
+    }
+
+    private suspend fun Fixture.attached(onReady: suspend (Gateway.Session, Pane) -> Unit) {
+        val ready = CountDownLatch(1)
+        server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                if (JSONObject(text).getString("type") != "attach") return
+                webSocket.send("""{"type":"snapshot","data":"","offset":0}""")
+                webSocket.send("""{"type":"input-ready","imageToken":"${"c".repeat(32)}"}""")
+            }
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
+        }))
+        val pane = Pane("local", "t1", "test", "w1:p1")
+        gateway.attach(pane, 80, 24, object : Gateway.Session.Callbacks {
+            override fun output(bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) { consume() }
+            override fun status(code: String, guidance: String) = Unit
+            override fun inputReady(canAttachImage: Boolean) { if (canAttachImage) ready.countDown() }
+        }).use { session ->
+            assertTrue(ready.await(2, SECONDS))
+            onReady(session, pane)
+        }
+    }
+
+    private suspend fun Fixture.listWith(session: String) {
+        next(session)
+        next("""{"id":"${"a".repeat(64)}"}""")
+        next("[]")
+        next("[]")
+        gateway.list(null) {}
+        repeat(4) { takeProtected() }
+    }
+
+    @Test fun uploadsVideoWithKindAndDigestOnlyWhenTheGatewayAdvertisesIt() = Fixture.run {
+        listWith("""{"role":"app_device","deviceId":"$TEST_DEVICE","capabilities":["attach-focus","video-attach","future"]}""")
+        assertTrue(gateway.supports("video-attach"))
+        val bytes = ByteArray(300_000) { it.toByte() }
+        attached { session, pane ->
+            next("""{"usedFallback":false}""")
+            val progress = mutableListOf<Long>()
+            assertFalse(gateway.attachImage(pane, session, upload(bytes, AttachmentKind.Video)) { sent, _ -> progress.add(sent) })
+            assertEquals("/api/ws", takeProtected()?.path)
+            val request = takeProtected()!!
+            assertEquals("/api/pane/image?hostId=local&terminalId=t1&kind=video", request.path)
+            assertEquals("application/octet-stream", request.getHeader("Content-Type"))
+            val digest = AppSignature.digest(okio.ByteString.of(*bytes))
+            assertEquals(digest, request.getHeader("Content-Digest"))
+            assertTrue(request.getHeader("Signature-Input")!!.contains("\"@query\""))
+            assertArrayEquals(bytes, request.body.readByteArray())
+            assertEquals(bytes.size.toLong(), progress.last())
+        }
+    }
+
+    @Test fun oldGatewayWithoutCapabilitiesNeverReceivesAVideo() = Fixture.run {
+        listWith("""{"role":"app_device","deviceId":"$TEST_DEVICE"}""")
+        assertFalse(gateway.supports("video-attach"))
+        attached { session, pane ->
+            val failure = runCatching { gateway.attachImage(pane, session, upload(byteArrayOf(0, 0, 0, 24), AttachmentKind.Video)) { _, _ -> } }
+                .exceptionOrNull() as GatewayFailure
+            assertEquals("video_unsupported", failure.code)
+            assertEquals("이 PC의 beardr를 업데이트하면 영상을 첨부할 수 있습니다.", failure.guidance)
+            assertEquals("/api/ws", takeProtected()?.path)
+            assertNull(takeProtected())
+        }
+    }
+
+    @Test fun attachmentCacheRejectsOversizeAndRecognisesKinds() {
+        val file = java.io.File.createTempFile("attachment-test", ".upload")
+        try {
+            val big = java.io.InputStream.nullInputStream().let { object : java.io.InputStream() {
+                var left = AttachmentKind.Image.maxBytes + 1
+                override fun read() = if (left-- > 0) 0 else -1
+                override fun read(b: ByteArray, o: Int, l: Int): Int { if (left <= 0) return -1; val n = minOf(l.toLong(), left).toInt(); left -= n; return n }
+            } }
+            val failure = runCatching { AttachmentUpload.prepare(file, big, AttachmentKind.Image) {} }.exceptionOrNull() as GatewayFailure
+            assertEquals("image_too_large", failure.code)
+        } finally { file.delete() }
+        assertEquals(AttachmentKind.Video, AttachmentKind.recognize("video/quicktime", null))
+        assertEquals(AttachmentKind.Video, AttachmentKind.recognize(null, "CLIP.MP4"))
+        assertEquals(AttachmentKind.Image, AttachmentKind.recognize("image/png", "a.mp4"))
+        assertEquals("invalid_video_format", (runCatching { AttachmentKind.recognize("video/x-matroska", "a.mkv") }.exceptionOrNull() as GatewayFailure).code)
     }
 
     @Test fun imagePrefixConflictKeepsTheInputGuidance() = Fixture.run {
@@ -767,9 +853,9 @@ class GatewayTest {
             override fun inputReady(canAttachImage: Boolean) { if (canAttachImage) ready.countDown() }
         }).use { session ->
             assertTrue(ready.await(2, SECONDS))
-            val failure = runCatching { gateway.attachImage(pane, session, byteArrayOf(1, 2, 3)) }.exceptionOrNull() as GatewayFailure
+            val failure = runCatching { gateway.attachImage(pane, session, upload(byteArrayOf(1, 2, 3))) { _, _ -> } }.exceptionOrNull() as GatewayFailure
             assertEquals("image_prefix_pending", failure.code)
-            assertEquals("터미널 입력을 마친 뒤 이미지를 다시 첨부하세요.", failure.guidance)
+            assertEquals("터미널 입력을 마친 뒤 파일을 다시 첨부하세요.", failure.guidance)
         }
     }
 

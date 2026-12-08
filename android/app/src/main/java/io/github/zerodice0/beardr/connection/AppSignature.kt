@@ -32,7 +32,8 @@ internal object AppSignature {
         require(spki.size == 91 && spki.copyOfRange(0, spkiPrefix.size).contentEquals(spkiPrefix))
         return MessageDigest.getInstance("SHA-256").digest(spki).toHex()
     }
-    fun digest(body: ByteString) = "sha-256=:${body.sha256().base64()}:"
+    fun digest(body: ByteString) = digestHeader(body.sha256())
+    fun digestHeader(sha256: ByteString) = "sha-256=:${sha256.base64()}:"
 
     data class Route(val path: String, val query: String?, val tag: String, val type: String?)
 
@@ -45,11 +46,16 @@ internal object AppSignature {
             path == IMAGE -> setOf("hostId", "terminalId")
             else -> emptySet()
         }
-        val allowed = if (path == "/api/keybindings") required + "path" else required
+        val allowed = when (path) {
+            "/api/keybindings" -> required + "path"
+            IMAGE -> required + "kind"
+            else -> required
+        }
         val seen = mutableSetOf<String>()
         query?.split('&')?.forEach { field ->
             val pair = field.split('=', limit = 2)
             require(pair.size == 2 && pair[0] in allowed && seen.add(pair[0]) && !percent.containsMatchIn(pair[1]))
+            require(pair[0] != "kind" || pair[1] == "video")
         }
         require(seen.containsAll(required))
         val (tag, type) = when (method to path) {

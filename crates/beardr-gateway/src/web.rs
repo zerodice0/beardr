@@ -13,7 +13,7 @@ use std::{
 };
 
 use axum::{
-    body::{to_bytes, Body, Bytes},
+    body::{Body, Bytes},
     extract::{
         ws::{CloseFrame, Message, WebSocket},
         ConnectInfo, DefaultBodyLimit, Extension, FromRequest, FromRequestParts, Path, Query,
@@ -769,7 +769,8 @@ async fn headers(req: axum::extract::Request, next: Next) -> Response {
     response
 }
 
-const CAPABILITIES: &[&str] = &["attach-focus"];
+/// Optional gateway features that clients may rely on. Unknown entries are ignored by clients.
+const CAPABILITIES: &[&str] = &["attach-focus", "video-attach"];
 
 async fn session(
     State(app): State<Shared>,
@@ -787,7 +788,7 @@ async fn session(
         Json(json!({"role":"owner", "ownerAutoAuth":true, "canManageDevices":can_manage_devices, "capabilities":CAPABILITIES}))
             .into_response()
     } else if let Some(id) = access.device {
-        Json(json!({"role":"device", "deviceId":id, "ownerAutoAuth":request.ingress.path == PathKind::Tailscale && app.owner_auth.enabled(), "canManageDevices":can_manage_devices,"capabilities":CAPABILITIES})).into_response()
+        Json(json!({"role":"device", "deviceId":id, "ownerAutoAuth":request.ingress.path == PathKind::Tailscale && app.owner_auth.enabled(), "canManageDevices":can_manage_devices, "capabilities":CAPABILITIES})).into_response()
     } else {
         unauth()
     }
@@ -1292,6 +1293,8 @@ async fn bindings(
 struct ImagePane {
     host_id: String,
     terminal_id: String,
+    #[serde(default)]
+    kind: image::Kind,
 }
 
 async fn pane_image(
@@ -1327,47 +1330,37 @@ async fn pane_image(
         return error(StatusCode::CONFLICT, "input_not_ready");
     };
     if !signed && one(&request.headers, "content-type") != Some("application/octet-stream") {
-        return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid_image_format");
+        return image_error(ImageError::InvalidFormat(pane.kind));
     }
     if one(&request.headers, "content-length")
         .and_then(|length| length.parse::<u64>().ok())
-        .is_some_and(|length| length > image::MAX_BYTES as u64)
+        .is_some_and(|length| length > pane.kind.max_bytes() as u64)
     {
-        return error(StatusCode::PAYLOAD_TOO_LARGE, "image_too_large");
+        return image_error(ImageError::TooLarge(pane.kind));
     }
-    // Bound large body buffers separately, without allowing one principal to fill every slot.
+    // Bound disk use without allowing one principal to fill every slot.
     let Some(permit) = app.image_uploads.admit(&access) else {
         return error(StatusCode::TOO_MANY_REQUESTS, "image_upload_busy");
     };
     let mut stop = app.stop.subscribe();
-    let body = tokio::select! {
+    let limit = match pane.kind {
+        image::Kind::Image => app.image_uploads.body_timeout,
+        image::Kind::Video => image::VIDEO_LIMIT,
+    };
+    let upload = tokio::select! {
         biased;
         failure = app.unauthorized(&access) => return if failure == Failure::Unavailable { failure.response() } else { unauth() },
         _ = stop.wait_for(|stopped| *stopped) => return error(StatusCode::CONFLICT, "input_not_ready"),
         end = target.end.wait_for(Option::is_some) => return image_error(ImageTarget::ended(end.ok().as_deref().and_then(Option::as_ref))),
-        result = timeout(app.image_uploads.body_timeout, async {
-            if signed { return app_dispatch::read_image(body, &digest).await.map_err(Failure::response); }
-            match to_bytes(body, image::MAX_BYTES).await {
-        Ok(bytes) => Ok(bytes),
-        Err(err)
-            if std::error::Error::source(&err)
-                .is_some_and(|err| err.is::<http_body_util::LengthLimitError>()) =>
-        {
-            Err(error(StatusCode::PAYLOAD_TOO_LARGE, "image_too_large"))
-        }
-        Err(_) => Err(error(StatusCode::BAD_REQUEST, "image_upload_failed")),
-        }
-        }) => result,
-    };
-    let bytes = match body {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(response)) => return response,
-        Err(_) => return error(StatusCode::REQUEST_TIMEOUT, "image_upload_timeout"),
+        result = image::receive(&app.state_dir, body, pane.kind, signed.then_some(digest), limit, pane.kind.idle()) => match result {
+            Ok(upload) => upload,
+            Err(error) => return image_error(error),
+        },
     };
     let result = target
         .paste(
             &app.state_dir,
-            bytes,
+            upload,
             permit,
             || app.active(&access) && !*app.stop.borrow(),
             || app.touch(&access),
@@ -1385,8 +1378,12 @@ fn image_error(err: ImageError) -> Response {
     let (status, code) = match err {
         ImageError::NotReady => (StatusCode::CONFLICT, "input_not_ready"),
         ImageError::PrefixPending => (StatusCode::CONFLICT, "image_prefix_pending"),
-        ImageError::InvalidFormat => (StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid_image_format"),
-        ImageError::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "image_too_large"),
+        ImageError::InvalidFormat(kind) => {
+            (StatusCode::UNSUPPORTED_MEDIA_TYPE, kind.invalid_format())
+        }
+        ImageError::TooLarge(kind) => (StatusCode::PAYLOAD_TOO_LARGE, kind.too_large()),
+        ImageError::ReadFailed => (StatusCode::BAD_REQUEST, "image_upload_failed"),
+        ImageError::Timeout => (StatusCode::REQUEST_TIMEOUT, "image_upload_timeout"),
         ImageError::PaneGone => (StatusCode::NOT_FOUND, "image_pane_not_found"),
         ImageError::Storage => (StatusCode::INTERNAL_SERVER_ERROR, "image_storage_failed"),
         ImageError::RemoteStorage => (StatusCode::BAD_GATEWAY, "remote_image_storage_failed"),

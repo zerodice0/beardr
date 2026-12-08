@@ -158,6 +158,7 @@ await withGateway(evidence, async ({ root, origin, issueCode }) => {
             resolve();
           }
         } else if (msg.type === 'input-ready' && !written) {
+          state.imageToken = msg.imageToken;
           written = true;
           ws.send(JSON.stringify({ type: 'input', id: 1, data: "printf '%s%s\\n' BEARDR_ SSH_OK\r" }));
         } else if (msg.type === 'error') {
@@ -172,6 +173,23 @@ await withGateway(evidence, async ({ root, origin, issueCode }) => {
       };
     }), { hostId, terminalId: pane.terminalId });
     console.log('Share + attach: remote pane ran the shell marker command through SSH');
+    const remoteVideo = await page.evaluate(async ({ hostId, terminalId }) => {
+      const token = document.body.dataset.imageToken!;
+      const mp4 = new Uint8Array(3 * 1024 * 1024);
+      mp4.set([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0, 0, 0, 0, 0x69, 0x73, 0x6f, 0x6d, 0x6d, 0x70, 0x34, 0x31]);
+      const send = async (kind: string, body: Uint8Array) => {
+        const response = await fetch(`/api/pane/image?hostId=${hostId}&terminalId=${terminalId}${kind}`, {
+          method: 'POST', body: new Blob([body.buffer as ArrayBuffer]), headers: { 'Content-Type': 'application/octet-stream', 'X-Beardr-Image-Token': token } });
+        return { status: response.status, body: await response.json() };
+      };
+      return { good: await send('&kind=video', mp4), bad: await send('&kind=video', new Uint8Array(64)) };
+    }, { hostId, terminalId: pane.terminalId });
+    assert.equal(remoteVideo.good.status, 200, JSON.stringify(remoteVideo.good));
+    assert.match(remoteVideo.good.body.path, /\.beardr\/paste-\d{8}-\d{6}-[a-f0-9]{12}\.mp4$/);
+    assert.equal((await stat(remoteVideo.good.body.path)).size, 3 * 1024 * 1024);
+    assert.equal(remoteVideo.bad.status, 415);
+    assert.equal(remoteVideo.bad.body.error.code, 'invalid_video_format');
+    console.log('Remote video: streamed to the SSH machine as .mp4; invalid bytes rejected');
     const state = join(root, 'gateway');
     const masters = async () => {
       const names = (await readdir(state)).filter(name => name.startsWith('s'));

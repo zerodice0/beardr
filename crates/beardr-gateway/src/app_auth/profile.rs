@@ -47,7 +47,7 @@ impl Route {
             ("GET", "/api/keybindings") => (Self::Read, &["hostId", "path"], &["hostId"]),
             ("POST", "/api/pane/image") => (
                 Self::Image,
-                &["hostId", "terminalId"],
+                &["hostId", "terminalId", "kind"],
                 &["hostId", "terminalId"],
             ),
             _ => return Err(Failure::Invalid),
@@ -58,7 +58,11 @@ impl Route {
         if let Some(query) = uri.query() {
             for pair in query.split('&') {
                 let (key, value) = pair.split_once('=').ok_or(Failure::Invalid)?;
-                if !allowed.contains(&key) || seen.contains(&key) || !valid_query_value(value) {
+                if !allowed.contains(&key)
+                    || seen.contains(&key)
+                    || !valid_query_value(value)
+                    || (key == "kind" && value != "video")
+                {
                     return Err(Failure::Invalid);
                 }
                 seen.push(key);
@@ -208,18 +212,31 @@ impl Signed {
         {
             return Err(Failure::Invalid);
         }
+        let video = route == Route::Image
+            && uri
+                .query()
+                .is_some_and(|query| query.split('&').any(|field| field == "kind=video"));
         if let Some(length) = field(headers, "content-length")? {
             let length = length.parse::<u64>().map_err(|_| Failure::Invalid)?;
             if route.content_type().is_none() && length != 0 {
                 return Err(Failure::Invalid);
             }
             let limit = if route == Route::Image {
-                crate::image::MAX_BYTES
+                (if video {
+                    crate::image::Kind::Video
+                } else {
+                    crate::image::Kind::Image
+                })
+                .max_bytes()
             } else {
                 BODY_LIMIT
             };
             if length > limit as u64 {
-                return Err(Failure::TooLarge(route == Route::Image));
+                return Err(if video {
+                    Failure::VideoTooLarge
+                } else {
+                    Failure::TooLarge(route == Route::Image)
+                });
             }
         }
         if route.content_type().is_none() && headers.contains_key(header::TRANSFER_ENCODING) {
@@ -259,7 +276,11 @@ impl Signed {
             return Err(if route.content_type().is_none() {
                 Failure::Invalid
             } else {
-                Failure::MediaType(route == Route::Image)
+                if video {
+                    Failure::InvalidVideoFormat
+                } else {
+                    Failure::MediaType(route == Route::Image)
+                }
             });
         }
         let image_token = field(headers, IMAGE_TOKEN)?;

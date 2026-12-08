@@ -49,6 +49,8 @@ pub enum Failure {
     IdentityLimited,
     TooLarge(bool),
     MediaType(bool),
+    VideoTooLarge,
+    InvalidVideoFormat,
 }
 
 impl Failure {
@@ -74,6 +76,8 @@ impl Failure {
             TooLarge(false) => (413, "invalid_app_request"),
             MediaType(true) => (415, "invalid_image_format"),
             MediaType(false) => (415, "invalid_app_request"),
+            VideoTooLarge => (413, crate::image::Kind::Video.too_large()),
+            InvalidVideoFormat => (415, crate::image::Kind::Video.invalid_format()),
         };
         let mut body = json!({"error":{"code":code}});
         if let Skew(now) = self {

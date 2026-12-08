@@ -1,6 +1,9 @@
 use std::{env, future::IntoFuture, path::Path, time::Duration};
 
-use axum::{body::Body, http::Request};
+use axum::{
+    body::{to_bytes, Body},
+    http::Request,
+};
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
     net::{TcpListener, TcpStream, UnixListener},
@@ -255,8 +258,15 @@ async fn proxy_web_pairing_build_probe_and_cookie_never_need_localapi() {
     let session: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
     assert_eq!(session["role"], "device");
+    assert!(session["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("video-attach")));
     assert_eq!(session["ownerAutoAuth"], false);
-    assert_eq!(session["capabilities"], json!(["attach-focus"]));
+    assert!(session["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("attach-focus")));
     assert_eq!(get("/api/build", cookie).await.unwrap().status(), 200);
     assert_eq!(
         get("/api/push/vapid-public-key", cookie)
@@ -3188,7 +3198,10 @@ async fn device_management_requires_a_paired_admin_with_either_owner_policy() {
             assert_eq!(session["role"], role);
             assert_eq!(session["ownerAutoAuth"], enabled);
             assert_eq!(session["canManageDevices"], admin);
-            assert_eq!(session["capabilities"], json!(["attach-focus"]));
+            assert!(session["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("attach-focus")));
         } else {
             assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         }
@@ -4747,7 +4760,7 @@ mod signed_app {
             .to_owned();
         assert_eq!(
             json(ok, StatusCode::OK).await,
-            json!({"role":"app_device","deviceId":id,"capabilities":["attach-focus"]})
+            json!({"role":"app_device","deviceId":id,"capabilities":["attach-focus", "video-attach"]})
         );
         assert_eq!(replay.headers()[header::WWW_AUTHENTICATE], "Beardr");
         assert_eq!(

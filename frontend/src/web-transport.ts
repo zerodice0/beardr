@@ -1,19 +1,23 @@
+import { isVideoAttachment } from './attachment-media.ts';
 import { orderedInput, type HostStatus, type OutputChunk, type PaneInfo, type Stream, type StreamEnd, type TerminalScroll, type Transport } from './transport.ts';
 
 export const MAX_IMAGE_BYTES = 32 * 1024 * 1024;
+export const MAX_VIDEO_BYTES = 200 * 1024 * 1024;
 
 const errorText: Record<string, string> = {
   image_too_large: '이미지는 32 MiB까지 첨부할 수 있습니다.',
-  invalid_image_format: 'PNG, JPEG, GIF, WebP만 첨부할 수 있습니다.',
-  image_storage_failed: '호스트에서 이미지를 저장할 수 없습니다.',
-  image_input_failed: '이미지 경로를 입력하지 못했습니다. 자동으로 다시 보내지 않았습니다.',
-  image_pane_not_found: '이미지를 첨부할 pane을 찾을 수 없습니다. pane 목록을 새로고침하세요.',
-  image_prefix_pending: 'attach 접두키(Ctrl+B) 입력을 마친 뒤 이미지를 첨부하세요.',
-  image_upload_busy: '다른 이미지를 올리는 중입니다. 잠시 뒤 다시 시도하세요.',
-  image_upload_timeout: '이미지를 올리는 데 시간이 너무 오래 걸렸습니다.',
-  image_upload_failed: '이미지 데이터를 받지 못했습니다.',
-  remote_image_storage_failed: '원격 pane의 작업 폴더에 이미지를 저장하지 못했습니다. 경로와 쓰기 권한을 확인하세요.',
-  remote_image_python_missing: '원격 머신에서 Python 3을 실행할 수 없어 이미지를 저장하지 못했습니다.',
+  invalid_image_format: 'PNG, JPEG, GIF, WebP만 이미지로 첨부할 수 있습니다.',
+  video_too_large: '영상은 200 MiB까지 첨부할 수 있습니다.',
+  invalid_video_format: 'MP4, MOV, WebM만 영상으로 첨부할 수 있습니다.',
+  image_storage_failed: '호스트에서 첨부 파일을 저장할 수 없습니다.',
+  image_input_failed: '첨부 파일 경로를 입력하지 못했습니다. 자동으로 다시 보내지 않았습니다.',
+  image_pane_not_found: '파일을 첨부할 pane을 찾을 수 없습니다. pane 목록을 새로고침하세요.',
+  image_prefix_pending: 'attach 접두키(Ctrl+B) 입력을 마친 뒤 파일을 첨부하세요.',
+  image_upload_busy: '다른 파일을 올리는 중입니다. 잠시 뒤 다시 시도하세요.',
+  image_upload_timeout: '파일을 올리는 데 시간이 너무 오래 걸렸습니다.',
+  image_upload_failed: '첨부 파일의 데이터를 받지 못했습니다.',
+  remote_image_storage_failed: '원격 pane의 작업 폴더에 첨부 파일을 저장하지 못했습니다. 경로와 쓰기 권한을 확인하세요.',
+  remote_image_python_missing: '원격 머신에서 Python 3을 실행할 수 없어 첨부 파일을 저장하지 못했습니다.',
   attach_busy: '다른 클라이언트가 이 pane에 연결되어 있습니다.',
   input_too_large: '입력이 너무 큽니다. 더 작은 단위로 나눠 보내세요.',
   identity_rate_limited: '게이트웨이에 요청이 몰렸습니다. 잠시 뒤 다시 시도하세요.',
@@ -62,6 +66,43 @@ export async function apiRequest(path: string, init?: RequestInit): Promise<Resp
       Number.isFinite(retry) && retry > 0 ? retry : undefined);
   }
   return response;
+}
+
+export function uploadAttachment(query: URLSearchParams, token: string, file: File, signal: AbortSignal,
+  onProgress?: (loaded: number, total: number) => void): Promise<{ usedFallback: boolean }> {
+  return new Promise((resolve, reject) => {
+    signal.throwIfAborted();
+    const video = isVideoAttachment(file);
+    if (file.size > (video ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES)) {
+      throw new GatewayError(video ? 'video_too_large' : 'image_too_large');
+    }
+    if (video) query.set('kind', 'video');
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', `/api/pane/image?${query}`);
+    xhr.responseType = 'json';
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.setRequestHeader('X-Beardr-Image-Token', token);
+    const abort = () => xhr.abort();
+    signal.addEventListener('abort', abort, { once: true });
+    xhr.addEventListener('loadend', () => signal.removeEventListener('abort', abort), { once: true });
+    xhr.upload.addEventListener('progress', event => onProgress?.(event.loaded, file.size));
+    xhr.upload.addEventListener('load', () => onProgress?.(file.size, file.size));
+    xhr.addEventListener('load', () => {
+      const result = xhr.response;
+      if (xhr.status >= 200 && xhr.status < 300 && typeof result?.usedFallback === 'boolean') {
+        resolve({ usedFallback: result.usedFallback });
+      } else {
+        const code = result?.error?.code ?? result?.code;
+        reject(new GatewayError(typeof code === 'string' ? code : 'error', xhr.status));
+      }
+    });
+    xhr.addEventListener('abort', () => reject(signal.reason ?? new DOMException('Upload aborted', 'AbortError')));
+    xhr.addEventListener('error', () => reject(new GatewayError('image_upload_failed')));
+    try { xhr.send(file); } catch (error) {
+      signal.removeEventListener('abort', abort);
+      reject(error);
+    }
+  });
 }
 
 export class WebSocketTransport implements Transport {
@@ -268,16 +309,10 @@ export function webSocketStream(socket: WebSocket, { focus, ...attach }: Attach,
     write: data => input({ type: 'input', data }).then(() => {}),
     sendKeys: keys => input({ type: 'send-keys', keys: [...keys] }).then(() => {}),
     scroll: scroll => input({ type: 'scroll', scroll }),
-    attachImage: file => enqueue(async () => {
+    attachImage: (file, onProgress) => enqueue(() => {
       if (!imageToken) throw new GatewayError('input_not_ready');
-      if (file.size > MAX_IMAGE_BYTES) throw new GatewayError('image_too_large');
       const query = new URLSearchParams({ hostId: attach.hostId, terminalId: attach.terminalId });
-      const response = await apiRequest(`pane/image?${query}`, {
-        method: 'POST', body: file, signal: uploads.signal,
-        headers: { 'Content-Type': 'application/octet-stream', 'X-Beardr-Image-Token': imageToken },
-      });
-      const result = await response.json();
-      return { usedFallback: result.usedFallback === true };
+      return uploadAttachment(query, imageToken, file, uploads.signal, onProgress);
     }),
     resize(cols, rows) {
       const next = dimensions(cols, rows);

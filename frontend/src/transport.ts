@@ -97,7 +97,7 @@ export interface Stream {
   /** Shares the input FIFO. Only position/bottom requests return an offset. */
   scroll?(request: TerminalScroll): Promise<number | undefined>;
   /** Local web panes only. Saves an image and inserts its path, without submitting. */
-  attachImage?(file: Blob): Promise<{ usedFallback: boolean }>;
+  attachImage?(file: File, onProgress?: (loaded: number, total: number) => void): Promise<{ usedFallback: boolean }>;
   resize(cols: number, rows: number): void;
   /** Focus the tab of this attachment without reopening the terminal. */
   focusPane?(): void;

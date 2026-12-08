@@ -146,11 +146,13 @@ internal class TerminalConnection(private val listener: Listener) {
         start()
     }
 
-    fun imageTarget(): (suspend (ByteArray) -> Boolean)? {
+    fun imageTarget(): (suspend (AttachmentUpload, (Long, Long) -> Unit) -> Boolean)? {
         val selected = target ?: return null
         val attached = session?.takeIf { it.imageToken() != null } ?: return null
-        return { bytes -> selected.gateway.attachImage(selected.pane, attached, bytes) }
+        return { upload, progress -> selected.gateway.attachImage(selected.pane, attached, upload, progress) }
     }
+
+    fun supportsVideo() = target?.gateway?.supports(Gateway.VIDEO_CAPABILITY) == true
 
     fun start(): Boolean {
         val recovery = snapshotRecovery

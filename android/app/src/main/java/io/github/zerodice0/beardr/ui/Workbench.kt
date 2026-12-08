@@ -501,7 +501,7 @@ private fun TerminalBar(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: 
                 scope.launch { scroll.scrollTo((scroll.value + scroll.viewportSize).coerceAtMost(scroll.maxValue)) }
             }
             Box(Modifier.height(25.dp).width(1.dp).background(Ink.seam))
-            if (attachImage) IconTap(KeyBarIcons.Attach, "이미지 첨부", enabled = !images.busy, takeFocus = false, action = images.pick)
+            if (attachImage) IconTap(KeyBarIcons.Attach, "이미지·영상 첨부", enabled = !images.busy, takeFocus = false, action = images.pick)
             if (!hardware) IconTap(KeyBarIcons.Keyboard, "키보드 열기", enabled = enabled, takeFocus = false) { terminal.input.showKeyboard() }
             Tap(Modifier.size(48.dp), label = "키 바 접기", takeFocus = false, onClick = { keys.collapse(true) }) { pressed ->
                 Icon(KeyBarIcons.Chevron, contentDescription = null, tint = if (pressed) Ink.glyph else Ink.faint)

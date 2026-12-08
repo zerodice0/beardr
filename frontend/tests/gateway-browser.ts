@@ -354,7 +354,7 @@ await withGateway(evidence, async ({ origin, issueCode, issueQr, revokeQr, issue
         await until(() => imageIntercepted, 'Image paste did not reach the upload route', 5000);
         await owner.getByText('이미지를 올리는 중입니다.').waitFor({ timeout: 2000 });
         await pasteImage(owner, 'paste');
-        await owner.getByText('이미지를 올리는 중이어서 두 번째 이미지는 보내지 않았습니다.').waitFor({ timeout: 2000 });
+        await owner.getByText('파일을 올리는 중이어서 두 번째 파일은 보내지 않았습니다.').waitFor({ timeout: 2000 });
         await owner.keyboard.insertText('after');
       } finally {
         releaseImage();
@@ -845,12 +845,39 @@ await withGateway(evidence, async ({ origin, issueCode, issueQr, revokeQr, issue
     const pickerPath = await uploaded(mobile, async () => {
       const [chooser] = await Promise.all([
         mobile.waitForEvent('filechooser', { timeout: 5000 }),
-        mobile.getByRole('button', { name: '이미지 첨부' }).tap({ timeout: 5000 }),
+        mobile.getByRole('button', { name: '이미지·영상 첨부' }).tap({ timeout: 5000 }),
       ]);
       await chooser.setFiles({ name: 'chosen.png', mimeType: 'image/png', buffer: image });
     });
     assert.notEqual(pickerPath, phoneClipboardPath);
     await assertInputLine(mobile, `@"${pickerPath}" `);
+    await mobile.locator('#terminal textarea').press('Control+U');
+    const mp4 = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypisom'), Buffer.alloc(4), Buffer.from('isommp41'), Buffer.alloc(2 * 1024 * 1024)]);
+    const videoResponse = mobile.waitForResponse(response => response.request().method() === 'POST' && isImageUpload(new URL(response.url())));
+    const [videoChooser] = await Promise.all([
+      mobile.waitForEvent('filechooser', { timeout: 5000 }),
+      mobile.getByRole('button', { name: '이미지·영상 첨부' }).tap({ timeout: 5000 }),
+    ]);
+    await videoChooser.setFiles({ name: 'clip.mp4', mimeType: 'video/mp4', buffer: mp4 });
+    const video = await videoResponse;
+    const videoPayload = await video.json();
+    assert.equal(video.status(), 200, JSON.stringify(videoPayload));
+    assert.match(new URL(video.url()).search, /kind=video/);
+    assert.match(videoPayload.path, /\/paste-\d{8}-\d{6}-[a-f0-9]{12}\.mp4$/);
+    assert.deepEqual(await readFile(videoPayload.path), mp4);
+    await mobile.getByText('입력 줄에 영상 경로를 넣었습니다.').waitFor();
+    await assertInputLine(mobile, `@"${videoPayload.path}" `);
+    await mobile.locator('#terminal textarea').press('Control+U');
+    const mkvResponse = mobile.waitForResponse(response => response.request().method() === 'POST' && isImageUpload(new URL(response.url())));
+    const [mkvChooser] = await Promise.all([
+      mobile.waitForEvent('filechooser', { timeout: 5000 }),
+      mobile.getByRole('button', { name: '이미지·영상 첨부' }).tap({ timeout: 5000 }),
+    ]);
+    await mkvChooser.setFiles({ name: 'clip.webm', mimeType: 'video/webm', buffer: Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x8b, 0x42, 0x82, 0x88]), Buffer.from('matroska')]) });
+    const mkv = await mkvResponse;
+    assert.equal(mkv.status(), 415);
+    assert.equal((await mkv.json()).error.code, 'invalid_video_format');
+    await mobile.getByText('MP4, MOV, WebM만 영상으로 첨부할 수 있습니다.').waitFor();
     await mkdir(pasteEvidence, { recursive: true });
     await mobile.screenshot({ path: join(pasteEvidence, 'attachment-390x844.png') });
     await mobile.getByText('입력 줄에 이미지 경로를 넣었습니다.').waitFor({ state: 'hidden' });

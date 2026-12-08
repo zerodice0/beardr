@@ -8,7 +8,6 @@ use std::{
 };
 
 use anyhow::{bail, ensure, Context, Result};
-use axum::body::Bytes;
 use subtle::ConstantTimeEq;
 use tokio::{
     io::AsyncReadExt,
@@ -20,7 +19,7 @@ use tokio::{
 use crate::{
     auth::Access,
     host::{pane_not_found, Herdr},
-    image::{self, ImageError, StoredImage, UploadPermit},
+    image::{self, ImageError, StoredImage, Upload, UploadPermit},
     machines::MachineError,
     pty::Pty,
 };
@@ -812,12 +811,11 @@ impl ImageTarget {
     pub async fn paste(
         mut self,
         state_dir: &Path,
-        bytes: Bytes,
+        upload: Upload,
         permit: UploadPermit,
         authorized: impl Fn() -> bool,
         use_device: impl FnOnce() -> Result<(), crate::app_auth::Failure>,
     ) -> Result<StoredImage, ImageError> {
-        let format = image::Format::detect(&bytes)?;
         // Use the same serial lock as WebSocket text and key input, including
         // across a takeover. Never retry a send whose outcome is unknown.
         let serial = self.session.serial_input.lock().await;
@@ -862,14 +860,17 @@ impl ImageTarget {
             let stored = tokio::select! {
                 biased;
                 end = self.end.wait_for(Option::is_some) => return Err(Self::ended(end.ok().as_deref().and_then(Option::as_ref))),
-                result = image::store_remote(remote, cwd, format, &bytes) => result?,
+                result = image::store_remote(remote, cwd, upload) => result?,
             };
             (stored, permit)
         } else {
             let cwd = cwd.map(Path::to_owned);
             let state_dir = state_dir.to_owned();
             let (stored, permit) = tokio::task::spawn_blocking(move || {
-                (image::store(cwd, &state_dir, format, &bytes), permit)
+                (
+                    image::store(cwd, &state_dir, upload.format, upload.file),
+                    permit,
+                )
             })
             .await
             .map_err(|_| ImageError::Storage)?;

@@ -1,7 +1,7 @@
 use std::{
     collections::HashSet,
     fs::File,
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom},
     os::fd::{AsFd, OwnedFd},
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
@@ -9,7 +9,9 @@ use std::{
 };
 
 use anyhow::{ensure, Result};
+use axum::body::{Body, Bytes};
 use chrono::{DateTime, Utc};
+use http_body_util::BodyExt;
 use nix::{
     errno::Errno,
     fcntl::{open, openat, AtFlags, OFlag},
@@ -17,8 +19,17 @@ use nix::{
     unistd::{geteuid, linkat, unlinkat, UnlinkatFlags},
 };
 use rand::{rngs::OsRng, RngCore};
+use sha2::{Digest, Sha256};
+use tokio::{
+    io::{AsyncSeekExt, AsyncWriteExt},
+    time::timeout,
+};
 
 pub const MAX_BYTES: usize = 32 * 1024 * 1024;
+const MAX_VIDEO_BYTES: usize = 200 * 1024 * 1024;
+pub const VIDEO_LIMIT: Duration = Duration::from_secs(900);
+pub const VIDEO_IDLE: Duration = Duration::from_secs(30);
+const PROBE_BYTES: usize = 4096;
 const DIRECTORY: &str = ".beardr";
 const IGNORE: &str = ".gitignore";
 const MAX_UPLOADS: usize = 3;
@@ -60,10 +71,45 @@ impl Drop for UploadPermit {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    #[default]
+    #[serde(skip_deserializing)]
+    Image,
+    Video,
+}
+
+impl Kind {
+    pub fn max_bytes(self) -> usize {
+        match self {
+            Self::Image => MAX_BYTES,
+            Self::Video => MAX_VIDEO_BYTES,
+        }
+    }
+    pub fn idle(self) -> Option<Duration> {
+        (self == Self::Video).then_some(VIDEO_IDLE)
+    }
+    pub fn too_large(self) -> &'static str {
+        match self {
+            Self::Image => "image_too_large",
+            Self::Video => "video_too_large",
+        }
+    }
+    pub fn invalid_format(self) -> &'static str {
+        match self {
+            Self::Image => "invalid_image_format",
+            Self::Video => "invalid_video_format",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum ImageError {
-    TooLarge,
-    InvalidFormat,
+    TooLarge(Kind),
+    InvalidFormat(Kind),
+    ReadFailed,
+    Timeout,
     NotReady,
     PrefixPending,
     PaneGone,
@@ -81,13 +127,17 @@ pub enum Format {
     Jpeg,
     Gif,
     Webp,
+    Mp4,
+    Mov,
+    Webm,
 }
 
 impl Format {
-    pub fn detect(data: &[u8]) -> Result<Self, ImageError> {
-        if data.len() > MAX_BYTES {
-            Err(ImageError::TooLarge)
-        } else if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+    fn detect(kind: Kind, data: &[u8]) -> Result<Self, ImageError> {
+        if kind == Kind::Video {
+            return video(data).ok_or(ImageError::InvalidFormat(kind));
+        }
+        if data.starts_with(b"\x89PNG\r\n\x1a\n") {
             Ok(Self::Png)
         } else if data.starts_with(b"\xff\xd8\xff") {
             Ok(Self::Jpeg)
@@ -96,7 +146,7 @@ impl Format {
         } else if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") {
             Ok(Self::Webp)
         } else {
-            Err(ImageError::InvalidFormat)
+            Err(ImageError::InvalidFormat(kind))
         }
     }
 
@@ -106,8 +156,179 @@ impl Format {
             Self::Jpeg => "jpg",
             Self::Gif => "gif",
             Self::Webp => "webp",
+            Self::Mp4 => "mp4",
+            Self::Mov => "mov",
+            Self::Webm => "webm",
         }
     }
+}
+
+fn video(mut data: &[u8]) -> Option<Format> {
+    if let Some(ebml) = data.strip_prefix(b"\x1a\x45\xdf\xa3") {
+        return webm(ebml).then_some(Format::Webm);
+    }
+    // Require a complete, structurally valid ftyp within the probe. Some MOV files start
+    // with a small padding box. The major brand distinguishes these containers from HEIF.
+    loop {
+        let short = u32::from_be_bytes(data.get(..4)?.try_into().ok()?);
+        let kind = data.get(4..8)?;
+        let (size, start) = match short {
+            0 => return None,
+            1 => (u64::from_be_bytes(data.get(8..16)?.try_into().ok()?), 16),
+            _ => (u64::from(short), 8),
+        };
+        let size = usize::try_from(size).ok()?;
+        let contents = data.get(start..size)?;
+        match kind {
+            b"ftyp" if contents.len() >= 8 && contents.len() % 4 == 0 => {
+                return match &contents[..4] {
+                    b"qt  " => Some(Format::Mov),
+                    b"isom" | b"iso2" | b"iso3" | b"iso4" | b"iso5" | b"iso6" | b"iso7"
+                    | b"iso8" | b"iso9" | b"mp41" | b"mp42" | b"avc1" | b"dash" | b"M4V "
+                    | b"MSNV" => Some(Format::Mp4),
+                    _ => None,
+                };
+            }
+            b"free" | b"skip" | b"wide" => data = data.get(size..)?,
+            _ => return None,
+        }
+    }
+}
+
+fn vint(data: &mut &[u8], id: bool) -> Option<u64> {
+    let lead = *data.first()?;
+    let width = lead.leading_zeros() as usize + 1;
+    if width > if id { 4 } else { 8 } {
+        return None;
+    }
+    let (field, rest) = data.split_at_checked(width)?;
+    *data = rest;
+    let value = field[1..].iter().fold(
+        u64::from(if id {
+            lead
+        } else {
+            lead & (0xffu16 >> width) as u8
+        }),
+        |value, &byte| (value << 8) | u64::from(byte),
+    );
+    // An unknown-size EBML Header or child is not a complete format marker.
+    (id || value != (1 << (width * 7)) - 1).then_some(value)
+}
+
+fn webm(data: &[u8]) -> bool {
+    fn check(mut data: &[u8]) -> Option<()> {
+        let length = usize::try_from(vint(&mut data, false)?).ok()?;
+        let mut header = data.get(..length)?;
+        let mut doc_type = false;
+        while !header.is_empty() {
+            let id = vint(&mut header, true)?;
+            let length = usize::try_from(vint(&mut header, false)?).ok()?;
+            let (element, rest) = header.split_at_checked(length)?;
+            if id == 0x4282 {
+                if doc_type || element != b"webm" {
+                    return None;
+                }
+                doc_type = true;
+            }
+            header = rest;
+        }
+        doc_type.then_some(())
+    }
+    check(data).is_some()
+}
+
+pub struct Upload {
+    pub kind: Kind,
+    pub len: usize,
+    pub format: Format,
+    pub file: File,
+}
+
+async fn next_data(body: &mut Body, signed: bool) -> Result<Option<Bytes>, ImageError> {
+    let invalid = || {
+        if signed {
+            ImageError::AppAuth(crate::app_auth::Failure::Invalid)
+        } else {
+            ImageError::ReadFailed
+        }
+    };
+    while let Some(frame) = body.frame().await {
+        match frame.map_err(|_| invalid())?.into_data() {
+            Ok(data) if !data.is_empty() => return Ok(Some(data)),
+            Ok(_) => (),
+            Err(_) if !signed => (),
+            Err(_) => return Err(invalid()),
+        }
+    }
+    Ok(None)
+}
+
+pub async fn receive(
+    state: &Path,
+    body: Body,
+    kind: Kind,
+    expected: Option<[u8; 32]>,
+    limit: Duration,
+    idle: Option<Duration>,
+) -> Result<Upload, ImageError> {
+    timeout(limit, collect(state, body, kind, expected, idle))
+        .await
+        .map_err(|_| ImageError::Timeout)?
+}
+
+async fn collect(
+    state: &Path,
+    mut body: Body,
+    kind: Kind,
+    expected: Option<[u8; 32]>,
+    idle: Option<Duration>,
+) -> Result<Upload, ImageError> {
+    // Anonymous or already unlinked: dropping the future, including on timeout, removes it.
+    let state = state.to_owned();
+    let file = tokio::task::spawn_blocking(move || tempfile::tempfile_in(state))
+        .await
+        .map_err(|_| ImageError::Storage)?
+        .map_err(|_| ImageError::Storage)?;
+    let mut file = tokio::fs::File::from_std(file);
+    let mut prefix = Vec::with_capacity(PROBE_BYTES);
+    let mut hash = expected.map(|_| Sha256::new());
+    let mut len = 0;
+    loop {
+        let next = next_data(&mut body, expected.is_some());
+        let chunk = match idle {
+            Some(idle) => timeout(idle, next)
+                .await
+                .map_err(|_| ImageError::Timeout)??,
+            None => next.await?,
+        };
+        let Some(chunk) = chunk else {
+            break;
+        };
+        if chunk.len() > kind.max_bytes() - len {
+            return Err(ImageError::TooLarge(kind));
+        }
+        len += chunk.len();
+        prefix.extend_from_slice(&chunk[..chunk.len().min(PROBE_BYTES - prefix.len())]);
+        if let Some(hash) = &mut hash {
+            hash.update(&chunk);
+        }
+        file.write_all(&chunk)
+            .await
+            .map_err(|_| ImageError::Storage)?;
+    }
+    if let Some((hash, expected)) = hash.zip(expected) {
+        crate::app_auth::profile::digest_matches(&expected, &hash.finalize().into())
+            .map_err(ImageError::AppAuth)?;
+    }
+    let format = Format::detect(kind, &prefix)?;
+    file.flush().await.map_err(|_| ImageError::Storage)?;
+    file.rewind().await.map_err(|_| ImageError::Storage)?;
+    Ok(Upload {
+        kind,
+        len,
+        format,
+        file: file.into_std().await,
+    })
 }
 
 pub struct StoredImage {
@@ -183,11 +404,11 @@ const EXCLUSIVE: OFlag = OFlag::O_WRONLY
     .union(OFlag::O_NOFOLLOW)
     .union(OFlag::O_CLOEXEC);
 
-fn write_new(dir: &OwnedFd, name: &str, fd: OwnedFd, data: &[u8]) -> Result<()> {
+fn write_new(dir: &OwnedFd, name: &str, fd: OwnedFd, mut data: impl Read) -> Result<()> {
     let mut file = File::from(fd);
     let result = (|| {
         fchmod(&file, FILE_MODE)?;
-        file.write_all(data)?;
+        std::io::copy(&mut data, &mut file)?;
         file.sync_all()?;
         Ok(())
     })();
@@ -209,7 +430,7 @@ fn ensure_ignore(dir: &OwnedFd, uid: u32) -> Result<()> {
             // Two writers in different panes may share the same working directory.
             let temp = format!(".ignore-{}", random_hex::<16>());
             let fd = openat(dir, temp.as_str(), EXCLUSIVE, FILE_MODE)?;
-            write_new(dir, &temp, fd, b"*\n")?;
+            write_new(dir, &temp, fd, b"*\n".as_slice())?;
             let linked = linkat(dir, temp.as_str(), dir, IGNORE, AtFlags::empty());
             unlinkat(dir, temp.as_str(), UnlinkatFlags::NoRemoveDir)?;
             match linked {
@@ -274,26 +495,26 @@ pub fn store(
     cwd: Option<PathBuf>,
     state: &Path,
     format: Format,
-    data: &[u8],
+    mut data: impl Read + Seek,
 ) -> Result<StoredImage> {
     if let Some(cwd) = cwd {
-        match store_in(&cwd, false, format, data) {
+        match store_in(&cwd, false, format, &mut data) {
             Ok(stored) => return Ok(stored),
             Err(err) => log_storage_error("pane directory", &err),
         }
     }
-    store_in(state, true, format, data).inspect_err(|err| log_storage_error("state directory", err))
+    store_in(state, true, format, &mut data)
+        .inspect_err(|err| log_storage_error("state directory", err))
 }
 
 pub async fn store_remote(
     remote: &Remote,
     cwd: Option<&Path>,
-    format: Format,
-    data: &[u8],
+    upload: Upload,
 ) -> Result<StoredImage, ImageError> {
     let cwd = cwd.and_then(path_text).ok_or(ImageError::RemoteStorage)?;
-    let name = name(format, SystemTime::now());
-    remote.store_image(cwd, &name, data).await?;
+    let name = name(upload.format, SystemTime::now());
+    remote.store_image(cwd, &name, upload).await?;
     Ok(StoredImage {
         path: format!("{}/{DIRECTORY}/{name}", cwd.trim_end_matches('/')),
         used_fallback: false,
@@ -311,7 +532,12 @@ fn log_storage_error(location: &str, err: &anyhow::Error) {
     }
 }
 
-fn store_in(base: &Path, used_fallback: bool, format: Format, data: &[u8]) -> Result<StoredImage> {
+fn store_in(
+    base: &Path,
+    used_fallback: bool,
+    format: Format,
+    data: &mut (impl Read + Seek),
+) -> Result<StoredImage> {
     anyhow::ensure!(path_text(base).is_some(), "unusable image base path");
     let uid = geteuid().as_raw();
     let base_fd = open_base(base, uid)?;
@@ -327,8 +553,13 @@ fn store_in(base: &Path, used_fallback: bool, format: Format, data: &[u8]) -> Re
     let name = name(format, SystemTime::now());
     let path = base.join(DIRECTORY).join(&name);
     let path = path_text(&path).expect("validated base and ASCII file name");
-    let file = openat(&dir, name.as_str(), EXCLUSIVE, FILE_MODE)?;
-    write_new(&dir, &name, file, data)?;
+    data.seek(SeekFrom::Start(0))?;
+    let temp = format!(".upload-{}", random_hex::<16>());
+    let file = openat(&dir, temp.as_str(), EXCLUSIVE, FILE_MODE)?;
+    write_new(&dir, &temp, file, data)?;
+    let published = linkat(&dir, temp.as_str(), &dir, name.as_str(), AtFlags::empty());
+    unlinkat(&dir, temp.as_str(), UnlinkatFlags::NoRemoveDir)?;
+    published?;
     Ok(StoredImage {
         path: path.into(),
         used_fallback,
@@ -339,16 +570,18 @@ fn store_in(base: &Path, used_fallback: bool, format: Format, data: &[u8]) -> Re
 mod tests {
     use std::{
         fs,
+        io::Cursor,
         os::unix::fs::{symlink, MetadataExt, PermissionsExt},
         time::UNIX_EPOCH,
     };
 
     use super::*;
+    use futures_util::StreamExt;
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 
     #[test]
-    fn format_uses_magic_and_has_an_exact_size_limit() {
+    fn image_format_uses_magic() {
         for (bytes, ext) in [
             (PNG, "png"),
             (b"\xff\xd8\xff", "jpg"),
@@ -356,19 +589,148 @@ mod tests {
             (b"GIF89a", "gif"),
             (b"RIFF0000WEBP", "webp"),
         ] {
-            assert_eq!(Format::detect(bytes).unwrap().extension(), ext);
+            assert_eq!(Format::detect(Kind::Image, bytes).unwrap().extension(), ext);
         }
         for bytes in [b"".as_slice(), b"<svg/>", b"RIFF0000WAVE", &PNG[..7]] {
             assert!(matches!(
-                Format::detect(bytes),
-                Err(ImageError::InvalidFormat)
+                Format::detect(Kind::Image, bytes),
+                Err(ImageError::InvalidFormat(Kind::Image))
             ));
         }
-        let mut bytes = PNG.to_vec();
-        bytes.resize(MAX_BYTES, 0);
-        assert!(Format::detect(&bytes).is_ok());
-        bytes.push(0);
-        assert!(matches!(Format::detect(&bytes), Err(ImageError::TooLarge)));
+    }
+
+    fn ftyp(brand: &[u8; 4]) -> Vec<u8> {
+        let mut out = 24u32.to_be_bytes().to_vec();
+        out.extend_from_slice(b"ftyp");
+        out.extend_from_slice(brand);
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(brand);
+        out.extend_from_slice(b"mp41");
+        out
+    }
+
+    fn webm_head(doc: &[u8]) -> Vec<u8> {
+        let mut header = vec![0x42, 0x82, 0x80 | doc.len() as u8];
+        header.extend_from_slice(doc);
+        let mut out = vec![0x1a, 0x45, 0xdf, 0xa3, 0x80 | header.len() as u8];
+        out.extend(header);
+        out
+    }
+
+    #[test]
+    fn video_format_uses_container_markers() {
+        for (bytes, ext) in [
+            (ftyp(b"isom"), "mp4"),
+            (ftyp(b"mp42"), "mp4"),
+            (ftyp(b"qt  "), "mov"),
+            (webm_head(b"webm"), "webm"),
+        ] {
+            assert_eq!(
+                Format::detect(Kind::Video, &bytes).unwrap().extension(),
+                ext
+            );
+        }
+        let mut padded = 8u32.to_be_bytes().to_vec();
+        padded.extend_from_slice(b"free");
+        padded.extend(ftyp(b"qt  "));
+        assert_eq!(
+            Format::detect(Kind::Video, &padded).unwrap().extension(),
+            "mov"
+        );
+        for bytes in [
+            webm_head(b"matroska"),
+            ftyp(b"heic"),
+            b"RIFF0000AVI LIST".to_vec(),
+            PNG.to_vec(),
+            ftyp(b"isom")[..12].to_vec(),
+            Vec::new(),
+        ] {
+            assert!(matches!(
+                Format::detect(Kind::Video, &bytes),
+                Err(ImageError::InvalidFormat(Kind::Video))
+            ));
+        }
+        assert!(matches!(
+            Format::detect(Kind::Image, &ftyp(b"isom")),
+            Err(ImageError::InvalidFormat(Kind::Image))
+        ));
+    }
+
+    #[tokio::test]
+    async fn receive_streams_limits_and_times_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let chunk = Bytes::from(vec![0; 1024 * 1024]);
+        let mut head = PNG.to_vec();
+        head.resize(1024 * 1024, 0);
+        let body = |tail: usize| {
+            let items = std::iter::once(Ok::<_, std::io::Error>(Bytes::from(head.clone())))
+                .chain(std::iter::repeat_n(chunk.clone(), tail).map(Ok));
+            Body::from_stream(futures_util::stream::iter(items))
+        };
+        let upload = receive(
+            dir.path(),
+            body(31),
+            Kind::Image,
+            None,
+            Duration::from_secs(5),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!((upload.len, upload.format.extension()), (MAX_BYTES, "png"));
+        let over = receive(
+            dir.path(),
+            body(32),
+            Kind::Image,
+            None,
+            Duration::from_secs(5),
+            None,
+        )
+        .await;
+        assert!(matches!(over, Err(ImageError::TooLarge(Kind::Image))));
+        let wrong = receive(
+            dir.path(),
+            body(1),
+            Kind::Video,
+            None,
+            Duration::from_secs(5),
+            None,
+        )
+        .await;
+        assert!(matches!(wrong, Err(ImageError::InvalidFormat(Kind::Video))));
+        let mut mp4 = ftyp(b"isom");
+        mp4.resize(1024 * 1024, 0);
+        let items = std::iter::once(Ok::<_, std::io::Error>(Bytes::from(mp4)))
+            .chain(std::iter::repeat_n(chunk.clone(), 199).map(Ok));
+        let big = receive(
+            dir.path(),
+            Body::from_stream(futures_util::stream::iter(items)),
+            Kind::Video,
+            None,
+            Duration::from_secs(30),
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .unwrap();
+        assert_eq!((big.len, big.format.extension()), (MAX_VIDEO_BYTES, "mp4"));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_video_stops_after_the_idle_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = Ok::<_, std::io::Error>(Bytes::from(ftyp(b"isom")));
+        let stalled = futures_util::stream::iter([first]).chain(futures_util::stream::pending());
+        let result = receive(
+            dir.path(),
+            Body::from_stream(stalled),
+            Kind::Video,
+            None,
+            VIDEO_LIMIT,
+            Some(VIDEO_IDLE),
+        )
+        .await;
+        assert!(matches!(result, Err(ImageError::Timeout)));
     }
 
     #[test]
@@ -378,8 +740,8 @@ mod tests {
         fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
         let cwd = state.join("한글 work");
         fs::create_dir(&cwd).unwrap();
-        let local = store(Some(cwd.clone()), &state, Format::Png, PNG).unwrap();
-        let fallback = store(None, &state, Format::Png, PNG).unwrap();
+        let local = store(Some(cwd.clone()), &state, Format::Png, Cursor::new(PNG)).unwrap();
+        let fallback = store(None, &state, Format::Png, Cursor::new(PNG)).unwrap();
         assert!(!local.used_fallback);
         assert_eq!(local.reference(), format!("@\"{}\" ", local.path));
         assert!(fallback.used_fallback);
@@ -416,25 +778,25 @@ mod tests {
         let destination = state.join("untouched");
         fs::create_dir(&destination).unwrap();
         symlink(&destination, &private).unwrap();
-        assert!(store(None, &state, Format::Png, PNG).is_err());
+        assert!(store(None, &state, Format::Png, Cursor::new(PNG)).is_err());
         assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
         fs::remove_file(&private).unwrap();
         fs::create_dir(&private).unwrap();
         fs::set_permissions(&private, fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(store(None, &state, Format::Png, PNG).is_err());
+        assert!(store(None, &state, Format::Png, Cursor::new(PNG)).is_err());
         fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
         let uid = geteuid().as_raw();
         assert!(private_directory(&open_base(&state, uid).unwrap(), uid ^ 1).is_err());
         let alias = state.join("alias");
         symlink(&destination, &alias).unwrap();
-        assert!(store_in(&alias, false, Format::Png, PNG).is_err());
+        assert!(store_in(&alias, false, Format::Png, &mut Cursor::new(PNG)).is_err());
         let sentinel = state.join("sentinel");
         fs::write(&sentinel, b"unchanged").unwrap();
         symlink(&sentinel, private.join(IGNORE)).unwrap();
-        assert!(store(None, &state, Format::Png, PNG).is_err());
+        assert!(store(None, &state, Format::Png, Cursor::new(PNG)).is_err());
         fs::remove_file(private.join(IGNORE)).unwrap();
         fs::hard_link(&sentinel, private.join(IGNORE)).unwrap();
-        assert!(store(None, &state, Format::Png, PNG).is_err());
+        assert!(store(None, &state, Format::Png, Cursor::new(PNG)).is_err());
         assert_eq!(fs::read(&sentinel).unwrap(), b"unchanged");
     }
 
@@ -469,7 +831,7 @@ mod tests {
             paths.push(path);
         }
         for path in paths {
-            let stored = store(Some(path.clone()), &state, Format::Png, PNG).unwrap();
+            let stored = store(Some(path.clone()), &state, Format::Png, Cursor::new(PNG)).unwrap();
             assert!(stored.used_fallback, "unexpected workspace save: {path:?}");
             assert!(Path::new(&stored.path).starts_with(state.join(DIRECTORY)));
             assert!(!path.join(DIRECTORY).exists());

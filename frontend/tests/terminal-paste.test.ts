@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { clipboardImage, isCompanionPaste } from '../src/terminal-paste.ts';
+import { clipboardMedia, isCompanionPaste } from '../src/terminal-paste.ts';
 
 const png = new File(['image'], 'sample.png', { type: 'image/png' });
 const text = new File(['text'], 'sample.txt', { type: 'text/plain' });
@@ -10,10 +10,10 @@ function transfer(items: Partial<DataTransferItem>[], files: File[]) {
 }
 
 test('clipboard images prefer a usable file item and fall back to the file list', () => {
-  assert.equal(clipboardImage(null), undefined);
-  assert.equal(clipboardImage(transfer([{ kind: 'string', type: 'image/png' }], [text])), undefined);
-  assert.equal(clipboardImage(transfer([{ kind: 'file', type: 'image/png', getAsFile: () => png }], [])), png);
-  assert.equal(clipboardImage(transfer([{ kind: 'file', type: 'image/png', getAsFile: () => null }], [text, png])), png);
+  assert.equal(clipboardMedia(null), undefined);
+  assert.equal(clipboardMedia(transfer([{ kind: 'string', type: 'image/png' }], [text])), undefined);
+  assert.equal(clipboardMedia(transfer([{ kind: 'file', type: 'image/png', getAsFile: () => png }], [])), png);
+  assert.equal(clipboardMedia(transfer([{ kind: 'file', type: 'image/png', getAsFile: () => null }], [text, png])), png);
 });
 
 test('only matching clipboard companions from the other event source are suppressed', () => {

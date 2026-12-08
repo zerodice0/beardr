@@ -80,7 +80,7 @@ fn req_parts(req: &Request) -> Parts {
     parts
 }
 
-async fn read(mut body: Body, limit: usize, image: bool) -> Result<Bytes, Failure> {
+async fn read(mut body: Body, limit: usize) -> Result<Bytes, Failure> {
     let mut bytes = Vec::new();
     while let Some(frame) = body.frame().await {
         let data = frame
@@ -88,18 +88,11 @@ async fn read(mut body: Body, limit: usize, image: bool) -> Result<Bytes, Failur
             .into_data()
             .map_err(|_| Failure::Invalid)?;
         if data.len() > limit - bytes.len() {
-            return Err(Failure::TooLarge(image));
+            return Err(Failure::TooLarge(false));
         }
         bytes.extend_from_slice(&data);
     }
     Ok(bytes.into())
-}
-
-pub(super) async fn read_image(body: Body, expected: &[u8; 32]) -> Result<Bytes, Failure> {
-    use sha2::{Digest, Sha256};
-    let bytes = read(body, image::MAX_BYTES, true).await?;
-    profile::digest_matches(expected, &Sha256::digest(&bytes).into())?;
-    Ok(bytes)
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
@@ -239,7 +232,7 @@ async fn signed(app: &App, req: Request, next: Next) -> Result<Response, Failure
         } else {
             0
         };
-        let bytes = timeout(AUTH_BODY_TIMEOUT, read(body, limit, false))
+        let bytes = timeout(AUTH_BODY_TIMEOUT, read(body, limit))
             .await
             .map_err(|_| Failure::Invalid)??;
         (bytes, Body::empty())

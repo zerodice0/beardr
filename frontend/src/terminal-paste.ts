@@ -1,3 +1,5 @@
+import { isMediaAttachment } from './attachment-media.ts';
+
 // A paste is sent intact or not at all, so its bracketed delimiters never span input requests.
 const pasteLimit = 32 * 1024;
 const utf8 = new TextEncoder();
@@ -16,15 +18,15 @@ export function needsPasteConfirmation(text: string, bracketed: boolean): boolea
   return !bracketed && /[\r\n]/.test(text);
 }
 
-export function clipboardImage(data: Pick<DataTransfer, 'items' | 'files'> | null): File | undefined {
+export function clipboardMedia(data: Pick<DataTransfer, 'items' | 'files'> | null): File | undefined {
   if (!data) return undefined;
   for (const item of data.items) {
-    if (item.kind === 'file' && item.type.startsWith('image/')) {
+    if (item.kind === 'file') {
       const file = item.getAsFile();
-      if (file) return file;
+      if (file && isMediaAttachment(file)) return file;
     }
   }
-  return Array.from(data.files).find(file => file.type.startsWith('image/'));
+  return Array.from(data.files).find(isMediaAttachment);
 }
 
 type PasteEvent = { text: string; image?: Pick<File, 'size' | 'type'>; source: 'paste' | 'beforeinput'; at: number };
@@ -56,7 +58,7 @@ export function bindTerminalPaste(container: HTMLElement, terminal: { hasBracket
     event.preventDefault();
     event.stopImmediatePropagation();
     if (dialog.open) return;
-    const file = clipboardImage(data);
+    const file = clipboardMedia(data);
     const text = data?.getData('text/plain') || fallbackText;
     const current = { text, image: file, source, at: performance.now() };
     // Do not delay text input while waiting for a potential second event.
@@ -84,6 +86,12 @@ export function bindTerminalPaste(container: HTMLElement, terminal: { hasBracket
   }
   container.addEventListener('paste', event => {
     paste(event, event.clipboardData, 'paste');
+  }, { capture: true, signal });
+  container.addEventListener('dragover', event => {
+    if (event.dataTransfer?.types.includes('Files')) event.preventDefault();
+  }, { capture: true, signal });
+  container.addEventListener('drop', event => {
+    if (event.dataTransfer?.types.includes('Files')) paste(event, event.dataTransfer, 'paste');
   }, { capture: true, signal });
   container.addEventListener('beforeinput', event => {
     if (event.inputType === 'insertFromPaste' || event.inputType === 'insertFromPasteAsQuotation' || event.inputType === 'insertFromDrop') {

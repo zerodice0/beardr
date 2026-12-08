@@ -26,7 +26,7 @@ use tokio::{
 
 use crate::{
     host::Herdr,
-    image::ImageError,
+    image::{ImageError, Kind, Upload, VIDEO_LIMIT},
     plugin,
     push::{Notifications, RemoteStatuses},
 };
@@ -372,7 +372,7 @@ async fn command_io(
     mut cmd: Command,
     limit: usize,
     deadline: Duration,
-    input: Option<&[u8]>,
+    input: Option<(tokio::fs::File, Option<Duration>)>,
 ) -> MachineResult<CommandResult> {
     let mut child = cmd
         .stdin(if input.is_some() {
@@ -388,20 +388,32 @@ async fn command_io(
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     let stdin = child.stdin.take();
+    let idle = input.as_ref().and_then(|(_, idle)| *idle);
     let send = async move {
         match (stdin, input) {
-            (Some(mut stdin), Some(input)) => stdin.write_all(input).await,
+            (Some(stdin), Some((input, idle))) => transfer_file(input, stdin, idle).await,
             _ => Ok(()),
         }
     };
+    let output =
+        async { tokio::try_join!(child.wait(), collect(stdout, limit), collect(stderr, 8192)) };
     let (status, stdout, stderr, sent) = timeout(deadline, async {
+        tokio::pin!(send, output);
         // Keep an early BrokenPipe as data so it cannot hide a remote exit status.
-        tokio::try_join!(
-            child.wait(),
-            collect(stdout, limit),
-            collect(stderr, 8192),
-            async { Ok(send.await) }
-        )
+        let (result, sent) = tokio::select! {
+            result = &mut output => (result?, send.await),
+            sent = &mut send => {
+                if sent.as_ref().is_err_and(|err| err.kind() == io::ErrorKind::TimedOut) {
+                    return Err(io::Error::from(io::ErrorKind::TimedOut));
+                }
+                let result = match idle {
+                    Some(idle) => timeout(idle, output).await?,
+                    None => output.await,
+                };
+                (result?, sent)
+            },
+        };
+        Ok::<_, io::Error>((result.0, result.1, result.2, sent))
     })
     .await
     .map_err(|_| MachineError::CheckTimeout)?
@@ -414,6 +426,34 @@ async fn command_io(
         stdout,
         stderr,
     })
+}
+
+async fn transfer_file(
+    mut input: impl AsyncRead + Unpin,
+    mut output: impl tokio::io::AsyncWrite + Unpin,
+    idle: Option<Duration>,
+) -> io::Result<()> {
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let count = input.read(&mut buffer).await?;
+        if count == 0 {
+            return Ok(());
+        }
+        let mut remaining = &buffer[..count];
+        while !remaining.is_empty() {
+            let write = output.write(remaining);
+            let count = match idle {
+                Some(idle) => timeout(idle, write)
+                    .await
+                    .map_err(|_| io::ErrorKind::TimedOut)??,
+                None => write.await?,
+            };
+            if count == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            remaining = &remaining[count..];
+        }
+    }
 }
 
 async fn catalog(binary: &OsStr) -> MachineResult<Vec<Profile>> {
@@ -459,19 +499,29 @@ impl Remote {
         })
     }
 
-    pub async fn store_image(&self, cwd: &str, name: &str, data: &[u8]) -> Result<(), ImageError> {
+    pub async fn store_image(
+        &self,
+        cwd: &str,
+        name: &str,
+        upload: Upload,
+    ) -> Result<(), ImageError> {
         let mut cmd = mux(&self.ssh, &self.control);
         cmd.args(["-T", "--", "beardr.invalid"]).arg(format!(
             "/bin/sh -c 'exec python3 -I -S -c \"$@\"' beardr {} {} {} {}",
             shell_quote(include_str!("remote_image.py")),
             shell_quote(cwd),
             shell_quote(name),
-            data.len(),
+            upload.len,
         ));
+        let limit = match upload.kind {
+            Kind::Image => Duration::from_secs(90),
+            Kind::Video => VIDEO_LIMIT,
+        };
+        let input = tokio::fs::File::from_std(upload.file);
         let result = tokio::select! {
             biased;
             error = self.closed() => return Err(ImageError::Machine(error)),
-            result = command_io(cmd, 128, Duration::from_secs(90), Some(data)) => result,
+            result = command_io(cmd, 128, limit, Some((input, upload.kind.idle()))) => result,
         };
         if let Some(error) = self.error() {
             return Err(ImageError::Machine(error));
