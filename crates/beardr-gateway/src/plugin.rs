@@ -525,7 +525,7 @@ fn root_proxy(web: &Value) -> Option<&str> {
     web.pointer("/Handlers/~1/Proxy")?.as_str()
 }
 
-fn has_serve_listener(
+pub(crate) fn has_serve_listener(
     cfg: &Value,
     host_port: &str,
     port: u16,
@@ -778,12 +778,13 @@ fn has_current_https_route(cfg: &Value, target: &str) -> Result<bool> {
 }
 
 async fn should_auto_open(serve: &ServeAddressConfig, backend: &Path) -> Result<bool> {
-    if crate::serve_cli::Cli::select(serve)?.is_some() {
-        return Ok(lookup_listener(serve, backend)
-            .await
-            .ok()
-            .flatten()
-            .is_none());
+    if let Some(cli) = crate::serve_cli::Cli::select(serve) {
+        // A failed CLI lookup is not proof that Phone setup is needed.
+        return Ok(matches!(
+            cli.configured(backend.parent().context(STATE)?, serve.port)
+                .await,
+            Ok(None)
+        ));
     }
     let target = backend_target(backend)?;
     // A configured route can still be recognized without status or certificates.
@@ -836,12 +837,13 @@ pub async fn configured_url(
 }
 
 pub async fn lookup_listener(serve: &ServeAddressConfig, backend: &Path) -> Result<Option<String>> {
+    if let Some(cli) = crate::serve_cli::Cli::select(serve) {
+        // Each CLI invocation has its own deadline. Keep the Unix deadline intact.
+        return cli
+            .configured(backend.parent().context(STATE)?, serve.port)
+            .await;
+    }
     tokio::time::timeout(ADDRESS_LOOKUP_TIMEOUT, async {
-        if let Some(cli) = crate::serve_cli::Cli::select(serve)? {
-            return cli
-                .configured(backend.parent().context(STATE)?, serve.port)
-                .await;
-        }
         let host = tailscale_host(&tailscale_status(&serve.local).await?)?;
         configured_url(serve, backend, &host).await
     })
@@ -938,13 +940,18 @@ impl PhoneEndpoint {
         https_url(&self.host, self.port)
     }
 
-    fn check_ips(&self) -> Result<()> {
-        ensure!(!self.ips.is_empty(), TS_VERIFY.with_fix("Tailscale did not report any address for this node. Check that Tailscale is connected, then retry."));
+    fn check_ips(&self, via_cli: bool) -> Result<()> {
+        let fix = if via_cli {
+            "The Tailscale CLI did not report any address for this node. Check that Tailscale is connected, then retry."
+        } else {
+            "LocalAPI did not report any address for this node. Check that Tailscale is connected, then retry."
+        };
+        ensure!(!self.ips.is_empty(), TS_VERIFY.with_fix(fix));
         Ok(())
     }
 
-    fn client(&self, builder: reqwest::ClientBuilder) -> Result<reqwest::Client> {
-        self.check_ips()?;
+    fn client(&self, builder: reqwest::ClientBuilder, via_cli: bool) -> Result<reqwest::Client> {
+        self.check_ips(via_cli)?;
         let addresses: Vec<_> = self
             .ips
             .iter()
@@ -997,7 +1004,7 @@ async fn verify_phone_url_with_client(
     builder: reqwest::ClientBuilder,
     attempts: usize,
 ) -> Result<()> {
-    let client = endpoint.client(builder)?;
+    let client = endpoint.client(builder, false)?;
     verify_https(
         &client,
         &endpoint.url(),
@@ -1033,7 +1040,7 @@ pub(crate) async fn verify_serve_cli_url(
     dist: &Path,
     control: &Path,
 ) -> Result<()> {
-    let client = endpoint.client(reqwest::Client::builder())?;
+    let client = endpoint.client(reqwest::Client::builder(), true)?;
     verify_https(
         &client,
         &endpoint.url(),
@@ -1283,10 +1290,10 @@ async fn phone_with_io(
         }
     }
     let serve = &config.serve;
-    if let Some(cli) = crate::serve_cli::Cli::select(serve)? {
+    if let Some(cli) = crate::serve_cli::Cli::select(serve) {
         let plan = cli.plan(&config.state, serve.port).await?;
         ensure!(config.dist.join("index.html").is_file(), FRONTEND);
-        plan.endpoint.check_ips()?;
+        plan.endpoint.check_ips(true)?;
         if !confirm_serve_cli(&plan, setup_pane, input, output)? {
             return Ok(());
         }
@@ -1333,7 +1340,7 @@ async fn phone_with_io(
     let plan = serve_plan(serve, &backend, &status, host).await?;
     let url = plan.endpoint.url();
     ensure!(config.dist.join("index.html").is_file(), FRONTEND);
-    plan.endpoint.check_ips()?;
+    plan.endpoint.check_ips(false)?;
     let changed = if let Some((new, etag)) = plan.update {
         check_serve_write(&serve.local).await?;
         let target = backend_target(&backend)?;
@@ -1390,9 +1397,17 @@ pub(crate) fn confirm_serve_cli(
 ) -> Result<bool> {
     writeln!(
         output,
-        "Tailscale Serve CLI mode: default LocalAPI socket is absent, and the official CLI was found."
+        "{}; CLI: {:?}",
+        crate::serve_cli::MODE,
+        plan.cli_path
     )?;
-    writeln!(output, "{}", crate::serve_cli::RISK)?;
+    writeln!(output, "Local programs can connect to the TCP backend too. Beardr requires pairing or a device credential and does not use forwarded identity.")?;
+    writeln!(output, "Warning: {}", crate::serve_cli::RISK)?;
+    writeln!(
+        output,
+        "Before stopping beardr, verify this is its Serve route and turn it off with `tailscale serve --https={} off`.",
+        plan.setup.https_port()?
+    )?;
     let url = &plan.setup.origin;
     let target = plan.setup.target();
     if plan.update.is_none() {

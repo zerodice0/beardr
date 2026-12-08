@@ -45,6 +45,9 @@ pub const TS_CLI: Issue = Issue::new(
     "tailscale_cli_unavailable",
     "Check the official Tailscale CLI and its `status --json` and `serve status --json` commands.",
 );
+pub const TS_CLI_APPLY: Issue = TS_APPLY.with_fix(
+    "Check the selected CLI's `serve status` and confirm Tailscale Serve is enabled for this tailnet. If the official CLI offers an activation link, complete that step before retrying Phone setup. Do not reset existing listeners.",
+);
 pub const TS_LOGIN: Issue = Issue::new(
     "tailscale_logged_out",
     "Run tailscale up and finish signing in.",
@@ -487,12 +490,14 @@ pub(crate) async fn doctor_with(
         CONFIG,
     );
     if let Some(serve) = &serve {
-        if let Some(Some(cli)) = checks.report(
-            "tailscale_transport",
-            crate::serve_cli::Cli::select(serve),
-            TS_LOCAL,
-        ) {
-            writeln!(checks.output, "tailscale_mode: {}", crate::serve_cli::MODE).unwrap();
+        if let Some(cli) = crate::serve_cli::Cli::select(serve) {
+            writeln!(
+                checks.output,
+                "tailscale_mode: {}; CLI: {:?}",
+                crate::serve_cli::MODE,
+                cli.path()
+            )
+            .unwrap();
             writeln!(
                 checks.output,
                 "tailscale_loopback: warning: {}",

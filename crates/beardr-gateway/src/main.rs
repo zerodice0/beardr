@@ -70,7 +70,7 @@ impl Config {
         let executable = resolved_executable();
         let maintenance = matches!(
             command,
-            "machines" | "devices" | "owner-auth" | "proxy" | "lan"
+            "machines" | "devices" | "owner-auth" | "proxy" | "lan" | "serve-cli"
         );
         let installed_root = (command == "phone" || maintenance)
             .then(|| executable.as_deref().and_then(plugin::installed_root))
@@ -462,9 +462,15 @@ async fn control(listener: UnixListener, app: Arc<App>, status: String) {
                             String::new()
                         };
                         let machines = app.machines.status();
-                        let serve_cli = app.serve_cli.lock().unwrap().status();
+                        let serve_cli = app
+                            .serve_cli
+                            .lock()
+                            .unwrap()
+                            .status()
+                            .map(|status| format!("\nServe CLI: {status}"))
+                            .unwrap_or_default();
                         format!(
-                            "{status}\n{owner}{warning}\nServe CLI: {serve_cli}\n{}",
+                            "{status}\n{owner}{warning}{serve_cli}\n{}",
                             machines.trim_end()
                         )
                         .trim_end()
@@ -818,6 +824,9 @@ async fn main() -> Result<()> {
         "devices" => machine_cli::devices(&config, env::args().skip(2)).await,
         "proxy" => proxy::cli(&config, env::args().skip(2)).await,
         "lan" => lan::cli(&config, env::args().skip(2)).await,
+        "serve-cli" if cfg!(target_os = "macos") => {
+            serve_cli::cli(&config, env::args().skip(2)).await
+        }
         "owner-auth" => machine_cli::owner_auth(&config, env::args().skip(2)).await,
         "app-clock" => machine_cli::app_clock(&config, env::args().skip(2)).await,
         _ => bail!(

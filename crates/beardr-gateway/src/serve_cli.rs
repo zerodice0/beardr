@@ -2,7 +2,8 @@ use std::{
     env, fs,
     io::{self, Write},
     net::{Ipv4Addr, TcpListener as StdListener},
-    path::{Path, PathBuf},
+    os::unix::fs::MetadataExt,
+    path::{Component, Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -20,64 +21,123 @@ use tokio::{
 
 use crate::{
     auth::PathKind,
+    diagnostic::{TS_CLI, TS_PORT},
     host::Status,
     plugin::{self, ServeAddressConfig},
     web::{self, App, Ingress},
 };
 
-pub const RISK: &str = "Other programs on this host can connect to the loopback port. Beardr ignores forwarded identity and requires a pairing secret or an existing device credential.";
+pub const RISK: &str = "Use this TCP backend only on a Mac with no other local users. If beardr is stopped or cannot bind, another local program can take the port and receive browser session cookies through Serve. Turn off the selected Serve port before stopping or restarting beardr. Revoke the paired device if cookie theft is suspected. Prefer the signed beardr app over a browser on a shared Mac.";
 pub const MODE: &str =
-    "Tailscale Serve CLI / loopback TCP (default LocalAPI socket absent; official CLI found)";
+    "Tailscale Serve CLI / loopback TCP (default LocalAPI socket absent; trusted CLI path found)";
 const SETTINGS: &str = "serve-cli.json";
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+
+// Follow symlinks only through trusted directories, including relative links
+// used by package managers. Use the resulting path, not the symlink, to exec.
+fn trusted_executable(path: &Path, links_left: usize) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let uid = nix::unistd::geteuid().as_raw();
+    let mut resolved = PathBuf::from("/");
+    let mut components = path.components().peekable();
+    while let Some(part) = components.next() {
+        match part {
+            Component::ParentDir => {
+                resolved.pop();
+                continue;
+            }
+            Component::RootDir | Component::CurDir => continue,
+            Component::Normal(part) => resolved.push(part),
+            Component::Prefix(_) => return None,
+        }
+        let meta = fs::symlink_metadata(&resolved).ok()?;
+        if meta.uid() != 0 && meta.uid() != uid {
+            return None;
+        }
+        if meta.is_symlink() {
+            let link = fs::read_link(&resolved).ok()?;
+            resolved.pop();
+            let mut next = resolved.join(link);
+            next.extend(components);
+            return trusted_executable(&next, links_left.checked_sub(1)?);
+        }
+        if meta.mode() & 0o022 != 0 {
+            // A sticky directory protects a trusted-owned *existing* child.
+            if !(meta.is_dir()
+                && meta.mode() & 0o1000 != 0
+                && matches!(components.peek(), Some(Component::Normal(_))))
+            {
+                return None;
+            }
+        }
+        if components.peek().is_none() {
+            return (meta.is_file() && meta.mode() & 0o111 != 0).then_some(resolved);
+        }
+        if !meta.is_dir() {
+            return None;
+        }
+    }
+    None
+}
 
 pub struct Cli(PathBuf);
 
 impl Cli {
-    pub fn select(config: &ServeAddressConfig) -> Result<Option<Self>> {
+    pub fn select(config: &ServeAddressConfig) -> Option<Self> {
+        if !cfg!(target_os = "macos") {
+            return None;
+        }
         let dirs = env::var_os("PATH").unwrap_or_default();
         let paths = env::split_paths(&dirs)
             .filter(|path| path.is_absolute())
             .map(|path| path.join("tailscale"));
-        let bundle = cfg!(target_os = "macos")
-            .then(|| PathBuf::from("/Applications/Tailscale.app/Contents/MacOS/Tailscale"));
-        Self::select_from(config, paths.chain(bundle))
+        let bundle = PathBuf::from("/Applications/Tailscale.app/Contents/MacOS/Tailscale");
+        // Prefer an explicitly installed CLI when it passes the path checks.
+        Self::select_from(config, paths.chain(std::iter::once(bundle)))
     }
 
     fn select_from(
         config: &ServeAddressConfig,
         paths: impl IntoIterator<Item = PathBuf>,
-    ) -> Result<Option<Self>> {
-        use std::os::unix::fs::PermissionsExt;
+    ) -> Option<Self> {
         if config.explicit_socket {
-            return Ok(None);
+            return None;
         }
-        // Only an absent socket permits fallback. A dangling symlink or an
-        // inaccessible socket is configuration, not evidence of its absence.
-        match fs::symlink_metadata(&config.local.0) {
-            Ok(_) => return Ok(None),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err).context("inspect default Tailscale LocalAPI socket"),
+        // An existing socket, dangling symlink, or inspection error leaves
+        // LocalAPI in charge, so its existing errors are not bypassed.
+        if !fs::symlink_metadata(&config.local.0)
+            .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+        {
+            return None;
         }
-        Ok(paths
+        paths
             .into_iter()
-            .find(|path| {
-                fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-            })
-            .map(Self))
+            .find_map(|path| trusted_executable(&path, 16))
+            .map(Self)
     }
 
-    async fn command(&self, args: &[&str]) -> Result<Vec<u8>> {
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    async fn command(&self, args: &[&str], issue: crate::diagnostic::Issue) -> Result<Vec<u8>> {
         const MAX_OUTPUT: u64 = 1024 * 1024;
-        let mut child = Command::new(&self.0)
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            // CLI errors may contain private network names. Don't relay them.
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .context("start Tailscale CLI")?;
-        tokio::time::timeout(Duration::from_secs(10), async {
+        let run = async {
+            ensure!(
+                trusted_executable(&self.0, 16).as_ref() == Some(&self.0),
+                "Tailscale CLI path is no longer trusted"
+            );
+            let mut child = Command::new(&self.0)
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                // CLI errors may contain private names or activation URLs.
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .context("start Tailscale CLI")?;
             let mut output = Vec::new();
             child
                 .stdout
@@ -93,24 +153,26 @@ impl Cli {
             let status = child.wait().await?;
             ensure!(status.success(), "Tailscale CLI command failed ({status})");
             Ok(output)
-        })
-        .await
-        .context("Tailscale CLI command timed out")?
+        };
+        tokio::time::timeout(COMMAND_TIMEOUT, run)
+            .await
+            .context("Tailscale CLI command timed out")
+            .and_then(|result| result)
+            .context(issue)
     }
 
     pub async fn status(&self) -> Result<Status> {
-        serde_json::from_slice(&self.command(&["status", "--json"]).await?)
+        serde_json::from_slice(&self.command(&["status", "--json"], TS_CLI).await?)
             .context("parse Tailscale CLI status")
+            .context(TS_CLI)
     }
 
     async fn snapshot(&self) -> Result<Value> {
         let value: Value =
-            serde_json::from_slice(&self.command(&["serve", "status", "--json"]).await?)
-                .context("parse Tailscale CLI Serve status")?;
-        ensure!(
-            value.is_object() || value.is_null(),
-            "invalid Tailscale CLI Serve configuration"
-        );
+            serde_json::from_slice(&self.command(&["serve", "status", "--json"], TS_CLI).await?)
+                .context("parse Tailscale CLI Serve status")
+                .context(TS_CLI)?;
+        ensure!(value.is_object() || value.is_null(), TS_CLI);
         Ok(value)
     }
 
@@ -131,18 +193,24 @@ impl Cli {
         // With no override, also recognize a saved non-default HTTPS port.
         let saved_port = stored.as_ref().map(Setup::https_port).transpose()?;
         let port_override = explicit.or(saved_port);
-        let (port, update) = plugin::plan_serve(snapshot.clone(), &host, port_override, &target)?;
+        let (port, update) = plugin::plan_serve(snapshot.clone(), &host, port_override, &target)
+            .map_err(|error| {
+                if error.downcast_ref::<crate::diagnostic::Issue>().is_some_and(|issue| issue.code == TS_PORT.code) {
+                    error.context(TS_PORT.with_fix("Beardr reuses only the exact http://127.0.0.1:<backend port> target. Inspect the existing mapping and choose an unused HTTPS port for a new setup."))
+                } else { error }
+            })?;
         let setup = Setup {
             origin: plugin::https_url(&host, port),
             backend,
         };
         ensure!(
             stored.as_ref().is_none_or(|stored| stored == &setup),
-            "saved Serve CLI origin differs from the planned origin; no settings changed"
+            "saved Serve CLI origin differs from the planned origin; no settings changed. Turn off the saved Serve port, stop the gateway, and run `beardr-gateway serve-cli disable` before setting up a new origin"
         );
         let endpoint = plugin::PhoneEndpoint::from_status(host, port, &status);
         Ok(Plan {
             snapshot,
+            cli_path: self.0.clone(),
             setup,
             endpoint,
             update,
@@ -155,6 +223,15 @@ impl Cli {
         }
         let plan = self.plan(state, explicit).await?;
         Ok(plan.update.is_none().then_some(plan.setup.origin))
+    }
+
+    async fn forget_unmapped(&self, state: &Path, setup: &Setup) -> Result<()> {
+        let port = setup.https_port()?;
+        let snapshot = self.snapshot().await?;
+        plugin::has_serve_listener(&snapshot, "", port, "", false).with_context(|| format!(
+            "Serve still uses HTTPS port {port}. Review `tailscale serve status` and turn off only the beardr route before disabling; no settings changed"
+        ))?;
+        fs::remove_file(state.join(SETTINGS)).context("remove saved Serve CLI settings")
     }
 
     pub async fn apply(&self, plan: &Plan) -> Result<()> {
@@ -174,12 +251,15 @@ impl Cli {
         let Some(expected) = &plan.update else {
             return Ok(());
         };
-        self.command(&[
-            "serve",
-            "--bg",
-            &format!("--https={}", plan.setup.https_port()?),
-            &target(plan.setup.backend),
-        ])
+        self.command(
+            &[
+                "serve",
+                "--bg",
+                &format!("--https={}", plan.setup.https_port()?),
+                &target(plan.setup.backend),
+            ],
+            crate::diagnostic::TS_CLI_APPLY,
+        )
         .await?;
         let after = self.snapshot().await?;
         let (port, update) = plugin::plan_serve(
@@ -219,6 +299,7 @@ fn equivalent_after(after: &Value, expected: &Value) -> bool {
 
 pub struct Plan {
     snapshot: Value,
+    pub cli_path: PathBuf,
     pub setup: Setup,
     pub endpoint: plugin::PhoneEndpoint,
     pub update: Option<Value>,
@@ -246,7 +327,7 @@ impl Setup {
             .expect("validated Serve CLI origin")
     }
 
-    fn https_port(&self) -> Result<u16> {
+    pub fn https_port(&self) -> Result<u16> {
         let authority: axum::http::uri::Authority = self
             .origin
             .strip_prefix("https://")
@@ -304,27 +385,25 @@ impl Drop for Running {
 pub struct Runtime {
     running: Option<Running>,
     disabled: Option<String>,
+    cli_path: Option<PathBuf>,
 }
 
 impl Runtime {
     pub fn restore(&mut self, app: &std::sync::Arc<App>) {
-        self.restore_with(app, |config| Ok(Cli::select(config)?.is_some()));
+        if let Some(cli) = Cli::select(&app.serve) {
+            self.cli_path = Some(cli.0);
+            self.restore_saved(app);
+        }
     }
 
-    fn restore_with(
-        &mut self,
-        app: &std::sync::Arc<App>,
-        selected: impl FnOnce(&ServeAddressConfig) -> Result<bool>,
-    ) {
+    fn restore_saved(&mut self, app: &std::sync::Arc<App>) {
         let result = (|| {
             let Some(setup) = load(&app.state_dir)? else {
                 return Ok(());
             };
-            ensure!(
-                selected(&app.serve)?,
-                "Serve CLI unavailable or LocalAPI selected"
-            );
+            let port = setup.https_port()?;
             self.start(app, setup, false)
+                .with_context(|| format!("saved HTTPS port: {port}"))
         })();
         if let Err(error) = result {
             self.disabled = Some(format!("{error:#}"));
@@ -369,36 +448,58 @@ impl Runtime {
         self.running.take();
     }
 
-    pub fn status(&self) -> String {
-        match (&self.running, &self.disabled) {
-            (Some(running), _) if !running.task.is_finished() => format!(
-                "{MODE}; {} via {}",
-                running.setup.origin,
-                running.setup.target()
-            ),
+    pub fn status(&self) -> Option<String> {
+        let cli_path = self.cli_path.as_ref()?;
+        let detail = match (&self.running, &self.disabled) {
+            (Some(running), _) if !running.task.is_finished() => {
+                format!("{} via {}", running.setup.origin, running.setup.target())
+            }
             (_, Some(error)) => format!("disabled: {error}"),
             _ => "disabled".into(),
-        }
+        };
+        Some(format!("{detail} ({MODE}; CLI: {cli_path:?})"))
     }
+}
+
+// Tailscale's own CLI turns off the public port first: beardr never writes a
+// potentially unrelated Serve mapping during recovery. Holding the gateway
+// lock makes forgetting settings an offline operation (no pending pairing).
+pub async fn cli(config: &crate::Config, mut args: impl Iterator<Item = String>) -> Result<()> {
+    ensure!(
+        args.next().as_deref() == Some("disable") && args.next().is_none(),
+        "usage: beardr-gateway serve-cli disable"
+    );
+    let _lock = crate::gateway_lock(&config.home, &config.state)?;
+    if !config.state.try_exists()? {
+        println!("No saved Serve CLI settings");
+        return Ok(());
+    }
+    crate::check_private_directory(&config.state)?;
+    let Some(setup) = load(&config.state)? else {
+        println!("No saved Serve CLI settings");
+        return Ok(());
+    };
+    let cli = Cli::select(&config.serve).context(TS_CLI)?;
+    cli.forget_unmapped(&config.state, &setup).await?;
+    println!("Saved Serve CLI listener disabled; no Tailscale settings were changed");
+    Ok(())
 }
 
 fn bind(port: u16) -> Result<TcpListener> {
     let socket = TcpSocket::new_v4()?;
-    socket.set_reuseaddr(true)?;
+    // Do not let BSD's SO_REUSEADDR permit a specific bind over a wildcard bind.
     socket
         .bind((Ipv4Addr::LOCALHOST, port).into())
-        .with_context(|| format!("cannot bind 127.0.0.1:{port}; the saved port is not changed"))?;
-    Ok(socket.listen(128)?)
+        .and_then(|()| socket.listen(128))
+        .with_context(|| format!("cannot bind 127.0.0.1:{port}; the saved port is not changed"))
 }
 
 pub fn control(app: &std::sync::Arc<App>, command: &str) -> Option<String> {
     let command = command.strip_suffix('\n')?;
     if let Some(payload) = command.strip_prefix("serve-cli-enable ") {
         let result = (|| {
-            ensure!(
-                Cli::select(&app.serve)?.is_some(),
-                "Serve CLI unavailable or LocalAPI selected"
-            );
+            let cli =
+                Cli::select(&app.serve).context("Serve CLI unavailable or LocalAPI selected")?;
             let setup: Setup =
                 serde_json::from_str(payload).context("parse Serve CLI listener settings")?;
             ensure!(
@@ -406,6 +507,7 @@ pub fn control(app: &std::sync::Arc<App>, command: &str) -> Option<String> {
                 "saved Serve CLI endpoint cannot be replaced"
             );
             let mut runtime = app.serve_cli.lock().unwrap();
+            runtime.cli_path = Some(cli.0);
             let result = runtime.start(app, setup, true);
             if let Err(error) = &result {
                 runtime.disabled = Some(format!("{error:#}"));
@@ -500,11 +602,8 @@ esac
         let mut config = ServeAddressConfig::load(&|_| None).unwrap();
         let socket_dir = tempfile::tempdir().unwrap();
         config.local.0 = socket_dir.path().join("missing.sock");
-        let select = |config: &ServeAddressConfig| {
-            Cli::select_from(config, [fake.cli.0.clone()])
-                .unwrap()
-                .is_some()
-        };
+        let select =
+            |config: &ServeAddressConfig| Cli::select_from(config, [fake.cli.0.clone()]).is_some();
         assert!(select(&config));
         config.explicit_socket = true;
         assert!(!select(&config));
@@ -519,6 +618,66 @@ esac
         fs::remove_file(&config.local.0).unwrap();
         fs::set_permissions(&fake.cli.0, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(!select(&config));
+    }
+
+    #[test]
+    fn serve_cli_rejects_writable_executable_and_directories_in_symlink_chain() {
+        let fake = Fake::new();
+        let root = fake.dir.path();
+        let bin = root.join("bin");
+        fs::create_dir(&bin).unwrap();
+        let alias = bin.join("tailscale");
+        symlink("../tailscale", &alias).unwrap();
+        assert_eq!(trusted_executable(&alias, 16), Some(fake.cli.0.clone()));
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(trusted_executable(&alias, 16).is_none());
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&fake.cli.0, fs::Permissions::from_mode(0o702)).unwrap();
+        assert!(trusted_executable(&alias, 16).is_none());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn serve_cli_is_not_selected_outside_macos() {
+        let mut config = ServeAddressConfig::load(&|_| None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        config.local.0 = dir.path().join("absent.sock");
+        assert!(Cli::select(&config).is_none());
+    }
+
+    #[tokio::test]
+    async fn serve_cli_forgets_only_after_saved_https_port_is_disabled() {
+        let fake = Fake::new();
+        let state = fake.dir.path();
+        let setup = Setup {
+            origin: format!("https://{HOST}:8443"),
+            backend: 12345,
+        };
+        save(state, &setup).unwrap();
+        let other = json!({"TCP":{"443":{"HTTPS":true}}});
+        let mut mapped = other.clone();
+        mapped["TCP"]["8443"] = json!({"HTTPS":true});
+        fake.write("serve.json", mapped);
+        let error = fake.cli.forget_unmapped(state, &setup).await.unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("Serve still uses HTTPS port 8443"));
+        assert_eq!(load(state).unwrap(), Some(setup.clone()));
+        fake.write("serve.json", other.clone());
+        fake.cli.forget_unmapped(state, &setup).await.unwrap();
+        assert!(load(state).unwrap().is_none());
+        assert_eq!(fake.cli.snapshot().await.unwrap(), other);
+        assert!(!fake.changes().exists());
+    }
+
+    #[tokio::test]
+    async fn serve_cli_rejects_a_port_held_by_a_wildcard_listener() {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_reuseaddr(true).unwrap();
+        socket.bind((Ipv4Addr::UNSPECIFIED, 0).into()).unwrap();
+        let listener = socket.listen(16).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(bind(port).is_err());
     }
 
     #[tokio::test]
@@ -597,7 +756,7 @@ esac
             .err()
             .unwrap()
             .to_string()
-            .contains("parse"));
+            .contains("tailscale_cli_unavailable"));
         let fake = Fake::new();
         let state = fake.dir.path();
         let plan = fake.cli.plan(state, None).await.unwrap();
@@ -617,7 +776,7 @@ esac
             .await
             .unwrap_err()
             .to_string()
-            .contains("command failed"));
+            .contains("tailscale_serve_apply_failed"));
         let mut unexpected = plan.update.clone().unwrap();
         unexpected["TCP"]["8443"] = json!({"HTTPS":true});
         fake.write("after.json", unexpected);
@@ -654,15 +813,19 @@ esac
             backend: address.port(),
         };
         save(state, &setup).unwrap();
-        let mut runtime = Runtime::default();
-        runtime.restore_with(&app, |_| Ok(true));
+        let mut runtime = Runtime {
+            cli_path: Some(fake.cli.0.clone()),
+            ..Runtime::default()
+        };
+        runtime.restore_saved(&app);
         assert!(runtime.running.is_none());
         assert!(runtime
             .status()
+            .unwrap()
             .contains(&format!("cannot bind 127.0.0.1:{}", setup.backend)));
         assert_eq!(load(state).unwrap(), Some(setup.clone()));
         drop(held);
-        runtime.restore_with(&app, |_| Ok(true));
+        runtime.restore_saved(&app);
         assert_eq!(
             runtime.running.as_ref().map(|running| &running.setup),
             Some(&setup)

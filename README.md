@@ -43,9 +43,13 @@ npm run dev
    Tailscale에 연결되지 않았거나 Serve 설정을 읽을 수 없으면 pane에 원인과 해결 방법이 표시됩니다. 새 Serve 경로가 필요하면 추가할 주소와 대상을 먼저 보여 줍니다. `yes`로 확인하기 전에는 설정을 바꾸지 않습니다.
 3. 휴대전화도 Tailscale에 연결한 뒤 PC에 표시된 QR을 스캔하세요. PC와 같은 Tailscale 계정의 기기도 기본적으로 페어링해야 합니다. QR을 스캔할 수 없다면 PC의 **beardr: Phone setup**에서 `code`를 입력해 6자리 코드를 발급받으세요.
 
-**macOS Standalone에서 Tailscale Serve 사용:** **Phone setup → 1) Tailscale Serve**를 선택하세요. 기본 LocalAPI Unix 소켓이 없고 `BEARDR_TAILSCALED_SOCKET`도 지정하지 않았다면, 게이트웨이는 PATH의 공식 `tailscale` CLI 또는 macOS 앱 번들의 CLI를 찾습니다. 기존 Unix 소켓에서 연결이나 권한 오류가 나면 CLI로 우회하지 않습니다. CLI 모드는 Serve에서 `127.0.0.1`의 전용 TCP 포트로 전달하며, 기존 매핑과 구별해 사용자가 확인한 포트만 추가합니다. Funnel은 지원하지 않습니다. 이 경로는 macOS Standalone 1.106.4의 CLI를 대상으로 하며, App Store 등 다른 배포판에서는 확인하지 않았습니다.
+**macOS Standalone에서 Tailscale Serve 사용:** **Phone setup → 1) Tailscale Serve**를 선택하세요. 기본 LocalAPI Unix 소켓이 없고 `BEARDR_TAILSCALED_SOCKET`도 지정하지 않았다면, 게이트웨이는 PATH 또는 macOS 앱 번들에서 실행 경로가 보호된 `tailscale` CLI를 찾습니다. 파일과 상위 디렉터리의 소유자와 쓰기 권한을 확인하며, 선택한 경로를 확인 화면에 표시합니다. Linux에서는 이 모드를 선택하지 않습니다. 기존 Unix 소켓에서 연결이나 권한 오류가 나면 CLI로 우회하지 않습니다. CLI 모드는 Serve에서 `127.0.0.1`의 전용 TCP 포트로 전달하며, 기존 매핑과 구별해 사용자가 확인한 포트만 추가합니다. Funnel은 지원하지 않습니다. 이 경로는 macOS Standalone 1.106.4의 CLI를 대상으로 하며, App Store 등 다른 배포판에서는 확인하지 않았습니다.
 
-같은 Mac의 다른 프로그램도 이 백엔드에 연결할 수 있습니다. 게이트웨이는 전달 헤더를 신원으로 쓰지 않으므로, 페어링 비밀이나 이 경로에서 발급한 기기 자격 증명 없이는 보호된 기능을 쓸 수 없습니다. 소유자 자동 인증도 적용되지 않습니다. 재시작할 때는 저장된 백엔드 포트만 사용합니다. 다른 프로그램이 그 포트를 점유하면 CLI 수신이 비활성화되며, Serve 매핑은 자동으로 지워지지 않습니다. `beardr-gateway status`로 확인하고, 다른 프로그램이 해당 포트에서 응답하는 동안에는 휴대전화로 그 주소에 접속하지 마세요.
+같은 Mac의 다른 프로그램도 이 백엔드에 연결할 수 있습니다. 게이트웨이는 전달 헤더를 신원으로 쓰지 않으므로, 페어링 비밀이나 이 경로에서 발급한 기기 자격 증명 없이는 보호된 기능을 쓸 수 없습니다. 소유자 자동 인증도 적용되지 않습니다. 재시작할 때는 저장된 백엔드 포트만 사용합니다. 다른 프로그램이 그 포트를 점유하면 CLI 수신은 비활성화되지만 Serve 매핑은 남습니다.
+
+**다른 로컬 사용자가 없는 Mac에서만 이 TCP 경로를 사용하세요.** 게이트웨이가 중지되거나 비정상 종료됐을 때, 재부팅 뒤 아직 시작하지 않았을 때, 또는 포트를 열지 못했을 때 다른 로컬 프로그램이 포트를 차지하면 Serve가 그 프로그램에 브라우저의 세션 쿠키를 전달할 수 있습니다. 여러 사용자가 쓰는 Mac에서는 이 경로의 웹 대신 요청에 서명하는 beardr 앱을 권장합니다. 쿠키 유출이 의심되면 먼저 Serve 경로를 끄고 아래 기기 관리 절차에 따라 해당 기기를 해지하세요.
+
+게이트웨이를 중지하거나 재시작하기 전에 `tailscale serve status`로 beardr의 **HTTPS 포트**와 대상을 확인하고, 그 포트에만 `tailscale serve --https=<포트> off`를 실행하세요. 점유 오류가 있으면 공개 주소에는 접속하지 말고 `beardr-gateway status`로 확인하세요. 저장된 백엔드 포트를 바꾸거나 경로를 폐기하려면 매핑을 끈 뒤 게이트웨이를 중지하고 `beardr-gateway serve-cli disable`을 실행하세요. 이 명령은 저장된 리스너 설정만 지우고 다른 매핑이나 기기 등록은 건드리지 않습니다. 다시 사용하려면 Phone setup을 실행하세요.
 
 **기기 관리:** 호스트에서 `beardr-gateway devices list`로 기기를 확인하고 `beardr-gateway devices revoke <기기 ID>`로 해지할 수 있습니다. 페어링된 기기에 `beardr-gateway devices promote <기기 ID>`로 관리자 표시를 붙이면 그 기기의 웹 **설정 → 페어링된 기기**에서도 목록을 보고 해지할 수 있습니다. Tailscale 소유자 자동 인증만으로는 이 메뉴를 쓸 수 없습니다.
 

@@ -111,6 +111,7 @@ async fn cli_status_and_stop_ignore_runtime_environment_and_show_version_warning
         assert!(reply.status.success(), "{reply:?}");
         let text = String::from_utf8(reply.stdout).unwrap();
         assert!(text.contains("beardr gateway"));
+        assert!(!text.contains("Serve CLI:"), "{text}");
         assert!(text.contains("Warning:") && text.contains("0.9.x") && text.contains("0.10.2"));
         assert_eq!(
             text.contains("Open beardr: Phone setup in herdr to see the address and QR code."),
@@ -276,6 +277,7 @@ async fn doctor_checks_permission_port_and_https_without_changing_serve() {
         );
     }
     assert!(output.contains("tailscale_https_probe: tailscale_https_probe_failed: LocalAPI did not report any address"), "{output}");
+    assert!(!output.contains("tailscale_transport:"), "{output}");
     assert_eq!(bad.status.code(), Some(1));
     let output = String::from_utf8(bad.stdout).unwrap();
     assert!(
