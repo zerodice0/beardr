@@ -1035,6 +1035,7 @@ export async function start(transport: Transport, options: {
     button.className = 'pane-choice';
     treeDepth(button, depth);
     button.dataset.state = state ?? 'none';
+    button.dataset.paneId = pane.paneId;
     const color = paneColor(pane.color);
     if (color && !leadingColorSquare.test(label)) button.dataset.color = color;
     button.setAttribute('aria-labelledby', terminalName ? `${name.id} ${terminalName.id}` : name.id);
