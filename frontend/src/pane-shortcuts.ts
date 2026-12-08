@@ -42,7 +42,8 @@ export function chipNames(panes: readonly PaneInfo[]): string[] {
   });
 }
 
-export function createPaneShortcuts(chips: HTMLElement, recent: HTMLElement, choose: (pane: PaneInfo) => void) {
+export function createPaneShortcuts(chips: HTMLElement, recent: HTMLElement, choose: (pane: PaneInfo) => void,
+  close?: { enabled(): boolean; open(pane: PaneInfo, trigger: HTMLButtonElement): void }) {
   const strip = chips.querySelector<HTMLElement>('ul')!;
   const shortcuts = recent.querySelector<HTMLElement>('ul')!;
   let visited: string[] = [];
@@ -77,6 +78,18 @@ export function createPaneShortcuts(chips: HTMLElement, recent: HTMLElement, cho
     }
     control.onclick = () => select(key);
     item.append(control);
+    if (close?.enabled() && active === key && !description) {
+      item.className = 'closable-chip';
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'chip-close';
+      remove.textContent = '×';
+      remove.setAttribute('aria-label', `${title} pane 닫기`);
+      remove.setAttribute('aria-haspopup', 'dialog');
+      remove.dataset.paneKey = key;
+      remove.onclick = () => close.open(pane, remove);
+      item.append(remove);
+    }
     return item;
   }
 
@@ -87,15 +100,18 @@ export function createPaneShortcuts(chips: HTMLElement, recent: HTMLElement, cho
 
   function render(list: HTMLElement, items: PaneInfo[], labels: (pane: PaneInfo, index: number) => [string, string?]) {
     const rows = items.map((pane, index) => ({ pane, label: labels(pane, index) }));
-    const next = JSON.stringify(rows.map(({ pane, label }) => [paneKey(pane), paneKey(pane) === active, label]));
+    const next = JSON.stringify([list === strip && close?.enabled(), rows.map(({ pane, label }) => [paneKey(pane), paneKey(pane) === active, label])]);
     if (list.dataset.version === next) return false;
     list.dataset.version = next;
-    const focused = list.contains(document.activeElement) && (document.activeElement as HTMLElement).dataset.paneKey;
+    const focused = list.contains(document.activeElement) ? document.activeElement as HTMLElement : undefined;
+    const key = focused?.dataset.paneKey;
+    const closeFocused = focused?.classList.contains('chip-close');
     const children = rows.map(({ pane, label }) => button(pane, ...label));
     list.replaceChildren(...children);
-    if (focused) {
-      const buttons = children.map(item => item.querySelector<HTMLButtonElement>('button')!);
-      (buttons.find(button => button.dataset.paneKey === focused) ?? buttons[0])?.focus({ preventScroll: true });
+    if (key) {
+      const buttons = Array.from(list.querySelectorAll<HTMLButtonElement>('button'));
+      (buttons.find(button => button.dataset.paneKey === key && button.classList.contains('chip-close') === closeFocused)
+        ?? buttons[0])?.focus({ preventScroll: true });
     }
     return true;
   }
@@ -111,12 +127,12 @@ export function createPaneShortcuts(chips: HTMLElement, recent: HTMLElement, cho
       neighbors = workspacePanes(reachable, current);
       active = current && paneKey(current);
       const names = chipNames(neighbors);
-      chips.hidden = neighbors.length <= 1;
+      chips.hidden = neighbors.length === 0 || (!close?.enabled() && neighbors.length === 1);
       if (render(strip, chips.hidden ? [] : neighbors, (_, index) => [names[index]!])) {
         const current = strip.querySelector<HTMLButtonElement>('[aria-current]');
         if (current) {
           const row = chips.getBoundingClientRect();
-          const choice = current.getBoundingClientRect();
+          const choice = current.parentElement!.getBoundingClientRect();
           if (choice.left < row.left) chips.scrollLeft += choice.left - row.left;
           else if (choice.right > row.right) chips.scrollLeft += choice.right - row.right;
         }

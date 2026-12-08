@@ -45,6 +45,7 @@ use crate::{
 };
 
 mod app_dispatch;
+mod close;
 mod graphics_ws;
 use app_dispatch::GatewayAccess;
 
@@ -631,6 +632,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/devices", get(devices))
         .route("/api/devices/{id}", delete(revoke))
         .route("/api/panes", get(panes))
+        .route("/api/close", post(close::handle))
         .route("/api/hosts", get(hosts))
         .route("/api/machines", get(machine_list))
         .route("/api/machines/refresh", post(machine_refresh))
@@ -770,7 +772,7 @@ async fn headers(req: axum::extract::Request, next: Next) -> Response {
 }
 
 /// Optional gateway features that clients may rely on. Unknown entries are ignored by clients.
-const CAPABILITIES: &[&str] = &["attach-focus", "video-attach"];
+const CAPABILITIES: &[&str] = &["attach-focus", "video-attach", "pane-close"];
 
 async fn session(
     State(app): State<Shared>,

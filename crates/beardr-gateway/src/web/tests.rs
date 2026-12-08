@@ -1153,6 +1153,108 @@ async fn rpc_reply(mut conn: tokio::net::UnixStream, mut reply: Value) {
         .unwrap();
 }
 
+fn close_snapshot(terminal: &str) -> Value {
+    json!({"result":{"snapshot":{
+        "workspaces":[{"workspace_id":"w1"}],
+        "tabs":[{"workspace_id":"w1","tab_id":"w1:t1"}],
+        "panes":[{"pane_id":"w1:p1","terminal_id":terminal,"tab_id":"w1:t1"}]
+    }}})
+}
+
+#[tokio::test]
+async fn close_checks_origin_permissions_remote_route_and_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(dir.path(), dir.path().join("not-local.sock"));
+    let local = fake_local(&app.local.0).await;
+    let router = tailscale_test_router(app.clone());
+    let payload = |host| json!({"kind":"pane","hostId":host,"paneId":"w1:p1","terminalId":"t1"});
+    let close = |ip, origin, payload: Value| {
+        router.clone().oneshot(
+            req("POST", "/api/close", ip)
+                .header("origin", origin)
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+    };
+    let session = router
+        .clone()
+        .oneshot(
+            req("GET", "/api/session", OWNER)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let info: Value =
+        serde_json::from_slice(&to_bytes(session.into_body(), 4096).await.unwrap()).unwrap();
+    assert!(info["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("pane-close")));
+    assert_eq!(
+        close(GUEST, ORIGIN, payload("local"))
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        close(OWNER, "https://other.invalid", payload("local"))
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        close(OWNER, ORIGIN, payload("ssh:unshared"))
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    let duplicate =
+        json!({"kind":"tab","hostId":"local","tabId":"w1:t1","terminalIds":["t1","t1"]});
+    assert_eq!(close(OWNER, ORIGIN, duplicate).await.unwrap().status(), 400);
+
+    let mut remote = app.herdr.clone();
+    remote.socket = dir.path().join("remote-forward.sock");
+    let listener = UnixListener::bind(&remote.socket).unwrap();
+    const OFFICE: &str = "0123456789abcdef0123456789abcdef";
+    let host = format!("ssh:{OFFICE}");
+    app.machines.add_test_route(
+        OFFICE,
+        remote,
+        vec![json!({"terminalId":"t1"}), json!({"terminalId":"t2"})],
+    );
+    let rpc = tokio::spawn(async move {
+        let snapshot = rpc_expect(&listener, "session.snapshot", json!({})).await;
+        rpc_reply(snapshot, close_snapshot("reused-terminal")).await;
+        let snapshot = rpc_expect(&listener, "session.snapshot", json!({})).await;
+        rpc_reply(snapshot, close_snapshot("t1")).await;
+        let close = rpc_expect(&listener, "pane.close", json!({"pane_id":"w1:p1"})).await;
+        rpc_reply(close, json!({"result":{}})).await;
+    });
+    assert_eq!(
+        close(OWNER, ORIGIN, payload(&host)).await.unwrap().status(),
+        409
+    );
+    assert_eq!(
+        close(OWNER, ORIGIN, payload(&host)).await.unwrap().status(),
+        204
+    );
+    assert_eq!(
+        app.machines
+            .panes()
+            .iter()
+            .map(|p| &p["terminalId"])
+            .collect::<Vec<_>>(),
+        vec![&json!("t2")]
+    );
+    rpc.await.unwrap();
+    local.abort();
+}
+
 #[tokio::test]
 async fn viewed_tab_skips_the_focused_tab_and_a_revoked_view() {
     let dir = tempfile::tempdir().unwrap();
@@ -4085,6 +4187,48 @@ mod signed_app {
         .await;
         client.token = Some(paired["token"].as_str().unwrap().into());
         (client, paired["device_id"].as_str().unwrap().into())
+    }
+
+    #[tokio::test]
+    async fn signed_close_checks_exact_body_and_confirmed_membership_without_attach() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("herdr.sock");
+        let app = app(dir.path(), socket.clone());
+        let router = proxy_test_router(app.clone());
+        let (client, _) = pair_proxy(&app, &router, 20).await;
+        let listener = UnixListener::bind(&socket).unwrap();
+        let rpc = tokio::spawn(async move {
+            let snapshot = rpc_expect(&listener, "session.snapshot", json!({})).await;
+            let mut reply = close_snapshot("t1");
+            reply["result"]["snapshot"]["panes"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"pane_id":"w1:p2","terminal_id":"t2","tab_id":"w1:t1"}));
+            rpc_reply(snapshot, reply).await;
+            let snapshot = rpc_expect(&listener, "session.snapshot", json!({})).await;
+            rpc_reply(snapshot, close_snapshot("t1")).await;
+            let close = rpc_expect(&listener, "tab.close", json!({"tab_id":"w1:t1"})).await;
+            rpc_reply(close, json!({"result":{}})).await;
+        });
+        let payload = br#"{"kind":"tab","hostId":"local","tabId":"w1:t1","terminalIds":["t1"]}"#;
+        let send = |nonce: &str| client.request("POST", "/api/close", payload, nonce, "http");
+        let challenge = nonce(&router, &client, 26).await;
+        let mut tampered = send(&challenge);
+        *tampered.body_mut() = Body::from("{}");
+        let response = router.clone().oneshot(tampered).await.unwrap();
+        assert!(response.status().is_client_error());
+        let challenge = nonce(&router, &client, 27).await;
+        let response = router.clone().oneshot(send(&challenge)).await.unwrap();
+        assert_eq!(
+            json(response, StatusCode::CONFLICT).await["error"]["code"],
+            "close_target_changed"
+        );
+        let challenge = nonce(&router, &client, 28).await;
+        assert_eq!(
+            router.oneshot(send(&challenge)).await.unwrap().status(),
+            204
+        );
+        rpc.await.unwrap();
     }
 
     #[tokio::test]

@@ -107,7 +107,12 @@ export interface Stream {
   close(): void;
 }
 
+export type CloseTarget = { kind: 'pane'; hostId: string; paneId: string; terminalId: string }
+  | { kind: 'tab'; hostId: string; tabId: string; terminalIds: string[] };
+
 export interface Transport {
+  /** Defined only when the gateway advertises pane-close. No attachment is needed. */
+  closeTarget?(target: CloseTarget): Promise<void>;
   listPanes(): Promise<PaneInfo[]>;
   listHosts?(): Promise<HostStatus[]>;
   attach(hostId: string, terminalId: string, cols: number, rows: number,

@@ -365,8 +365,10 @@ try {
     assert.equal(await codex.locator('.choice-line .visually-hidden').textContent(), '입력 필요');
     assert.equal(await codex.evaluate(button => button.getAttribute('aria-describedby')!.split(' ')
       .map(id => document.getElementById(id)?.textContent).join(' / ')), '입력 필요 / 명령 실행 승인을 기다립니다');
-    // Only named tabs get heading rows; each tab still groups its own panes.
-    assert.deepEqual(await desktop.locator('.tab-row').allTextContents(), ['개발']);
+    // Multiple tabs get captions, including an ordinal for an unnamed tab.
+    const tabs = await desktop.locator('.tab-row').allTextContents();
+    assert.equal(tabs.length, 2);
+    assert.ok(tabs.includes('개발') && tabs.some(name => /^탭 \d+$/.test(name)));
     assert.equal(await desktop.locator('.ws-num').count(), 0);
     assert.deepEqual(await desktop.locator('.space').first().locator('.tab > ul').evaluateAll(
       groups => groups.map(group => group.children.length)), [2, 2]);

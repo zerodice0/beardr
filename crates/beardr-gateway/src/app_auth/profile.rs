@@ -29,6 +29,7 @@ pub enum Route {
     Read,
     Socket,
     Image,
+    Close,
 }
 
 impl Route {
@@ -45,6 +46,7 @@ impl Route {
                 (Self::Read, &[], &[])
             }
             ("GET", "/api/keybindings") => (Self::Read, &["hostId", "path"], &["hostId"]),
+            ("POST", "/api/close") => (Self::Close, &[], &[]),
             ("POST", "/api/pane/image") => (
                 Self::Image,
                 &["hostId", "terminalId", "kind"],
@@ -76,7 +78,7 @@ impl Route {
 
     fn content_type(self) -> Option<&'static str> {
         match self {
-            Self::Pair | Self::Challenge | Self::PushPut => Some("application/json"),
+            Self::Pair | Self::Challenge | Self::PushPut | Self::Close => Some("application/json"),
             Self::Image => Some("application/octet-stream"),
             _ => None,
         }

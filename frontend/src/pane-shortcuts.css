@@ -38,3 +38,9 @@
 }
 #recent-panes button:hover { background: var(--key); }
 #recent-panes button span { color: var(--dim); font-size: var(--text-caption); }
+
+#pane-chips .closable-chip { display: flex; align-items: center; border: 1px solid var(--mint); border-radius: 8px; background: var(--key); }
+#pane-chips .closable-chip button { border: 0; background: transparent; min-height: var(--touch); }
+#pane-chips .closable-chip button:focus-visible { outline: 2px solid var(--mint); outline-offset: -2px; }
+#pane-chips .closable-chip .chip-close { flex: none; min-width: var(--touch); min-height: var(--touch); color: var(--dim); font-size: 20px; padding: 0; }
+#pane-chips .closable-chip .chip-close:hover { color: var(--glyph); background: var(--key-pressed); }

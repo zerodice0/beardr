@@ -1,5 +1,5 @@
 import { isUnsupportedVideoAttachment, isVideoAttachment } from './attachment-media.ts';
-import { orderedInput, type HostStatus, type OutputChunk, type PaneInfo, type Stream, type StreamEnd, type TerminalScroll, type Transport } from './transport.ts';
+import { orderedInput, type CloseTarget, type HostStatus, type OutputChunk, type PaneInfo, type Stream, type StreamEnd, type TerminalScroll, type Transport } from './transport.ts';
 
 export const MAX_IMAGE_BYTES = 32 * 1024 * 1024;
 export const MAX_VIDEO_BYTES = 200 * 1024 * 1024;
@@ -35,6 +35,11 @@ const errorText: Record<string, string> = {
   machine_session_refused: 'SSH 서버가 새 세션을 거부했습니다. 세션 한도를 확인하세요.',
   machine_incompatible: '저장 머신의 herdr 버전 또는 설정이 호환되지 않습니다.',
   remote_keybindings_unsupported: '저장 머신의 키 설정 파일은 읽을 수 없습니다.',
+  invalid_close_target: '닫을 대상을 확인하지 못했습니다.',
+  close_target_not_found: '닫으려는 pane 또는 탭이 이미 사라졌습니다.',
+  close_target_changed: '확인한 대상이 바뀌었습니다. 목록에서 다시 확인하세요.',
+  close_requires_herdr: '이 작업은 다른 worktree도 닫을 수 있습니다. herdr에서 직접 닫으세요.',
+  herdr_close_failed: 'herdr에서 닫혔는지 확인하지 못했습니다. 목록을 확인하세요.',
   unauthenticated: '이 기기를 다시 페어링하세요.',
   owner_required: '이 기기에서 관리하려면 호스트에서 관리자 표시를 붙이세요.',
 };
@@ -119,6 +124,7 @@ export function uploadAttachment(query: URLSearchParams, token: string, file: Fi
 
 export class WebSocketTransport implements Transport {
   private supportsFocus = false;
+  closeTarget?: (target: CloseTarget) => Promise<void>;
 
   constructor(capabilities?: readonly string[]) {
     this.updateCapabilities(capabilities);
@@ -126,6 +132,9 @@ export class WebSocketTransport implements Transport {
 
   updateCapabilities(capabilities?: readonly string[]) {
     this.supportsFocus = Array.isArray(capabilities) && capabilities.includes('attach-focus');
+    this.closeTarget = Array.isArray(capabilities) && capabilities.includes('pane-close') ? async target => {
+      await apiRequest('close', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(target) });
+    } : undefined;
   }
 
   async listPanes(): Promise<PaneInfo[]> { return (await apiRequest('panes')).json(); }

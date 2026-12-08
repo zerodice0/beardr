@@ -11,6 +11,7 @@ import { dpadEntry, keyFace, loadDpadCorners, loadEntries, paneProfile, parseKey
   saveDpadCorners, saveEntries, type DpadCorners, type Keybindings, type KeyEntry, type Profile, type SendableEntry } from './keybar-model.ts';
 import { chordFromData, physicalChord, physicalOptionText, resolveChord, type Latch, type ResolvedKey } from './keys.ts';
 import { connectTerminalGraphics, graphicsPreference, graphicsReplaced, type GraphicsViewer } from './terminal-graphics.ts';
+import { bindPaneCloseGesture, createPaneClose, replacementPane } from './pane-close.ts';
 import { agentStatus, displayText, headingStateNames, paneColor, paneHeading, statusNames, tabName, terminalRowName, workspaceName } from './pane-display.ts';
 import { bindPaneHeadingGesture } from './pane-heading-gesture.ts';
 import { createPaneShortcuts, paneKey } from './pane-shortcuts.ts';
@@ -24,7 +25,7 @@ import { bindTerminalScroll } from './terminal-scroll.ts';
 import { createTerminalSelection } from './terminal-selection.ts';
 import { bindTerminalTouch } from './terminal-touch.ts';
 import { bindTerminalViewport } from './terminal-viewport.ts';
-import { hostAllowsPane, type HostStatus, type NamedId, type PaneInfo, type Stream, type StreamEnd, type Transport } from './transport.ts';
+import { hostAllowsPane, type CloseTarget, type HostStatus, type NamedId, type PaneInfo, type Stream, type StreamEnd, type Transport } from './transport.ts';
 import { GatewayError } from './web-transport.ts';
 import { isTransientEnd, reconnectDelay } from './reconnect.ts';
 import { bindSidebar } from './sidebar.ts';
@@ -1006,7 +1007,7 @@ export async function start(transport: Transport, options: {
   let treeVersion = '';
   const leadingColorSquare = /^[\u{1F7E5}-\u{1F7EB}\u2B1B\u2B1C]/u;
   // State and summary describe the button without becoming part of its name.
-  function paneChoice(pane: PaneInfo, disabledReasonId: string | undefined, selected: string | undefined) {
+  function paneChoice(pane: PaneInfo, disabledReasonId: string | undefined, selected: string | undefined, depth: number, merged?: string) {
     const li = document.createElement('li');
     const button = document.createElement('button');
     const key = paneKey(pane);
@@ -1015,12 +1016,13 @@ export async function start(transport: Transport, options: {
     const ids = paneIds++;
     const label = displayText(pane.label, 80) || pane.paneId;
     const terminal = !pane.agent && !pane.agentName && !state ? terminalRowName(pane) : undefined;
-    const name = span('choice-name', terminal?.name ?? label);
+    const name = span('choice-name', merged ?? terminal?.name ?? label);
     name.id = `pane-name-${ids}`;
     const terminalName = terminal ? span('visually-hidden', '터미널') : undefined;
     if (terminalName) terminalName.id = `pane-kind-${ids}`;
     const stateName = state ? span('visually-hidden', statusNames[state]) : undefined;
-    const summaryLine = summary ? span('choice-summary', summary) : undefined;
+    const detailLine = merged ? [terminal?.name ?? label, summary || displayText(pane.agent, 48)].filter(Boolean).join(' · ') : summary;
+    const summaryLine = detailLine ? span('choice-summary', detailLine) : undefined;
     const line = document.createElement('span');
     line.className = 'choice-line';
     line.append(glyph(terminal ? 'terminal' : state), name, ...terminalName ? [terminalName] : [], ...stateName ? [stateName] : []);
@@ -1031,6 +1033,7 @@ export async function start(transport: Transport, options: {
     details.forEach((detail, index) => { detail.id = `pane-detail-${ids}-${index}`; });
     button.type = 'button';
     button.className = 'pane-choice';
+    treeDepth(button, depth);
     button.dataset.state = state ?? 'none';
     const color = paneColor(pane.color);
     if (color && !leadingColorSquare.test(label)) button.dataset.color = color;
@@ -1040,15 +1043,25 @@ export async function start(transport: Transport, options: {
     button.disabled = disabledReasonId !== undefined;
     button.setAttribute('aria-current', String(selected === key));
     button.addEventListener('pointerdown', keepCompositionFocused);
+    if (paneClose && transport.closeTarget && !button.disabled) {
+      button.setAttribute('aria-haspopup', 'dialog');
+      button.setAttribute('aria-keyshortcuts', 'Shift+F10');
+      bindPaneCloseGesture(button, () => paneClose.open(pane, button, true));
+    }
     button.addEventListener('click', () => choosePane(pane));
     paneButtons.set(key, button);
     li.append(button);
     return li;
   }
+  function treeDepth(row: HTMLElement, depth: number) {
+    if (!depth) return;
+    row.dataset.depth = String(depth);
+    row.style.setProperty('--tree-depth', String(depth));
+  }
   let paneIds = 0;
   function renderPanes() {
     // Ignore refresh timestamps so an unchanged tree retains focus and scroll.
-    const version = JSON.stringify([panes, hosts?.map(({ id, label, status, stale }) => [id, label, status, stale])]);
+    const version = JSON.stringify([Boolean(transport.closeTarget), panes, hosts?.map(({ id, label, status, stale }) => [id, label, status, stale])]);
     if (version === treeVersion) return;
     treeVersion = version;
     const focused = [...paneButtons].find(([, button]) => button === document.activeElement)?.[0];
@@ -1069,6 +1082,7 @@ export async function start(transport: Transport, options: {
       head.className = 'host-row';
       head.append(span('host-name', displayText(machine.label, 80) || machine.id));
       const enabled = hostAllowsPane(machine.id, hosts);
+      section.toggleAttribute('data-unavailable', !enabled);
       const state = [hostState[machine.status], machine.stale ? '이전 목록' : ''].filter(Boolean).join(' · ');
       const stateId = `pane-host-state-${paneIds++}`;
       if (state || !enabled) {
@@ -1098,31 +1112,47 @@ export async function start(transport: Transport, options: {
           worktrees = undefined;
           spaces.append(space);
         }
-        const row = document.createElement('div');
-        row.className = 'space-row';
-        row.append(span('ws-label', workspaceName(workspace.name)));
-        space.append(row);
-        if (!workspace.items.length) {
-          space.append(span('empty-workspace', '열 수 있는 pane 없음'));
+        const depth = Number(workspace.indented);
+        const label = workspaceName(workspace.name);
+        const lone = workspace.items.length === 1 ? workspace.items[0] : undefined;
+        if (lone) {
+          space.append(...paneChoice(lone, disabledReasonId, selected, depth, label).childNodes);
           continue;
         }
+        const tabs = [...groups(workspace.items, pane => pane.tab)];
+        const row = document.createElement('div');
+        row.className = 'space-row';
+        treeDepth(row, depth);
+        row.append(span('ws-label', label), span('space-meta', tabs.length
+          ? `탭 ${tabs.length}개 · pane ${workspace.items.length}개` : '열 수 있는 pane 없음'));
+        space.append(row);
+        if (!tabs.length) continue;
         const list = document.createElement('ul');
         space.append(list);
-        for (const tab of groups(workspace.items, pane => pane.tab)) {
+        const showTabs = tabs.length > 1;
+        for (const [index, tab] of tabs.entries()) {
           const item = document.createElement('li');
           item.className = 'tab';
-          const name = tabName(tab.name);
-          if (name) item.append(span('tab-row', name));
           const choices = document.createElement('ul');
-          for (const pane of tab.items) choices.append(paneChoice(pane, disabledReasonId, selected));
+          if (showTabs) {
+            const caption = span('tab-row', tabName(tab.name) ?? `탭 ${tab.name.number ?? index + 1}`);
+            treeDepth(caption, depth + 1);
+            item.append(caption);
+          }
+          for (const pane of tab.items) choices.append(paneChoice(pane, disabledReasonId, selected, depth + (showTabs ? 2 : 1)));
           item.append(choices);
           list.append(item);
         }
       }
     }
     paneList.replaceChildren(tree);
-    if (focused) paneButtons.get(focused)?.focus({ preventScroll: true });
+    if (focused) {
+      const prior = paneButtons.get(focused);
+      const current = selected ? paneButtons.get(selected) : undefined;
+      (prior && !prior.disabled ? prior : current && !current.disabled ? current : sidebarFallback())?.focus({ preventScroll: true });
+    }
   }
+  let refreshGeneration = 0;
   let refreshing = false;
   let refreshTimer: number | undefined;
   let refreshInterval = 0;
@@ -1134,12 +1164,14 @@ export async function start(transport: Transport, options: {
     refreshInterval = interval;
     if (interval) refreshTimer = window.setInterval(() => { void refreshPanes(); }, interval);
   }
-  async function refreshPanes() {
-    if (refreshing || hidden) return;
+  async function refreshPanes(force = false) {
+    if (!force && (refreshing || hidden)) return;
     refreshing = true;
+    const generation = ++refreshGeneration;
     try {
       const nextPanes = await readPanes().catch(() => undefined);
       const nextHosts = await transport.listHosts?.().catch(() => undefined);
+      if (generation !== refreshGeneration) return;
       panes = nextPanes ?? panes;
       hosts = nextHosts;
       renderPanes();
@@ -1157,9 +1189,8 @@ export async function start(transport: Transport, options: {
         const restored = deferred?.take(nextPanes ?? [], hosts, performance.now());
         if (restored) selectPane(restored, { focus: false });
       }
-    } finally { refreshing = false; }
+    } finally { if (generation === refreshGeneration) refreshing = false; }
   }
-  renderPanes();
   scheduleRefresh();
   document.addEventListener('visibilitychange', () => {
     scheduleRefresh();
@@ -1238,13 +1269,64 @@ export async function start(transport: Transport, options: {
   });
   heading.addEventListener('pointerdown', keepCompositionFocused);
   openAgentPicker.addEventListener('pointerdown', keepCompositionFocused);
-  const shortcuts = createPaneShortcuts(chips, recent, choosePane);
+  function sidebarFallback() {
+    if (byId<HTMLDialogElement>('pane-drawer').open) return byId('close-drawer');
+    return matchMedia('(min-width: 1024px)').matches ? openAgentPicker : byId('pane-menu');
+  }
+  const paneClose = !options.demo ? createPaneClose({
+    getPanes: () => transport.closeTarget ? panes.filter(pane => hostAllowsPane(pane.host.id, hosts)) : [],
+    beforeOpen: discardComposition,
+    restoreFocus(trigger) {
+      (trigger.isConnected ? trigger : sidebarFallback()).focus({ preventScroll: true });
+    },
+    async close(target: CloseTarget) {
+      if (!transport.closeTarget) throw new Error('이 게이트웨이는 pane과 탭 닫기를 지원하지 않습니다.');
+      try { await transport.closeTarget(target); }
+      catch (error) {
+        void refreshPanes(true);
+        throw error;
+      }
+      // Invalidate any poll started before the close. Remove confirmed targets immediately,
+      // even when a remote list or the follow-up HTTP request is temporarily unavailable.
+      refreshGeneration++;
+      const terminals = new Set(target.kind === 'pane' ? [target.terminalId] : target.terminalIds);
+      const removed = (pane: PaneInfo) => pane.host.id === target.hostId && terminals.has(pane.terminalId);
+      panes = panes.filter(pane => !removed(pane));
+      if (suspended && removed(suspended.pane)) suspended = undefined;
+      const current = session?.pane;
+      if (current && removed(current)) {
+        const next = replacementPane(current, panes, hosts);
+        if (next) {
+          rememberPane(lastPaneStorage, next);
+          selectPane(next);
+        } else {
+          detach();
+          connectionAction.hidden = true;
+          title.hidden = true;
+          path.replaceChildren();
+          byId('pane-state').replaceChildren();
+          terminalLabel.textContent = dimensions.textContent = paneStatus.textContent = '';
+          setStatus('선택할 pane이 없습니다.');
+          renderBar();
+        }
+      }
+      const hadChipFocus = chips.contains(document.activeElement);
+      renderPanes();
+      agentPicker.update(panes, hosts, session?.pane);
+      shortcuts.update(panes, hosts, session?.pane);
+      if (hadChipFocus && chips.hidden) sidebarFallback().focus({ preventScroll: true });
+      void refreshPanes(true);
+    },
+  }) : undefined;
+  const shortcuts = createPaneShortcuts(chips, recent, choosePane,
+    paneClose ? { enabled: () => Boolean(transport.closeTarget), open: (pane, trigger) => { paneClose.open(pane, trigger, false); } } : undefined);
   bindPaneHeadingGesture(heading, shortcuts);
   const agentPicker = createAgentPicker(openAgentPicker, {
     choose: choosePane,
     beforeOpen: discardComposition,
     refresh: () => { void refreshPanes(); },
   });
+  renderPanes();
   agentPicker.update(panes, hosts);
   function pushedPane() {
     return findSelectablePane(panes, hosts, pendingPush);

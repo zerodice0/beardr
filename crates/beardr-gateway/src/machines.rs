@@ -889,6 +889,7 @@ pub fn supported(reply: &Value) -> bool {
 struct Cache {
     state: Option<MachineError>,
     last_list: Option<u64>,
+    close_revision: u64,
     panes: Vec<Value>,
     herdr: Option<Herdr>,
     retire: Option<watch::Sender<Option<MachineError>>>,
@@ -968,6 +969,31 @@ impl Machines {
         Self(Mutex::default(), notifications)
     }
 
+    #[cfg(test)]
+    pub(crate) fn add_test_route(&self, id: &str, herdr: Herdr, panes: Vec<Value>) {
+        let mut registry = self.0.lock().unwrap();
+        registry.entries.insert(
+            id.into(),
+            Arc::new(Entry {
+                profile: Profile {
+                    id: id.into(),
+                    label: id.into(),
+                    target: "test.invalid".into(),
+                    session: "test".into(),
+                    enabled: true,
+                },
+                label: Mutex::new(id.into()),
+                cache: Mutex::new(Cache {
+                    herdr: Some(herdr),
+                    panes,
+                    ..Default::default()
+                }),
+                stop: watch::channel(false).0,
+                notifications: self.1.clone(),
+            }),
+        );
+    }
+
     pub fn route(&self, host: &str) -> MachineResult<Herdr> {
         let id = host
             .strip_prefix(HOST_PREFIX)
@@ -983,6 +1009,28 @@ impl Machines {
             .herdr
             .clone()
             .ok_or(cache.state.unwrap_or(MachineError::Unavailable))
+    }
+
+    pub fn remove_closed_panes(&self, host: &str, route: &Herdr, terminal_ids: &[&str]) {
+        let Some(id) = host.strip_prefix(HOST_PREFIX) else {
+            return;
+        };
+        let registry = self.0.lock().unwrap();
+        if let Some(entry) = registry.entries.get(id) {
+            let mut cache = entry.cache.lock().unwrap();
+            if cache
+                .herdr
+                .as_ref()
+                .is_some_and(|herdr| herdr.socket == route.socket)
+            {
+                cache.close_revision = cache.close_revision.wrapping_add(1);
+                cache.panes.retain(|pane| {
+                    !pane["terminalId"]
+                        .as_str()
+                        .is_some_and(|id| terminal_ids.contains(&id))
+                });
+            }
+        }
     }
 
     pub fn status(&self) -> String {
@@ -1282,6 +1330,7 @@ async fn generation(
         let mut failures = 0u8;
         let mut statuses = RemoteStatuses::default();
         loop {
+            let revision = entry.cache.lock().unwrap().close_revision;
             let panes = tokio::select! {
                 biased;
                 _ = stop.wait_for(|s| *s) => return Err(MachineError::Unknown),
@@ -1294,6 +1343,8 @@ async fn generation(
                     return Err(MachineError::Unknown);
                 }
                 match panes {
+                    // An in-flight poll may have read the list just before the close.
+                    Ok(_) if cache.close_revision != revision => continue,
                     Ok(panes) => {
                         failures = 0;
                         cache.state = None;

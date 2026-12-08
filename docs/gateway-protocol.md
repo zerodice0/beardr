@@ -113,7 +113,7 @@ Serve·Proxy·LAN의 `PUT`, `GET`, `DELETE /api/app/v1/push-registration`에는 
 
 - `Content-Type: application/json`, 본문은 최대 4 KiB다. 브라우저는 같은 HTTPS Origin에서 쿠키 또는 소유자 인증으로 요청한다. 앱은 기존 `beardr-app-http-v1` 프로필로 경로와 JSON 본문을 서명한다(쿼리와 이미지 토큰 없음).
 - pane: `{"kind":"pane","hostId":"local","paneId":"w1:p1","terminalId":"term-1"}`
-- 탭: `{"kind":"tab","hostId":"ssh:office","tabId":"w1:t1","terminalIds":["term-1","term-2"]}`. `terminalIds`에는 사용자가 확인한 모든 pane의 `terminalId`를 중복 없이 넣는다. 순서는 상관없다.
+- 탭: `{"kind":"tab","hostId":"ssh:0123456789abcdef0123456789abcdef","tabId":"w1:t1","terminalIds":["term-1","term-2"]}`. `terminalIds`에는 사용자가 확인한 모든 pane의 `terminalId`를 중복 없이 넣는다. 순서는 상관없다.
 - 입력이 허용되는 소유자, 페어링한 브라우저 및 앱 기기가 요청할 수 있다. 관리자 권한이나 attach 입력 토큰은 요구하지 않는다. 원격 호스트는 입력과 같은 공유 정책과 현재 연결 경로(`ssh:<profile-id>`)를 사용한다. 저장 머신을 공유한다는 것은 이 게이트웨이에서 입력할 수 있는 기기에 해당 머신의 닫기도 허용한다는 뜻이다.
 - 게이트웨이는 대상 호스트의 최신 `session.snapshot`에서 pane의 ID와 터미널 ID가 일치하는지, 또는 탭의 현재 터미널 ID 집합이 확인 당시와 같은지 대조한다. ID가 재사용되거나 탭에 pane이 추가·제거·이동되어 대상이 바뀌면 닫지 않는다. 대조를 통과하면 `pane.close`(`pane_id`) 또는 `tab.close`(`tab_id`)를 호출한다. herdr 0.9.5는 조건부 닫기 RPC를 제공하지 않으므로 게이트웨이 밖에서 스냅샷 조회와 닫기 RPC 사이에 발생한 변경은 원자적으로 막을 수 없다.
 - 요청이 잘못되면 400 `invalid_close_target`, 대상이 이미 없으면 404 `close_target_not_found`, 확인한 대상과 달라졌으면 409 `close_target_changed`를 반환한다. 요청한 범위를 넘어 worktree 그룹까지 닫힐 수 있는 경우에는 409 `close_requires_herdr`를 반환한다. herdr 조회나 닫기에 실패하면 502 `herdr_close_failed`를 반환한다. 원격 머신 오류는 기존 머신 오류를 쓴다. 실패한 닫기는 자동으로 재시도하지 않는다. 클라이언트는 목록을 다시 읽고, 대상이 달라졌다면 새로 확인한다.
