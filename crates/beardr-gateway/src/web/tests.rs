@@ -4758,10 +4758,12 @@ mod signed_app {
             .to_str()
             .unwrap()
             .to_owned();
-        assert_eq!(
-            json(ok, StatusCode::OK).await,
-            json!({"role":"app_device","deviceId":id,"capabilities":["attach-focus", "video-attach"]})
-        );
+        let session = json(ok, StatusCode::OK).await;
+        assert_eq!(session["role"], "app_device");
+        assert_eq!(session["deviceId"], id);
+        let capabilities = session["capabilities"].as_array().unwrap();
+        assert!(capabilities.contains(&json!("attach-focus")));
+        assert!(capabilities.contains(&json!("video-attach")));
         assert_eq!(replay.headers()[header::WWW_AUTHENTICATE], "Beardr");
         assert_eq!(
             json(replay, StatusCode::UNAUTHORIZED).await["error"]["code"],

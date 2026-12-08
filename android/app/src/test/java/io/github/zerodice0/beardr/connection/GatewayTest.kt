@@ -818,6 +818,33 @@ class GatewayTest {
         }
     }
 
+    @Test fun attachmentProgressDoesNotGoBackWhenTheSameBodyIsReplayed() {
+        val bytes = ByteArray(150_000) { it.toByte() }
+        val progress = mutableListOf<Long>()
+        val body = upload(bytes, AttachmentKind.Video).requestBody { sent, _ -> progress.add(sent) }
+        repeat(2) {
+            val sink = okio.Buffer()
+            body.writeTo(sink)
+            assertArrayEquals(bytes, sink.readByteArray())
+        }
+        assertEquals(listOf(65536L, 131072L, 150000L), progress)
+    }
+
+    @Test fun attachmentCacheSweepOnlyRemovesStaleAttachmentFiles() {
+        val dir = java.nio.file.Files.createTempDirectory("attachment-test").toFile()
+        try {
+            val now = System.currentTimeMillis()
+            val old = now - TimeUnit.HOURS.toMillis(25)
+            val stale = java.io.File(dir, "attachment-stale.upload").apply { writeText("a"); assertTrue(setLastModified(old)) }
+            val recent = java.io.File(dir, "attachment-recent.upload").apply { writeText("b"); assertTrue(setLastModified(now)) }
+            val unrelated = java.io.File(dir, "other.upload").apply { writeText("c"); assertTrue(setLastModified(old)) }
+            AttachmentUpload.removeStaleCache(dir, now)
+            assertFalse(stale.exists())
+            assertTrue(recent.exists())
+            assertTrue(unrelated.exists())
+        } finally { dir.deleteRecursively() }
+    }
+
     @Test fun attachmentCacheRejectsOversizeAndRecognisesKinds() {
         val file = java.io.File.createTempFile("attachment-test", ".upload")
         try {

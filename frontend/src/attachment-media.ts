@@ -7,6 +7,11 @@ export function isVideoAttachment(file: Blob & { name?: string }): boolean {
     ((!file.type || file.type === 'application/octet-stream') && videoExtension.test(file.name ?? ''));
 }
 
+export function isUnsupportedVideoAttachment(file: File): boolean {
+  return !isVideoAttachment(file) && (file.type.startsWith('video/') || file.type === 'application/x-matroska' ||
+    /\.(mkv|avi)$/i.test(file.name));
+}
+
 export function isMediaAttachment(file: File): boolean {
-  return file.type.startsWith('image/') || isVideoAttachment(file);
+  return file.type.startsWith('image/') || isVideoAttachment(file) || isUnsupportedVideoAttachment(file);
 }

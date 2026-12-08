@@ -368,11 +368,23 @@ async fn command(cmd: Command, limit: usize) -> MachineResult<CommandResult> {
     command_io(cmd, limit, COMMAND_LIMIT, None).await
 }
 
+struct CommandInput {
+    file: tokio::fs::File,
+    idle: Option<Duration>,
+    finish: Option<Duration>,
+}
+
+fn video_finish_limit(len: usize) -> Duration {
+    // Allow for buffered data and a final sync on storage as slow as 2 MiB/s.
+    // This allowance still shares the outer SSH deadline.
+    Duration::from_secs(30 + len.div_ceil(2 * 1024 * 1024) as u64)
+}
+
 async fn command_io(
     mut cmd: Command,
     limit: usize,
     deadline: Duration,
-    input: Option<(tokio::fs::File, Option<Duration>)>,
+    input: Option<CommandInput>,
 ) -> MachineResult<CommandResult> {
     let mut child = cmd
         .stdin(if input.is_some() {
@@ -388,10 +400,10 @@ async fn command_io(
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     let stdin = child.stdin.take();
-    let idle = input.as_ref().and_then(|(_, idle)| *idle);
+    let finish = input.as_ref().and_then(|input| input.finish);
     let send = async move {
         match (stdin, input) {
-            (Some(stdin), Some((input, idle))) => transfer_file(input, stdin, idle).await,
+            (Some(stdin), Some(input)) => transfer_file(input.file, stdin, input.idle).await,
             _ => Ok(()),
         }
     };
@@ -406,8 +418,8 @@ async fn command_io(
                 if sent.as_ref().is_err_and(|err| err.kind() == io::ErrorKind::TimedOut) {
                     return Err(io::Error::from(io::ErrorKind::TimedOut));
                 }
-                let result = match idle {
-                    Some(idle) => timeout(idle, output).await?,
+                let result = match finish {
+                    Some(finish) => timeout(finish, output).await?,
                     None => output.await,
                 };
                 (result?, sent)
@@ -517,11 +529,15 @@ impl Remote {
             Kind::Image => Duration::from_secs(90),
             Kind::Video => VIDEO_LIMIT,
         };
-        let input = tokio::fs::File::from_std(upload.file);
+        let input = CommandInput {
+            file: tokio::fs::File::from_std(upload.file),
+            idle: upload.kind.idle(),
+            finish: (upload.kind == Kind::Video).then(|| video_finish_limit(upload.len)),
+        };
         let result = tokio::select! {
             biased;
             error = self.closed() => return Err(ImageError::Machine(error)),
-            result = command_io(cmd, 128, limit, Some((input, upload.kind.idle()))) => result,
+            result = command_io(cmd, 128, limit, Some(input)) => result,
         };
         if let Some(error) = self.error() {
             return Err(ImageError::Machine(error));
@@ -1322,6 +1338,15 @@ async fn generation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_finish_time_grows_with_the_upload() {
+        assert_eq!(video_finish_limit(1), Duration::from_secs(31));
+        assert_eq!(
+            video_finish_limit(200 * 1024 * 1024),
+            Duration::from_secs(130)
+        );
+    }
 
     #[test]
     fn default_profile_matches_the_unnamed_server_session() {

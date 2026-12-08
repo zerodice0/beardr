@@ -877,7 +877,22 @@ await withGateway(evidence, async ({ origin, issueCode, issueQr, revokeQr, issue
     const mkv = await mkvResponse;
     assert.equal(mkv.status(), 415);
     assert.equal((await mkv.json()).error.code, 'invalid_video_format');
-    await mobile.getByText('MP4, MOV, WebM만 영상으로 첨부할 수 있습니다.').waitFor();
+    const unsupported = mobile.getByText('MP4, MOV, WebM만 영상으로 첨부할 수 있습니다.');
+    await unsupported.waitFor();
+    const attachButton = mobile.getByRole('button', { name: '이미지·영상 첨부' });
+    const [unsupportedChooser] = await Promise.all([
+      mobile.waitForEvent('filechooser', { timeout: 5000 }), attachButton.tap(),
+    ]);
+    await unsupported.waitFor({ state: 'hidden' });
+    await unsupportedChooser.setFiles({ name: 'clip.mkv', mimeType: 'application/x-matroska', buffer: Buffer.from('MKV') });
+    await unsupported.waitFor();
+    await unsupported.waitFor({ state: 'hidden' });
+    await mobile.locator('#terminal').evaluate(element => {
+      const dataTransfer = new DataTransfer();
+      dataTransfer.items.add(new File(['MKV'], 'clip.mkv'));
+      element.dispatchEvent(new DragEvent('drop', { dataTransfer, bubbles: true, cancelable: true }));
+    });
+    await unsupported.waitFor();
     await mkdir(pasteEvidence, { recursive: true });
     await mobile.screenshot({ path: join(pasteEvidence, 'attachment-390x844.png') });
     await mobile.getByText('입력 줄에 이미지 경로를 넣었습니다.').waitFor({ state: 'hidden' });

@@ -74,6 +74,9 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
 
     internal fun supports(capability: String): Boolean = capability in capabilities
     private val http = client()
+    // Images have separate 90 s gateway receive and SSH budgets.
+    private val imageHttp = http.newBuilder().callTimeout(200, TimeUnit.SECONDS)
+        .readTimeout(95, TimeUnit.SECONDS).writeTimeout(95, TimeUnit.SECONDS).build()
     // 900 s to receive the video, 900 s for SSH storage, plus 50 s for auth and response overhead.
     private val videoHttp = http.newBuilder().callTimeout(1850, TimeUnit.SECONDS)
         .readTimeout(910, TimeUnit.SECONDS).writeTimeout(35, TimeUnit.SECONDS).build()
@@ -388,7 +391,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
         val request = Request.Builder().url(url.build()).header(AppSignature.IMAGE_TOKEN, token)
             .post(upload.requestBody(progress))
             .tag(FilePayload::class.java, FilePayload(upload.digest)).authenticated()
-        val call = (if (video) videoHttp else http).newCall(request)
+        val call = (if (video) videoHttp else imageHttp).newCall(request)
         val result = session.enqueueImage(call)
         try {
             return result.await()

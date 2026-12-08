@@ -1,4 +1,4 @@
-import { isVideoAttachment } from './attachment-media.ts';
+import { isUnsupportedVideoAttachment, isVideoAttachment } from './attachment-media.ts';
 import { orderedInput, type HostStatus, type OutputChunk, type PaneInfo, type Stream, type StreamEnd, type TerminalScroll, type Transport } from './transport.ts';
 
 export const MAX_IMAGE_BYTES = 32 * 1024 * 1024;
@@ -55,15 +55,19 @@ export class GatewayError extends Error {
   }
 }
 
+function retrySeconds(header: string | null): number | undefined {
+  const value = Number(header);
+  return Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
 export async function apiRequest(path: string, init?: RequestInit): Promise<Response> {
   const response = await fetch(`/api/${path}`, { ...init, credentials: 'same-origin', cache: 'no-store' });
   if (!response.ok) {
     const { error } = await response.json().catch(() => ({})) ?? {};
     const attempts: unknown = error?.attemptsRemaining;
-    const retry = Number(response.headers.get('Retry-After'));
     throw new GatewayError(typeof error?.code === 'string' ? error.code : 'error', response.status,
       typeof attempts === 'number' && Number.isInteger(attempts) && attempts >= 0 && attempts <= 5 ? attempts : undefined,
-      Number.isFinite(retry) && retry > 0 ? retry : undefined);
+      retrySeconds(response.headers.get('Retry-After')));
   }
   return response;
 }
@@ -72,6 +76,7 @@ export function uploadAttachment(query: URLSearchParams, token: string, file: Fi
   onProgress?: (loaded: number, total: number) => void): Promise<{ usedFallback: boolean }> {
   return new Promise((resolve, reject) => {
     signal.throwIfAborted();
+    if (isUnsupportedVideoAttachment(file)) throw new GatewayError('invalid_video_format');
     const video = isVideoAttachment(file);
     if (file.size > (video ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES)) {
       throw new GatewayError(video ? 'video_too_large' : 'image_too_large');
@@ -93,7 +98,8 @@ export function uploadAttachment(query: URLSearchParams, token: string, file: Fi
         resolve({ usedFallback: result.usedFallback });
       } else {
         const code = result?.error?.code ?? result?.code;
-        reject(new GatewayError(typeof code === 'string' ? code : 'error', xhr.status));
+        reject(new GatewayError(typeof code === 'string' ? code : 'error', xhr.status, undefined,
+          retrySeconds(xhr.getResponseHeader('Retry-After'))));
       }
     });
     xhr.addEventListener('abort', () => reject(signal.reason ?? new DOMException('Upload aborted', 'AbortError')));

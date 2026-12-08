@@ -5,6 +5,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody
 import okio.BufferedSink
@@ -40,6 +41,9 @@ internal class AttachmentUpload private constructor(
     private val file: File, val kind: AttachmentKind, val length: Long, val digest: String,
 ) {
     fun requestBody(progress: (Long, Long) -> Unit): RequestBody = object : RequestBody() {
+        // A rejected nonce can make the signing interceptor explicitly replay this body.
+        private var reported = 0L
+
         override fun contentType() = AppSignature.OCTETS.toMediaType()
         override fun contentLength() = length
         override fun isOneShot() = true
@@ -52,7 +56,10 @@ internal class AttachmentUpload private constructor(
                     if (count < 0) throw IOException("Attachment cache ended early")
                     sink.write(buffer, 0, count)
                     sent += count
-                    progress(sent, length)
+                    if (sent > reported) {
+                        reported = sent
+                        progress(sent, length)
+                    }
                 }
                 if (source.read() != -1) throw IOException("Attachment cache changed")
             }
@@ -60,6 +67,15 @@ internal class AttachmentUpload private constructor(
     }
 
     companion object {
+        // Leave recent files alone: another activity could still be preparing or uploading one.
+        fun removeStaleCache(cache: File, now: Long = System.currentTimeMillis()) {
+            val cutoff = now - TimeUnit.HOURS.toMillis(24)
+            cache.listFiles()?.forEach { file ->
+                if (file.name.startsWith("attachment-") && file.name.endsWith(".upload") &&
+                    file.isFile && file.lastModified() in 1 until cutoff) file.delete()
+            }
+        }
+
         // The caller owns the cache file throughout the coroutine, including preparation failures.
         fun prepare(file: File, source: InputStream, kind: AttachmentKind, active: () -> Unit): AttachmentUpload {
             val hash = MessageDigest.getInstance("SHA-256")

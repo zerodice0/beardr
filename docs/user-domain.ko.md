@@ -70,6 +70,8 @@ ingress:
 
 TCP 업스트림을 켰다면 `service: http://127.0.0.1:8080`으로 바꾸세요. WebSockets를 지원하는 경로를 사용하고 대시보드의 WebSockets 설정을 켜 둡니다. `httpHostHeader`로 `Host`를 덮어쓰거나 URL 재작성·원본 URL 정규화를 적용하지 마세요. Cloudflare 엣지의 경로·쿼리 보존은 이번에 종단 간으로 확인하지 않았습니다.
 
+공개 호스트를 Cloudflare로 프록시하면 엣지에서도 요청 본문에 한도를 적용합니다. [Cloudflare의 HTTP 413 공식 문서](https://developers.cloudflare.com/support/troubleshooting/http-status-codes/4xx-client-error/error-413/)에 따르면 Free와 Pro는 100 MB, Business는 200 MB, Enterprise는 최대 5 GB까지 직접 설정할 수 있습니다. 영역의 `Maximum Upload Size` 설정으로 한도를 더 낮출 수도 있습니다. beardr의 영상 한도인 200 MiB(209,715,200바이트)는 Business의 200 MB보다 크므로, 200 MiB를 모두 쓰려면 그 크기를 허용하는 경로가 필요합니다.
+
 ## 연결 확인
 
 프록시를 시작한 뒤 `beardr-gateway doctor`로 설정한 HTTPS 주소를 확인하세요. PC의 herdr에서 **beardr: Phone setup**을 열고 **Custom domain (advanced)**을 고르면 그 경로에 맞는 페어링 QR을 표시할 수 있습니다. 브라우저와 앱 모두 이 주소를 사용합니다. Serve에서 발급받은 쿠키나 앱 토큰은 Proxy에서 사용할 수 없습니다. 이 경로를 끄려면 호스트에서 `beardr-gateway proxy disable`을 실행하세요.

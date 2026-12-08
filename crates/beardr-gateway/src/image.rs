@@ -22,13 +22,15 @@ use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncSeekExt, AsyncWriteExt},
-    time::timeout,
+    time::{timeout, timeout_at, Instant},
 };
 
 pub const MAX_BYTES: usize = 32 * 1024 * 1024;
 const MAX_VIDEO_BYTES: usize = 200 * 1024 * 1024;
 pub const VIDEO_LIMIT: Duration = Duration::from_secs(900);
 pub const VIDEO_IDLE: Duration = Duration::from_secs(30);
+// Far below the ~228 KiB/s needed for a full-size upload, but stops trickle traffic.
+const VIDEO_MIN_BYTES_PER_SEC: usize = 32 * 1024;
 const PROBE_BYTES: usize = 4096;
 const DIRECTORY: &str = ".beardr";
 const IGNORE: &str = ".gitignore";
@@ -225,7 +227,11 @@ fn webm(data: &[u8]) -> bool {
             let length = usize::try_from(vint(&mut header, false)?).ok()?;
             let (element, rest) = header.split_at_checked(length)?;
             if id == 0x4282 {
-                if doc_type || element != b"webm" {
+                if doc_type
+                    || !element
+                        .strip_prefix(b"webm")
+                        .is_some_and(|padding| padding.iter().all(|&byte| byte == 0))
+                {
                     return None;
                 }
                 doc_type = true;
@@ -293,12 +299,22 @@ async fn collect(
     let mut prefix = Vec::with_capacity(PROBE_BYTES);
     let mut hash = expected.map(|_| Sha256::new());
     let mut len = 0;
+    let started = Instant::now();
     loop {
         let next = next_data(&mut body, expected.is_some());
         let chunk = match idle {
-            Some(idle) => timeout(idle, next)
-                .await
-                .map_err(|_| ImageError::Timeout)??,
+            Some(idle) => {
+                // Allow an initial idle interval, then earn time by transferring bytes.
+                // An individual chunk cannot reset the cumulative deadline.
+                let earned = Duration::from_secs((len / VIDEO_MIN_BYTES_PER_SEC) as u64);
+                let deadline = (Instant::now() + idle).min(started + idle + earned);
+                if deadline <= Instant::now() {
+                    return Err(ImageError::Timeout);
+                }
+                timeout_at(deadline, next)
+                    .await
+                    .map_err(|_| ImageError::Timeout)??
+            }
             None => next.await?,
         };
         let Some(chunk) = chunk else {
@@ -624,6 +640,7 @@ mod tests {
             (ftyp(b"mp42"), "mp4"),
             (ftyp(b"qt  "), "mov"),
             (webm_head(b"webm"), "webm"),
+            (webm_head(b"webm\0\0"), "webm"),
         ] {
             assert_eq!(
                 Format::detect(Kind::Video, &bytes).unwrap().extension(),
@@ -731,6 +748,32 @@ mod tests {
         )
         .await;
         assert!(matches!(result, Err(ImageError::Timeout)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn trickle_upload_does_not_reset_the_video_rate_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let chunks = futures_util::stream::unfold(false, |started| async move {
+            let data = if started {
+                tokio::time::sleep(Duration::from_secs(29)).await;
+                Bytes::from_static(b"x")
+            } else {
+                Bytes::from(ftyp(b"isom"))
+            };
+            Some((Ok::<_, std::io::Error>(data), true))
+        });
+        let started = Instant::now();
+        let result = receive(
+            dir.path(),
+            Body::from_stream(chunks),
+            Kind::Video,
+            None,
+            VIDEO_LIMIT,
+            Some(VIDEO_IDLE),
+        )
+        .await;
+        assert!(matches!(result, Err(ImageError::Timeout)));
+        assert!(started.elapsed() < Duration::from_secs(31));
     }
 
     #[test]

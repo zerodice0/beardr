@@ -47,6 +47,7 @@ internal fun rememberImageAttachment(terminal: TerminalScreen, pane: Pane?): Ima
                 message = "첨부 파일을 준비하는 중입니다."
                 try {
                     val attachment = withContext(Dispatchers.IO) {
+                        AttachmentUpload.removeStaleCache(context.cacheDir)
                         val resolver = context.contentResolver
                         val kind = attachmentKind(resolver, uri)
                         if (kind == AttachmentKind.Video && !terminal.supportsVideo()) throw videoUnsupported()
