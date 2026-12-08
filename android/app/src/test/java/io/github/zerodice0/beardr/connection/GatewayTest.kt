@@ -33,8 +33,10 @@ import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
 import okhttp3.Dns
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.TlsVersion
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -883,6 +885,26 @@ class GatewayTest {
             val failure = runCatching { gateway.attachImage(pane, session, upload(byteArrayOf(1, 2, 3))) { _, _ -> } }.exceptionOrNull() as GatewayFailure
             assertEquals("image_prefix_pending", failure.code)
             assertEquals("터미널 입력을 마친 뒤 파일을 다시 첨부하세요.", failure.guidance)
+        }
+    }
+
+    @Test fun uploadTimeoutExplainsLowRateWithoutChangingErrorCode() {
+        val defaultGuidance = "파일을 올리는 데 시간이 너무 오래 걸렸습니다."
+        val cases = listOf(
+            null to defaultGuidance,
+            "low_upload_rate" to "연결이 너무 느려 영상 업로드를 중단했습니다. 더 빠른 네트워크에서 다시 시도하세요.",
+            "other" to defaultGuidance,
+        )
+        for ((reason, guidance) in cases) {
+            val error = JSONObject().put("code", "image_upload_timeout").put("reason", reason)
+            Response.Builder().request(Request.Builder().url("https://localhost/api/pane/image").build())
+                .protocol(Protocol.HTTP_1_1).code(408).message("Request Timeout")
+                .body(JSONObject().put("error", error).toString().toResponseBody()).build().use { response ->
+                    val failure = runCatching { expectResponse(response, Stage.HERDR) }.exceptionOrNull() as GatewayFailure
+                    assertEquals("image_upload_timeout", failure.code)
+                    assertEquals(408, failure.httpStatus)
+                    assertEquals(guidance, failure.guidance)
+                }
         }
     }
 

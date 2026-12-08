@@ -867,10 +867,7 @@ impl ImageTarget {
             let cwd = cwd.map(Path::to_owned);
             let state_dir = state_dir.to_owned();
             let (stored, permit) = tokio::task::spawn_blocking(move || {
-                (
-                    image::store(cwd, &state_dir, upload.format, upload.file),
-                    permit,
-                )
+                (image::store(cwd, &state_dir, upload), permit)
             })
             .await
             .map_err(|_| ImageError::Storage)?;

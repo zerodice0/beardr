@@ -1,7 +1,6 @@
-import { isVideoAttachment } from './attachment-media.ts';
 import { bindKeyGesture } from './key-gesture.ts';
 import type { Stream } from './transport.ts';
-import { GatewayError } from './web-transport.ts';
+import { GatewayError, validateAttachment } from './web-transport.ts';
 
 type Target = { stream: Stream; ready: boolean };
 
@@ -28,9 +27,16 @@ export function bindImageAttachment(button: HTMLButtonElement, picker: HTMLInput
   async function upload(file: File, stream: Stream) {
     if (target?.stream !== stream) return;
     if (!stream.attachImage) return;
-    const video = isVideoAttachment(file);
-    const kind = video ? '영상' : '이미지';
-    const object = video ? '영상을' : '이미지를';
+    let media: 'image' | 'video';
+    try {
+      media = validateAttachment(file);
+    } catch (error) {
+      if (!(error instanceof GatewayError)) throw error;
+      announce(error.message, 7000);
+      return;
+    }
+    const kind = media === 'video' ? '영상' : '이미지';
+    const object = `${kind}${media === 'video' ? '을' : '를'}`;
     if (!target.ready) {
       announce(`터미널에 연결된 뒤 ${object} 첨부할 수 있습니다.`, 5000);
       return;

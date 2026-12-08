@@ -787,7 +787,9 @@ private fun responseFailure(response: Response, stage: Stage): GatewayFailure {
         "invalid_image_format" -> failure(code, "지원하지 않는 이미지 형식입니다.")
         "video_too_large" -> failure(code, "영상은 200 MiB 이하만 보낼 수 있습니다.")
         "invalid_video_format" -> failure(code, "MP4, MOV, WebM만 영상으로 첨부할 수 있습니다.")
-        "image_upload_timeout" -> failure(code, "파일을 올리는 데 시간이 너무 오래 걸렸습니다.")
+        "image_upload_timeout" -> failure(code, if (error.optString("reason") == "low_upload_rate")
+            "연결이 너무 느려 영상 업로드를 중단했습니다. 더 빠른 네트워크에서 다시 시도하세요."
+        else "파일을 올리는 데 시간이 너무 오래 걸렸습니다.")
         "image_upload_busy" -> failure(code, "다른 파일을 올리는 중입니다. 잠시 뒤 다시 시도하세요.")
         "image_prefix_pending" -> failure(code, "터미널 입력을 마친 뒤 파일을 다시 첨부하세요.")
         "app_rate_limited", "rate_limited", "identity_rate_limited" -> {

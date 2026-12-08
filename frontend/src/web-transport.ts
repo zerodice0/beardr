@@ -45,9 +45,11 @@ export class GatewayError extends Error {
   readonly attemptsRemaining?: number;
   readonly retryAfter?: number;
 
-  constructor(code: string, status?: number, attemptsRemaining?: number, retryAfter?: number) {
-    super(Object.hasOwn(errorText, code) ? errorText[code] : status
-      ? `게이트웨이 요청에 실패했습니다. (${status})` : '게이트웨이 연결에 실패했습니다.');
+  constructor(code: string, status?: number, attemptsRemaining?: number, retryAfter?: number, reason?: unknown) {
+    super(code === 'image_upload_timeout' && reason === 'low_upload_rate'
+      ? '연결이 너무 느려 영상 업로드를 중단했습니다. 더 빠른 네트워크에서 다시 시도하세요.'
+      : Object.hasOwn(errorText, code) ? errorText[code] : status
+        ? `게이트웨이 요청에 실패했습니다. (${status})` : '게이트웨이 연결에 실패했습니다.');
     this.code = code;
     this.status = status;
     this.attemptsRemaining = attemptsRemaining;
@@ -72,16 +74,20 @@ export async function apiRequest(path: string, init?: RequestInit): Promise<Resp
   return response;
 }
 
+export function validateAttachment(file: File): 'image' | 'video' {
+  if (isUnsupportedVideoAttachment(file)) throw new GatewayError('invalid_video_format');
+  const video = isVideoAttachment(file);
+  if (file.size > (video ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES)) {
+    throw new GatewayError(video ? 'video_too_large' : 'image_too_large');
+  }
+  return video ? 'video' : 'image';
+}
+
 export function uploadAttachment(query: URLSearchParams, token: string, file: File, signal: AbortSignal,
   onProgress?: (loaded: number, total: number) => void): Promise<{ usedFallback: boolean }> {
   return new Promise((resolve, reject) => {
     signal.throwIfAborted();
-    if (isUnsupportedVideoAttachment(file)) throw new GatewayError('invalid_video_format');
-    const video = isVideoAttachment(file);
-    if (file.size > (video ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES)) {
-      throw new GatewayError(video ? 'video_too_large' : 'image_too_large');
-    }
-    if (video) query.set('kind', 'video');
+    if (validateAttachment(file) === 'video') query.set('kind', 'video');
     const xhr = new XMLHttpRequest();
     xhr.open('POST', `/api/pane/image?${query}`);
     xhr.responseType = 'json';
@@ -99,7 +105,7 @@ export function uploadAttachment(query: URLSearchParams, token: string, file: Fi
       } else {
         const code = result?.error?.code ?? result?.code;
         reject(new GatewayError(typeof code === 'string' ? code : 'error', xhr.status, undefined,
-          retrySeconds(xhr.getResponseHeader('Retry-After'))));
+          retrySeconds(xhr.getResponseHeader('Retry-After')), result?.error?.reason));
       }
     });
     xhr.addEventListener('abort', () => reject(signal.reason ?? new DOMException('Upload aborted', 'AbortError')));

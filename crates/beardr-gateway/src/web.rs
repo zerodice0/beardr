@@ -1384,6 +1384,13 @@ fn image_error(err: ImageError) -> Response {
         ImageError::TooLarge(kind) => (StatusCode::PAYLOAD_TOO_LARGE, kind.too_large()),
         ImageError::ReadFailed => (StatusCode::BAD_REQUEST, "image_upload_failed"),
         ImageError::Timeout => (StatusCode::REQUEST_TIMEOUT, "image_upload_timeout"),
+        ImageError::LowUploadRate => {
+            return (
+                StatusCode::REQUEST_TIMEOUT,
+                Json(json!({"error":{"code":"image_upload_timeout","reason":"low_upload_rate"}})),
+            )
+                .into_response();
+        }
         ImageError::PaneGone => (StatusCode::NOT_FOUND, "image_pane_not_found"),
         ImageError::Storage => (StatusCode::INTERNAL_SERVER_ERROR, "image_storage_failed"),
         ImageError::RemoteStorage => (StatusCode::BAD_GATEWAY, "remote_image_storage_failed"),

@@ -112,6 +112,7 @@ pub enum ImageError {
     InvalidFormat(Kind),
     ReadFailed,
     Timeout,
+    LowUploadRate,
     NotReady,
     PrefixPending,
     PaneGone,
@@ -248,6 +249,7 @@ pub struct Upload {
     pub len: usize,
     pub format: Format,
     pub file: File,
+    source: SpoolSource,
 }
 
 async fn next_data(body: &mut Body, signed: bool) -> Result<Option<Bytes>, ImageError> {
@@ -289,9 +291,8 @@ async fn collect(
     expected: Option<[u8; 32]>,
     idle: Option<Duration>,
 ) -> Result<Upload, ImageError> {
-    // Anonymous or already unlinked: dropping the future, including on timeout, removes it.
     let state = state.to_owned();
-    let file = tokio::task::spawn_blocking(move || tempfile::tempfile_in(state))
+    let (file, source) = tokio::task::spawn_blocking(move || open_spool(&state))
         .await
         .map_err(|_| ImageError::Storage)?
         .map_err(|_| ImageError::Storage)?;
@@ -306,14 +307,18 @@ async fn collect(
             Some(idle) => {
                 // Allow an initial idle interval, then earn time by transferring bytes.
                 // An individual chunk cannot reset the cumulative deadline.
-                let earned = Duration::from_secs((len / VIDEO_MIN_BYTES_PER_SEC) as u64);
-                let deadline = (Instant::now() + idle).min(started + idle + earned);
+                let earned = Duration::from_secs_f64(len as f64 / VIDEO_MIN_BYTES_PER_SEC as f64);
+                let idle_at = Instant::now() + idle;
+                let rate_at = started + idle + earned;
+                let (deadline, error) = if rate_at < idle_at {
+                    (rate_at, ImageError::LowUploadRate)
+                } else {
+                    (idle_at, ImageError::Timeout)
+                };
                 if deadline <= Instant::now() {
-                    return Err(ImageError::Timeout);
+                    return Err(error);
                 }
-                timeout_at(deadline, next)
-                    .await
-                    .map_err(|_| ImageError::Timeout)??
+                timeout_at(deadline, next).await.map_err(|_| error)??
             }
             None => next.await?,
         };
@@ -344,6 +349,7 @@ async fn collect(
         len,
         format,
         file: file.into_std().await,
+        source,
     })
 }
 
@@ -419,6 +425,108 @@ const EXCLUSIVE: OFlag = OFlag::O_WRONLY
     .union(OFlag::O_EXCL)
     .union(OFlag::O_NOFOLLOW)
     .union(OFlag::O_CLOEXEC);
+
+enum SpoolSource {
+    #[cfg(target_os = "linux")]
+    Anonymous,
+    Named(NamedSpool),
+}
+
+struct NamedSpool {
+    dir: OwnedFd,
+    name: String,
+}
+
+impl Drop for NamedSpool {
+    fn drop(&mut self) {
+        let _ = unlinkat(&self.dir, self.name.as_str(), UnlinkatFlags::NoRemoveDir);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn proc_fd(file: &impl std::os::fd::AsRawFd) -> String {
+    format!("/proc/self/fd/{}", file.as_raw_fd())
+}
+
+impl SpoolSource {
+    fn link(&self, file: &File, dir: &OwnedFd, name: &str) -> nix::Result<()> {
+        match self {
+            #[cfg(target_os = "linux")]
+            SpoolSource::Anonymous => linkat(
+                nix::fcntl::AT_FDCWD,
+                proc_fd(file).as_str(),
+                dir,
+                name,
+                AtFlags::AT_SYMLINK_FOLLOW,
+            ),
+            SpoolSource::Named(source) => {
+                let stat = fstat(file)?;
+                let entry = fstatat(
+                    &source.dir,
+                    source.name.as_str(),
+                    AtFlags::AT_SYMLINK_NOFOLLOW,
+                )?;
+                if (stat.st_dev, stat.st_ino) != (entry.st_dev, entry.st_ino) || entry.st_nlink != 1
+                {
+                    return Err(Errno::ESTALE);
+                }
+                linkat(
+                    &source.dir,
+                    source.name.as_str(),
+                    dir,
+                    name,
+                    AtFlags::empty(),
+                )
+            }
+        }
+    }
+}
+
+fn check_state(dir: &OwnedFd, uid: u32) -> Result<()> {
+    let stat = fstat(dir)?;
+    ensure!(
+        stat.st_uid == uid && stat.st_mode & 0o7777 == 0o700,
+        "untrusted gateway state directory"
+    );
+    Ok(())
+}
+
+fn open_spool(state: &Path) -> Result<(File, SpoolSource)> {
+    // The configured state directory is private. Pin it before opening a spool file.
+    let dir = open(state, DIR_FLAGS, Mode::empty())?;
+    check_state(&dir, geteuid().as_raw())?;
+    #[cfg(target_os = "linux")]
+    if let Ok(fd) = openat(
+        &dir,
+        ".",
+        OFlag::O_TMPFILE | OFlag::O_RDWR | OFlag::O_CLOEXEC,
+        FILE_MODE,
+    ) {
+        // O_TMPFILE already creates a new inode. Adding O_EXCL would forbid linking it.
+        // Following this procfs link does not require the capability used by AT_EMPTY_PATH.
+        let stat = fstat(&fd)?;
+        if fstatat(
+            nix::fcntl::AT_FDCWD,
+            proc_fd(&fd).as_str(),
+            AtFlags::empty(),
+        )
+        .is_ok_and(|via_proc| (via_proc.st_dev, via_proc.st_ino) == (stat.st_dev, stat.st_ino))
+        {
+            fchmod(&fd, FILE_MODE)?;
+            return Ok((File::from(fd), SpoolSource::Anonymous));
+        }
+    }
+    open_named_spool(dir)
+}
+
+fn open_named_spool(dir: OwnedFd) -> Result<(File, SpoolSource)> {
+    let name = format!(".receive-{}", random_hex::<16>());
+    let flags = (EXCLUSIVE - OFlag::O_WRONLY) | OFlag::O_RDWR;
+    let fd = openat(&dir, name.as_str(), flags, FILE_MODE)?;
+    let source = NamedSpool { dir, name };
+    fchmod(&fd, FILE_MODE)?;
+    Ok((File::from(fd), SpoolSource::Named(source)))
+}
 
 fn write_new(dir: &OwnedFd, name: &str, fd: OwnedFd, mut data: impl Read) -> Result<()> {
     let mut file = File::from(fd);
@@ -507,20 +615,15 @@ impl StoredImage {
     }
 }
 
-pub fn store(
-    cwd: Option<PathBuf>,
-    state: &Path,
-    format: Format,
-    mut data: impl Read + Seek,
-) -> Result<StoredImage> {
+pub fn store(cwd: Option<PathBuf>, state: &Path, mut upload: Upload) -> Result<StoredImage> {
+    upload.file.sync_all()?;
     if let Some(cwd) = cwd {
-        match store_in(&cwd, false, format, &mut data) {
+        match store_in(&cwd, false, &mut upload) {
             Ok(stored) => return Ok(stored),
             Err(err) => log_storage_error("pane directory", &err),
         }
     }
-    store_in(state, true, format, &mut data)
-        .inspect_err(|err| log_storage_error("state directory", err))
+    store_in(state, true, &mut upload).inspect_err(|err| log_storage_error("state directory", err))
 }
 
 pub async fn store_remote(
@@ -548,45 +651,46 @@ fn log_storage_error(location: &str, err: &anyhow::Error) {
     }
 }
 
-fn store_in(
-    base: &Path,
-    used_fallback: bool,
-    format: Format,
-    data: &mut (impl Read + Seek),
-) -> Result<StoredImage> {
+fn store_in(base: &Path, used_fallback: bool, upload: &mut Upload) -> Result<StoredImage> {
     anyhow::ensure!(path_text(base).is_some(), "unusable image base path");
     let uid = geteuid().as_raw();
     let base_fd = open_base(base, uid)?;
     if used_fallback {
-        let stat = fstat(&base_fd)?;
-        ensure!(
-            stat.st_uid == uid && stat.st_mode & 0o7777 == 0o700,
-            "untrusted gateway state directory"
-        );
+        check_state(&base_fd, uid)?;
     }
     let dir = private_directory(&base_fd, uid)?;
     ensure_ignore(&dir, uid)?;
-    let name = name(format, SystemTime::now());
+    let name = name(upload.format, SystemTime::now());
     let path = base.join(DIRECTORY).join(&name);
     let path = path_text(&path).expect("validated base and ASCII file name");
-    data.seek(SeekFrom::Start(0))?;
-    let temp = format!(".upload-{}", random_hex::<16>());
-    let file = openat(&dir, temp.as_str(), EXCLUSIVE, FILE_MODE)?;
-    write_new(&dir, &temp, file, data)?;
-    let published = linkat(&dir, temp.as_str(), &dir, name.as_str(), AtFlags::empty());
-    unlinkat(&dir, temp.as_str(), UnlinkatFlags::NoRemoveDir)?;
-    published?;
+    publish(&dir, &name, upload)?;
     Ok(StoredImage {
         path: path.into(),
         used_fallback,
     })
 }
 
+fn publish(dir: &OwnedFd, name: &str, upload: &mut Upload) -> Result<()> {
+    match upload.source.link(&upload.file, dir, name) {
+        Ok(()) => return Ok(()),
+        Err(Errno::EXDEV) => (),
+        Err(err) => return Err(err.into()),
+    }
+    upload.file.seek(SeekFrom::Start(0))?;
+    let temp = format!(".upload-{}", random_hex::<16>());
+    let file = openat(dir, temp.as_str(), EXCLUSIVE, FILE_MODE)?;
+    write_new(dir, &temp, file, &mut upload.file)?;
+    let published = linkat(dir, temp.as_str(), dir, name, AtFlags::empty());
+    unlinkat(dir, temp.as_str(), UnlinkatFlags::NoRemoveDir)?;
+    published?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
         fs,
-        io::Cursor,
+        io::Write,
         os::unix::fs::{symlink, MetadataExt, PermissionsExt},
         time::UNIX_EPOCH,
     };
@@ -595,6 +699,28 @@ mod tests {
     use futures_util::StreamExt;
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+    fn state_dir() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap()
+    }
+
+    fn png_upload((mut file, source): (File, SpoolSource)) -> Upload {
+        file.write_all(PNG).unwrap();
+        Upload {
+            kind: Kind::Image,
+            len: PNG.len(),
+            format: Format::Png,
+            file,
+            source,
+        }
+    }
+
+    fn spool_png(state: &Path) -> Upload {
+        png_upload(open_spool(state).unwrap())
+    }
 
     #[test]
     fn image_format_uses_magic() {
@@ -675,7 +801,7 @@ mod tests {
 
     #[tokio::test]
     async fn receive_streams_limits_and_times_out() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = state_dir();
         let chunk = Bytes::from(vec![0; 1024 * 1024]);
         let mut head = PNG.to_vec();
         head.resize(1024 * 1024, 0);
@@ -730,13 +856,16 @@ mod tests {
         .await
         .unwrap();
         assert_eq!((big.len, big.format.extension()), (MAX_VIDEO_BYTES, "mp4"));
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        drop((upload, big));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[tokio::test(start_paused = true)]
     async fn stalled_video_stops_after_the_idle_limit() {
-        let dir = tempfile::tempdir().unwrap();
-        let first = Ok::<_, std::io::Error>(Bytes::from(ftyp(b"isom")));
+        let dir = state_dir();
+        let mut video = ftyp(b"isom");
+        video.resize(VIDEO_MIN_BYTES_PER_SEC, 0);
+        let first = Ok::<_, std::io::Error>(Bytes::from(video));
         let stalled = futures_util::stream::iter([first]).chain(futures_util::stream::pending());
         let result = receive(
             dir.path(),
@@ -752,7 +881,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn trickle_upload_does_not_reset_the_video_rate_deadline() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = state_dir();
         let chunks = futures_util::stream::unfold(false, |started| async move {
             let data = if started {
                 tokio::time::sleep(Duration::from_secs(29)).await;
@@ -772,8 +901,9 @@ mod tests {
             Some(VIDEO_IDLE),
         )
         .await;
-        assert!(matches!(result, Err(ImageError::Timeout)));
+        assert!(matches!(result, Err(ImageError::LowUploadRate)));
         assert!(started.elapsed() < Duration::from_secs(31));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]
@@ -783,12 +913,17 @@ mod tests {
         fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
         let cwd = state.join("한글 work");
         fs::create_dir(&cwd).unwrap();
-        let local = store(Some(cwd.clone()), &state, Format::Png, Cursor::new(PNG)).unwrap();
-        let fallback = store(None, &state, Format::Png, Cursor::new(PNG)).unwrap();
+        let local_upload = spool_png(&state);
+        let local_inode = local_upload.file.metadata().unwrap().ino();
+        let local = store(Some(cwd.clone()), &state, local_upload).unwrap();
+        let fallback_upload = spool_png(&state);
+        let fallback_inode = fallback_upload.file.metadata().unwrap().ino();
+        let fallback = store(None, &state, fallback_upload).unwrap();
         assert!(!local.used_fallback);
         assert_eq!(local.reference(), format!("@\"{}\" ", local.path));
         assert!(fallback.used_fallback);
-        for (stored, base) in [(local, cwd), (fallback, state)] {
+        for (stored, base, inode) in [(local, cwd, local_inode), (fallback, state, fallback_inode)]
+        {
             let dir = base.join(DIRECTORY);
             let path = Path::new(&stored.path);
             assert_eq!(path.parent(), Some(dir.as_path()));
@@ -799,6 +934,7 @@ mod tests {
             assert_eq!(metadata.mode() & 0o777, 0o600);
             assert_eq!(metadata.uid(), geteuid().as_raw());
             assert_eq!(metadata.nlink(), 1);
+            assert_eq!(metadata.ino(), inode);
         }
         let one = name(Format::Png, UNIX_EPOCH);
         let two = name(Format::Png, UNIX_EPOCH);
@@ -813,6 +949,66 @@ mod tests {
     }
 
     #[test]
+    fn named_spool_stays_private_and_links_without_overwriting() {
+        let root = state_dir();
+        let state = root.path().canonicalize().unwrap();
+        let base = open_base(&state, geteuid().as_raw()).unwrap();
+        let mut upload = png_upload(open_named_spool(base).unwrap());
+        let source = match &upload.source {
+            SpoolSource::Named(source) => state.join(&source.name),
+            #[cfg(target_os = "linux")]
+            _ => unreachable!(),
+        };
+        let original = fs::symlink_metadata(&source).unwrap();
+        assert!(original.is_file());
+        assert_eq!(original.mode() & 0o777, 0o600);
+        assert_eq!(original.nlink(), 1);
+        let base = open_base(&state, geteuid().as_raw()).unwrap();
+        let dir = private_directory(&base, geteuid().as_raw()).unwrap();
+        let dest = state.join(DIRECTORY).join("test.png");
+        fs::write(&dest, b"untouched").unwrap();
+        let err = publish(&dir, "test.png", &mut upload).unwrap_err();
+        assert_eq!(err.downcast_ref::<Errno>(), Some(&Errno::EEXIST));
+        assert_eq!(fs::read(&dest).unwrap(), b"untouched");
+        fs::remove_file(&dest).unwrap();
+        publish(&dir, "test.png", &mut upload).unwrap();
+        drop(upload);
+        assert!(!source.exists());
+        let saved = fs::metadata(dest).unwrap();
+        assert_eq!(
+            (saved.dev(), saved.ino(), saved.nlink()),
+            (original.dev(), original.ino(), 1)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cross_device_publication_copies_and_removes_staging_file() {
+        let root = state_dir();
+        let state = root.path().canonicalize().unwrap();
+        let Some(target) = tempfile::tempdir_in("/dev/shm").ok() else {
+            eprintln!("skipped: no writable /dev/shm available");
+            return;
+        };
+        let cwd = target.path().canonicalize().unwrap();
+        let upload = spool_png(&state);
+        let original = upload.file.metadata().unwrap();
+        if original.dev() == fs::metadata(&cwd).unwrap().dev() {
+            eprintln!("skipped: /dev/shm and the state directory are on the same device");
+            return;
+        }
+        let stored = store(Some(cwd.clone()), &state, upload).unwrap();
+        assert!(!stored.used_fallback);
+        let path = Path::new(&stored.path);
+        assert_eq!(fs::read(path).unwrap(), PNG);
+        let saved = fs::metadata(path).unwrap();
+        assert_ne!(saved.dev(), original.dev());
+        assert_eq!((saved.mode() & 0o777, saved.nlink()), (0o600, 1));
+        assert_eq!(fs::read_dir(cwd.join(DIRECTORY)).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(state).unwrap().count(), 0);
+    }
+
+    #[test]
     fn rejects_links_foreign_ownership_and_permissive_directories() {
         let root = tempfile::tempdir().unwrap();
         let state = root.path().canonicalize().unwrap();
@@ -821,25 +1017,25 @@ mod tests {
         let destination = state.join("untouched");
         fs::create_dir(&destination).unwrap();
         symlink(&destination, &private).unwrap();
-        assert!(store(None, &state, Format::Png, Cursor::new(PNG)).is_err());
+        assert!(store(None, &state, spool_png(&state)).is_err());
         assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
         fs::remove_file(&private).unwrap();
         fs::create_dir(&private).unwrap();
         fs::set_permissions(&private, fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(store(None, &state, Format::Png, Cursor::new(PNG)).is_err());
+        assert!(store(None, &state, spool_png(&state)).is_err());
         fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
         let uid = geteuid().as_raw();
         assert!(private_directory(&open_base(&state, uid).unwrap(), uid ^ 1).is_err());
         let alias = state.join("alias");
         symlink(&destination, &alias).unwrap();
-        assert!(store_in(&alias, false, Format::Png, &mut Cursor::new(PNG)).is_err());
+        assert!(store_in(&alias, false, &mut spool_png(&state)).is_err());
         let sentinel = state.join("sentinel");
         fs::write(&sentinel, b"unchanged").unwrap();
         symlink(&sentinel, private.join(IGNORE)).unwrap();
-        assert!(store(None, &state, Format::Png, Cursor::new(PNG)).is_err());
+        assert!(store(None, &state, spool_png(&state)).is_err());
         fs::remove_file(private.join(IGNORE)).unwrap();
         fs::hard_link(&sentinel, private.join(IGNORE)).unwrap();
-        assert!(store(None, &state, Format::Png, Cursor::new(PNG)).is_err());
+        assert!(store(None, &state, spool_png(&state)).is_err());
         assert_eq!(fs::read(&sentinel).unwrap(), b"unchanged");
     }
 
@@ -874,7 +1070,7 @@ mod tests {
             paths.push(path);
         }
         for path in paths {
-            let stored = store(Some(path.clone()), &state, Format::Png, Cursor::new(PNG)).unwrap();
+            let stored = store(Some(path.clone()), &state, spool_png(&state)).unwrap();
             assert!(stored.used_fallback, "unexpected workspace save: {path:?}");
             assert!(Path::new(&stored.path).starts_with(state.join(DIRECTORY)));
             assert!(!path.join(DIRECTORY).exists());

@@ -1,4 +1,4 @@
-use std::{env, future::IntoFuture, path::Path, time::Duration};
+use std::{env, future::IntoFuture, os::unix::fs::PermissionsExt as _, path::Path, time::Duration};
 
 use axum::{
     body::{to_bytes, Body},
@@ -65,6 +65,7 @@ pub(crate) fn app(dir: &Path, socket: PathBuf) -> Arc<App> {
 }
 
 pub(crate) fn default_app(dir: &Path, socket: PathBuf) -> Arc<App> {
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     let (stop, rx) = watch::channel(false);
     Arc::new(App {
         app_auth: Mutex::new(crate::app_auth::Apps::load(dir)),
@@ -1354,6 +1355,25 @@ async fn expect_focused_view(listener: &UnixListener) {
 
 fn pane_get_result(offset: u64) -> Value {
     json!({"result":{"pane":{"terminal_id":"t1","scroll":{"offset_from_bottom":offset}}}})
+}
+
+#[tokio::test]
+async fn upload_timeout_reason_preserves_old_error_code() {
+    for (error, expected) in [
+        (
+            ImageError::LowUploadRate,
+            json!({"error":{"code":"image_upload_timeout","reason":"low_upload_rate"}}),
+        ),
+        (
+            ImageError::Timeout,
+            json!({"error":{"code":"image_upload_timeout"}}),
+        ),
+    ] {
+        let response = image_error(error);
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
+    }
 }
 
 fn image_request(ip: &str, token: &str, body: Body) -> Request<Body> {
