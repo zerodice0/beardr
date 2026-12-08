@@ -32,6 +32,20 @@ pub const MODE: &str =
     "Tailscale Serve CLI / loopback TCP (default LocalAPI socket absent; trusted CLI path found)";
 const SETTINGS: &str = "serve-cli.json";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+const RESTORE_RETRY_WINDOW: Duration = Duration::from_secs(90);
+const RESTORE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+pub const UNAVAILABLE_RISK: &str = "Do not use the HTTPS address until the listener is ready; disable the saved Serve port if the gateway cannot serve it.";
+const NO_TRUSTED_CLI: crate::diagnostic::Issue = TS_CLI.with_fix(
+    "No trusted macOS Tailscale CLI was found. Check ownership and permissions of the Tailscale app bundle or the official CLI on PATH and their parent directories.",
+);
+
+fn trusted_admin_directory(macos: bool, directory: bool, uid: u32, gid: u32, mode: u32) -> bool {
+    // Standard /Applications is root:admin 0775. This group already has
+    // administrative authority on macOS; never extend the exception to files,
+    // non-root owners, other groups, or write permission for everyone.
+    macos && directory && uid == 0 && gid == 80 && mode & 0o002 == 0
+}
 
 // Follow symlinks only through trusted directories, including relative links
 // used by package managers. Use the resulting path, not the symlink, to exec.
@@ -63,7 +77,15 @@ fn trusted_executable(path: &Path, links_left: usize) -> Option<PathBuf> {
             next.extend(components);
             return trusted_executable(&next, links_left.checked_sub(1)?);
         }
-        if meta.mode() & 0o022 != 0 {
+        if meta.mode() & 0o022 != 0
+            && !trusted_admin_directory(
+                cfg!(target_os = "macos"),
+                meta.is_dir(),
+                meta.uid(),
+                meta.gid(),
+                meta.mode(),
+            )
+        {
             // A sticky directory protects a trusted-owned *existing* child.
             if !(meta.is_dir()
                 && meta.mode() & 0o1000 != 0
@@ -85,9 +107,9 @@ fn trusted_executable(path: &Path, links_left: usize) -> Option<PathBuf> {
 pub struct Cli(PathBuf);
 
 impl Cli {
-    pub fn select(config: &ServeAddressConfig) -> Option<Self> {
+    pub fn select(config: &ServeAddressConfig) -> Result<Option<Self>> {
         if !cfg!(target_os = "macos") {
-            return None;
+            return Ok(None);
         }
         let dirs = env::var_os("PATH").unwrap_or_default();
         let paths = env::split_paths(&dirs)
@@ -101,21 +123,22 @@ impl Cli {
     fn select_from(
         config: &ServeAddressConfig,
         paths: impl IntoIterator<Item = PathBuf>,
-    ) -> Option<Self> {
+    ) -> Result<Option<Self>> {
         if config.explicit_socket {
-            return None;
+            return Ok(None);
         }
         // An existing socket, dangling symlink, or inspection error leaves
         // LocalAPI in charge, so its existing errors are not bypassed.
         if !fs::symlink_metadata(&config.local.0)
             .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
         {
-            return None;
+            return Ok(None);
         }
         paths
             .into_iter()
             .find_map(|path| trusted_executable(&path, 16))
-            .map(Self)
+            .map(|path| Some(Self(path)))
+            .context(NO_TRUSTED_CLI)
     }
 
     pub fn path(&self) -> &Path {
@@ -221,8 +244,7 @@ impl Cli {
         if load(state)?.is_none() {
             return Ok(None);
         }
-        let plan = self.plan(state, explicit).await?;
-        Ok(plan.update.is_none().then_some(plan.setup.origin))
+        configured_before_deadline(self.plan(state, explicit)).await
     }
 
     async fn forget_unmapped(&self, state: &Path, setup: &Setup) -> Result<()> {
@@ -276,6 +298,15 @@ impl Cli {
         );
         Ok(())
     }
+}
+
+async fn configured_before_deadline(
+    plan: impl std::future::Future<Output = Result<Plan>>,
+) -> Result<Option<String>> {
+    let plan = tokio::time::timeout(LOOKUP_TIMEOUT, plan)
+        .await
+        .context(TS_CLI.with_fix("Timed out looking up the macOS Serve address. Check `tailscale status --json` and `tailscale serve status --json`."))??;
+    Ok(plan.update.is_none().then_some(plan.setup.origin))
 }
 
 fn equivalent_after(after: &Value, expected: &Value) -> bool {
@@ -349,6 +380,15 @@ fn target(port: u16) -> String {
     format!("http://127.0.0.1:{port}")
 }
 
+pub fn saved_on_macos(state: &Path) -> bool {
+    cfg!(target_os = "macos") && has_saved_setting(state)
+}
+
+fn has_saved_setting(state: &Path) -> bool {
+    !fs::symlink_metadata(state.join(SETTINGS))
+        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+}
+
 fn load(state: &Path) -> Result<Option<Setup>> {
     let file = match fs::File::open(state.join(SETTINGS)) {
         Ok(file) => file,
@@ -386,29 +426,101 @@ pub struct Runtime {
     running: Option<Running>,
     disabled: Option<String>,
     cli_path: Option<PathBuf>,
+    retry: Option<JoinHandle<()>>,
 }
 
 impl Runtime {
     pub fn restore(&mut self, app: &std::sync::Arc<App>) {
-        if let Some(cli) = Cli::select(&app.serve) {
-            self.cli_path = Some(cli.0);
-            self.restore_saved(app);
+        if cfg!(target_os = "macos") {
+            self.restore_with(app, Cli::select);
         }
     }
 
-    fn restore_saved(&mut self, app: &std::sync::Arc<App>) {
-        let result = (|| {
-            let Some(setup) = load(&app.state_dir)? else {
-                return Ok(());
-            };
-            let port = setup.https_port()?;
-            self.start(app, setup, false)
-                .with_context(|| format!("saved HTTPS port: {port}"))
-        })();
-        if let Err(error) = result {
-            self.disabled = Some(format!("{error:#}"));
-            eprintln!("Warning: Serve CLI listener disabled: {error:#}");
+    fn restore_with(
+        &mut self,
+        app: &std::sync::Arc<App>,
+        select: impl Fn(&ServeAddressConfig) -> Result<Option<Cli>> + Send + 'static,
+    ) {
+        match select(&app.serve) {
+            Ok(Some(cli)) => self.cli_path = Some(cli.0),
+            Ok(None) => {
+                if has_saved_setting(&app.state_dir) {
+                    self.report_disabled(
+                        "LocalAPI selected; the saved CLI listener was not restored".into(),
+                    );
+                }
+                return;
+            }
+            Err(error) => {
+                if has_saved_setting(&app.state_dir) {
+                    self.report_disabled(format!("{error:#}"));
+                }
+                return;
+            }
         }
+        match load(&app.state_dir) {
+            Ok(Some(setup)) => {
+                if let Err(error) = self.start(app, setup.clone(), false) {
+                    let error_text = restore_error(&setup, &error);
+                    if addr_in_use(&error) {
+                        self.report_disabled(format!(
+                            "{error_text}. Retrying the same port for up to {} seconds",
+                            RESTORE_RETRY_WINDOW.as_secs()
+                        ));
+                        self.retry_restore(app, setup, select);
+                    } else {
+                        self.report_disabled(error_text);
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(error) => self.report_disabled(format!("{error:#}")),
+        }
+    }
+
+    fn report_disabled(&mut self, reason: String) {
+        eprintln!("Warning: Serve CLI listener disabled: {reason}. {UNAVAILABLE_RISK}");
+        self.disabled = Some(reason);
+    }
+
+    fn retry_restore(
+        &mut self,
+        app: &std::sync::Arc<App>,
+        setup: Setup,
+        select: impl Fn(&ServeAddressConfig) -> Result<Option<Cli>> + Send + 'static,
+    ) {
+        let app = std::sync::Arc::downgrade(app);
+        let start = tokio::time::Instant::now();
+        let mut attempts =
+            tokio::time::interval_at(start + RESTORE_RETRY_INTERVAL, RESTORE_RETRY_INTERVAL);
+        attempts.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        self.retry = Some(tokio::spawn(async move {
+            loop {
+                attempts.tick().await;
+                let Some(app) = app.upgrade() else {
+                    return;
+                };
+                let mut runtime = app.serve_cli.lock().unwrap();
+                if *app.stop.borrow() {
+                    return;
+                }
+                let result = select(&app.serve).and_then(|cli| {
+                    let cli =
+                        cli.context("LocalAPI selected; the saved CLI listener was not restored")?;
+                    runtime.cli_path = Some(cli.0);
+                    runtime.start(&app, setup.clone(), false)
+                });
+                match result {
+                    Ok(()) => return,
+                    Err(error) if addr_in_use(&error) && start.elapsed() < RESTORE_RETRY_WINDOW => {
+                    }
+                    Err(error) => {
+                        runtime.report_disabled(restore_error(&setup, &error));
+                        return;
+                    }
+                }
+            }
+        }));
     }
 
     fn start(&mut self, app: &std::sync::Arc<App>, setup: Setup, persist: bool) -> Result<()> {
@@ -445,19 +557,25 @@ impl Runtime {
     }
 
     pub fn shutdown(&mut self) {
+        if let Some(task) = self.retry.take() {
+            task.abort();
+        }
         self.running.take();
     }
 
     pub fn status(&self) -> Option<String> {
-        let cli_path = self.cli_path.as_ref()?;
         let detail = match (&self.running, &self.disabled) {
             (Some(running), _) if !running.task.is_finished() => {
                 format!("{} via {}", running.setup.origin, running.setup.target())
             }
-            (_, Some(error)) => format!("disabled: {error}"),
-            _ => "disabled".into(),
+            (_, Some(error)) => format!("disabled: {error}. {UNAVAILABLE_RISK}"),
+            (Some(_), None) => format!("disabled: listener stopped. {UNAVAILABLE_RISK}"),
+            (None, None) => return None,
         };
-        Some(format!("{detail} ({MODE}; CLI: {cli_path:?})"))
+        Some(match &self.cli_path {
+            Some(cli_path) => format!("{detail} ({MODE}; CLI: {cli_path:?})"),
+            None => detail,
+        })
     }
 }
 
@@ -479,10 +597,28 @@ pub async fn cli(config: &crate::Config, mut args: impl Iterator<Item = String>)
         println!("No saved Serve CLI settings");
         return Ok(());
     };
-    let cli = Cli::select(&config.serve).context(TS_CLI)?;
+    let cli = Cli::select(&config.serve)?.context(TS_CLI)?;
     cli.forget_unmapped(&config.state, &setup).await?;
     println!("Saved Serve CLI listener disabled; no Tailscale settings were changed");
     Ok(())
+}
+
+fn addr_in_use(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|error| error.kind() == io::ErrorKind::AddrInUse)
+}
+
+fn restore_error(setup: &Setup, error: &anyhow::Error) -> String {
+    let reason = if addr_in_use(error) {
+        ". The backend port is bound or has TCP connections still closing (TIME_WAIT)"
+    } else {
+        ""
+    };
+    format!(
+        "saved HTTPS port: {}; {error:#}{reason}",
+        setup.https_port().expect("validated setup")
+    )
 }
 
 fn bind(port: u16) -> Result<TcpListener> {
@@ -498,8 +634,7 @@ pub fn control(app: &std::sync::Arc<App>, command: &str) -> Option<String> {
     let command = command.strip_suffix('\n')?;
     if let Some(payload) = command.strip_prefix("serve-cli-enable ") {
         let result = (|| {
-            let cli =
-                Cli::select(&app.serve).context("Serve CLI unavailable or LocalAPI selected")?;
+            let cli = Cli::select(&app.serve)?.context("LocalAPI selected")?;
             let setup: Setup =
                 serde_json::from_str(payload).context("parse Serve CLI listener settings")?;
             ensure!(
@@ -602,22 +737,72 @@ esac
         let mut config = ServeAddressConfig::load(&|_| None).unwrap();
         let socket_dir = tempfile::tempdir().unwrap();
         config.local.0 = socket_dir.path().join("missing.sock");
-        let select =
-            |config: &ServeAddressConfig| Cli::select_from(config, [fake.cli.0.clone()]).is_some();
-        assert!(select(&config));
+        let select = |config: &ServeAddressConfig| Cli::select_from(config, [fake.cli.0.clone()]);
+        assert!(select(&config).unwrap().is_some());
         config.explicit_socket = true;
-        assert!(!select(&config));
+        assert!(select(&config).unwrap().is_none());
         config.explicit_socket = false;
         let existing = std::os::unix::net::UnixListener::bind(&config.local.0).unwrap();
-        assert!(!select(&config));
+        assert!(select(&config).unwrap().is_none());
         drop(existing);
-        assert!(!select(&config)); // stale socket is not a missing socket
+        assert!(select(&config).unwrap().is_none()); // stale socket is not a missing socket
         fs::remove_file(&config.local.0).unwrap();
         symlink("nonexistent", &config.local.0).unwrap();
-        assert!(!select(&config));
+        assert!(select(&config).unwrap().is_none());
         fs::remove_file(&config.local.0).unwrap();
         fs::set_permissions(&fake.cli.0, fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(!select(&config));
+        assert!(select(&config)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("No trusted"));
+    }
+
+    #[test]
+    fn serve_cli_trusts_group_writable_macos_admin_directories_only() {
+        assert!(trusted_admin_directory(true, true, 0, 80, 0o775));
+        for (macos, directory, uid, gid, mode) in [
+            (false, true, 0, 80, 0o775),
+            (true, false, 0, 80, 0o775),
+            (true, true, 501, 80, 0o775),
+            (true, true, 0, 0, 0o775),
+            (true, true, 0, 81, 0o775),
+            (true, true, 0, 80, 0o777),
+        ] {
+            assert!(!trusted_admin_directory(macos, directory, uid, gid, mode));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires an installed Tailscale app; checks metadata only"]
+    fn serve_cli_selects_installed_macos_bundle() {
+        let bundle = PathBuf::from("/Applications/Tailscale.app/Contents/MacOS/Tailscale");
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = ServeAddressConfig::load(&|_| None).unwrap();
+        config.local.0 = dir.path().join("absent.sock");
+        assert_eq!(
+            Cli::select_from(&config, [bundle.clone()])
+                .unwrap()
+                .unwrap()
+                .0,
+            bundle
+        );
+        println!("Trusted macOS bundle path: {bundle:?}");
+        println!(
+            "Trusted /usr/local/bin/tailscale: {}",
+            trusted_executable(Path::new("/usr/local/bin/tailscale"), 16).is_some()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_cli_address_lookup_has_one_shared_deadline() {
+        let start = tokio::time::Instant::now();
+        let error = configured_before_deadline(std::future::pending())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Timed out looking up"));
+        assert_eq!(start.elapsed(), LOOKUP_TIMEOUT);
     }
 
     #[test]
@@ -642,7 +827,7 @@ esac
         let mut config = ServeAddressConfig::load(&|_| None).unwrap();
         let dir = tempfile::tempdir().unwrap();
         config.local.0 = dir.path().join("absent.sock");
-        assert!(Cli::select(&config).is_none());
+        assert!(Cli::select(&config).unwrap().is_none());
     }
 
     #[tokio::test]
@@ -670,6 +855,7 @@ esac
         assert!(!fake.changes().exists());
     }
 
+    #[cfg(not(target_os = "macos"))] // On macOS the loopback-only socket check runs separately.
     #[tokio::test]
     async fn serve_cli_rejects_a_port_held_by_a_wildcard_listener() {
         let socket = TcpSocket::new_v4().unwrap();
@@ -800,6 +986,124 @@ esac
             .contains("tailscale_funnel_enabled"));
     }
 
+    fn fake_selector(
+        cli: &Cli,
+    ) -> impl Fn(&ServeAddressConfig) -> Result<Option<Cli>> + Send + 'static {
+        let path = cli.0.clone();
+        move |_| Ok(Some(Cli(path.clone())))
+    }
+
+    #[tokio::test]
+    async fn serve_cli_missing_cli_reports_saved_listener_only() {
+        let state = tempfile::tempdir().unwrap();
+        let state = state.path();
+        let app = crate::web::tests::default_app(state, state.join("herdr.sock"));
+        for has_setup in [false, true] {
+            if has_setup {
+                save(
+                    state,
+                    &Setup {
+                        origin: format!("https://{HOST}"),
+                        backend: 12345,
+                    },
+                )
+                .unwrap();
+            }
+            let mut runtime = Runtime::default();
+            runtime.restore_with(&app, |_| Err(NO_TRUSTED_CLI.into()));
+            assert!(runtime.running.is_none());
+            assert_eq!(runtime.status().is_some(), has_setup);
+            if let Some(status) = runtime.status() {
+                assert!(status.starts_with("disabled:"));
+                assert!(status.contains("No trusted"));
+                assert!(status.contains(UNAVAILABLE_RISK));
+            }
+            let mut runtime = Runtime::default();
+            runtime.restore_with(&app, |_| Ok(None));
+            assert!(runtime.running.is_none());
+            assert_eq!(runtime.status().is_some(), has_setup);
+            if let Some(status) = runtime.status() {
+                assert!(status.contains("LocalAPI selected"));
+                assert!(status.contains(UNAVAILABLE_RISK));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_cli_stays_disabled_if_port_remains_occupied() {
+        let fake = Fake::new();
+        let state = fake.dir.path();
+        let app = crate::web::tests::default_app(state, state.join("herdr.sock"));
+        let held = bind(0).unwrap();
+        let setup = Setup {
+            origin: format!("https://{HOST}"),
+            backend: held.local_addr().unwrap().port(),
+        };
+        save(state, &setup).unwrap();
+        let start = tokio::time::Instant::now();
+        let retry = {
+            let mut runtime = app.serve_cli.lock().unwrap();
+            runtime.restore_with(&app, fake_selector(&fake.cli));
+            runtime.retry.take().unwrap()
+        };
+        retry.await.unwrap();
+        assert_eq!(start.elapsed(), RESTORE_RETRY_WINDOW);
+        let runtime = app.serve_cli.lock().unwrap();
+        assert!(runtime.running.is_none());
+        let status = runtime.status().unwrap();
+        assert!(status.starts_with("disabled:"));
+        assert!(!status.contains("Retrying"));
+        assert_eq!(load(state).unwrap(), Some(setup));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires waiting for the actual TCP TIME_WAIT to expire, using only loopback"]
+    async fn serve_cli_restores_same_port_after_real_time_wait() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = bind(0).unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        // Close from the server side so its local port enters TIME_WAIT.
+        server.shutdown().await.unwrap();
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        client.shutdown().await.unwrap();
+        assert_eq!(server.read(&mut [0]).await.unwrap(), 0);
+        drop((server, client, listener));
+        assert!(addr_in_use(&bind(address.port()).unwrap_err()));
+
+        let fake = Fake::new();
+        let state = fake.dir.path();
+        let app = crate::web::tests::default_app(state, state.join("herdr.sock"));
+        let setup = Setup {
+            origin: format!("https://{HOST}"),
+            backend: address.port(),
+        };
+        save(state, &setup).unwrap();
+        let start = tokio::time::Instant::now();
+        let retry = {
+            let mut runtime = app.serve_cli.lock().unwrap();
+            runtime.restore_with(&app, fake_selector(&fake.cli));
+            assert!(runtime.status().unwrap().contains("TIME_WAIT"));
+            runtime.retry.take().unwrap()
+        };
+        tokio::time::timeout(RESTORE_RETRY_WINDOW + RESTORE_RETRY_INTERVAL, retry)
+            .await
+            .unwrap()
+            .unwrap();
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), address);
+        let mut runtime = app.serve_cli.lock().unwrap();
+        assert!(runtime.running.is_some());
+        assert_eq!(load(state).unwrap(), Some(setup));
+        runtime.shutdown();
+        println!(
+            "Restored the same loopback port after TIME_WAIT in {:.1}s",
+            start.elapsed().as_secs_f64()
+        );
+    }
+
     #[tokio::test]
     async fn serve_cli_restore_disables_if_saved_port_is_occupied() {
         let fake = Fake::new();
@@ -813,21 +1117,28 @@ esac
             backend: address.port(),
         };
         save(state, &setup).unwrap();
-        let mut runtime = Runtime {
-            cli_path: Some(fake.cli.0.clone()),
-            ..Runtime::default()
+        let retry = {
+            let mut runtime = app.serve_cli.lock().unwrap();
+            runtime.restore_with(&app, fake_selector(&fake.cli));
+            assert!(runtime.running.is_none());
+            let status = runtime.status().unwrap();
+            assert!(status.contains(&format!("cannot bind 127.0.0.1:{}", setup.backend)));
+            assert!(status.contains("Retrying the same port"));
+            runtime.retry.take().unwrap()
         };
-        runtime.restore_saved(&app);
-        assert!(runtime.running.is_none());
-        assert!(runtime
-            .status()
-            .unwrap()
-            .contains(&format!("cannot bind 127.0.0.1:{}", setup.backend)));
         assert_eq!(load(state).unwrap(), Some(setup.clone()));
         drop(held);
-        runtime.restore_saved(&app);
+        tokio::time::timeout(Duration::from_secs(5), retry)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
-            runtime.running.as_ref().map(|running| &running.setup),
+            app.serve_cli
+                .lock()
+                .unwrap()
+                .running
+                .as_ref()
+                .map(|running| &running.setup),
             Some(&setup)
         );
         let response = reqwest::Client::builder()
@@ -840,6 +1151,6 @@ esac
             .await
             .unwrap();
         assert_eq!(response.status(), 401);
-        runtime.shutdown();
+        app.serve_cli.lock().unwrap().shutdown();
     }
 }

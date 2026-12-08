@@ -816,7 +816,11 @@ async fn main() -> Result<()> {
             if let Ok(state) = lan::status_at(&config.control()).await {
                 println!("LAN: {state}");
             }
-            plugin::report_address(&config.serve, &config.backend()).await;
+            if status.lines().any(|line| line.starts_with("Serve CLI: disabled")) {
+                println!("{}", plugin::phone_command_hint());
+            } else {
+                plugin::report_address(&config.serve, &config.backend()).await;
+            }
             Ok(())
         }
         "phone" => plugin::phone(&config, manual_code, false, phone_path).await,

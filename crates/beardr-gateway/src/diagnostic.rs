@@ -459,7 +459,13 @@ pub(crate) async fn doctor_with(
             );
         }
     }
-    if let Some(state) = state.as_ref().filter(|_| custom.is_some() || lan_enabled) {
+    let saved_cli = state
+        .as_deref()
+        .is_some_and(crate::serve_cli::saved_on_macos);
+    if let Some(state) = state
+        .as_ref()
+        .filter(|_| !saved_cli && (custom.is_some() || lan_enabled))
+    {
         // Tailscale is optional when LAN or a custom domain is active.
         let have_serve = match plugin::ServeAddressConfig::load(&get) {
             Ok(serve) => plugin::lookup_listener(&serve, &state.join("http.sock"))
@@ -490,7 +496,31 @@ pub(crate) async fn doctor_with(
         CONFIG,
     );
     if let Some(serve) = &serve {
-        if let Some(cli) = crate::serve_cli::Cli::select(serve) {
+        let disabled = running.as_deref().and_then(|status| {
+            status
+                .lines()
+                .find(|line| line.starts_with("Serve CLI: disabled"))
+        });
+        if let Some(line) = disabled {
+            checks.failed = true;
+            writeln!(checks.output, "{line}").unwrap();
+        }
+        let cli = match crate::serve_cli::Cli::select(serve) {
+            Ok(cli) => cli,
+            Err(error) => {
+                checks.report::<()>("tailscale_cli", Err(error), TS_CLI);
+                if saved_cli && disabled.is_none() {
+                    writeln!(
+                        checks.output,
+                        "tailscale_loopback: warning: saved Serve CLI settings found. {}",
+                        crate::serve_cli::UNAVAILABLE_RISK
+                    )
+                    .unwrap();
+                }
+                return checks;
+            }
+        };
+        if let Some(cli) = cli {
             writeln!(
                 checks.output,
                 "tailscale_mode: {}; CLI: {:?}",
@@ -521,14 +551,7 @@ pub(crate) async fn doctor_with(
                         TS_ROUTE,
                     )
                     .is_some();
-                if configured {
-                    if let Some(line) = running.as_deref().and_then(|status| {
-                        status
-                            .lines()
-                            .find(|line| line.starts_with("Serve CLI: disabled"))
-                    }) {
-                        writeln!(checks.output, "{line}").unwrap();
-                    }
+                if configured && disabled.is_none() {
                     checks.report(
                         "tailscale_https_probe",
                         async {

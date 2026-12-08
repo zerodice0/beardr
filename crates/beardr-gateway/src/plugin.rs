@@ -264,7 +264,7 @@ pub async fn report_address(serve: &ServeAddressConfig, backend: &Path) {
     println!("{}", phone_command_hint());
 }
 
-fn phone_command_hint() -> String {
+pub fn phone_command_hint() -> String {
     let command = match env::current_exe() {
         Ok(path) => {
             let path = if let Some(installs) = bundle_dir(&path).and_then(Path::parent) {
@@ -778,13 +778,17 @@ fn has_current_https_route(cfg: &Value, target: &str) -> Result<bool> {
 }
 
 async fn should_auto_open(serve: &ServeAddressConfig, backend: &Path) -> Result<bool> {
-    if let Some(cli) = crate::serve_cli::Cli::select(serve) {
+    match crate::serve_cli::Cli::select(serve) {
         // A failed CLI lookup is not proof that Phone setup is needed.
-        return Ok(matches!(
-            cli.configured(backend.parent().context(STATE)?, serve.port)
-                .await,
-            Ok(None)
-        ));
+        Ok(Some(cli)) => {
+            return Ok(matches!(
+                cli.configured(backend.parent().context(STATE)?, serve.port)
+                    .await,
+                Ok(None)
+            ))
+        }
+        Err(_) => return Ok(false),
+        Ok(None) => {}
     }
     let target = backend_target(backend)?;
     // A configured route can still be recognized without status or certificates.
@@ -837,8 +841,8 @@ pub async fn configured_url(
 }
 
 pub async fn lookup_listener(serve: &ServeAddressConfig, backend: &Path) -> Result<Option<String>> {
-    if let Some(cli) = crate::serve_cli::Cli::select(serve) {
-        // Each CLI invocation has its own deadline. Keep the Unix deadline intact.
+    if let Some(cli) = crate::serve_cli::Cli::select(serve)? {
+        // Bound the CLI status/Serve lookup separately from the Unix deadline.
         return cli
             .configured(backend.parent().context(STATE)?, serve.port)
             .await;
@@ -1290,7 +1294,7 @@ async fn phone_with_io(
         }
     }
     let serve = &config.serve;
-    if let Some(cli) = crate::serve_cli::Cli::select(serve) {
+    if let Some(cli) = crate::serve_cli::Cli::select(serve)? {
         let plan = cli.plan(&config.state, serve.port).await?;
         ensure!(config.dist.join("index.html").is_file(), FRONTEND);
         plan.endpoint.check_ips(true)?;
