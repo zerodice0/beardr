@@ -25,8 +25,16 @@ internal class PaneCatalog(val entries: List<Pane> = emptyList(), val hosts: Lis
 
     fun find(pane: Pane): Pane? = panes.firstOrNull { it.host == pane.host && it.terminal == pane.terminal }
 
-    // List changes never detach or pick a different terminal. Keep the last known heading if it disappears.
+    // Routine list changes never detach or pick a different terminal.
     fun updateSelection(pane: Pane?): Pane? = pane?.let { find(it) ?: it }
+
+    fun afterClose(pane: Pane): Pane? {
+        val choices = visiblePanes.filter { it.selectable && (it.host != pane.host || it.terminal != pane.terminal) }
+        return choices.firstOrNull { it.host == pane.host && pane.tabId.isNotBlank() && it.tabId == pane.tabId }
+            ?: choices.firstOrNull { it.host == pane.host && it.workspaceId.ifEmpty { it.workspace } == pane.workspaceId.ifEmpty { pane.workspace } }
+            ?: choices.firstOrNull { it.host == pane.host }
+            ?: choices.firstOrNull()
+    }
 }
 
 /** The timer and all entry points run on the activity's main dispatcher. */
@@ -57,8 +65,19 @@ internal class PaneRefresh(
         schedule()
     }
 
-    fun refresh() {
-        if (!visible || closed || reading?.isActive == true) return
+    fun refresh() = refresh(force = false)
+
+    // A pre-close read may have captured a pane that was just closed. Discard it before reloading.
+    fun refreshAfterClose() = refresh(force = true)
+
+    fun forgetClosed(closed: Set<Pair<String, String>>): PaneCatalog {
+        catalog = PaneCatalog(catalog.entries.filterNot { (it.host to it.terminal) in closed }, catalog.hosts)
+        return catalog
+    }
+
+    private fun refresh(force: Boolean) {
+        if (closed || (!force && (!visible || reading?.isActive == true))) return
+        if (force) reading?.cancel()
         reading = scope.launch(start = CoroutineStart.LAZY) {
             val nextPanes = read(listPanes)
             val nextHosts = read(listHosts)

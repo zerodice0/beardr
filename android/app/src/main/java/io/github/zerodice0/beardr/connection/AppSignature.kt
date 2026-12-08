@@ -12,6 +12,7 @@ internal object AppSignature {
     const val DEVICE = "/api/app/v1/device"
     const val PUSH = "/api/app/v1/push-registration"
     const val IMAGE = "/api/pane/image"
+    const val CLOSE = "/api/close"
     const val IMAGE_TOKEN = "x-beardr-image-token"
     const val NEXT_NONCE = "beardr-next-nonce"
     const val JSON = "application/json"
@@ -64,6 +65,7 @@ internal object AppSignature {
             "PUT" to PUSH -> "http" to JSON
             "GET" to PUSH, "DELETE" to PUSH -> "http" to null
             "POST" to IMAGE -> "http" to OCTETS
+            "POST" to CLOSE -> "http" to JSON
             "GET" to "/api/ws", "GET" to "/api/graphics" -> "ws" to null
             "GET" to "/api/session", "GET" to "/api/build", "GET" to "/api/panes", "GET" to "/api/hosts",
             "GET" to "/api/keybindings", "DELETE" to DEVICE -> "http" to null

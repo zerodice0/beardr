@@ -111,6 +111,42 @@ class PaneRefreshTest {
         }
     }
 
+    @Test fun postCloseRefreshDiscardsAnInFlightSnapshot() = runTest {
+        var requests = 0
+        val blocked = CompletableDeferred<Unit>()
+        val snapshots = mutableListOf<PaneCatalog>()
+        PaneRefresh(backgroundScope, PaneCatalog(listOf(pane), listOf(local)), {
+            if (++requests == 1) { blocked.await(); listOf(pane) } else emptyList()
+        }, { listOf(local) }, { next, _ -> snapshots += next }).use {
+            it.start()
+            runCurrent()
+            it.refreshAfterClose()
+            runCurrent()
+            blocked.complete(Unit)
+            runCurrent()
+            assertEquals(2, requests)
+            assertEquals(1, snapshots.size)
+            assertTrue(snapshots.single().panes.isEmpty())
+        }
+    }
+
+    @Test fun nextPanePrefersTabThenWorkspaceThenHostThenAvailableListOrder() {
+        val online = remote.copy(status = "connected", stale = false)
+        val stale = remote.copy(id = "ssh:stale")
+        val closed = pane.copy(workspaceId = "ws", tabId = "tab")
+        val inTab = closed.copy(terminal = "same-tab")
+        val inWorkspace = inTab.copy(terminal = "same-workspace", tabId = "other-tab")
+        val onHost = inWorkspace.copy(terminal = "same-host", workspaceId = "other-ws")
+        val elsewhere = inTab.copy(host = online.id, terminal = "other-host")
+        val unavailable = inTab.copy(host = stale.id, terminal = "unavailable")
+        val list = listOf(closed, unavailable, elsewhere, onHost, inWorkspace, inTab)
+        val expected = listOf("same-tab", "same-workspace", "same-host", "other-host", null)
+        val lengths = listOf(6, 5, 4, 3, 2)
+        for ((length, terminal) in lengths.zip(expected)) {
+            assertEquals(terminal, PaneCatalog(list.take(length), listOf(local, online, stale)).afterClose(closed)?.terminal)
+        }
+    }
+
     @Test fun closingWorkbenchCancelsTheInFlightReadAndRejectsLaterRefreshes() = runTest {
         var requests = 0
         var hostRequests = 0

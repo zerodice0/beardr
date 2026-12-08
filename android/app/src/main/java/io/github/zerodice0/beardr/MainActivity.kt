@@ -113,6 +113,7 @@ class MainActivity : ComponentActivity() {
     private var drawer by mutableStateOf(false)
     private var agentPicker by mutableStateOf(false)
     private var selected by mutableStateOf<Pane?>(null)
+    private var closingPane = false
     private var previous by mutableStateOf<Pane?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -230,6 +231,7 @@ class MainActivity : ComponentActivity() {
     private fun clearPaneRefresh() {
         paneRefresh?.close()
         paneRefresh = null
+        closingPane = false
         pendingPush = null
         deferredRestore = null
     }
@@ -513,6 +515,56 @@ class MainActivity : ComponentActivity() {
         }.also { if (started) it.start(refreshNow = pendingPush != null) }
     }
 
+    private fun closePane(target: CloseTarget) {
+        val client = gateway?.takeIf { it.supportsPaneClose } ?: return
+        val refresh = paneRefresh ?: return
+        if (closingPane) {
+            setStatus("close_in_progress", "앞서 요청한 닫기가 끝날 때까지 기다려 주세요.")
+            return
+        }
+        if (!target.stillMatches(catalog.visiblePanes)) {
+            setStatus("close_target_changed", "닫을 대상이 바뀌었습니다. 목록에서 대상을 다시 확인하세요.")
+            refresh.refreshAfterClose()
+            return
+        }
+        closingPane = true
+        notice = null
+        work.launch {
+            fun current() = route == Route.TERMINAL && gateway === client && paneRefresh === refresh
+            try {
+                if (target.kind == CloseKind.PANE) client.closePane(target.pane)
+                else client.closeTab(target.pane, target.members.map { it.terminal })
+                if (current()) {
+                    if (notice?.first == "close_in_progress") notice = null
+                    val removed = target.members.map { it.identity }.toSet()
+                    catalog = refresh.forgetClosed(removed)
+                    if (previous?.identity in removed) previous = null
+                    selected?.takeIf { it.identity in removed }?.let { closed ->
+                        val replacement = catalog.afterClose(closed)
+                        if (replacement != null) showTerminal(replacement, updatePanels = false, focus = false)
+                        else {
+                            terminal.close()
+                            selected = null
+                            drawer = true
+                        }
+                        previous = null
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: GatewayFailure) {
+                if (current()) setStatus(failure.code, failure.guidance)
+            } catch (_: Exception) {
+                if (current()) setStatus("close_failed", "닫기 결과를 확인하지 못했습니다. 목록에서 대상이 남아 있는지 확인하세요.")
+            } finally {
+                if (current()) {
+                    closingPane = false
+                    refresh.refreshAfterClose()
+                }
+            }
+        }
+    }
+
     private fun choosePane(pane: Pane) {
         val latest = catalog.find(pane)?.takeIf { it.selectable } ?: return
         deferredRestore = null
@@ -706,7 +758,8 @@ class MainActivity : ComponentActivity() {
                         if (drawer) refreshPanes()
                     }, closeDrawer = { drawer = false }, openAgents = { terminal.closeEditor(); agentPicker = true; refreshPanes() },
                     closeAgents = { agentPicker = false }, choose = ::choosePane, settings = ::showSettings, notice = showNotice,
-                    bindings = bindings, covered = settings || dialog != null, images = rememberImageAttachment(terminal, selected))
+                    bindings = bindings, covered = settings || dialog != null, images = rememberImageAttachment(terminal, selected),
+                    closePane = if (gateway?.supportsPaneClose == true) ::closePane else null)
             }
             if (settings) Box(Modifier.fillMaxSize().background(Ink.bezel)) {
                 // Shield otherwise empty areas without consuming the page's own gestures.

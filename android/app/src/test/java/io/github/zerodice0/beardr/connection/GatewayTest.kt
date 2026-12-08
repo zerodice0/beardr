@@ -864,6 +864,52 @@ class GatewayTest {
         assertEquals("invalid_video_format", (runCatching { AttachmentKind.recognize("video/x-matroska", "a.mkv") }.exceptionOrNull() as GatewayFailure).code)
     }
 
+    @Test fun olderGatewayDoesNotReceiveACloseRequest() = Fixture.run {
+        checkCapabilities(supportsFocus = false)
+        assertFalse(gateway.supportsPaneClose)
+        val requests = server.requestCount
+        val error = runCatching { gateway.closePane(Pane("local", "t1", "shell", "w1:p1")) }.exceptionOrNull() as GatewayFailure
+        assertEquals("close_unsupported", error.code)
+        assertEquals(requests, server.requestCount)
+    }
+
+    @Test fun closeSignsExactJsonAndDoesNotRetryChangedTargets() = Fixture.run {
+        nextSession("""["pane-close"]""")
+        next("""{"id":"${"a".repeat(64)}"}""")
+        next("[]")
+        next("[]")
+        gateway.list(null) {}
+        assertTrue(gateway.supportsPaneClose)
+        repeat(4) { assertNotNull(takeProtected()) }
+        val pane = Pane("ssh:office", "t1", "review", "w1:p1", tabId = "w1:t1")
+        next("", 204)
+        gateway.closePane(pane)
+        val request = requireNotNull(takeProtected())
+        assertEquals("POST", request.method)
+        assertEquals("/api/close", request.path)
+        assertEquals("application/json", request.getHeader("Content-Type"))
+        assertEquals("Beardr $TEST_TOKEN", request.getHeader("Authorization"))
+        assertNull(request.getHeader("X-Beardr-Image-Token"))
+        val payload = JSONObject(request.body.readUtf8())
+        assertEquals(4, payload.length())
+        assertEquals("pane", payload.getString("kind"))
+        assertEquals("t1", payload.getString("terminalId"))
+        assertEquals("w1:p1", payload.getString("paneId"))
+        assertEquals("ssh:office", payload.getString("hostId"))
+        next("""{"error":{"code":"close_target_changed"}}""", 409)
+        val before = server.requestCount
+        val error = runCatching { gateway.closeTab(pane, listOf("t1", "t2", "t1")) }.exceptionOrNull() as GatewayFailure
+        assertEquals("close_target_changed", error.code)
+        assertEquals(409, error.httpStatus)
+        assertEquals(2, server.requestCount - before) // One nonce request, one signed close.
+        val tab = JSONObject(requireNotNull(takeProtected()).body.readUtf8())
+        assertEquals(4, tab.length())
+        assertEquals("tab", tab.getString("kind"))
+        assertEquals("ssh:office", tab.getString("hostId"))
+        assertEquals("w1:t1", tab.getString("tabId"))
+        assertEquals("[\"t1\",\"t2\"]", tab.getJSONArray("terminalIds").toString())
+    }
+
     @Test fun imagePrefixConflictKeepsTheInputGuidance() = Fixture.run {
         val ready = CountDownLatch(1)
         server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {

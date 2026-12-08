@@ -39,17 +39,21 @@ import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLException
 import kotlin.coroutines.resumeWithException
 
+internal const val PANE_CLOSE_CAPABILITY = "pane-close"
+
 private val HEX = Regex("[a-f0-9]{64}")
 private fun json(vararg values: Pair<String, Any>) = JSONObject(mapOf(*values))
 
 class GatewayFailure(val code: String, val guidance: String, val httpStatus: Int? = null,
     val retryAfterSeconds: Long? = null) : IOException()
+data class EmptyWorkspace(val id: String, val label: String)
+
 data class Pane(val host: String, val terminal: String, val label: String, val id: String,
     val selectable: Boolean = true, val machine: String = host, val workspace: String = "", val workspaceId: String = "",
     val tab: String = "", val tabId: String = "", val agent: String = "", val agentStatus: String = "",
     val summary: String = "", val color: String = "", val project: String = "", val linkedWorktree: Boolean = false,
     val stateChange: Long = 0, val fullLabel: String = "", val cwdName: String = "", val hostStatus: String = "",
-    val hostPlatform: String = "")
+    val hostPlatform: String = "", val repoKey: String = "", val emptyParents: List<EmptyWorkspace> = emptyList())
 
 class Gateway internal constructor(private val host: HostIdentity, private val auth: GatewayAuth,
     transport: OkHttpClient = OkHttpClient()) : AutoCloseable {
@@ -73,6 +77,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
     @Volatile private var capabilities: Set<String> = emptySet()
 
     internal fun supports(capability: String): Boolean = capability in capabilities
+    internal val supportsPaneClose get() = supports(PANE_CLOSE_CAPABILITY)
     private val http = client()
     // Images have separate 90 s gateway receive and SSH budgets.
     private val imageHttp = http.newBuilder().callTimeout(200, TimeUnit.SECONDS)
@@ -236,6 +241,24 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
         send(http, builder("/api/hosts").authenticated()).use(::parseHosts)
     }
 
+    internal suspend fun closePane(pane: Pane) = closeTarget(json("kind" to "pane", "hostId" to pane.host,
+        "paneId" to pane.id, "terminalId" to pane.terminal))
+
+    internal suspend fun closeTab(pane: Pane, terminalIds: List<String>) = closeTarget(json("kind" to "tab", "hostId" to pane.host,
+        "tabId" to pane.tabId, "terminalIds" to JSONArray(terminalIds.distinct())))
+
+    private suspend fun closeTarget(target: JSONObject) = withContext(Dispatchers.IO) {
+        if (!supportsPaneClose) throw GatewayFailure("close_unsupported", "이 게이트웨이는 pane 닫기를 지원하지 않습니다.")
+        val bytes = target.toString().encodeUtf8()
+        if (bytes.size > 4096) throw GatewayFailure("invalid_close_target", "닫을 대상이 너무 많습니다. herdr에서 직접 닫으세요.")
+        val request = builder(AppSignature.CLOSE).post(SignedRequestBody(bytes, AppSignature.JSON))
+            .tag(AppPayload::class.java, AppPayload(bytes, AppSignature.JSON)).authenticated()
+        send(http, request).use { response ->
+            expectResponse(response, Stage.HERDR)
+            if (response.code != 204) throw appUnsupported(response.code)
+        }
+    }
+
     private fun parsePanes(response: Response): List<Pane> {
         expectResponse(response, Stage.HERDR)
         val entries = JSONArray(body(response, 2 * 1024 * 1024))
@@ -244,6 +267,8 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             val machine = item.getJSONObject("host")
             val workspace = item.optJSONObject("workspace")
             val tab = item.optJSONObject("tab")
+            val worktree = workspace?.optJSONObject("worktree")
+            val emptyParents = worktree?.optJSONArray("emptyParents")
             Pane(machine.getString("id"), item.getString("terminalId"), item.getString("label"),
                 item.getString("paneId"), machine = machine.optString("label", machine.getString("id")),
                 workspace = workspace?.optString("label").orEmpty(), workspaceId = workspace?.optString("id").orEmpty(),
@@ -251,9 +276,13 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                 agent = item.optString("agent"), agentStatus = item.optString("agentStatus"),
                 summary = item.optString("summary"), color = item.optString("color"),
                 project = workspace?.optString("repoName").orEmpty(),
-                linkedWorktree = workspace?.optJSONObject("worktree")?.optBoolean("isLinkedWorktree") == true,
+                linkedWorktree = worktree?.optBoolean("isLinkedWorktree") == true,
                 stateChange = item.optLong("stateChangeSeq"), fullLabel = item.optString("fullLabel"),
-                cwdName = item.optString("cwdName"))
+                cwdName = item.optString("cwdName"), repoKey = worktree?.optString("repoKey").orEmpty(),
+                emptyParents = List(emptyParents?.length() ?: 0) { emptyParents?.optJSONObject(it) }
+                    .mapNotNull { parent -> parent?.optString("id")?.takeIf(String::isNotBlank)?.let {
+                        EmptyWorkspace(it, parent.optString("label"))
+                    } })
         }
     }
 
@@ -783,6 +812,9 @@ private fun responseFailure(response: Response, stage: Stage): GatewayFailure {
         "app_auth_unavailable" -> failure(code, AUTH_UNAVAILABLE)
         "push_relay_unavailable" -> failure(code, "게이트웨이에 푸시 중계가 설정되지 않았습니다.")
         "push_registration_unavailable" -> failure(code, "게이트웨이가 알림 등록을 처리할 수 없습니다.")
+        "close_target_not_found", "close_target_changed" -> failure(code, "닫을 대상이 바뀌었습니다. 목록에서 대상을 다시 확인하세요.")
+        "close_requires_herdr" -> failure(code, "이 대상은 다른 워크트리에도 영향을 줄 수 있습니다. herdr에서 직접 닫으세요.")
+        "invalid_close_target", "herdr_close_failed" -> failure(code, "닫지 못했습니다. 목록에서 대상을 다시 확인하세요.")
         "image_too_large" -> failure(code, "이미지는 32 MiB 이하만 보낼 수 있습니다.")
         "invalid_image_format" -> failure(code, "지원하지 않는 이미지 형식입니다.")
         "video_too_large" -> failure(code, "영상은 200 MiB 이하만 보낼 수 있습니다.")

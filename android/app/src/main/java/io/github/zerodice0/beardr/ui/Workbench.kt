@@ -52,6 +52,9 @@ import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -71,8 +74,6 @@ import kotlinx.coroutines.launch
 
 private val stateNames = mapOf("blocked" to "응답 필요", "done" to "미확인 완료", "working" to "작업 중", "idle" to "대기", "unknown" to "상태 알 수 없음")
 private val stateColors = mapOf("working" to Ink.amber, "blocked" to Ink.coral, "done" to Ink.mint)
-private val ticks = mapOf("red" to 0xFFF7768E, "orange" to 0xFFFF9E64, "yellow" to 0xFFE0AF68, "green" to 0xFF9ECE6A,
-    "blue" to 0xFF7AA2F7, "purple" to 0xFFBB9AF7, "cyan" to 0xFF7DCFFF, "magenta" to 0xFFFF7AC6)
 private val invisible = Regex("[\\u200b\\u200e\\u200f\\u061c\\ufeff\\u202a-\\u202e\\u2066-\\u2069]")
 private val spaces = Regex("[\\p{Cc}\\s]+")
 internal fun display(value: String, limit: Int = 80): String {
@@ -80,17 +81,17 @@ internal fun display(value: String, limit: Int = 80): String {
     return if (text.codePointCount(0, text.length) <= limit) text else text.substring(0, text.offsetByCodePoints(0, limit - 1)).trimEnd() + "…"
 }
 private val shellTitle = Regex("^(/.*|~(?:/.*)?) - ([\\p{L}\\p{N}_][\\p{L}\\p{N}_.+-]*)$")
-private val Pane.name get() = display(label).ifEmpty { id }
+internal val Pane.name get() = display(label).ifEmpty { id }
 private val Pane.drawerName get() = shellTitle.matchEntire(fullLabel.ifEmpty { label })?.let {
     val (path, shell) = it.destructured
     display("$shell · ${cwdName.ifEmpty { path.trimEnd('/').substringAfterLast('/').ifEmpty { "/" } }}")
 } ?: if (name == id && cwdName.isNotBlank()) display(cwdName) else name
-private val Pane.place get() = display(workspace).ifEmpty { workspaceId.ifEmpty { "터미널" } }
-private val Pane.tabName get() = display(tab).takeUnless { it.isBlank() || it == tabId || it.all(Char::isDigit) }.orEmpty()
+internal val Pane.place get() = display(workspace).ifEmpty { workspaceId.ifEmpty { "터미널" } }
+internal val Pane.tabName get() = display(tab).takeUnless { it.isBlank() || it == tabId || it.all(Char::isDigit) }.orEmpty()
 private val Pane.state get() = agentStatus.takeIf(stateNames::containsKey) ?: if (agent.isNotEmpty()) "unknown" else "terminal"
 private val Pane.activity get() = display(summary, 160)
-private val Pane.group get() = host to workspaceId.ifEmpty { workspace }
-private val Pane.identity get() = host to terminal
+internal val Pane.group get() = host to workspaceId.ifEmpty { workspace }
+internal val Pane.identity get() = host to terminal
 
 @Composable
 private fun StateGlyph(state: String) {
@@ -140,11 +141,17 @@ private class TerminalOverlays {
 internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: Pane?, previous: Pane?, panes: List<Pane>,
     drawer: Boolean, picking: Boolean, toggleDrawer: () -> Unit, closeDrawer: () -> Unit, openAgents: () -> Unit,
     closeAgents: () -> Unit, choose: (Pane) -> Unit, settings: (() -> Unit)?, notice: @Composable () -> Unit,
-    bindings: PiBindings, covered: Boolean, images: ImageAttachment = NoImageAttachment, exitDemo: (() -> Unit)? = null) {
+    bindings: PiBindings, covered: Boolean, images: ImageAttachment = NoImageAttachment, exitDemo: (() -> Unit)? = null,
+    closePane: ((CloseTarget) -> Unit)? = null) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val rail = maxWidth >= 840.dp
         val wide = maxWidth >= 600.dp
         val drawerWidth = (maxWidth - 48.dp).coerceIn(0.dp, 320.dp)
+        var sheet by remember { mutableStateOf<Pane?>(null) }
+        var confirm by remember { mutableStateOf<CloseTarget?>(null) }
+        val openClose: ((Pane) -> Unit)? = closePane?.let {
+            { target -> terminal.input.closeEditor(); sheet = target }
+        }
         val current = pane?.let { p -> panes.firstOrNull { it.identity == p.identity } ?: p }
         val reachable = panes.filter { it.selectable }
         val siblings = if (current != null && reachable.any { it.identity == current.identity }) {
@@ -157,7 +164,7 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
         var held by remember(pane?.identity, profile, enabled, keys.collapsed) { mutableStateOf(emptySet<String>()) }
         var keyNotice by remember(pane?.identity, enabled) { mutableStateOf<String?>(null) }
         LaunchedEffect(caps) { held = retainKeyBarLatches(held, caps) }
-        val dpadAvailable = enabled && !keys.collapsed && caps.any { it.isDpad } && !drawer && !picking && !covered
+        val dpadAvailable = enabled && !keys.collapsed && caps.any { it.isDpad } && !drawer && !picking && !covered && sheet == null && confirm == null
         var dpadOpen by remember(pane?.identity, profile, dpadAvailable) { mutableStateOf(false) }
         val sendChord: (String, Boolean) -> Unit = { chord, action ->
             val actual = keyBarChord(chord, action, held)
@@ -183,12 +190,18 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
         }
         Row(Modifier.fillMaxSize()) {
             if (rail) {
-                Panel(264.dp, current, recent, panes, choose, openAgents, settings, demo = exitDemo != null)
+                Panel(280.dp, current, panes, choose, openAgents, settings, demo = exitDemo != null, openClose = openClose)
                 Box(Modifier.fillMaxHeight().width(1.dp).background(Ink.seam))
             }
             Column(Modifier.weight(1f).fillMaxHeight()) {
                 Header(current, recent, siblings, !rail, toggleDrawer, choose, exitDemo)
-                if (current != null && siblings.size > 1) ChipStrip(siblings, current, choose)
+                if (current != null && (siblings.size > 1 || (siblings.isNotEmpty() && closePane != null))) {
+                    ChipStrip(siblings, current, choose,
+                        closePane?.let { { target ->
+                            terminal.input.closeEditor()
+                            confirm = closeTarget(CloseKind.PANE, target, panes)
+                        } })
+                }
                 Box(Modifier.weight(1f).fillMaxWidth().background(Ink.screen)) {
                     val overlays = remember { TerminalOverlays() }
                     if (pane != null) {
@@ -210,7 +223,7 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
                                 input.paneAgent = current?.agent
                                 // D-pad dismissal already consumes the first tap outside its buttons.
                                 input.caretCoveredInWindow = { x, y ->
-                                    covered || picking || (!rail && drawer) || overlays.covers(x, y)
+                                    covered || picking || sheet != null || confirm != null || (!rail && drawer) || overlays.covers(x, y)
                                 }
                                 input.keyLatches = { held }
                                 input.keyNotice = { keyNotice = it }
@@ -224,7 +237,7 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
                     Column(Modifier.align(Alignment.TopCenter).onGloballyPositioned { overlays.banner = it }) {
                         if (pane == null) ConnectionBand(TerminalStatus("empty", "선택할 pane이 없습니다.", false), terminal::retry, terminal::takeOver)
                         else ConnectionBand(terminal.status, terminal::retry, terminal::takeOver)
-                        Box(Modifier.padding(horizontal = 8.dp)) { notice() }
+                        if (rail || !drawer) Box(Modifier.padding(horizontal = 8.dp)) { notice() }
                         if (KeyProfile.forPane(current) == KeyProfile.PI) bindings.error?.let {
                             Copy(it, Modifier.fillMaxWidth().background(Ink.bezel).padding(horizontal = 8.dp, vertical = 6.dp)
                                 .semantics { liveRegion = LiveRegionMode.Polite }, color = Ink.amber, size = 12)
@@ -272,11 +285,29 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
             Box(Modifier.fillMaxSize().background(Ink.curtain).clickable(remember { MutableInteractionSource() }, null,
                 onClickLabel = "pane 목록 닫기", onClick = closeDrawer))
             Row {
-                Panel(drawerWidth, current, recent, panes, choose, openAgents, settings, closeDrawer, demo = exitDemo != null)
+                Panel(drawerWidth, current, panes, choose, openAgents, settings, closeDrawer, demo = exitDemo != null,
+                    openClose = openClose, notice = notice)
                 Box(Modifier.fillMaxHeight().width(1.dp).background(Ink.edge))
             }
         }
         if (picking) AgentPicker(panes, current, choose, closeAgents)
+        val sheetTarget = sheet?.let { closeTarget(CloseKind.PANE, it, panes) }
+        if (!covered && closePane != null && sheetTarget != null) {
+            PaneCloseSheet(sheetTarget, closeTarget(CloseKind.TAB, sheetTarget.pane, panes), { sheet = null }) {
+                sheet = null
+                confirm = it
+            }
+        }
+        if (!covered && closePane != null) confirm?.let { target ->
+            PaneCloseDialog(target, { confirm = null }) {
+                confirm = null
+                closePane(target)
+            }
+        }
+        LaunchedEffect(covered, closePane != null, sheetTarget != null) {
+            if (covered || closePane == null || sheetTarget == null) sheet = null
+            if (covered || closePane == null) confirm = null
+        }
     }
 }
 
@@ -373,22 +404,31 @@ private fun Header(pane: Pane?, previous: Pane?, peers: List<Pane>, menu: Boolea
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun ChipStrip(peers: List<Pane>, current: Pane, choose: (Pane) -> Unit) {
+private fun ChipStrip(peers: List<Pane>, current: Pane, choose: (Pane) -> Unit, close: ((Pane) -> Unit)?) {
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val max = maxWidth * .78f
         Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             peers.forEach { p -> key(p.identity) {
-                val selected = p.identity == current.identity
+                val currentChip = p.identity == current.identity
+                val closable = currentChip && close != null && p.selectable
                 val request = remember { BringIntoViewRequester() }
-                LaunchedEffect(selected) { if (selected) request.bringIntoView() }
-                Tap(Modifier.widthIn(min = 48.dp, max = max).bringIntoViewRequester(request), enabled = p.selectable, takeFocus = false,
-                    onClick = { choose(p) }) { pressed ->
-                    val shape = RoundedCornerShape(6.dp)
-                    Box(Modifier.heightIn(min = 30.dp).background(if (pressed) Ink.keyPressed else Ink.key, shape)
-                        .border(1.dp, if (selected) Ink.mint else Ink.edge, shape).padding(horizontal = 8.dp, vertical = 4.dp),
-                        contentAlignment = Alignment.Center) {
-                        Copy(listOf(p.tabName, p.name).filter(String::isNotBlank).joinToString(" / "),
-                            size = 12, color = if (selected) Ink.glyph else Ink.dim, lines = 1)
+                LaunchedEffect(currentChip) { if (currentChip) request.bringIntoView() }
+                val shape = RoundedCornerShape(6.dp)
+                Box(Modifier.bringIntoViewRequester(request), contentAlignment = Alignment.Center) {
+                    Box(Modifier.matchParentSize().padding(vertical = 9.dp).background(Ink.key, shape)
+                        .border(1.dp, if (currentChip) Ink.mint else Ink.edge, shape))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Tap(Modifier.widthIn(min = 48.dp, max = if (closable) (max - 48.dp).coerceAtLeast(48.dp) else max)
+                            .semantics { selected = currentChip }, enabled = p.selectable, takeFocus = false,
+                            onClick = { choose(p) }) { pressed ->
+                            Copy(listOf(p.tabName, p.name).filter(String::isNotBlank).joinToString(" / "),
+                                Modifier.background(if (pressed) Ink.keyPressed else Color.Transparent, shape).padding(horizontal = 8.dp),
+                                size = 12, color = if (currentChip) Ink.glyph else Ink.dim, lines = 1)
+                        }
+                        if (closable) Tap(Modifier.size(48.dp), label = "${p.name} 닫기", onClick = { close?.invoke(p) }) { pressed ->
+                            Copy("×", Modifier.background(if (pressed) Ink.keyPressed else Color.Transparent, shape)
+                                .padding(horizontal = 8.dp).clearAndSetSemantics {}, size = 16, color = Ink.dim)
+                        }
                     }
                 }
             } }
@@ -549,8 +589,9 @@ private fun Modifier.workbenchTopInset(): Modifier = windowInsetsPadding(
 )
 
 @Composable
-private fun Panel(width: Dp, selected: Pane?, previous: Pane?, panes: List<Pane>, choose: (Pane) -> Unit,
-    openAgents: () -> Unit, settings: (() -> Unit)?, close: (() -> Unit)? = null, demo: Boolean = false) {
+private fun Panel(width: Dp, selected: Pane?, panes: List<Pane>, choose: (Pane) -> Unit,
+    openAgents: () -> Unit, settings: (() -> Unit)?, close: (() -> Unit)? = null, demo: Boolean = false,
+    openClose: ((Pane) -> Unit)? = null, notice: @Composable () -> Unit = {}) {
     Column(Modifier.width(width).fillMaxHeight().background(Ink.bezel)
         .then(if (close != null) Modifier.pointerInput(Unit) {
             // Join hit testing behind the controls so blank panel space won't hit the scrim.
@@ -563,41 +604,44 @@ private fun Panel(width: Dp, selected: Pane?, previous: Pane?, panes: List<Pane>
             if (close != null) IconTap("×", "pane 목록 닫기", action = close)
         }
         Tap(Modifier.fillMaxWidth().padding(horizontal = 8.dp), onClick = openAgents) { pressed ->
-            Box(Modifier.fillMaxWidth().background(if (pressed) Ink.key else Color.Transparent).padding(horizontal = 8.dp)) {
+            val shape = RoundedCornerShape(6.dp)
+            Box(Modifier.fillMaxWidth().heightIn(min = 44.dp).background(if (pressed) Ink.keyPressed else Ink.key, shape)
+                .border(1.dp, Ink.edge, shape).padding(horizontal = 8.dp), contentAlignment = Alignment.CenterStart) {
                 Copy("에이전트 선택", size = 12, weight = Strong)
             }
         }
+        Copy("pane 목록", Modifier.padding(start = 16.dp, top = 10.dp, bottom = 4.dp), size = 12, color = Ink.dim, weight = Strong)
+        Box(Modifier.padding(horizontal = 16.dp)) { notice() }
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState())
             .padding(start = 8.dp, end = 8.dp, top = 3.dp, bottom = 8.dp)) {
-            if (previous != null) {
-                Copy("최근 pane", Modifier.padding(horizontal = 8.dp), size = 12, color = Ink.dim, weight = FontWeight.SemiBold)
-                PaneRow(previous, selected, choose, previous.place)
-                Seam()
-            }
             if (panes.isEmpty()) Copy("열 수 있는 pane 없음", Modifier.padding(8.dp), color = Ink.dim)
             panes.groupBy { it.host }.values.forEach { machine ->
                 val host = machine.first()
-                Row(Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 10.dp, bottom = 2.dp)) {
-                    Copy(display(host.machine), Modifier.weight(1f), size = 12, mono = true, color = Ink.faint, lines = 1)
+                Row(Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 12.dp, bottom = 4.dp)) {
+                    Copy(display(host.machine), Modifier.weight(1f), size = 11, mono = true, color = Ink.faint, lines = 1)
                     val status = when (host.hostStatus) {
                         "connected" -> "연결됨"; "connecting" -> "연결 중"; "local" -> ""; else -> "연결 불가"
                     }
                     if (status.isNotEmpty()) Copy(status, size = 11, color = Ink.faint)
                 }
-                machine.groupBy { it.workspaceId.ifEmpty { it.workspace } }.values.forEach { group ->
-                    val first = group.first()
-                    Column(Modifier.fillMaxWidth().padding(start = if (first.linkedWorktree) 13.dp else 0.dp,
-                        top = if (first.linkedWorktree) 2.dp else 6.dp)
-                        .background(if (first.linkedWorktree) Color.Transparent else Color.White.copy(alpha = .028f), RoundedCornerShape(8.dp))
-                        .padding(bottom = 2.dp)) {
-                        Copy(first.place, Modifier.padding(start = 8.dp, top = 8.dp), size = 12, color = Ink.dim,
-                            weight = FontWeight.SemiBold, lines = 1)
-                        group.groupBy { it.tabId }.values.forEachIndexed { index, tab ->
-                            Column(Modifier.padding(top = if (index > 0) 4.dp else 0.dp)) {
-                                val title = tab.first().tabName
-                                if (title.isNotEmpty()) Copy(title, Modifier.padding(start = 26.dp, top = 4.dp), size = 11, color = Ink.faint)
-                                tab.forEach { PaneRow(it, selected, choose) }
-                            }
+                for (workspace in sidebarWorkspaces(machine)) {
+                    val group = workspace.panes
+                    val depth = if (workspace.indented) 1 else 0
+                    if (group.size == 1) {
+                        val p = group.single()
+                        TreePaneRow(p, selected, choose, openClose, depth, workspace.label,
+                            listOf(p.drawerName, p.activity.ifEmpty { p.agent }).filter(String::isNotBlank)
+                                .distinct().joinToString(" · "), merged = true)
+                    } else if (group.isEmpty()) {
+                        TreeHeading(workspace.label, "", depth)
+                    } else {
+                        val tabs = group.groupBy { it.tabId }.values
+                        TreeHeading(workspace.label, "탭 ${tabs.size}개 · pane ${group.size}개", depth)
+                        for ((index, tab) in tabs.withIndex()) {
+                            val named = tabs.size > 1
+                            if (named) TreeHeading(tab.first().tabName.ifEmpty { "탭 ${index + 1}" }, "", depth + 1, caption = true)
+                            for (p in tab) TreePaneRow(p, selected, choose, openClose, depth + if (named) 2 else 1,
+                                p.drawerName, p.activity.ifEmpty { display(p.agent) })
                         }
                     }
                 }
@@ -624,22 +668,41 @@ private fun Panel(width: Dp, selected: Pane?, previous: Pane?, panes: List<Pane>
 }
 
 @Composable
-private fun PaneRow(p: Pane, current: Pane?, choose: (Pane) -> Unit, secondary: String = p.activity) {
+private fun TreeHeading(title: String, subtitle: String, depth: Int, caption: Boolean = false) {
+    Column(Modifier.fillMaxWidth().treeBranch(depth, if (caption) 2.dp else 4.dp)
+        .heightIn(min = if (caption) 26.dp else 48.dp).padding(end = 24.dp), verticalArrangement = Arrangement.Center) {
+        Copy(title, size = if (caption) 12 else 14, color = if (caption) Ink.dim else Ink.glyph, weight = Strong, lines = 1)
+        if (subtitle.isNotEmpty()) Copy(subtitle, size = 12, color = Ink.faint, lines = 1)
+    }
+}
+
+private fun Modifier.treeBranch(depth: Int, top: Dp) = drawBehind {
+    if (depth > 0) {
+        val x = (13 + (depth - 1) * 16).dp.toPx()
+        val mid = size.height / 2f
+        drawLine(Ink.edge, Offset(x, top.toPx()), Offset(x, mid), 1.dp.toPx())
+        drawLine(Ink.edge, Offset(x, mid), Offset(x + 7.dp.toPx(), mid), 1.dp.toPx())
+    }
+}.padding(start = (8 + depth * 16).dp)
+
+@Composable
+private fun TreePaneRow(p: Pane, current: Pane?, choose: (Pane) -> Unit, openClose: ((Pane) -> Unit)?,
+    depth: Int, label: String, secondary: String, merged: Boolean = false) {
     val active = p.identity == current?.identity
-    val shape = RoundedCornerShape(8.dp)
-    Tap(Modifier.fillMaxWidth().clip(shape).alpha(if (p.selectable) 1f else .60f), enabled = p.selectable,
-        onClick = { choose(p) }) { pressed ->
-        val shade = if (active || pressed) Ink.key else Color.Transparent
-        Column(Modifier.fillMaxWidth().heightIn(min = 48.dp).background(shade, shape)
-            .then(if (active) Modifier.border(1.dp, Ink.mint.copy(alpha = .30f), shape) else Modifier)
-            .drawBehind {
-                ticks[p.color]?.let { tick -> drawRect(Color(tick).copy(alpha = .85f), Offset.Zero, size.copy(width = 2.dp.toPx())) }
-            }.padding(start = 8.dp, end = 8.dp, top = 5.dp, bottom = 6.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                StateGlyph(p.state)
-                Copy(p.drawerName, weight = if (active) Strong else FontWeight.Normal, lines = 1)
+    val shape = RoundedCornerShape(6.dp)
+    val close = openClose?.takeIf { p.selectable }?.let { { it(p) } }
+    Tap(Modifier.fillMaxWidth().clip(shape).alpha(if (p.selectable) 1f else .55f).semantics {
+        selected = active
+        if (close != null) customActions = listOf(CustomAccessibilityAction("닫기 메뉴 열기") { close(); true })
+    }, enabled = p.selectable, onClick = { choose(p) }, onLongClick = close) { pressed ->
+        val shade = if (pressed) Ink.keyPressed else if (active) Ink.key else Color.Transparent
+        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).background(shade, shape).treeBranch(depth, 4.dp)
+            .padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f).padding(vertical = 5.dp)) {
+                Copy(label, size = if (merged) 14 else 13, weight = if (active) Strong else FontWeight.Normal, lines = 1)
+                if (secondary.isNotBlank()) Copy(secondary, size = 12, color = Ink.dim, lines = 1)
             }
-            if (secondary.isNotBlank()) Copy(secondary, Modifier.padding(start = 18.dp), size = 12, color = if (active) Ink.summary else Ink.faint, lines = 1)
+            Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) { StateGlyph(p.state) }
         }
     }
 }

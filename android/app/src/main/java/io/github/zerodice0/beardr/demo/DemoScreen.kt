@@ -23,6 +23,7 @@ import androidx.compose.ui.platform.LocalContext
 import io.github.zerodice0.beardr.TerminalInputView
 import io.github.zerodice0.beardr.TerminalSurface
 import io.github.zerodice0.beardr.connection.Pane
+import io.github.zerodice0.beardr.connection.PaneCatalog
 import io.github.zerodice0.beardr.ui.Copy
 import io.github.zerodice0.beardr.ui.DpadCorner
 import io.github.zerodice0.beardr.ui.Ink
@@ -34,6 +35,8 @@ import io.github.zerodice0.beardr.ui.Workbench
 import io.github.zerodice0.beardr.ui.WorkbenchKeys
 import io.github.zerodice0.beardr.ui.WorkbenchTerminal
 import io.github.zerodice0.beardr.ui.defaultKeys
+import io.github.zerodice0.beardr.ui.identity
+import io.github.zerodice0.beardr.ui.stillMatches
 
 @Composable
 internal fun DemoScreen(resumed: Boolean, exit: () -> Unit) {
@@ -51,6 +54,8 @@ internal fun DemoScreen(resumed: Boolean, exit: () -> Unit) {
         }
         return
     }
+    var panes by remember(terminal) { mutableStateOf(terminal.catalog.panes) }
+    val current = terminal.pane.takeIf { pane -> panes.any { it.identity == pane.identity } }
     var previous by remember { mutableStateOf<Pane?>(null) }
     var drawer by remember { mutableStateOf(false) }
     var picking by remember { mutableStateOf(false) }
@@ -66,7 +71,7 @@ internal fun DemoScreen(resumed: Boolean, exit: () -> Unit) {
     DisposableEffect(terminal) { onDispose(terminal::close) }
     Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom))
         .imePadding()) {
-        Workbench(terminal, keys, terminal.pane, previous, terminal.catalog.panes, drawer, picking,
+        Workbench(terminal, keys, current, previous, panes, drawer, picking,
             toggleDrawer = { terminal.input.closeEditor(); drawer = !drawer }, closeDrawer = { drawer = false },
             openAgents = { terminal.input.closeEditor(); picking = true }, closeAgents = { picking = false },
             choose = { pane ->
@@ -74,7 +79,19 @@ internal fun DemoScreen(resumed: Boolean, exit: () -> Unit) {
                 drawer = false
                 picking = false
             }, settings = null, notice = {}, bindings = PiBindings(terminal.catalog.bindings(terminal.pane.host)), covered = false,
-            exitDemo = ::close)
+            exitDemo = ::close, closePane = { target ->
+                if (target.stillMatches(panes)) {
+                    val removed = target.members.map { it.identity }.toSet()
+                    panes = panes.filterNot { it.identity in removed }
+                    if (previous?.identity in removed) previous = null
+                    if (current != null && current.identity in removed) {
+                        val replacement = PaneCatalog(panes).afterClose(current)
+                        if (replacement != null) terminal.select(replacement)
+                        else { drawer = true; terminal.close() }
+                        previous = null
+                    }
+                }
+            })
     }
 }
 

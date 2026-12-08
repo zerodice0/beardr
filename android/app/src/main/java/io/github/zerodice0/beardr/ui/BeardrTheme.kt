@@ -3,6 +3,7 @@ package io.github.zerodice0.beardr.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -52,6 +53,8 @@ internal object Ink {
     val mint = Color(0xFF91DDCB)
     val amber = Color(0xFFFFCE94)
     val coral = Color(0xFFFF9F8F)
+    val lift = Color(0xFF1D2E37)
+    val danger = Color(0xFFFF7F91)
     val curtain = Color(0xFF050A0D).copy(alpha = .55f)
     val modal = Color(0xFF050A0D).copy(alpha = .78f)
 }
@@ -92,7 +95,8 @@ internal fun Copy(text: String, modifier: Modifier = Modifier, size: Int = 13, c
 
 @Composable
 internal fun Tap(modifier: Modifier = Modifier, enabled: Boolean = true, label: String? = null,
-    role: Role = Role.Button, takeFocus: Boolean = true, onClick: () -> Unit, content: @Composable BoxScope.(Boolean) -> Unit) {
+    role: Role = Role.Button, takeFocus: Boolean = true, onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null, content: @Composable BoxScope.(Boolean) -> Unit) {
     val source = remember { MutableInteractionSource() }
     val pressed by source.collectIsPressedAsState()
     val focused by source.collectIsFocusedAsState()
@@ -102,7 +106,9 @@ internal fun Tap(modifier: Modifier = Modifier, enabled: Boolean = true, label: 
         .border(if (focused && keyboard) 2.dp else 0.dp,
             if (focused && keyboard) Ink.mint else Color.Transparent, RoundedCornerShape(8.dp))
         .then(if (takeFocus) Modifier else Modifier.focusProperties { canFocus = false })
-        .clickable(source, null, enabled, role = role, onClick = onClick),
+        .then(if (onLongClick == null) Modifier.clickable(source, null, enabled, role = role, onClick = onClick)
+            else Modifier.combinedClickable(source, null, enabled, role = role, onClick = onClick,
+                onLongClickLabel = "닫기 메뉴 열기", onLongClick = onLongClick)),
         contentAlignment = Alignment.Center) { content(pressed) }
 }
 
