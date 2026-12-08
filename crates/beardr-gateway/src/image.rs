@@ -13,9 +13,10 @@ use axum::body::{Body, Bytes};
 use chrono::{DateTime, Utc};
 use http_body_util::BodyExt;
 use nix::{
+    dir::Dir,
     errno::Errno,
     fcntl::{open, openat, AtFlags, OFlag},
-    sys::stat::{fchmod, fstat, fstatat, mkdirat, Mode, SFlag},
+    sys::stat::{fchmod, fstat, fstatat, mkdirat, FileStat, Mode, SFlag},
     unistd::{geteuid, linkat, unlinkat, UnlinkatFlags},
 };
 use rand::{rngs::OsRng, RngCore};
@@ -35,6 +36,11 @@ const PROBE_BYTES: usize = 4096;
 const DIRECTORY: &str = ".beardr";
 const IGNORE: &str = ".gitignore";
 const MAX_UPLOADS: usize = 3;
+const RECEIVE_PREFIX: &str = ".receive-";
+const STAGING_PREFIX: &str = ".upload-";
+const SPOOL_RANDOM_BYTES: usize = 16;
+// Allow twice the sum of the video body and SSH storage limits (900s each).
+const SPOOL_MAX_AGE: Duration = VIDEO_LIMIT.saturating_mul(4);
 
 use crate::{
     auth::Access,
@@ -491,6 +497,89 @@ fn check_state(dir: &OwnedFd, uid: u32) -> Result<()> {
     Ok(())
 }
 
+pub fn reap_orphans(state: &Path) -> usize {
+    reap_spool_files(state, SystemTime::now())
+}
+
+fn reap_spool_files(state: &Path, now: SystemTime) -> usize {
+    let uid = geteuid().as_raw();
+    let Ok(dir) = open(state, DIR_FLAGS, Mode::empty()) else {
+        return 0;
+    };
+    if check_state(&dir, uid).is_err() {
+        return 0;
+    }
+    let mut removed = reap_spool_dir(&dir, &[RECEIVE_PREFIX, STAGING_PREFIX], uid, now);
+    // Only the state directory's fallback storage is under gateway control.
+    if let Ok(fallback) = openat(&dir, DIRECTORY, DIR_FLAGS, Mode::empty()) {
+        if check_state(&fallback, uid).is_ok() {
+            removed += reap_spool_dir(&fallback, &[STAGING_PREFIX], uid, now);
+        }
+    }
+    removed
+}
+
+fn reap_spool_dir(dir: &OwnedFd, prefixes: &[&str], uid: u32, now: SystemTime) -> usize {
+    let Ok(entries) = Dir::openat(dir, ".", DIR_FLAGS, Mode::empty()) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries {
+        let Ok(entry) = entry else { break };
+        let name = entry.file_name();
+        if !prefixes.iter().any(|prefix| {
+            name.to_bytes()
+                .strip_prefix(prefix.as_bytes())
+                .is_some_and(|suffix| {
+                    suffix.len() == SPOOL_RANDOM_BYTES * 2
+                        && suffix
+                            .iter()
+                            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                })
+        }) {
+            continue;
+        }
+        let owned_entry = || {
+            fstatat(dir, name, AtFlags::AT_SYMLINK_NOFOLLOW)
+                .ok()
+                .filter(|stat| {
+                    stat.st_uid == uid
+                        && SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT == SFlag::S_IFREG
+                })
+        };
+        let Some(original) = owned_entry() else {
+            continue;
+        };
+        let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK;
+        let Ok(fd) = openat(dir, name, flags, Mode::empty()) else {
+            continue;
+        };
+        let file = File::from(fd);
+        let same_inode =
+            |stat: FileStat| (stat.st_dev, stat.st_ino) == (original.st_dev, original.st_ino);
+        if !fstat(&file).is_ok_and(same_inode) || !spool_expired(&file, now) {
+            continue;
+        }
+        if owned_entry().is_some_and(same_inode)
+            && unlinkat(dir, name, UnlinkatFlags::NoRemoveDir).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn spool_expired(file: &File, now: SystemTime) -> bool {
+    let Ok(metadata) = file.metadata() else {
+        return false;
+    };
+    let expired = |time| {
+        now.duration_since(time)
+            .is_ok_and(|elapsed| elapsed > SPOOL_MAX_AGE)
+    };
+    metadata.modified().is_ok_and(expired) && metadata.created().map_or(true, expired)
+}
+
 fn open_spool(state: &Path) -> Result<(File, SpoolSource)> {
     // The configured state directory is private. Pin it before opening a spool file.
     let dir = open(state, DIR_FLAGS, Mode::empty())?;
@@ -520,7 +609,7 @@ fn open_spool(state: &Path) -> Result<(File, SpoolSource)> {
 }
 
 fn open_named_spool(dir: OwnedFd) -> Result<(File, SpoolSource)> {
-    let name = format!(".receive-{}", random_hex::<16>());
+    let name = format!("{RECEIVE_PREFIX}{}", random_hex::<SPOOL_RANDOM_BYTES>());
     let flags = (EXCLUSIVE - OFlag::O_WRONLY) | OFlag::O_RDWR;
     let fd = openat(&dir, name.as_str(), flags, FILE_MODE)?;
     let source = NamedSpool { dir, name };
@@ -677,7 +766,7 @@ fn publish(dir: &OwnedFd, name: &str, upload: &mut Upload) -> Result<()> {
         Err(err) => return Err(err.into()),
     }
     upload.file.seek(SeekFrom::Start(0))?;
-    let temp = format!(".upload-{}", random_hex::<16>());
+    let temp = format!("{STAGING_PREFIX}{}", random_hex::<SPOOL_RANDOM_BYTES>());
     let file = openat(dir, temp.as_str(), EXCLUSIVE, FILE_MODE)?;
     write_new(dir, &temp, file, &mut upload.file)?;
     let published = linkat(dir, temp.as_str(), dir, name, AtFlags::empty());
@@ -691,7 +780,7 @@ mod tests {
     use std::{
         fs,
         io::Write,
-        os::unix::fs::{symlink, MetadataExt, PermissionsExt},
+        os::unix::fs::{symlink, DirBuilderExt, MetadataExt, PermissionsExt},
         time::UNIX_EPOCH,
     };
 
@@ -720,6 +809,86 @@ mod tests {
 
     fn spool_png(state: &Path) -> Upload {
         png_upload(open_spool(state).unwrap())
+    }
+
+    fn orphan_path(dir: &Path, prefix: &str, byte: u8) -> PathBuf {
+        dir.join(format!(
+            "{prefix}{}",
+            hex::encode([byte; SPOOL_RANDOM_BYTES])
+        ))
+    }
+
+    fn after_spool_max_age() -> SystemTime {
+        SystemTime::now() + SPOOL_MAX_AGE + Duration::from_secs(1)
+    }
+
+    #[test]
+    fn reaps_old_spools_in_state_and_fallback_directories() {
+        let state = state_dir();
+        let fallback = state.path().join(DIRECTORY);
+        fs::DirBuilder::new().mode(0o700).create(&fallback).unwrap();
+        let files = [
+            orphan_path(state.path(), RECEIVE_PREFIX, 1),
+            orphan_path(state.path(), STAGING_PREFIX, 2),
+            orphan_path(&fallback, STAGING_PREFIX, 3),
+        ];
+        for file in &files {
+            fs::write(file, PNG).unwrap();
+        }
+        assert_eq!(reap_spool_files(state.path(), after_spool_max_age()), 3);
+        assert!(files.iter().all(|file| !file.exists()));
+        assert_eq!(reap_spool_files(state.path(), after_spool_max_age()), 0);
+    }
+
+    #[test]
+    fn keeps_recent_and_recently_modified_spools() {
+        let state = state_dir();
+        let received = orphan_path(state.path(), RECEIVE_PREFIX, 1);
+        let staged = orphan_path(state.path(), STAGING_PREFIX, 2);
+        fs::write(&received, PNG).unwrap();
+        let file = File::create(&staged).unwrap();
+        assert_eq!(reap_spool_files(state.path(), SystemTime::now()), 0);
+        assert!(received.exists() && staged.exists());
+
+        let next_start = after_spool_max_age();
+        file.set_modified(next_start - Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(reap_spool_files(state.path(), next_start), 1);
+        assert!(!received.exists() && staged.exists());
+    }
+
+    #[test]
+    fn reaping_ignores_symlinks_nonfiles_and_unrelated_names() {
+        let state = state_dir();
+        let unrelated = state.path().join(".receive-not-a-spool");
+        fs::write(&unrelated, PNG).unwrap();
+        let link = orphan_path(state.path(), RECEIVE_PREFIX, 1);
+        symlink(&unrelated, &link).unwrap();
+        let directory = orphan_path(state.path(), RECEIVE_PREFIX, 2);
+        fs::create_dir(&directory).unwrap();
+        let external = state_dir();
+        let outside = orphan_path(external.path(), STAGING_PREFIX, 3);
+        fs::write(&outside, PNG).unwrap();
+        symlink(external.path(), state.path().join(DIRECTORY)).unwrap();
+        assert_eq!(reap_spool_files(state.path(), after_spool_max_age()), 0);
+        assert_eq!(fs::read_link(&link).unwrap(), unrelated);
+        assert_eq!(fs::read(&unrelated).unwrap(), PNG);
+        assert_eq!(fs::read(&outside).unwrap(), PNG);
+        assert!(directory.is_dir());
+
+        let owned = orphan_path(state.path(), RECEIVE_PREFIX, 4);
+        fs::write(&owned, PNG).unwrap();
+        let dir = open(state.path(), DIR_FLAGS, Mode::empty()).unwrap();
+        assert_eq!(
+            reap_spool_dir(
+                &dir,
+                &[RECEIVE_PREFIX],
+                geteuid().as_raw() ^ 1,
+                after_spool_max_age()
+            ),
+            0
+        );
+        assert!(owned.is_file());
     }
 
     #[test]

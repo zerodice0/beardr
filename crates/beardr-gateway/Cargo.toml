@@ -20,7 +20,7 @@ httpdate = "1"
 ece = "2.3"
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["service", "tokio"] }
-nix = { version = "0.31", features = ["term", "fs", "user", "process", "ioctl", "hostname", "net"] }
+nix = { version = "0.31", features = ["term", "fs", "user", "process", "ioctl", "hostname", "net", "dir"] }
 openssl = { version = "0.10", optional = true }
 p256 = "0.13"
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }

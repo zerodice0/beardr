@@ -526,6 +526,10 @@ async fn run(config: Config) -> Result<()> {
         status.push_str(push::relay_http::ABSENT);
     }
     private_directory(&config.state)?;
+    let removed = image::reap_orphans(&config.state);
+    if removed > 0 {
+        eprintln!("image storage: removed {removed} stale temporary files");
+    }
     machines::reap_orphans(&config.state, "ssh".as_ref()).await?;
     let device_dir = config
         .devices
