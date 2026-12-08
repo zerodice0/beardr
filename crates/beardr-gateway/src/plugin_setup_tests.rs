@@ -25,6 +25,7 @@ fn phone_fixture(root: &Path) -> Config {
         plugin_state_dir: None,
         devices: root.join("devices.json"),
         serve: ServeAddressConfig {
+            explicit_socket: true,
             local: LocalApi(root.join("local.sock")),
             port: None,
         },
@@ -247,6 +248,7 @@ async fn auto_open_explains_unconfigured_routes_but_skips_the_current_route() {
     let dir = tempfile::tempdir().unwrap();
     let backend = dir.path().join("http.sock");
     let serve = ServeAddressConfig {
+        explicit_socket: true,
         local: LocalApi(dir.path().join("local.sock")),
         port: None,
     };

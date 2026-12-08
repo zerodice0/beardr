@@ -41,6 +41,10 @@ pub const TS_LOCAL: Issue = Issue::new(
     "tailscale_localapi_unavailable",
     "Start tailscaled and check the LocalAPI socket path and permissions.",
 );
+pub const TS_CLI: Issue = Issue::new(
+    "tailscale_cli_unavailable",
+    "Check the official Tailscale CLI and its `status --json` and `serve status --json` commands.",
+);
 pub const TS_LOGIN: Issue = Issue::new(
     "tailscale_logged_out",
     "Run tailscale up and finish signing in.",
@@ -482,6 +486,63 @@ pub(crate) async fn doctor_with(
         plugin::ServeAddressConfig::load(&get),
         CONFIG,
     );
+    if let Some(serve) = &serve {
+        if let Some(Some(cli)) = checks.report(
+            "tailscale_transport",
+            crate::serve_cli::Cli::select(serve),
+            TS_LOCAL,
+        ) {
+            writeln!(checks.output, "tailscale_mode: {}", crate::serve_cli::MODE).unwrap();
+            writeln!(
+                checks.output,
+                "tailscale_loopback: warning: {}",
+                crate::serve_cli::RISK
+            )
+            .unwrap();
+            let plan = checks.report(
+                "tailscale_cli",
+                async { cli.plan(state.as_deref().context(STATE)?, serve.port).await }.await,
+                TS_CLI,
+            );
+            if let Some(plan) = plan {
+                let configured = checks
+                    .report(
+                        "tailscale_serve",
+                        if plan.update.is_none() {
+                            Ok(())
+                        } else {
+                            Err(TS_ROUTE.into())
+                        },
+                        TS_ROUTE,
+                    )
+                    .is_some();
+                if configured {
+                    if let Some(line) = running.as_deref().and_then(|status| {
+                        status
+                            .lines()
+                            .find(|line| line.starts_with("Serve CLI: disabled"))
+                    }) {
+                        writeln!(checks.output, "{line}").unwrap();
+                    }
+                    checks.report(
+                        "tailscale_https_probe",
+                        async {
+                            ensure!(running.is_some(), GATEWAY);
+                            plugin::verify_serve_cli_url(
+                                &plan.endpoint,
+                                dist.as_deref().context(FRONTEND)?,
+                                &state.as_deref().context(STATE)?.join("ctl.sock"),
+                            )
+                            .await
+                        }
+                        .await,
+                        TS_VERIFY,
+                    );
+                }
+            }
+            return checks;
+        }
+    }
     let status = checks.report(
         "tailscale_localapi",
         async { plugin::tailscale_status(&serve.as_ref().context(TS_LOCAL)?.local).await }.await,

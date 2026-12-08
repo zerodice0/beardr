@@ -43,9 +43,13 @@ npm run dev
    Tailscale에 연결되지 않았거나 Serve 설정을 읽을 수 없으면 pane에 원인과 해결 방법이 표시됩니다. 새 Serve 경로가 필요하면 추가할 주소와 대상을 먼저 보여 줍니다. `yes`로 확인하기 전에는 설정을 바꾸지 않습니다.
 3. 휴대전화도 Tailscale에 연결한 뒤 PC에 표시된 QR을 스캔하세요. PC와 같은 Tailscale 계정의 기기도 기본적으로 페어링해야 합니다. QR을 스캔할 수 없다면 PC의 **beardr: Phone setup**에서 `code`를 입력해 6자리 코드를 발급받으세요.
 
+**macOS Standalone에서 Tailscale Serve 사용:** **Phone setup → 1) Tailscale Serve**를 선택하세요. 기본 LocalAPI Unix 소켓이 없고 `BEARDR_TAILSCALED_SOCKET`도 지정하지 않았다면, 게이트웨이는 PATH의 공식 `tailscale` CLI 또는 macOS 앱 번들의 CLI를 찾습니다. 기존 Unix 소켓에서 연결이나 권한 오류가 나면 CLI로 우회하지 않습니다. CLI 모드는 Serve에서 `127.0.0.1`의 전용 TCP 포트로 전달하며, 기존 매핑과 구별해 사용자가 확인한 포트만 추가합니다. Funnel은 지원하지 않습니다. 이 경로는 macOS Standalone 1.106.4의 CLI를 대상으로 하며, App Store 등 다른 배포판에서는 확인하지 않았습니다.
+
+같은 Mac의 다른 프로그램도 이 백엔드에 연결할 수 있습니다. 게이트웨이는 전달 헤더를 신원으로 쓰지 않으므로, 페어링 비밀이나 이 경로에서 발급한 기기 자격 증명 없이는 보호된 기능을 쓸 수 없습니다. 소유자 자동 인증도 적용되지 않습니다. 재시작할 때는 저장된 백엔드 포트만 사용합니다. 다른 프로그램이 그 포트를 점유하면 CLI 수신이 비활성화되며, Serve 매핑은 자동으로 지워지지 않습니다. `beardr-gateway status`로 확인하고, 다른 프로그램이 해당 포트에서 응답하는 동안에는 휴대전화로 그 주소에 접속하지 마세요.
+
 **기기 관리:** 호스트에서 `beardr-gateway devices list`로 기기를 확인하고 `beardr-gateway devices revoke <기기 ID>`로 해지할 수 있습니다. 페어링된 기기에 `beardr-gateway devices promote <기기 ID>`로 관리자 표시를 붙이면 그 기기의 웹 **설정 → 페어링된 기기**에서도 목록을 보고 해지할 수 있습니다. Tailscale 소유자 자동 인증만으로는 이 메뉴를 쓸 수 없습니다.
 
-**업데이트 안내:** 기존 설치에서도 Tailscale 소유자 자동 인증을 자동으로 유지하지 않습니다. 새 버전으로 게이트웨이를 시작하면 이전에 자동 인증만 사용하던 기기는 QR 또는 코드로 페어링해야 합니다. 기존 페어링은 유지됩니다. 예전 동작이 꼭 필요하다면 호스트 터미널에서 `beardr-gateway owner-auth enable`을 실행하고 위험을 읽은 뒤 `yes`를 입력하세요. 자동 인증이 허용되는 기기에서는 브라우저 외의 앱도 페어링 없이 셸에 접근할 수 있습니다. `beardr-gateway owner-auth status`로 확인하고 `beardr-gateway owner-auth disable`로 끌 수 있습니다. 변경은 재시작 없이 반영되며, 끄면 자동 인증으로 열린 연결만 끊습니다.
+**업데이트 안내:** 기존 설치에서도 Tailscale 소유자 자동 인증을 자동으로 유지하지 않습니다. 새 버전으로 게이트웨이를 시작하면 이전에 자동 인증만 사용하던 기기는 QR 또는 코드로 페어링해야 합니다. 기존 페어링은 유지됩니다. Unix 모드에서 예전 동작이 꼭 필요하다면 호스트 터미널에서 `beardr-gateway owner-auth enable`을 실행하고 위험을 읽은 뒤 `yes`를 입력하세요. 자동 인증이 허용되는 기기에서는 브라우저 외의 앱도 페어링 없이 셸에 접근할 수 있습니다. `beardr-gateway owner-auth status`로 확인하고 `beardr-gateway owner-auth disable`로 끌 수 있습니다. 변경은 재시작 없이 반영되며, 끄면 자동 인증으로 열린 연결만 끊습니다.
 
 ### Phone setup을 여는 방법
 

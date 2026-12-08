@@ -33,20 +33,23 @@
 | `machine_admin_required` | 공유 변경은 호스트에서 관리자 표시를 붙인 기기만 할 수 있습니다. `beardr-gateway devices promote <기기 ID>`를 실행하세요. |
 | `machine_target_changed` | SSH 대상 또는 이름 있는 세션이 승인된 값과 다릅니다. 현재 대상과 세션을 확인하고 공유를 다시 켜세요. |
 | `machine_share_confirmation_required` | 공유를 켜기 전 확인이 필요합니다. 경고를 확인하고 다시 켜세요. |
-| `tailscale_not_installed` | LocalAPI 소켓이 없고 PATH에 `tailscale`이나 `tailscaled` 실행 파일도 없습니다. Tailscale을 설치하고 `tailscaled`를 시작하세요. |
+| `tailscale_not_installed` | LocalAPI 소켓과 사용할 Tailscale 실행 파일을 찾지 못했습니다. Tailscale을 설치하고 `tailscaled`를 시작하세요. |
 | `tailscale_localapi_unavailable` | Tailscale LocalAPI에 연결하거나 상태를 읽을 수 없습니다. 데몬을 시작하고 LocalAPI 소켓 경로와 권한을 확인하세요. |
+| `tailscale_cli_unavailable` | CLI 모드에서 상태 또는 Serve 계획을 읽을 수 없습니다. 공식 `tailscale` CLI에서 `status --json`과 `serve status --json`이 성공하는지 확인하세요. |
 | `tailscale_logged_out` | Tailscale이 연결된 상태가 아닙니다. `tailscale up`을 실행하고 로그인을 마치세요. |
 | `tailscale_https_unavailable` | 이 노드에 쓸 수 있는 인증서 이름이 없습니다. Tailscale 관리 콘솔에서 MagicDNS와 HTTPS 인증서를 켜세요. |
 | `tailscale_serve_unreadable` | Serve 설정 또는 ETag를 읽을 수 없습니다. LocalAPI 접근 권한과 기존 Serve 설정을 확인하세요. |
-| `tailscale_serve_permission` | 현재 사용자로 Serve를 변경할 수 없습니다. 기존 경로가 HTTPS 확인에 통과하면 경고만 표시합니다. 새 경로가 필요하면 관리자에게 Unix 소켓을 대상으로 Serve를 설정할 권한을 요청하세요. |
+| `tailscale_serve_permission` | Unix LocalAPI 모드에서 현재 사용자로 Serve를 변경할 수 없습니다. 기존 경로가 HTTPS 확인에 통과하면 경고만 표시합니다. 새 경로가 필요하면 관리자에게 Unix 소켓을 대상으로 Serve를 설정할 권한을 요청하세요. |
 | `tailscale_serve_port_unavailable` | 지정 포트나 기본 후보가 이미 사용 중입니다. 기존 Serve 설정을 확인하거나 `BEARDR_HTTPS_PORT`에 빈 포트를 지정하세요. |
 | `tailscale_funnel_enabled` | 이 게이트웨이를 Funnel로 공개하는 설정이 있습니다. Funnel을 끄고 Tailscale 네트워크 내부에서만 접근할 수 있는 Serve를 사용하세요. |
-| `tailscale_serve_not_configured` | 이 게이트웨이 소켓을 가리키는 Serve 경로가 없습니다. PC의 herdr에서 **beardr: Phone setup**을 열어 경로를 설정하세요. |
+| `tailscale_serve_not_configured` | 이 게이트웨이의 Unix 소켓 또는 CLI 루프백 TCP 포트를 가리키는 Serve 경로가 없습니다. PC의 herdr에서 **beardr: Phone setup**을 열어 경로를 설정하세요. |
 | `tailscale_serve_changed` | 확인하는 동안 Serve 설정이 바뀌었습니다. 현재 설정을 다시 검토한 뒤 PC의 herdr에서 **beardr: Phone setup**을 다시 여세요. |
 | `tailscale_serve_apply_failed` | Tailscale이 Serve 변경을 적용하지 못했습니다. Serve 설정을 점검한 뒤 PC의 herdr에서 **beardr: Phone setup**을 다시 여세요. |
 | `tailscale_https_probe_failed` | 이 노드의 IP로 보낸 HTTPS 요청이 실패했거나, 응답이 실행 중인 게이트웨이에서 왔는지 확인하지 못했습니다. 출력에 표시된 원인에 따라 Tailscale 연결·접근 규칙, 인증서 또는 Serve 대상을 확인하세요. Tailscale을 사용자 공간 네트워킹(userspace-networking) 모드로 실행하면 호스트가 자기 Tailscale IP에 접속하지 못할 수 있습니다. 처음 설정할 때는 인증서 발급을 기다린 뒤 다시 시도하세요. |
 
 Serve 적용 뒤 HTTPS 확인만 실패했다면 QR이나 직접 입력 코드는 발급하지 않지만, Tailscale에 적용된 Serve 설정은 그대로 남습니다. 수정한 뒤 [PC의 herdr에서 **beardr: Phone setup**을 다시 열면](../README.md#phone-setup을-여는-방법) 기존 경로를 먼저 검사합니다. 추가한 리스너를 지우려면 `tailscale serve status`로 대상을 확인한 다음 해당 포트에만 `tailscale serve --https=<포트> off`를 실행하세요. 다른 리스너까지 지우는 `reset`은 실행하지 마세요.
+
+CLI 모드는 기존 Unix LocalAPI가 없을 때만 선택합니다. 명시한 소켓이나 기본 소켓에서 연결·인증 오류가 나면 소켓을 먼저 확인하세요. `status`에 `Serve CLI: disabled`와 `cannot bind 127.0.0.1:<포트>`가 표시되면 저장된 백엔드 포트를 다른 프로세스가 사용 중인지 확인하세요. 게이트웨이는 다른 포트를 고르거나 Serve 매핑을 수정하지 않습니다. 다른 프로그램이 그 포트에서 응답하는 동안에는 해당 HTTPS 주소에 접속하지 마세요.
 
 ## pane과 탭 닫기
 

@@ -72,6 +72,9 @@ pub(crate) fn default_app(dir: &Path, socket: PathBuf) -> Arc<App> {
         app_admission: Default::default(),
         lan_app_admission: Default::default(),
         proxy_app_admission: Default::default(),
+        serve_cli_app_admission: Default::default(),
+        serve_cli: Default::default(),
+        serve: crate::plugin::ServeAddressConfig::load(&|_| None).unwrap(),
         auth: Mutex::new(Auth::load(dir.join("devices.json")).unwrap()),
         lan: Default::default(),
         proxy: Default::default(),
@@ -119,6 +122,146 @@ fn proxy_test_router(app: Shared) -> Router {
             crate::proxy::Endpoint::parse(ORIGIN).unwrap(),
         ))
         .layer(axum::Extension(ConnectInfo(Ingress::Proxy)))
+}
+
+fn serve_cli_test_router(app: Shared) -> Router {
+    router(app)
+        .layer(Extension(crate::serve_cli::Setup {
+            origin: ORIGIN.into(),
+            backend: 1,
+        }))
+        .layer(Extension(ConnectInfo(Ingress::ServeCli)))
+}
+
+#[tokio::test]
+async fn serve_cli_ingress_ignores_forwarding_but_rejects_funnel_and_wrong_origin() {
+    let origin = "https://pc.tail.ts.net:10000";
+    let authority = "pc.tail.ts.net:10000";
+    let router = Router::new()
+        .route(
+            "/",
+            get(|req: IngressRequest| async move {
+                assert_eq!(req.ingress.path, PathKind::ServeCli);
+                assert_eq!(req.ingress.address, IpAddr::V4(Ipv4Addr::LOCALHOST));
+                assert!(req.same_origin());
+                assert!(!req.headers.keys().any(|key| {
+                    let key = key.as_str();
+                    key == "forwarded"
+                        || key.starts_with("x-forwarded-")
+                        || key.starts_with("tailscale-")
+                }));
+                StatusCode::NO_CONTENT
+            }),
+        )
+        .layer(middleware::from_fn(accept_ingress))
+        .layer(Extension(crate::serve_cli::Setup {
+            origin: origin.into(),
+            backend: 1,
+        }))
+        .layer(Extension(ConnectInfo(Ingress::ServeCli)));
+    for (uri, host, web_origin, extra, status) in [
+        ("/", authority, origin, "tailscale-user-login", 204),
+        ("/", authority, origin, "tailscale-funnel-request", 401),
+        ("/", HOST, origin, "tailscale-user-login", 403),
+        ("/", authority, ORIGIN, "tailscale-user-login", 403),
+        (
+            "https://pc.tail.ts.net:10000/",
+            authority,
+            origin,
+            "tailscale-user-login",
+            403,
+        ),
+    ] {
+        let request = Request::builder()
+            .uri(uri)
+            .header("host", host)
+            .header("origin", web_origin)
+            .header("forwarded", "for=192.0.2.1;proto=http")
+            .header("x-forwarded-host", "not-the-host.invalid")
+            .header(extra, "fixture")
+            .body(body())
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(request).await.unwrap().status(),
+            status
+        );
+    }
+    let duplicate = Request::builder()
+        .uri("/")
+        .header("host", authority)
+        .header("origin", origin)
+        .header("origin", origin)
+        .body(body())
+        .unwrap();
+    assert_eq!(router.oneshot(duplicate).await.unwrap().status(), 403);
+}
+
+#[tokio::test]
+async fn serve_cli_web_pairing_never_uses_whois_and_keeps_cookies_on_their_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(dir.path(), dir.path().join("herdr.sock"));
+    let cli = serve_cli_test_router(app.clone());
+    let proxy = proxy_test_router(app.clone());
+    let unix = tailscale_test_router(app.clone());
+    let session = |router: Router, cookie: &str| {
+        router.oneshot(
+            req("GET", "/api/session", OWNER)
+                .header("cookie", cookie)
+                .header("tailscale-user-login", "fixture")
+                .body(body())
+                .unwrap(),
+        )
+    };
+    assert!(app.owner_auth.enabled());
+    assert_eq!(session(cli.clone(), "").await.unwrap().status(), 401);
+    let now = Instant::now();
+    let (cli_qr, proxy_qr) = {
+        let mut auth = app.auth.lock().unwrap();
+        (
+            auth.issue_qr_for(PathKind::ServeCli, now, Some(ORIGIN.into())),
+            auth.issue_qr_for(PathKind::Proxy, now, Some(ORIGIN.into())),
+        )
+    };
+    let pair = |router: Router, qr: &str| {
+        router.oneshot(
+            req("POST", "/api/devices/pair", OWNER)
+                .header("origin", ORIGIN)
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"secret":qr}).to_string()))
+                .unwrap(),
+        )
+    };
+    assert_eq!(pair(cli.clone(), &proxy_qr).await.unwrap().status(), 401);
+    assert_eq!(pair(proxy.clone(), &cli_qr).await.unwrap().status(), 401);
+    let cookie = |response: Response| {
+        assert_eq!(response.status(), 204);
+        response.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    let cli_cookie = cookie(pair(cli.clone(), &cli_qr).await.unwrap());
+    let proxy_cookie = cookie(pair(proxy.clone(), &proxy_qr).await.unwrap());
+    assert_eq!(
+        session(cli.clone(), &cli_cookie).await.unwrap().status(),
+        200
+    );
+    assert_eq!(session(cli, &proxy_cookie).await.unwrap().status(), 401);
+    let check = |router: Router| {
+        router.oneshot(
+            req("GET", "/api/session", GUEST)
+                .header("cookie", &cli_cookie)
+                .body(body())
+                .unwrap(),
+        )
+    };
+    let local = fake_local(&app.local.0).await;
+    assert_eq!(check(proxy).await.unwrap().status(), 401);
+    assert_eq!(check(unix).await.unwrap().status(), 401);
+    local.abort();
 }
 
 fn req(method: &str, path: &str, ip: &str) -> axum::http::request::Builder {
@@ -3678,7 +3821,11 @@ mod signed_app {
                 .as_secs()
                 .checked_add_signed(created_delta)
                 .unwrap();
-            let params = format!("({});created={created};nonce=\"{nonce}\";keyid=\"{}\";alg=\"ecdsa-p256-sha256\";tag=\"beardr-app-{tag}-v1\"", components.join(" "), self.keyid);
+            let params = format!(
+                "({});created={created};nonce=\"{nonce}\";keyid=\"{}\";alg=\"ecdsa-p256-sha256\";tag=\"beardr-app-{tag}-v1\"",
+                components.join(" "),
+                self.keyid
+            );
             base.push_str(&format!("\"@signature-params\": {params}"));
             let signature: Signature = self.key.sign(base.as_bytes());
             headers.insert(
@@ -4340,6 +4487,129 @@ mod signed_app {
             204
         );
         rpc.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn serve_cli_app_tokens_require_their_own_path_and_signed_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path(), dir.path().join("herdr.sock"));
+        std::fs::write(dir.path().join("index.html"), "fixture").unwrap();
+        let cli = serve_cli_test_router(app.clone());
+        let proxy = proxy_test_router(app.clone());
+        let unix = tailscale_test_router(app.clone());
+        let mut client = Client::new();
+        let wrong = Client {
+            origin: "https://wrong.example.ts.net".into(),
+            ..Client::new()
+        };
+        let code = app.auth.lock().unwrap().issue_for(
+            PathKind::ServeCli,
+            Instant::now(),
+            Some(ORIGIN.into()),
+        );
+        assert_eq!(
+            cli.clone()
+                .oneshot(wrong.challenge(40))
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        let pair_nonce = nonce(&cli, &client, 41).await;
+        let payload = serde_json::to_vec(&json!({"code":code,"public_key":client.spki})).unwrap();
+        let request = client.request("POST", "/api/app/v1/pair", &payload, &pair_nonce, "pair");
+        let paired = json(
+            cli.clone().oneshot(request).await.unwrap(),
+            StatusCode::CREATED,
+        )
+        .await;
+        client.token = Some(paired["token"].as_str().unwrap().into());
+        assert_eq!(
+            proxy
+                .clone()
+                .oneshot(client.challenge(42))
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        let local = fake_local(&app.local.0).await;
+        assert_eq!(
+            unix.clone()
+                .oneshot(client.challenge(43))
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        let (proxy_client, _) = pair_proxy(&app, &proxy, 44).await;
+        assert_eq!(
+            cli.clone()
+                .oneshot(proxy_client.challenge(45))
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        let (unix_client, _) = pair_by_code(&app, &unix, 46).await;
+        assert_eq!(
+            cli.clone()
+                .oneshot(unix_client.challenge(48))
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        let lan = crate::lan::Endpoint {
+            address: "192.168.0.3:8443".parse().unwrap(),
+            spki: "a1".repeat(32),
+        };
+        let lan_routes = lan_router(app.clone(), &lan);
+        let mut lan_client = Client::new();
+        lan_client.at(&lan);
+        let code =
+            app.auth
+                .lock()
+                .unwrap()
+                .issue_for(PathKind::Lan, Instant::now(), Some(lan.origin()));
+        let pair_nonce = nonce(&lan_routes, &lan_client, 50).await;
+        let payload =
+            serde_json::to_vec(&json!({"code":code,"public_key":lan_client.spki})).unwrap();
+        let pair = lan_client.request("POST", "/api/app/v1/pair", &payload, &pair_nonce, "pair");
+        let paired = json(
+            lan_routes.clone().oneshot(pair).await.unwrap(),
+            StatusCode::CREATED,
+        )
+        .await;
+        lan_client.token = Some(paired["token"].as_str().unwrap().into());
+        lan_client.origin = ORIGIN.into();
+        lan_client.authority = None;
+        assert_eq!(
+            cli.clone()
+                .oneshot(lan_client.challenge(51))
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        let mut cli_on_lan = Client {
+            token: client.token.clone(),
+            ..Client::new()
+        };
+        cli_on_lan.at(&lan);
+        assert_eq!(
+            lan_routes
+                .oneshot(cli_on_lan.challenge(52))
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        local.abort();
+        let nonce = nonce(&cli, &client, 49).await;
+        let build = || client.request("GET", "/api/build", b"", &nonce, "http");
+        assert_eq!(cli.clone().oneshot(build()).await.unwrap().status(), 200);
+        assert_eq!(cli.oneshot(build()).await.unwrap().status(), 401);
     }
 
     #[tokio::test]

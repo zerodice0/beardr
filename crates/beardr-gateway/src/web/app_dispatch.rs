@@ -201,20 +201,28 @@ async fn signed(app: &App, req: Request, next: Next) -> Result<Response, Failure
             }
             binding
         }
-        PathKind::Proxy => {
-            let binding = Binding::Proxy {
-                origin: origin.clone(),
+        PathKind::Proxy | PathKind::ServeCli => {
+            let (binding, budget) = if path == PathKind::ServeCli {
+                (
+                    Binding::ServeCli {
+                        origin: origin.clone(),
+                    },
+                    &app.serve_cli_app_admission,
+                )
+            } else {
+                (
+                    Binding::Proxy {
+                        origin: origin.clone(),
+                    },
+                    &app.proxy_app_admission,
+                )
             };
             let device = app
                 .app_auth
                 .lock()
                 .unwrap()
                 .admission_device(&signed, &binding)?;
-            proxy_permit = Some(
-                app.proxy_app_admission
-                    .admit(device, None, now)
-                    .ok_or(Failure::Limited(1))?,
-            );
+            proxy_permit = Some(budget.admit(device, None, now).ok_or(Failure::Limited(1))?);
             binding
         }
     };

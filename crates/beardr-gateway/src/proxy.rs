@@ -198,8 +198,15 @@ impl Setup {
             authority.port_u16().unwrap_or(443),
             authority.host()
         )?;
-        writeln!(out, "    ssl_certificate /path/to/fullchain.pem;\n    ssl_certificate_key /path/to/privkey.pem;")?;
-        writeln!(out, "    location / {{\n        client_max_body_size 32m;\n        proxy_pass {};\n        proxy_http_version 1.1;\n        proxy_set_header Host $http_host;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection $beardr_connection;\n    }}\n}}", quoted(&nginx))?;
+        writeln!(
+            out,
+            "    ssl_certificate /path/to/fullchain.pem;\n    ssl_certificate_key /path/to/privkey.pem;"
+        )?;
+        writeln!(
+            out,
+            "    location / {{\n        client_max_body_size 32m;\n        proxy_pass {};\n        proxy_http_version 1.1;\n        proxy_set_header Host $http_host;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection $beardr_connection;\n    }}\n}}",
+            quoted(&nginx)
+        )?;
         writeln!(
             out,
             "The 32m limit matches the gateway's 32 MiB upload limit. Keep proxy_pass without a URI suffix. See docs/user-domain.ko.md for details."
@@ -239,7 +246,10 @@ impl Setup {
                 0o001
             };
             if mode & bit == 0 {
-                return Ok(Some(format!("proxy UID {uid} may not traverse {}. Use a protected BEARDR_STATE_DIR whose parent the proxy can traverse, or explicitly opt in to loopback TCP.", parent.display())));
+                return Ok(Some(format!(
+                    "proxy UID {uid} may not traverse {}. Use a protected BEARDR_STATE_DIR whose parent the proxy can traverse, or explicitly opt in to loopback TCP.",
+                    parent.display()
+                )));
             }
         }
         Ok(None)
@@ -420,6 +430,14 @@ pub(crate) async fn limit_pending_upgrades(
         return (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "1")]).into_response();
     };
     next.run(req).await
+}
+
+pub(crate) async fn serve_tcp(listener: TcpListener, stop: watch::Receiver<()>, router: Router) {
+    let router = router.layer(middleware::from_fn_with_state(
+        Arc::new(Semaphore::new(MAX_PENDING_UPGRADES)),
+        limit_pending_upgrades,
+    ));
+    serve(Listener(Socket::Tcp(listener)), stop, router).await;
 }
 
 async fn serve(listener: Listener, stop: watch::Receiver<()>, router: Router) {
@@ -617,8 +635,13 @@ impl Runtime {
         }
         setup.endpoint()?;
         // Do not tear down a healthy listener to replace its own address.
-        ensure!(self.active().is_none_or(|current| !matches!((&current.upstream, &setup.upstream), (Upstream::Unix { .. }, Upstream::Unix { .. }))
-            && current.upstream != setup.upstream), "disable the existing proxy listener before changing its origin or UID on the same upstream");
+        ensure!(
+            self.active().is_none_or(|current| !matches!(
+                (&current.upstream, &setup.upstream),
+                (Upstream::Unix { .. }, Upstream::Unix { .. })
+            ) && current.upstream != setup.upstream),
+            "disable the existing proxy listener before changing its origin or UID on the same upstream"
+        );
         if self.active().is_none() {
             self.shutdown();
         }

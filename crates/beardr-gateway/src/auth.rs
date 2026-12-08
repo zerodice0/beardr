@@ -47,6 +47,8 @@ struct Stored {
     node: Option<NodeIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     proxy_origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    serve_cli_origin: Option<String>,
     #[serde(default)]
     admin: bool,
 }
@@ -66,7 +68,15 @@ impl Stored {
         }
     }
     fn active(&self) -> bool {
-        (self.node.is_some() ^ self.proxy_origin.is_some())
+        [
+            self.node.is_some(),
+            self.proxy_origin.is_some(),
+            self.serve_cli_origin.is_some(),
+        ]
+        .into_iter()
+        .filter(|present| *present)
+        .count()
+            == 1
             && unix_time().saturating_sub(self.created_at) < COOKIE_AGE
     }
 }
@@ -132,12 +142,14 @@ pub enum PathKind {
     #[default]
     Tailscale,
     Proxy,
+    ServeCli,
     Lan,
 }
 
 pub enum WebBinding {
     Node(NodeIdentity),
     Proxy(String),
+    ServeCli(String),
 }
 
 #[derive(Default)]
@@ -153,6 +165,7 @@ pub struct Auth {
     devices: Vec<Stored>,
     tailscale: Pairing,
     proxy: Pairing,
+    serve_cli: Pairing,
     lan: Pairing,
     probes: HashMap<String, (Instant, String, PathKind)>,
 }
@@ -169,6 +182,7 @@ impl Auth {
             devices,
             tailscale: Pairing::default(),
             proxy: Pairing::default(),
+            serve_cli: Pairing::default(),
             lan: Pairing::default(),
             probes: HashMap::new(),
         })
@@ -179,6 +193,7 @@ impl Auth {
             PathKind::Tailscale => &self.tailscale,
             PathKind::Proxy => &self.proxy,
             PathKind::Lan => &self.lan,
+            PathKind::ServeCli => &self.serve_cli,
         }
     }
 
@@ -187,6 +202,7 @@ impl Auth {
             PathKind::Tailscale => &mut self.tailscale,
             PathKind::Proxy => &mut self.proxy,
             PathKind::Lan => &mut self.lan,
+            PathKind::ServeCli => &mut self.serve_cli,
         }
     }
 
@@ -236,7 +252,12 @@ impl Auth {
             return;
         }
         let hash = digest(secret);
-        for pairing in [&mut self.tailscale, &mut self.proxy, &mut self.lan] {
+        for pairing in [
+            &mut self.tailscale,
+            &mut self.proxy,
+            &mut self.lan,
+            &mut self.serve_cli,
+        ] {
             if pairing
                 .qr
                 .as_ref()
@@ -327,12 +348,13 @@ impl Auth {
         let path = match &binding {
             WebBinding::Node(_) => PathKind::Tailscale,
             WebBinding::Proxy(_) => PathKind::Proxy,
+            WebBinding::ServeCli(_) => PathKind::ServeCli,
         };
         self.pair_with(
             path,
             credential,
             origin,
-            path == PathKind::Proxy,
+            path != PathKind::Tailscale,
             now,
             |auth| auth.add_device(binding, label),
         )
@@ -369,7 +391,7 @@ impl Auth {
             }
             Credential::Code(ip, code) => {
                 // Don't count guesses before a code opens, even if a QR is available.
-                if matches!(path, PathKind::Proxy | PathKind::Lan)
+                if path != PathKind::Tailscale
                     && !self.pairing(path).pending.as_ref().is_some_and(|row| {
                         row.origin.as_deref() == Some(origin) && now < row.expires
                     })
@@ -434,9 +456,10 @@ impl Auth {
             .filter(|entry| entry.active())
             .cloned()
             .collect();
-        let (node, proxy_origin) = match binding {
-            WebBinding::Node(node) => (Some(node), None),
-            WebBinding::Proxy(origin) => (None, Some(origin)),
+        let (node, proxy_origin, serve_cli_origin) = match binding {
+            WebBinding::Node(node) => (Some(node), None, None),
+            WebBinding::Proxy(origin) => (None, Some(origin), None),
+            WebBinding::ServeCli(origin) => (None, None, Some(origin)),
         };
         devices.push(Stored {
             id: random_hex::<8>(),
@@ -449,6 +472,7 @@ impl Auth {
             hash: digest(&token),
             node,
             proxy_origin,
+            serve_cli_origin,
             admin: false,
         });
         self.save(&devices).map_err(|_| PairError::Storage)?;
@@ -462,6 +486,12 @@ impl Auth {
 
     pub fn check_proxy(&self, token: &str, origin: &str) -> Option<String> {
         self.check_bound(token, |entry| entry.proxy_origin.as_deref() == Some(origin))
+    }
+
+    pub fn check_serve_cli(&self, token: &str, origin: &str) -> Option<String> {
+        self.check_bound(token, |entry| {
+            entry.serve_cli_origin.as_deref() == Some(origin)
+        })
     }
 
     fn check_bound(&self, token: &str, bound: impl Fn(&Stored) -> bool) -> Option<String> {
@@ -615,7 +645,12 @@ mod tests {
         let origin = "https://example.test";
         let now = Instant::now();
         let ip = IpAddr::from([127, 0, 0, 1]);
-        let paths = [PathKind::Proxy, PathKind::Tailscale, PathKind::Lan];
+        let paths = [
+            PathKind::Proxy,
+            PathKind::Tailscale,
+            PathKind::Lan,
+            PathKind::ServeCli,
+        ];
         for blocked in paths {
             auth = Auth::load(auth.path.clone()).unwrap();
             auth.issue_for(blocked, now, Some(origin.into()));

@@ -12,6 +12,7 @@ mod plugin;
 mod proxy;
 mod pty;
 mod push;
+mod serve_cli;
 mod terminal;
 mod web;
 
@@ -89,7 +90,9 @@ impl Config {
         let values = match plugin::settings(settings_file.as_deref()) {
             Ok(values) => values,
             Err(err) if status_only => {
-                eprintln!("Warning: ignoring invalid beardr env while locating the control socket: {err:#}");
+                eprintln!(
+                    "Warning: ignoring invalid beardr env while locating the control socket: {err:#}"
+                );
                 Default::default()
             }
             Err(err) => return Err(err),
@@ -391,7 +394,7 @@ impl axum::serve::Listener for TrustedListener {
                 Ok((socket, addr))
                     if socket.peer_cred().is_ok_and(|cred| cred.uid() == self.uid) =>
                 {
-                    return (socket, addr)
+                    return (socket, addr);
                 }
                 Ok(_) => {}
                 Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
@@ -446,6 +449,8 @@ async fn control(listener: UnixListener, app: Arc<App>, status: String) {
                 response
             } else if let Some(response) = proxy::control(&app, &command) {
                 response
+            } else if let Some(response) = serve_cli::control(&app, &command) {
+                response
             } else {
                 match command.as_str() {
                     "status\n" => {
@@ -457,9 +462,13 @@ async fn control(listener: UnixListener, app: Arc<App>, status: String) {
                             String::new()
                         };
                         let machines = app.machines.status();
-                        format!("{status}\n{owner}{warning}\n{}", machines.trim_end())
-                            .trim_end()
-                            .to_owned()
+                        let serve_cli = app.serve_cli.lock().unwrap().status();
+                        format!(
+                            "{status}\n{owner}{warning}\nServe CLI: {serve_cli}\n{}",
+                            machines.trim_end()
+                        )
+                        .trim_end()
+                        .to_owned()
                     }
                     "stop\n" => "stopping".into(),
                     "probe\n" => app
@@ -568,6 +577,9 @@ async fn run(config: Config) -> Result<()> {
         app_admission: Default::default(),
         lan_app_admission: Default::default(),
         proxy_app_admission: Default::default(),
+        serve_cli_app_admission: Default::default(),
+        serve_cli: Default::default(),
+        serve: config.serve.clone(),
         auth: Mutex::new(auth),
         lan: Default::default(),
         proxy: Default::default(),
@@ -595,6 +607,7 @@ async fn run(config: Config) -> Result<()> {
     if let Err(error) = app.proxy.lock().unwrap().start(&app) {
         eprintln!("Warning: proxy listener did not start: {error:#}");
     }
+    app.serve_cli.lock().unwrap().restore(&app);
     lan::restore_at_start(&app).await;
     let ctl_task = tokio::spawn(control(ctl, app.clone(), status));
     let push_task = {
@@ -634,6 +647,7 @@ async fn run(config: Config) -> Result<()> {
     request_stop.send_replace(true);
     lan::shutdown(&app).await;
     app.proxy.lock().unwrap().shutdown();
+    app.serve_cli.lock().unwrap().shutdown();
     server.abort();
     ctl_task.abort();
     push_task.abort();
@@ -677,6 +691,7 @@ async fn ask_at(socket: &Path, command: &str) -> Result<String> {
             );
         } else if matches!(command, "status" | "proxy-status" | "proxy-disable")
             || command.starts_with("proxy-enable ")
+            || command.starts_with("serve-cli-enable ")
             || management
         {
             const STATUS_LIMIT: u64 = 8 * 1024 * 1024;

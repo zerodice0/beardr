@@ -115,9 +115,11 @@ pub fn state_override(get: &impl Fn(&str) -> Option<OsString>) -> Result<Option<
         .transpose()
 }
 
+#[derive(Clone)]
 pub struct ServeAddressConfig {
     pub local: LocalApi,
-    port: Option<u16>,
+    pub(crate) port: Option<u16>,
+    pub(crate) explicit_socket: bool,
 }
 
 impl ServeAddressConfig {
@@ -127,8 +129,10 @@ impl ServeAddressConfig {
         } else {
             "/run/tailscale/tailscaled.sock"
         };
+        let socket = get("BEARDR_TAILSCALED_SOCKET");
+        let explicit_socket = socket.is_some();
         let local = LocalApi(absolute(
-            get("BEARDR_TAILSCALED_SOCKET").unwrap_or_else(|| default_local.into()),
+            socket.unwrap_or_else(|| default_local.into()),
             "BEARDR_TAILSCALED_SOCKET",
         )?);
         let port = get("BEARDR_HTTPS_PORT")
@@ -141,7 +145,11 @@ impl ServeAddressConfig {
                 Ok(port)
             })
             .transpose()?;
-        Ok(Self { local, port })
+        Ok(Self {
+            local,
+            port,
+            explicit_socket,
+        })
     }
 }
 
@@ -639,7 +647,7 @@ fn backend_target(backend: &Path) -> Result<String> {
     Ok(format!("unix:{}", backend.to_str().context(STATE)?))
 }
 
-fn https_url(host: &str, port: u16) -> String {
+pub(crate) fn https_url(host: &str, port: u16) -> String {
     if port == 443 {
         format!("https://{host}")
     } else {
@@ -727,7 +735,7 @@ fn scan_ports(
     Ok((None, free))
 }
 
-fn plan_serve(
+pub(crate) fn plan_serve(
     cfg: Value,
     host: &str,
     explicit: Option<u16>,
@@ -770,6 +778,13 @@ fn has_current_https_route(cfg: &Value, target: &str) -> Result<bool> {
 }
 
 async fn should_auto_open(serve: &ServeAddressConfig, backend: &Path) -> Result<bool> {
+    if crate::serve_cli::Cli::select(serve)?.is_some() {
+        return Ok(lookup_listener(serve, backend)
+            .await
+            .ok()
+            .flatten()
+            .is_none());
+    }
     let target = backend_target(backend)?;
     // A configured route can still be recognized without status or certificates.
     // Otherwise open the wizard once so it can explain why setup is incomplete.
@@ -822,6 +837,11 @@ pub async fn configured_url(
 
 pub async fn lookup_listener(serve: &ServeAddressConfig, backend: &Path) -> Result<Option<String>> {
     tokio::time::timeout(ADDRESS_LOOKUP_TIMEOUT, async {
+        if let Some(cli) = crate::serve_cli::Cli::select(serve)? {
+            return cli
+                .configured(backend.parent().context(STATE)?, serve.port)
+                .await;
+        }
         let host = tailscale_host(&tailscale_status(&serve.local).await?)?;
         configured_url(serve, backend, &host).await
     })
@@ -902,12 +922,24 @@ pub struct ServePlan {
 }
 
 impl PhoneEndpoint {
+    pub(crate) fn from_status(host: String, port: u16, status: &Status) -> Self {
+        Self {
+            host,
+            port,
+            ips: status
+                .local
+                .as_ref()
+                .and_then(|node| node.ips.clone())
+                .unwrap_or_default(),
+        }
+    }
+
     fn url(&self) -> String {
         https_url(&self.host, self.port)
     }
 
     fn check_ips(&self) -> Result<()> {
-        ensure!(!self.ips.is_empty(), TS_VERIFY.with_fix("LocalAPI did not report any address for this node. Check that Tailscale is connected, then retry."));
+        ensure!(!self.ips.is_empty(), TS_VERIFY.with_fix("Tailscale did not report any address for this node. Check that Tailscale is connected, then retry."));
         Ok(())
     }
 
@@ -948,13 +980,8 @@ pub async fn serve_plan(
             Ok::<_, anyhow::Error>((value, etag.to_owned()))
         })
         .transpose()?;
-    let ips = status
-        .local
-        .as_ref()
-        .and_then(|node| node.ips.clone())
-        .unwrap_or_default();
     Ok(ServePlan {
-        endpoint: PhoneEndpoint { host, port, ips },
+        endpoint: PhoneEndpoint::from_status(host, port, status),
         update,
     })
 }
@@ -971,7 +998,15 @@ async fn verify_phone_url_with_client(
     attempts: usize,
 ) -> Result<()> {
     let client = endpoint.client(builder)?;
-    verify_https(&client, &endpoint.url(), dist, control, attempts, false).await
+    verify_https(
+        &client,
+        &endpoint.url(),
+        dist,
+        control,
+        attempts,
+        crate::auth::PathKind::Tailscale,
+    )
+    .await
 }
 
 pub async fn verify_proxy_url(origin: &str, dist: &Path, control: &Path) -> Result<()> {
@@ -982,7 +1017,32 @@ pub async fn verify_proxy_url(origin: &str, dist: &Path, control: &Path) -> Resu
         .timeout(Duration::from_secs(20))
         .build()
         .context(PROXY_VERIFY)?;
-    verify_https(&client, origin, dist, control, 3, true).await
+    verify_https(
+        &client,
+        origin,
+        dist,
+        control,
+        3,
+        crate::auth::PathKind::Proxy,
+    )
+    .await
+}
+
+pub(crate) async fn verify_serve_cli_url(
+    endpoint: &PhoneEndpoint,
+    dist: &Path,
+    control: &Path,
+) -> Result<()> {
+    let client = endpoint.client(reqwest::Client::builder())?;
+    verify_https(
+        &client,
+        &endpoint.url(),
+        dist,
+        control,
+        3,
+        crate::auth::PathKind::ServeCli,
+    )
+    .await
 }
 
 async fn verify_https(
@@ -991,8 +1051,9 @@ async fn verify_https(
     dist: &Path,
     control: &Path,
     attempts: usize,
-    proxy: bool,
+    path: crate::auth::PathKind,
 ) -> Result<()> {
+    use crate::auth::PathKind;
     use sha2::{Digest, Sha256};
 
     let index = tokio::fs::read(dist.join("index.html"))
@@ -1000,15 +1061,22 @@ async fn verify_https(
         .context(FRONTEND)?;
     let expected_id = hex::encode(Sha256::digest(&index));
     let url = format!("{origin}/api/build");
-    let issue = if proxy { PROXY_VERIFY } else { TS_VERIFY };
-    let command = if proxy { "proxy-probe" } else { "probe" };
+    let issue = if path == PathKind::Proxy {
+        PROXY_VERIFY
+    } else {
+        TS_VERIFY
+    };
+    let command = match path {
+        PathKind::Proxy => "proxy-probe".into(),
+        PathKind::ServeCli => format!("serve-cli-probe {origin}"),
+        _ => "probe".into(),
+    };
     for attempt in 0..attempts {
-        let challenge = crate::ask_at(control, command).await.context(GATEWAY)?;
+        let challenge = crate::ask_at(control, &command).await.context(GATEWAY)?;
         let (key, expected_nonce) = challenge.split_once(' ').filter(|(key, nonce)| {
             [*key, *nonce].into_iter().all(|part| part.len() == 32 && part.bytes().all(|byte| byte.is_ascii_hexdigit())) && key != nonce
         }).context(issue.with_fix("The gateway did not issue an HTTPS probe. Check for concurrent setup attempts or restart the gateway with this build."))?;
-        match request_probe_with_path(client, &url, key, &expected_id, expected_nonce, proxy).await
-        {
+        match request_probe_with_path(client, &url, key, &expected_id, expected_nonce, path).await {
             Ok(()) => return Ok(()),
             Err(error) if error.is::<RetryProbe>() && attempt + 1 < attempts => {
                 tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1036,8 +1104,9 @@ async fn request_probe_with_path(
     key: &str,
     id: &str,
     nonce: &str,
-    proxy: bool,
+    path: crate::auth::PathKind,
 ) -> Result<()> {
+    let proxy = path == crate::auth::PathKind::Proxy;
     let issue = if proxy { PROXY_VERIFY } else { TS_VERIFY };
     let timeout = || {
         if proxy {
@@ -1065,6 +1134,8 @@ async fn request_probe_with_path(
     if !status.is_success() {
         let issue = if proxy {
             issue
+        } else if path == crate::auth::PathKind::ServeCli {
+            TS_VERIFY.with_fix("Check that Serve maps this MagicDNS HTTPS origin to the saved 127.0.0.1 backend, without Funnel.")
         } else if matches!(status.as_u16(), 401 | 403) {
             TS_VERIFY.with_fix("The HTTPS request was refused. Check the tailnet access policy and Serve's forwarded identity.")
         } else {
@@ -1146,7 +1217,11 @@ pub async fn phone(
                 (None, Some(_), false, false) => PhonePath::Proxy,
                 (None, None, true, false) => PhonePath::Lan,
                 _ => {
-                    let answer = prompt(&mut input, &mut output, "Connection path: 1) Tailscale Serve  2) Same LAN (app only)  3) Custom domain (advanced)  [1/2/3, Enter cancels]: ")?;
+                    let answer = prompt(
+                        &mut input,
+                        &mut output,
+                        "Connection path: 1) Tailscale Serve  2) Same LAN (app only)  3) Custom domain (advanced)  [1/2/3, Enter cancels]: ",
+                    )?;
                     match answer.trim() {
                         "1" => PhonePath::Tailscale,
                         "2" => PhonePath::Lan,
@@ -1208,6 +1283,49 @@ async fn phone_with_io(
         }
     }
     let serve = &config.serve;
+    if let Some(cli) = crate::serve_cli::Cli::select(serve)? {
+        let plan = cli.plan(&config.state, serve.port).await?;
+        ensure!(config.dist.join("index.html").is_file(), FRONTEND);
+        plan.endpoint.check_ips()?;
+        if !confirm_serve_cli(&plan, setup_pane, input, output)? {
+            return Ok(());
+        }
+        start_gateway(config).await?;
+        let answer = ask(
+            config,
+            &format!("serve-cli-enable {}", plan.setup.payload()?),
+        )
+        .await?;
+        ensure!(answer == "ok", "Serve CLI listener did not start: {answer}");
+        if let Err(error) = cli.apply(&plan).await {
+            writeln!(
+                output,
+                "Serve CLI setup did not complete. Review `tailscale serve status` before retrying; beardr will not reset any mapping."
+            )?;
+            return Err(error);
+        }
+        writeln!(
+            output,
+            "Checking the HTTPS route. First certificate issuance can take up to a minute."
+        )?;
+        output.flush()?;
+        verify_serve_cli_url(&plan.endpoint, &config.dist, &config.control()).await?;
+        let url = &plan.setup.origin;
+        writeln!(
+            output,
+            "\nOpen {url} on a device connected to Tailscale. All devices must pair; owner auto-auth does not apply."
+        )?;
+        return show_pairing(
+            config,
+            manual_code,
+            setup_pane,
+            input,
+            output,
+            url,
+            "serve-cli-",
+        )
+        .await;
+    }
     let status = tailscale_status(&serve.local).await?;
     let host = tailscale_host(&status)?;
     check_https(&status, &host)?;
@@ -1249,12 +1367,58 @@ async fn phone_with_io(
     output.flush()?;
     if let Err(err) = verify(&plan.endpoint, &config.dist, &config.control()).await {
         if changed {
-            writeln!(output, "The new Serve listener is still configured at {url}. To remove only this listener, review `tailscale serve status` and use `tailscale serve --https={} off` for that port. Do not reset other listeners.", plan.endpoint.port)?;
+            writeln!(
+                output,
+                "The new Serve listener is still configured at {url}. To remove only this listener, review `tailscale serve status` and use `tailscale serve --https={} off` for that port. Do not reset other listeners.",
+                plan.endpoint.port
+            )?;
         }
         return Err(err);
     }
-    writeln!(output, "\nOpen {url} on a device connected to Tailscale. New devices need to pair unless you explicitly enabled Tailscale owner auto-auth.")?;
+    writeln!(
+        output,
+        "\nOpen {url} on a device connected to Tailscale. New devices need to pair unless you explicitly enabled Tailscale owner auto-auth."
+    )?;
     show_pairing(config, manual_code, setup_pane, input, output, &url, "").await
+}
+
+pub(crate) fn confirm_serve_cli(
+    plan: &crate::serve_cli::Plan,
+    setup_pane: bool,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> Result<bool> {
+    writeln!(
+        output,
+        "Tailscale Serve CLI mode: default LocalAPI socket is absent, and the official CLI was found."
+    )?;
+    writeln!(output, "{}", crate::serve_cli::RISK)?;
+    let url = &plan.setup.origin;
+    let target = plan.setup.target();
+    if plan.update.is_none() {
+        writeln!(
+            output,
+            "Reusing the tailnet-only HTTPS listener at {url} for beardr ({target})."
+        )?;
+        return Ok(true);
+    }
+    writeln!(
+        output,
+        "Add a tailnet-only HTTPS listener at {url} for beardr ({target})?"
+    )?;
+    let answer = prompt(
+        input,
+        output,
+        "Existing listeners will not be changed. Type yes to confirm: ",
+    )?;
+    if answer.trim() != "yes" {
+        writeln!(output, "No Serve settings changed.")?;
+        if setup_pane {
+            prompt(input, output, "Press Enter to close. ")?;
+        }
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 async fn phone_lan(
@@ -1379,7 +1543,11 @@ async fn phone_proxy(
                 return Ok(());
             }
             let setup = proxy::Setup::unix(proxy::Endpoint::parse(value.trim())?.origin);
-            writeln!(output, "Phone setup uses the gateway's user for the Unix socket. If the proxy runs as another user, cancel and run `beardr-gateway proxy enable {} --proxy-user <name|uid>` instead.", setup.origin)?;
+            writeln!(
+                output,
+                "Phone setup uses the gateway's user for the Unix socket. If the proxy runs as another user, cancel and run `beardr-gateway proxy enable {} --proxy-user <name|uid>` instead.",
+                setup.origin
+            )?;
             if !proxy::confirm(&config.state, &setup, input, output)? {
                 writeln!(output, "Proxy settings were not changed.")?;
                 prompt(input, output, "Press Enter to close. ")?;
@@ -1395,7 +1563,11 @@ async fn phone_proxy(
         proxy::status(config).await?.as_ref() == Some(&setup),
         PROXY_LISTENER
     );
-    writeln!(output, "Point your HTTPS reverse proxy at {} and preserve the public Host, request path and query. WebSocket upgrades must pass through.", setup.target(&config.state)?)?;
+    writeln!(
+        output,
+        "Point your HTTPS reverse proxy at {} and preserve the public Host, request path and query. WebSocket upgrades must pass through.",
+        setup.target(&config.state)?
+    )?;
     if let Some(message) = setup.access_warning(&config.state)? {
         writeln!(output, "Warning: {message}")?;
     }
@@ -1413,7 +1585,10 @@ async fn phone_proxy(
     writeln!(output, "Checking the HTTPS route at {}.", setup.origin)?;
     output.flush()?;
     if let Err(error) = verify_proxy_url(&setup.origin, &config.dist, &config.control()).await {
-        writeln!(output, "The proxy listener remains configured. To turn it off, run beardr-gateway proxy disable.")?;
+        writeln!(
+            output,
+            "The proxy listener remains configured. To turn it off, run beardr-gateway proxy disable."
+        )?;
         return Err(error);
     }
     writeln!(
@@ -1689,6 +1864,7 @@ mod tests {
             let socket = dir.path().join("local.sock");
             let listener = UnixListener::bind(&socket).unwrap();
             let serve = ServeAddressConfig {
+                explicit_socket: true,
                 local: LocalApi(socket.clone()),
                 port: Some(port),
             };
@@ -1708,6 +1884,7 @@ mod tests {
             assert_eq!(address.as_deref(), expected, "{state} on port {port}");
         }
         let missing = ServeAddressConfig {
+            explicit_socket: true,
             local: LocalApi(dir.path().join("missing.sock")),
             port: Some(443),
         };
@@ -1750,6 +1927,7 @@ mod tests {
             );
         let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
         let serve = ServeAddressConfig {
+            explicit_socket: true,
             local: LocalApi(socket),
             port: Some(443),
         };

@@ -112,6 +112,7 @@ pub enum Binding {
     Tailscale { origin: String, node: NodeIdentity },
     Lan { spki: String },
     Proxy { origin: String },
+    ServeCli { origin: String },
 }
 
 #[derive(Clone)]
@@ -126,7 +127,8 @@ impl Connection {
         match (&self.binding, &other.binding) {
             (Binding::Tailscale { node: a, .. }, Binding::Tailscale { node: b, .. }) => a == b,
             (Binding::Lan { .. }, Binding::Lan { .. }) => self.ip == other.ip,
-            (Binding::Proxy { .. }, Binding::Proxy { .. }) => true,
+            (Binding::Proxy { .. }, Binding::Proxy { .. })
+            | (Binding::ServeCli { .. }, Binding::ServeCli { .. }) => true,
             _ => false,
         }
     }
@@ -649,7 +651,7 @@ impl Apps {
 
     pub fn devices(&mut self) -> Vec<Value> {
         let _ = self.time();
-        self.records.iter().flatten().map(|row| json!({"id":row.id,"label":row.label,"createdAt":row.created_at,"admin":false,"kind":"app","lastUsedAt":row.observed.max(row.last_used_at),"path":match row.binding { Binding::Tailscale{..} => "tailscale", Binding::Lan{..} => "lan", Binding::Proxy{..} => "proxy" }})).collect()
+        self.records.iter().flatten().map(|row| json!({"id":row.id,"label":row.label,"createdAt":row.created_at,"admin":false,"kind":"app","lastUsedAt":row.observed.max(row.last_used_at),"path":match row.binding { Binding::Tailscale{..} | Binding::ServeCli{..} => "tailscale", Binding::Lan{..} => "lan", Binding::Proxy{..} => "proxy" }})).collect()
     }
 
     pub fn revoke(&mut self, id: &str) -> io::Result<bool> {

@@ -54,6 +54,9 @@ pub struct App {
     pub app_admission: IdentityLimit,
     pub lan_app_admission: LanAppAdmission,
     pub proxy_app_admission: AppAdmission<()>,
+    pub serve_cli_app_admission: AppAdmission<()>,
+    pub serve: crate::plugin::ServeAddressConfig,
+    pub serve_cli: Mutex<crate::serve_cli::Runtime>,
     pub auth: Mutex<Auth>,
     pub lan: Mutex<crate::lan::Runtime>,
     pub proxy: Mutex<crate::proxy::Runtime>,
@@ -115,6 +118,7 @@ pub(crate) enum Ingress {
     Tailscale,
     Lan,
     Proxy,
+    ServeCli,
 }
 
 #[derive(Clone)]
@@ -391,12 +395,14 @@ impl App {
         if request.ingress.path == PathKind::Lan {
             return Err(IdentityError::Unknown);
         }
-        if request.ingress.path == PathKind::Proxy {
+        if matches!(request.ingress.path, PathKind::Proxy | PathKind::ServeCli) {
             let access = request.device_token().and_then(|token| {
-                self.auth
-                    .lock()
-                    .unwrap()
-                    .check_proxy(token, &request.origin())
+                let auth = self.auth.lock().unwrap();
+                if request.ingress.path == PathKind::ServeCli {
+                    auth.check_serve_cli(token, &request.origin())
+                } else {
+                    auth.check_proxy(token, &request.origin())
+                }
             });
             return access
                 .map(|id| (None, Access::Device(id)))
@@ -678,6 +684,45 @@ async fn accept_ingress(mut req: axum::extract::Request, next: Next) -> Response
             req.extensions_mut().insert(ingress);
             next.run(req).await
         }
+        Some(ConnectInfo(Ingress::ServeCli)) => {
+            let Some(setup) = req.extensions().get::<crate::serve_cli::Setup>() else {
+                return rejection();
+            };
+            let headers = req.headers();
+            // The TCP listener is reachable by other local programs. Headers
+            // cannot prove that the connection came from Tailscale Serve.
+            if headers.contains_key("tailscale-funnel-request") {
+                return rejection();
+            }
+            if one(headers, "host") != Some(setup.authority())
+                || req.uri().scheme().is_some()
+                || req.uri().authority().is_some()
+                || (headers.contains_key(header::ORIGIN)
+                    && one(headers, "origin") != Some(setup.origin.as_str()))
+            {
+                return forbidden();
+            }
+            let ingress = RequestIngress {
+                path: PathKind::ServeCli,
+                address: Ipv4Addr::LOCALHOST.into(),
+                authority: setup.authority().to_owned(),
+            };
+            let ignored: Vec<_> = headers
+                .keys()
+                .filter(|name| {
+                    let name = name.as_str();
+                    name.starts_with("tailscale-")
+                        || name.starts_with("x-forwarded-")
+                        || name == "forwarded"
+                })
+                .cloned()
+                .collect();
+            for key in ignored {
+                req.headers_mut().remove(key);
+            }
+            req.extensions_mut().insert(ingress);
+            next.run(req).await
+        }
         Some(ConnectInfo(Ingress::Proxy)) => {
             let Some(proxy) = req.extensions().get::<crate::proxy::Endpoint>().cloned() else {
                 return rejection();
@@ -826,7 +871,9 @@ async fn pair(
     };
     let ip = request.ingress.address;
     let origin = request.origin();
-    let binding = if request.ingress.path == PathKind::Proxy {
+    let binding = if request.ingress.path == PathKind::ServeCli {
+        WebBinding::ServeCli(origin.clone())
+    } else if request.ingress.path == PathKind::Proxy {
         WebBinding::Proxy(origin.clone())
     } else {
         match app.lookup_peer(ip, None).await {
@@ -1179,10 +1226,10 @@ async fn push_subscribe(
         Ok(()) => {}
         Err(push::RegisterError::Inactive) => return unauth(),
         Err(push::RegisterError::Conflict) => {
-            return error(StatusCode::CONFLICT, "push_subscription_conflict")
+            return error(StatusCode::CONFLICT, "push_subscription_conflict");
         }
         Err(push::RegisterError::Unavailable) => {
-            return error(StatusCode::SERVICE_UNAVAILABLE, "push_unavailable")
+            return error(StatusCode::SERVICE_UNAVAILABLE, "push_unavailable");
         }
     }
 
@@ -1195,7 +1242,7 @@ async fn push_subscribe(
             push::Delivery::Sent => {}
             push::Delivery::Gone => return error(StatusCode::GONE, "push_subscription_gone"),
             push::Delivery::Missing => {
-                return error(StatusCode::NOT_FOUND, "push_subscription_missing")
+                return error(StatusCode::NOT_FOUND, "push_subscription_missing");
             }
             push::Delivery::Failed => return error(StatusCode::BAD_GATEWAY, "push_test_failed"),
         }
@@ -1431,7 +1478,10 @@ async fn build(
     Query(query): Query<BuildQuery>,
 ) -> Response {
     let path = request.ingress.path;
-    if path == PathKind::Proxy && query.probe.is_none() && signed.is_none() {
+    if matches!(path, PathKind::Proxy | PathKind::ServeCli)
+        && query.probe.is_none()
+        && signed.is_none()
+    {
         if let Err(err) = app.access(&request).await {
             return err.response();
         }
