@@ -19,7 +19,7 @@ await withGateway(evidence, async ({ origin, herdr }) => {
     for (const phone of [false, true]) {
       const name = phone ? 'phone-fold8' : 'desktop';
       const page = await browser.newPage({ ignoreHTTPSErrors: true, hasTouch: phone, isMobile: phone,
-        viewport: phone ? { width: 392, height: 867 } : { width: 1440, height: 900 } });
+        viewport: phone ? { width: 416, height: 658 } : { width: 1280, height: 800 }, deviceScaleFactor: phone ? 3 : 2 });
       try {
         const list = page.waitForResponse('**/api/panes');
         await page.goto(url);
@@ -64,6 +64,8 @@ await withGateway(evidence, async ({ origin, herdr }) => {
         assert.equal((await paneClosed).status(), 204);
         await page.locator('#pane-menu').click();
         await row(first.paneId).waitFor({ state: 'detached' });
+        const successor = panes.find(pane => pane.tab.id === first.tab.id && pane.paneId !== first.paneId)!;
+        await page.locator(`button[data-pane-id="${successor.paneId}"][aria-current="true"]`).waitFor();
         await row(second.paneId).press('Shift+F10');
         await sheet.getByRole('button', { name: /^탭 닫기/ }).click();
         const tabClosed = close();

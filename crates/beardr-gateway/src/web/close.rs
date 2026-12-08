@@ -296,3 +296,38 @@ pub(super) async fn handle(
         Err(err) => rpc_error(err),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn last_pane_or_tab_cannot_implicitly_close_worktree_siblings() {
+        let mut reply = json!({
+            "workspaces": [
+                {"workspace_id": "main", "worktree": {"repo_key": "repo", "is_linked_worktree": false}},
+                {"workspace_id": "linked", "worktree": {"repo_key": "repo", "is_linked_worktree": true}}
+            ],
+            "tabs": [{"workspace_id": "main", "tab_id": "tab"}],
+            "panes": [{"pane_id": "pane", "terminal_id": "terminal", "tab_id": "tab"}]
+        });
+        let targets = [
+            json!({"kind": "pane", "hostId": "local", "paneId": "pane", "terminalId": "terminal"}),
+            json!({"kind": "tab", "hostId": "local", "tabId": "tab", "terminalIds": ["terminal"]}),
+        ]
+        .map(|target| serde_json::from_value::<Target>(target).unwrap());
+        for target in &targets {
+            assert_eq!(
+                Snapshot::deserialize(&reply).unwrap().verify(target),
+                Err(Refusal::Group)
+            );
+        }
+        reply["workspaces"][1]["worktree"]["is_linked_worktree"] = json!(false);
+        for target in &targets {
+            assert!(Snapshot::deserialize(&reply)
+                .unwrap()
+                .verify(target)
+                .is_ok());
+        }
+    }
+}
