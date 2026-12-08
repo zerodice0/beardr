@@ -6,13 +6,26 @@ import type { ResolvedKey } from './keys.ts';
 const cells: readonly (Direction | DpadCorner | 'enter')[] = ['nw', 'up', 'ne', 'left', 'enter', 'right', 'sw', 'down', 'se'];
 const isDirection = (value: string): value is Direction => Object.hasOwn(directions, value);
 
-export function bindDpad(panel: HTMLElement, options: {
+export function bindDpad(panel: HTMLElement, actions: HTMLElement, options: {
   enabled: () => boolean;
   resolve: (item: SendableEntry) => ResolvedKey;
   press: (key: ResolvedKey) => void | Promise<void>;
 }) {
   let trigger: HTMLButtonElement | undefined;
   let keys: ReturnType<typeof bindKeyGesture>[] = [];
+
+  const stage = panel.parentElement!;
+  function position() {
+    if (panel.hidden || !trigger) return;
+    const stageBox = stage.getBoundingClientRect();
+    const button = trigger.getBoundingClientRect();
+    const centerFromRight = stageBox.right - button.left - button.width / 2;
+    const width = panel.offsetWidth;
+    panel.style.right = `${Math.max(0, Math.min(stageBox.width - width, centerFromRight - width / 2))}px`;
+  }
+  const observer = new ResizeObserver(position);
+  observer.observe(stage);
+  observer.observe(actions);
 
   function configure(corners: DpadCorners) {
     keys.forEach(cancel => cancel());
@@ -89,6 +102,7 @@ export function bindDpad(panel: HTMLElement, options: {
           if (!panel.hidden) close(true);
           else {
             panel.hidden = false;
+            position();
             button.setAttribute('aria-expanded', 'true');
             if (fromKeyboard) panel.querySelector<HTMLButtonElement>('[data-cell="up"]')?.focus({ preventScroll: true });
           }

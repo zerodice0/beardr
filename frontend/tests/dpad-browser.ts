@@ -7,7 +7,7 @@ import { closeSettings, openSettings } from './sidebar-browser.ts';
 const evidence = fileURLToPath(new URL('../../spike/output/dpad-web/', import.meta.url));
 export async function checkDpad(page: Page) {
   const key = (name: string) => page.locator('#keybar').getByRole('button', { name, exact: true });
-  const pad = key('방향키');
+  const pad = page.locator('#dpad-action').getByRole('button', { name: '방향키', exact: true });
   const overlay = page.locator('#direction-pad');
   const logical = () => page.evaluate(() => window.demoInputs.flatMap(input => input.kind === 'logical' ? input.keys : []));
   const awaitDirection = (from: number, value: string) => page.waitForFunction(({ from, value }) =>
@@ -19,7 +19,12 @@ export async function checkDpad(page: Page) {
     assert.equal(await overlay.isVisible(), expected);
   };
   await mkdir(evidence, { recursive: true });
-  await pad.scrollIntoViewIfNeeded();
+  assert.equal(await key('방향키').count(), 0);
+  const padBox = await pad.boundingBox();
+  const attachment = page.locator('#attach-image');
+  const attachmentBox = await attachment.boundingBox();
+  assert.ok(padBox && attachmentBox && Math.abs(padBox.x + padBox.width - attachmentBox.x) < 1);
+  assert.equal(await attachment.isEnabled(), true);
   await expanded(false);
   await page.screenshot({ path: `${evidence}closed-390x844.png` });
   await pad.tap();
@@ -35,6 +40,8 @@ export async function checkDpad(page: Page) {
   const panelBox = await overlay.boundingBox();
   assert.ok(panelBox);
   assert.deepEqual([panelBox.width, panelBox.height], [140, 140]);
+  assert.ok(Math.abs(panelBox.x + panelBox.width / 2 - padBox.x - padBox.width / 2) < 1);
+  assert.ok(panelBox.y + panelBox.height < padBox.y);
   assert.ok(await overlay.getByRole('button').evaluateAll(buttons => buttons.every(button => {
     const box = button.getBoundingClientRect();
     return box.width === 44 && box.height === 44;
@@ -89,13 +96,12 @@ export async function checkDpad(page: Page) {
     await hold('Backspace', 'backspace', true);
     await hold('Enter', 'enter', false);
     await pad.tap();
+    await page.getByRole('button', { name: '다음 키 보기' }).tap();
     const scrollBefore = await readScroll();
+    assert.ok(scrollBefore > 0);
     const beforeDrag = (await logical()).length;
     await touch('touchStart', x, y);
     try {
-      // The trigger is at the right edge of the strip. A rightward finger
-      // movement would bring earlier keys into view if native panning won.
-      assert.ok(scrollBefore > 0);
       await touch('touchMove', x + 50, y);
       await page.locator('.dpad-hint').filter({ hasText: '→' }).waitFor();
       assert.equal((await logical())[beforeDrag], 'right');
@@ -149,6 +155,7 @@ export async function checkDpad(page: Page) {
       await overlay.waitFor({ state: 'hidden', timeout: 3000 });
       await toggle.dispatchEvent('click', { detail: 1 });
       assert.equal(await toggle.getAttribute('aria-expanded'), 'false', 'A compatibility click must not toggle again');
+    assert.equal(await pad.isVisible(), false);
     } finally {
       await trace.evaluate(state => state.controller.abort());
       await trace.dispose();
@@ -171,6 +178,12 @@ export async function checkDpad(page: Page) {
   const special = dialog.getByRole('combobox', { name: '특수키' });
   const add = dialog.getByRole('button', { name: '키 추가', exact: true });
   const remove = dialog.getByRole('button', { name: '✥ 삭제', exact: true });
+  const fixed = dialog.locator('li').filter({ has: page.getByRole('button', { name: '✥ 삭제', exact: true }) });
+  assert.match(await fixed.locator('code').textContent() ?? '', /첨부 버튼 왼쪽에 고정/);
+  assert.equal(await fixed.locator('[data-action="up"], [data-action="down"]').count(), 0);
+  await dialog.getByRole('button', { name: '^C 위로', exact: true }).click();
+  assert.deepEqual(await dialog.locator('#editor-items input').evaluateAll(fields =>
+    fields.map(field => (field as HTMLInputElement).value)), ['^C', 'Esc', '줄바꿈', 'Ctrl', 'Alt', 'Shift', '✥']);
   assert.equal(await special.locator('optgroup[label="이동"] option[value="dpad"]').textContent(), '십자키');
   const settings = dialog.getByRole('group', { name: '십자키', exact: true });
   const corner = settings.getByRole('combobox', { name: '오른쪽 아래', exact: true });
@@ -203,6 +216,12 @@ export async function checkDpad(page: Page) {
   assert.equal(await remove.count(), 1);
   await remove.click();
   assert.equal(await remove.count(), 0);
+  await dialog.getByRole('button', { name: '닫기', exact: true }).click();
+  await closeSettings(page);
+  assert.equal(await pad.count(), 0);
+  await openSettings(page);
+  await page.getByRole('button', { name: '키 바 편집', exact: true }).click();
+  await special.selectOption('dpad');
   await add.click();
   assert.equal(await remove.count(), 1);
   await dialog.getByRole('button', { name: '닫기', exact: true }).click();

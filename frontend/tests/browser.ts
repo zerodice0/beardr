@@ -26,7 +26,7 @@ async function ready(page: Page) {
   await page.waitForFunction(() => document.querySelector('#dimensions')?.textContent?.includes('×'));
 }
 function key(page: Page, name: string) { return page.locator('#keybar').getByRole('button', { name, exact: true }); }
-const piPresetLabels = ['Esc', '^C', '줄바꿈', 'Ctrl', 'Alt', 'Shift', '✥'];
+const piPresetLabels = ['Esc', '^C', '줄바꿈', 'Ctrl', 'Alt', 'Shift'];
 const piStorage = 'beardr.keybar.v1:pi';
 const customizedPiBar = JSON.stringify([
   ...defaultEntries('pi'),
@@ -128,7 +128,7 @@ async function checkPaneRefresh(page: Page, origin: string) {
 
 // Use the same application with a recording FakeTransport; the production
 // entry does not expose a global or add test events to the application.
-function recordDemoInput(page: Page, delayBindings = false) {
+function recordDemoInput(page: Page, delayBindings = false, allowAttachment = false) {
   return page.route('**/src/bootstrap.ts', route => route.fulfill({ contentType: 'application/javascript', body: `
     import { FakeTransport } from '/src/fake-transport.ts';
     import { start, showStartupError } from '/src/main.ts';
@@ -139,6 +139,10 @@ function recordDemoInput(page: Page, delayBindings = false) {
       window.demoInputs.push(input);
       if (window.holdDemoSend) await window.holdDemoSend;
     });
+    if (${allowAttachment}) {
+      const attach = transport.attach.bind(transport);
+      transport.attach = (...args) => Object.assign(attach(...args), { attachImage: async () => ({ usedFallback: false }) });
+    }
     if (${delayBindings}) {
       const pending = new Promise(resolve => { window.finishDemoBindings = resolve; });
       const read = transport.readKeybindings.bind(transport);
@@ -201,7 +205,7 @@ async function checkMobileIme(page: Page) {
     await page.waitForFunction(() => document.getElementById('keybar')!.scrollLeft > 20);
     assert.deepEqual(await logical(), beforeSwipe, 'A horizontal swipe over a key must scroll without sending it');
 
-    const pad = key(page, '방향키');
+    const pad = page.locator('#dpad-action').getByRole('button', { name: '방향키', exact: true });
     await pad.tap();
     const arrow = page.locator('#direction-pad').getByRole('button', { name: '위', exact: true });
     const box = await arrow.boundingBox();
@@ -381,6 +385,10 @@ try {
     assert.equal(await desktop.locator('.key-actions > #attach-image + #image-picker').count(), 1);
     assert.equal(await desktop.getByRole('button', { name: '키 바 편집', exact: true }).count(), 0);
     assert.equal(await desktop.locator('#open-keyboard').isVisible(), false);
+    assert.equal(await desktop.locator('#attach-image').isVisible(), false);
+    const fixedPad = await desktop.locator('#dpad-action button').boundingBox();
+    const collapse = await desktop.locator('#toggle-keybar').boundingBox();
+    assert.ok(fixedPad && collapse && Math.abs(fixedPad.x + fixedPad.width - collapse.x) < 1);
     // The grid size is not chrome: it appears mid-terminal only while the font size changes.
     const readout = desktop.locator('#grid-readout');
     assert.equal(await readout.evaluate(el => getComputedStyle(el).opacity), '0');
@@ -449,7 +457,7 @@ try {
     // A plain shell has no agent state; without a summary its name is what line 2 says.
     assert.deepEqual(await heading(), ['', 'beardr›개발', '', '셸']);
     await key(desktop, 'Ctrl').click();
-    const pad = key(desktop, '방향키');
+    const pad = desktop.locator('#dpad-action').getByRole('button', { name: '방향키', exact: true });
     await pad.focus();
     await desktop.keyboard.press('Space');
     const up = desktop.locator('#direction-pad').getByRole('button', { name: '위', exact: true });
@@ -653,7 +661,9 @@ try {
       return [width, height];
     }));
     assert.ok(sizes.every(([width, height]) => width >= 44 && height >= 44));
+    const fixedAtStart = await phone.locator('#dpad-action button').boundingBox();
     await reachLastKey(phone);
+    assert.deepEqual(await phone.locator('#dpad-action button').boundingBox(), fixedAtStart);
     const waitForNext = (disabled: boolean) => phone.waitForFunction(state =>
       document.querySelector('#next-keys')?.getAttribute('aria-disabled') === String(state), disabled);
     await waitForNext(true);
@@ -715,9 +725,15 @@ try {
     } finally { await imePhone.close(); }
     const dpadPhone = await browser.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 1, isMobile: true, hasTouch: true });
     try {
-      await recordDemoInput(dpadPhone, true);
+      await recordDemoInput(dpadPhone, true, true);
+      const preset = defaultEntries('pi');
+      const legacy = JSON.stringify([preset[0], preset.at(-1), ...preset.slice(1, -1)]);
+      await dpadPhone.addInitScript(([name, value]) => {
+        if (!localStorage.getItem(name)) localStorage.setItem(name, value);
+      }, [piStorage, legacy]);
       await dpadPhone.goto(origin);
       await ready(dpadPhone);
+      assert.equal(await dpadPhone.evaluate(name => localStorage.getItem(name), piStorage), legacy);
       await checkDpad(dpadPhone);
     } finally { await dpadPhone.close(); }
     await checkKeyboardOpen(browser, origin);

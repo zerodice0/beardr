@@ -409,7 +409,7 @@ await withGateway(evidence, async ({ origin, issueCode, issueQr, revokeQr, issue
         await latch.click();
         assert.equal(await latch.getAttribute('aria-pressed'), 'true');
         await checkCompositionOrder('한', async () => {
-          const pad = owner.locator('#keybar').getByRole('button', { name: '방향키', exact: true });
+          const pad = owner.locator('#dpad-action').getByRole('button', { name: '방향키', exact: true });
           await pad.click();
           await owner.locator('#direction-pad').getByRole('button', { name: '왼쪽', exact: true }).click();
           await pad.click();
@@ -736,7 +736,7 @@ await withGateway(evidence, async ({ origin, issueCode, issueQr, revokeQr, issue
     }
     const beforeDpadOutput = deviceFrames.received.length;
     await runScrollFixture('beardr-dpad', 'DPAD_CAPTURE_READY');
-    const pad = mobile.locator('#keybar').getByRole('button', { name: '방향키', exact: true });
+    const pad = mobile.locator('#dpad-action').getByRole('button', { name: '방향키', exact: true });
     await pad.scrollIntoViewIfNeeded();
     const padBox = await pad.boundingBox();
     assert.ok(padBox);

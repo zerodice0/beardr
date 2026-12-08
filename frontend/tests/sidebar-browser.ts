@@ -201,6 +201,11 @@ export async function checkSidebar(browser: Browser, origin: string) {
     assert.equal(await choice.locator('.choice-summary svg').count(), 1);
     assert.equal(await choice.evaluate(el => getComputedStyle(el, '::before').content), '""');
     assert.equal(await other.evaluate(el => getComputedStyle(el, '::before').content), 'none');
+    for (const row of [choice, other]) {
+      assert.equal(await row.getAttribute('data-color'), null);
+      assert.equal(await row.evaluate(el => getComputedStyle(el, '::after').content), 'none');
+      assert.equal(await row.locator('.state-glyph').isVisible(), true);
+    }
     const box = (await choice.boundingBox())!;
     const glyph = (await choice.locator('.state-glyph').boundingBox())!;
     assert.ok(box.height >= 42);

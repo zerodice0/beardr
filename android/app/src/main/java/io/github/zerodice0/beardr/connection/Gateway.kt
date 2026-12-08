@@ -53,7 +53,7 @@ data class EmptyWorkspace(val id: String, val label: String)
 data class Pane(val host: String, val terminal: String, val label: String, val id: String,
     val selectable: Boolean = true, val machine: String = host, val workspace: String = "", val workspaceId: String = "",
     val tab: String = "", val tabId: String = "", val agent: String = "", val agentStatus: String = "",
-    val summary: String = "", val color: String = "", val project: String = "", val linkedWorktree: Boolean = false,
+    val summary: String = "", val project: String = "", val linkedWorktree: Boolean = false,
     val stateChange: Long = 0, val fullLabel: String = "", val cwdName: String = "", val hostStatus: String = "",
     val hostPlatform: String = "", val repoKey: String = "", val emptyParents: List<EmptyWorkspace> = emptyList())
 
@@ -311,7 +311,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                 workspace = workspace?.optString("label").orEmpty(), workspaceId = workspace?.optString("id").orEmpty(),
                 tab = tab?.optString("label").orEmpty(), tabId = tab?.optString("id").orEmpty(),
                 agent = item.optString("agent"), agentStatus = item.optString("agentStatus"),
-                summary = item.optString("summary"), color = item.optString("color"),
+                summary = item.optString("summary"),
                 project = workspace?.optString("repoName").orEmpty(),
                 linkedWorktree = worktree?.optBoolean("isLinkedWorktree") == true,
                 stateChange = item.optLong("stateChangeSeq"), fullLabel = item.optString("fullLabel"),

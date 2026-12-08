@@ -38,6 +38,7 @@ private const val DEAD_ZONE_DP = 16f
 private val TouchSize = 48.dp
 private val CellSize = 44.dp
 private val CellGap = 4.dp
+internal val DpadOverlaySize = CellSize * 3 + CellGap * 2
 
 internal enum class DpadDirection(val chord: String, val symbol: String, val label: String, val column: Int, val row: Int) {
     UP("up", "↑", "위", 1, 0),
@@ -116,7 +117,7 @@ internal fun DpadBackHandler(open: Boolean, close: () -> Unit) {
 
 @Composable
 internal fun DpadOverlay(corners: Map<DpadCorner, String?>, send: (String) -> Unit) {
-    Box(Modifier.size(CellSize * 3 + CellGap * 2)) {
+    Box(Modifier.size(DpadOverlaySize)) {
         DpadDirection.entries.forEach { direction ->
             DpadCell(direction.column, direction.row, direction.chord, direction.symbol, direction.label, send)
         }
