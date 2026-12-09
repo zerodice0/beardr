@@ -9,7 +9,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use crate::host::Herdr;
+use crate::host::{Herdr, Pane};
 
 use super::*;
 
@@ -386,9 +386,7 @@ async fn waiting_deadline(notifications: &Notifications, pane: &str, state: Stat
 fn remote_polling_reports_changes_but_not_first_snapshot_or_repeat() {
     let notifications = Notifications::default();
     let mut statuses = RemoteStatuses::default();
-    let list = |status| {
-        [json!({"paneId":"w1:p1", "terminalId":"t1", "label":"원격", "agentStatus":status})]
-    };
+    let list = |status| [team_pane(Some("codex"), status, None)];
     statuses.update(&notifications, "ssh:remote", &list("done"));
     statuses.update(&notifications, "ssh:remote", &list("working"));
     statuses.update(&notifications, "ssh:remote", &list("done"));
@@ -396,4 +394,473 @@ fn remote_polling_reports_changes_but_not_first_snapshot_or_repeat() {
     let due = notifications.take_due(Instant::now() + Duration::from_secs(60), 4);
     assert_eq!(due.len(), 1);
     assert_eq!(due[0].tag, "ssh:remote/w1:p1");
+}
+
+fn team_pane(agent: Option<&str>, status: &str, team: Option<&str>) -> Pane {
+    serde_json::from_value(team_pane_json(agent, status, team)).unwrap()
+}
+
+fn team_pane_json(agent: Option<&str>, status: &str, team: Option<&str>) -> Value {
+    let mut pane = json!({
+        "pane_id":"w1:p1", "terminal_id":"t1", "workspace_id":"w1", "tab_id":"w1:t1",
+        "label":"팀", "agent":agent, "agent_status":status,
+    });
+    if let Some(team) = team {
+        pane["tokens"] = json!({"team_state":team});
+    }
+    pane
+}
+
+#[test]
+fn remote_team_polling_waits_and_completes_once_on_done_removal_or_agent_change() {
+    for (raw, agent, team, token_ends_first) in [
+        ("idle", Some("pi"), Some("done"), false),
+        ("idle", Some("pi"), Some("done"), true),
+        ("idle", Some("pi"), None, false),
+        ("idle", Some("codex"), Some("waiting"), false),
+        ("idle", None, Some("waiting"), false),
+        ("done", Some("pi"), Some("done"), false),
+        ("done", Some("pi"), None, false),
+        ("done", Some("codex"), Some("waiting"), false),
+    ] {
+        let notifications = Notifications::default();
+        let mut statuses = RemoteStatuses::default();
+        let mut update = |agent, status, team| {
+            statuses.update(
+                &notifications,
+                "ssh:remote",
+                &[team_pane(agent, status, team)],
+            );
+        };
+        let due = || notifications.take_due(Instant::now() + Duration::from_secs(60), 10);
+        update(Some("pi"), "working", Some("working"));
+        update(Some("pi"), raw, Some("working"));
+        update(Some("pi"), raw, Some("waiting"));
+        assert!(due().is_empty());
+        update(Some("pi"), "working", Some("waiting"));
+        update(Some("pi"), raw, Some("waiting"));
+        assert!(due().is_empty());
+        if token_ends_first {
+            update(agent, "working", team);
+            assert!(due().is_empty());
+        }
+        update(agent, raw, team);
+        update(agent, raw, team);
+        let completion = due();
+        assert_eq!(completion.len(), 1);
+        assert_eq!(completion[0].body, "작업이 끝났습니다");
+        assert_eq!(completion[0].tag, "ssh:remote/w1:p1");
+        assert!(due().is_empty());
+    }
+}
+
+#[test]
+fn remote_ordinary_panes_still_require_raw_done_and_team_blocked_still_notifies() {
+    for (agent, team) in [
+        (Some("pi"), None),
+        (Some("claude"), Some("waiting")),
+        (Some("codex"), Some("working")),
+        (None, Some("waiting")),
+    ] {
+        let notifications = Notifications::default();
+        let mut statuses = RemoteStatuses::default();
+        for status in ["working", "idle"] {
+            statuses.update(
+                &notifications,
+                "ssh:remote",
+                &[team_pane(agent, status, team)],
+            );
+        }
+        let due = || notifications.take_due(Instant::now() + Duration::from_secs(60), 10);
+        assert!(due().is_empty());
+        statuses.update(
+            &notifications,
+            "ssh:remote",
+            &[team_pane(agent, "done", team)],
+        );
+        assert_eq!(due()[0].body, "작업이 끝났습니다");
+    }
+
+    let notifications = Notifications::default();
+    let mut statuses = RemoteStatuses::default();
+    for (status, token) in [("idle", "waiting"), ("blocked", "needs-you")] {
+        statuses.update(
+            &notifications,
+            "ssh:remote",
+            &[team_pane(Some("pi"), status, Some(token))],
+        );
+    }
+    assert_eq!(
+        notifications.take_due(Instant::now() + Duration::from_secs(10), 10)[0].body,
+        "입력을 기다립니다"
+    );
+}
+
+#[test]
+fn team_question_defers_completion_in_either_event_order() {
+    for raw in ["idle", "done"] {
+        for token_first in [false, true] {
+            for more_members in [false, true] {
+                let notifications = Notifications::default();
+                let mut statuses = RemoteStatuses::default();
+                let mut update = |status, token| {
+                    statuses.update(
+                        &notifications,
+                        "ssh:remote",
+                        &[team_pane(Some("pi"), status, Some(token))],
+                    );
+                };
+                let due = || {
+                    notifications
+                        .take_due(Instant::now() + Duration::from_secs(60), 10)
+                        .into_iter()
+                        .map(|payload| payload.body)
+                        .collect::<Vec<_>>()
+                };
+                update(raw, "waiting");
+                assert!(due().is_empty());
+                if token_first {
+                    update(raw, "needs-you");
+                    assert!(due().is_empty(), "{raw}: question token without blocked");
+                    update("blocked", "needs-you");
+                    assert_eq!(due(), ["입력을 기다립니다"]);
+                } else {
+                    update("blocked", "waiting");
+                    assert_eq!(due(), ["입력을 기다립니다"]);
+                    update("blocked", "needs-you");
+                    assert!(due().is_empty(), "{raw}: duplicate after blocked");
+                }
+                if more_members {
+                    update("blocked", "working");
+                    update("working", "working");
+                    update(raw, "waiting");
+                    assert!(due().is_empty(), "{raw}: a member is still running");
+                } else if token_first {
+                    update("blocked", "done");
+                    assert!(due().is_empty(), "{raw}: herdr is still blocked");
+                } else {
+                    update(raw, "needs-you");
+                    assert!(due().is_empty(), "{raw}: question token is still active");
+                }
+                update(raw, "done");
+                update(raw, "done");
+                assert_eq!(due(), ["작업이 끝났습니다"]);
+                assert!(due().is_empty());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn local_team_watch_uses_status_events_and_metadata_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("herdr.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let herdr = Herdr {
+        socket,
+        binary: "herdr".into(),
+        label: "local".into(),
+        remote: None,
+        tab_focus: Default::default(),
+    };
+    let notifications = Arc::new(Notifications::default());
+    let watcher = tokio::spawn({
+        let notifications = Arc::clone(&notifications);
+        async move { watch_local(&herdr, &notifications).await }
+    });
+    timeout(Duration::from_secs(5), async {
+        let baseline = json!({"id":"beardr","result":{"panes":[
+            team_pane_json(Some("pi"), "working", Some("working")),
+            {"pane_id":"w1:p2", "terminal_id":"t2", "workspace_id":"w1", "tab_id":"w1:t1",
+             "agent":"codex", "agent_status":"idle"},
+        ]}});
+        write_event(
+            &mut watch_rpc(&listener, "pane.list").await.0,
+            baseline.clone(),
+        )
+        .await;
+        let (mut stream, request) = watch_rpc(&listener, "events.subscribe").await;
+        assert!(request["params"]["subscriptions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"type":"pane.updated"})));
+        write_event(
+            &mut stream,
+            json!({"id":"beardr-push","result":{"type":"subscription_started"}}),
+        )
+        .await;
+        write_event(&mut watch_rpc(&listener, "pane.list").await.0, baseline).await;
+        let event = |status| {
+            json!({"event":"pane.agent_status_changed","data":{
+                "pane_id":"w1:p1","agent":"pi","agent_status":status,
+            }})
+        };
+        let metadata = |status, team| {
+            json!({"event":"pane_updated","data":{
+                "pane":team_pane_json(Some("pi"), status, Some(team)),
+            }})
+        };
+        for update in [
+            event("idle"),
+            metadata("idle", "waiting"),
+            event("working"),
+            event("done"),
+            metadata("done", "waiting"),
+        ] {
+            write_event(&mut stream, update).await;
+        }
+        // An event on the other pane confirms that the watcher processed the preceding events.
+        write_event(
+            &mut stream,
+            json!({"event":"pane.agent_status_changed","data":{
+                "pane_id":"w1:p2","agent":"codex","agent_status":"blocked",
+            }}),
+        )
+        .await;
+        waiting_deadline(&notifications, "w1:p2", State::Blocked).await;
+        let due =
+            |seconds| notifications.take_due(Instant::now() + Duration::from_secs(seconds), 10);
+        let before_done = due(60);
+        assert_eq!(before_done.len(), 1);
+        assert_eq!(before_done[0].tag, "local/w1:p2");
+        for update in [metadata("done", "done"), metadata("done", "done")] {
+            write_event(&mut stream, update).await;
+        }
+        waiting_deadline(&notifications, "w1:p1", State::Done).await;
+        let completion = due(60);
+        assert_eq!(completion.len(), 1);
+        assert_eq!(completion[0].body, "작업이 끝났습니다");
+        for update in [
+            metadata("idle", "waiting"),
+            event("blocked"),
+            metadata("blocked", "needs-you"),
+        ] {
+            write_event(&mut stream, update).await;
+        }
+        waiting_deadline(&notifications, "w1:p1", State::Blocked).await;
+        let blocked = due(60);
+        assert_eq!(blocked.len(), 1);
+        assert_eq!(blocked[0].body, "입력을 기다립니다");
+        for update in [
+            metadata("blocked", "working"),
+            event("working"),
+            metadata("working", "waiting"),
+            event("done"),
+            metadata("done", "done"),
+        ] {
+            write_event(&mut stream, update).await;
+        }
+        waiting_deadline(&notifications, "w1:p1", State::Done).await;
+        let completion = due(60);
+        assert_eq!(completion.len(), 1);
+        assert_eq!(completion[0].body, "작업이 끝났습니다");
+    })
+    .await
+    .unwrap();
+    watcher.abort();
+    assert!(watcher.await.unwrap_err().is_cancelled());
+}
+
+async fn accept_team_generation(listener: &UnixListener, panes: Vec<Value>) -> UnixStream {
+    let reply = json!({"id":"beardr","result":{"panes":panes}});
+    let (mut first, _) = watch_rpc(listener, "pane.list").await;
+    write_event(&mut first, reply.clone()).await;
+    let (mut stream, _) = watch_rpc(listener, "events.subscribe").await;
+    write_event(
+        &mut stream,
+        json!({"id":"beardr-push","result":{"type":"subscription_started"}}),
+    )
+    .await;
+    let (mut latest, _) = watch_rpc(listener, "pane.list").await;
+    write_event(&mut latest, reply).await;
+    stream
+}
+
+#[tokio::test]
+async fn local_team_completion_survives_pane_creation_closure_and_move() {
+    for (raw, reason) in ["idle", "done"]
+        .into_iter()
+        .flat_map(|raw| ["pane_created", "pane_closed", "pane_moved"].map(|reason| (raw, reason)))
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("herdr.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let herdr = Herdr {
+            socket,
+            binary: "herdr".into(),
+            label: "local".into(),
+            remote: None,
+            tab_focus: Default::default(),
+        };
+        let notifications = Arc::new(Notifications::default());
+        let watcher = tokio::spawn({
+            let notifications = Arc::clone(&notifications);
+            async move { watch_local(&herdr, &notifications).await }
+        });
+        timeout(Duration::from_secs(5), async {
+            let mut initial = vec![team_pane_json(Some("pi"), raw, Some("waiting"))];
+            let other =
+                json!({"pane_id":"w1:p2","terminal_id":"t2","workspace_id":"w1","tab_id":"w1:t1"});
+            if reason == "pane_closed" {
+                initial.push(other.clone());
+            }
+            let mut first = accept_team_generation(&listener, initial).await;
+            let mut current = team_pane_json(Some("pi"), "working", None);
+            if reason != "pane_closed" {
+                // The token has already disappeared, but the main pane has not finished its turn.
+                write_event(
+                    &mut first,
+                    json!({"event":"pane_updated","data":{"pane":current}}),
+                )
+                .await;
+            }
+            let data = match reason {
+                "pane_created" => json!({"pane":other}),
+                "pane_closed" => {
+                    // No status event arrives; the next snapshot is the first sign of completion.
+                    current = team_pane_json(Some("pi"), raw, Some("done"));
+                    json!({"pane_id":"w1:p2"})
+                }
+                "pane_moved" => {
+                    current["pane_id"] = json!("w2:p1");
+                    current["workspace_id"] = json!("w2");
+                    current["tab_id"] = json!("w2:t1");
+                    json!({"previous_pane_id":"w1:p1","pane":current})
+                }
+                _ => unreachable!(),
+            };
+            write_event(&mut first, json!({"event":reason,"data":data})).await;
+            let mut next_panes = vec![current.clone()];
+            if reason == "pane_created" {
+                next_panes.push(other);
+            }
+            let mut second = accept_team_generation(&listener, next_panes).await;
+            let pane_id = current["pane_id"].as_str().unwrap();
+            if reason != "pane_closed" {
+                write_event(
+                    &mut second,
+                    json!({"event":"pane.agent_status_changed","data":{
+                        "pane_id":pane_id,"agent":"pi","agent_status":raw,
+                    }}),
+                )
+                .await;
+            }
+            waiting_deadline(&notifications, pane_id, State::Done).await;
+            let completion = notifications.take_due(Instant::now() + Duration::from_secs(60), 10);
+            assert_eq!(completion.len(), 1, "{reason}");
+            assert_eq!(completion[0].tag, format!("local/{pane_id}"));
+        })
+        .await
+        .unwrap_or_else(|err| panic!("{reason}: {err}"));
+        watcher.abort();
+        assert!(watcher.await.unwrap_err().is_cancelled());
+    }
+}
+
+#[test]
+fn team_completion_waits_through_two_member_results_in_either_event_order() {
+    for raw in ["idle", "done"] {
+        for token_first in [false, true] {
+            let notifications = Notifications::default();
+            let mut statuses = RemoteStatuses::default();
+            let mut settle = |previous: (&str, &str), next_status, next_token| {
+                let changes = if token_first {
+                    [(previous.0, next_token), (next_status, next_token)]
+                } else {
+                    [(next_status, previous.1), (next_status, next_token)]
+                };
+                for (status, token) in changes {
+                    statuses.update(
+                        &notifications,
+                        "ssh:remote",
+                        &[team_pane(Some("pi"), status, Some(token))],
+                    );
+                }
+            };
+            let due = || notifications.take_due(Instant::now() + Duration::from_secs(60), 10);
+            settle(("working", "working"), "working", "working");
+            // Main turn settles while both members are running.
+            settle(("working", "working"), raw, "waiting");
+            assert!(
+                due().is_empty(),
+                "{raw}, token_first={token_first}, two members"
+            );
+            // First result wakes the main turn, but the second member is still running.
+            settle((raw, "waiting"), "working", "working");
+            settle(("working", "working"), raw, "waiting");
+            assert!(
+                due().is_empty(),
+                "{raw}, token_first={token_first}, one member"
+            );
+            settle((raw, "waiting"), "working", "working");
+            settle(("working", "working"), raw, "done");
+            settle((raw, "done"), raw, "done");
+            let completion = due();
+            assert_eq!(completion.len(), 1, "{raw}, token_first={token_first}");
+            assert_eq!(completion[0].body, "작업이 끝났습니다");
+            assert!(due().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn local_waiting_snapshot_recovers_after_gateway_restart_and_handles_pane_loss() {
+    for (raw, outcome) in ["idle", "done"]
+        .into_iter()
+        .flat_map(|raw| ["team_done", "agent_lost", "pane_closed"].map(|outcome| (raw, outcome)))
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("herdr.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let spawn_gateway_watch = |notifications: Arc<Notifications>| {
+            let herdr = Herdr {
+                socket: socket.clone(),
+                binary: "herdr".into(),
+                label: "local".into(),
+                remote: None,
+                tab_focus: Default::default(),
+            };
+            tokio::spawn(async move { watch_local(&herdr, &notifications).await })
+        };
+        let old_notifications = Arc::new(Notifications::default());
+        let old_watcher = spawn_gateway_watch(Arc::clone(&old_notifications));
+        let baseline = vec![team_pane_json(Some("pi"), raw, Some("waiting"))];
+        let notifications = Arc::new(Notifications::default());
+        let due = || notifications.take_due(Instant::now() + Duration::from_secs(60), 10);
+        timeout(Duration::from_secs(5), async {
+            let old_stream = accept_team_generation(&listener, baseline.clone()).await;
+            old_watcher.abort();
+            assert!(old_watcher.await.unwrap_err().is_cancelled());
+            drop(old_stream);
+            assert!(old_notifications.take_due(Instant::now() + Duration::from_secs(60), 10).is_empty());
+
+            // A restarted gateway has neither the old watcher nor its notifications.
+            let watcher = spawn_gateway_watch(Arc::clone(&notifications));
+            let mut stream = accept_team_generation(&listener, baseline).await;
+            assert!(due().is_empty());
+            let terminal_ended = json!({"event":"pane.agent_status_changed","data":{
+                "pane_id":"w1:p1","agent":null,"agent_status":raw,
+            }});
+            if outcome == "pane_closed" {
+                write_event(&mut stream, json!({"event":"pane_closed","data":{"pane_id":"w1:p1"}})).await;
+                let _empty = accept_team_generation(&listener, vec![]).await;
+                assert!(due().is_empty());
+            } else {
+                let update = if outcome == "team_done" {
+                    json!({"event":"pane_updated","data":{"pane":team_pane_json(Some("pi"),raw,Some("done"))}})
+                } else {
+                    terminal_ended
+                };
+                write_event(&mut stream, update.clone()).await;
+                write_event(&mut stream, update).await;
+                waiting_deadline(&notifications, "w1:p1", State::Done).await;
+                let completion = due();
+                assert_eq!(completion.len(), 1, "{raw}, {outcome}");
+                assert_eq!(completion[0].body, "작업이 끝났습니다");
+                assert!(due().is_empty());
+            }
+            watcher.abort();
+            assert!(watcher.await.unwrap_err().is_cancelled());
+        }).await.unwrap_or_else(|err| panic!("{raw}, {outcome}: {err}"));
+    }
 }

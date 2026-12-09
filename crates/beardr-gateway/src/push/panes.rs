@@ -8,7 +8,7 @@ use tokio::{
     time::{sleep, timeout, Instant},
 };
 
-use crate::host::{connect_herdr_socket, Herdr, Pane};
+use crate::host::{connect_herdr_socket, Herdr, Pane, PaneActivity};
 
 use super::{Notifications, PaneKey, State, TerminalKey};
 
@@ -16,18 +16,55 @@ struct PaneState {
     terminal: String,
     title: String,
     status: State,
+    is_pi: bool,
+    active_team_token: bool,
+    team_pending: bool,
 }
 
 impl PaneState {
+    fn new(pane: &Pane) -> Self {
+        let activity = pane.activity();
+        let status = State::parse(activity.effective());
+        Self {
+            terminal: pane.terminal_id.clone(),
+            title: pane.notification_title(),
+            status,
+            is_pi: activity.is_pi,
+            active_team_token: activity.active_team_token,
+            team_pending: matches!(status, State::Working | State::Blocked)
+                && activity.has_active_team(),
+        }
+    }
+
+    fn update(&mut self, notifications: &Notifications, machine: &str, pane: &Pane) {
+        self.title = pane.notification_title();
+        self.transition(notifications, machine, &pane.pane_id, pane.activity());
+    }
+
     fn transition(
         &mut self,
         notifications: &Notifications,
         machine: &str,
         pane: &str,
-        status: State,
+        activity: PaneActivity<'_>,
     ) {
+        let was_team_pending = self.team_pending;
+        self.is_pi = activity.is_pi;
+        self.active_team_token = activity.active_team_token;
+        let effective = activity.effective();
+        let status = State::parse(effective);
+        // Keep the team's completion pending through a question or a token-first finish.
+        self.team_pending = matches!(status, State::Working | State::Blocked)
+            && (was_team_pending || activity.has_active_team());
         if self.status != status {
             self.status = status;
+            // Only a pending team counts as completion on idle.
+            // Ordinary idle panes still need herdr's explicit done state.
+            let notification = if was_team_pending && effective == Some("idle") {
+                State::Done
+            } else {
+                status
+            };
             notifications.transition(
                 PaneKey {
                     machine: machine.into(),
@@ -38,7 +75,7 @@ impl PaneState {
                     terminal: self.terminal.clone(),
                 },
                 self.title.clone(),
-                status,
+                notification,
                 Instant::now(),
             );
         }
@@ -49,35 +86,23 @@ impl PaneState {
 pub struct RemoteStatuses(HashMap<String, PaneState>);
 
 impl RemoteStatuses {
-    pub fn update(&mut self, notifications: &Notifications, machine: &str, panes: &[Value]) {
+    pub fn update(&mut self, notifications: &Notifications, machine: &str, panes: &[Pane]) {
         let mut current = HashMap::new();
         for pane in panes {
-            let (Some(id), Some(terminal), Some(title)) = (
-                pane["paneId"].as_str(),
-                pane["terminalId"].as_str(),
-                pane["label"].as_str(),
-            ) else {
-                continue;
-            };
-            let status = State::parse(pane["agentStatus"].as_str());
+            let id = &pane.pane_id;
             let state = match self.0.remove(id) {
-                Some(mut prior) if prior.terminal == terminal => {
-                    prior.title = title.into();
-                    prior.transition(notifications, machine, id, status);
+                Some(mut prior) if prior.terminal == pane.terminal_id => {
+                    prior.update(notifications, machine, pane);
                     prior
                 }
                 old => {
                     if old.is_some() {
                         notifications.clear_blocked(machine, Some(id));
                     }
-                    PaneState {
-                        terminal: terminal.into(),
-                        title: title.into(),
-                        status,
-                    }
+                    PaneState::new(pane)
                 }
             };
-            current.insert(id.into(), state);
+            current.insert(id.clone(), state);
         }
         for id in self.0.keys() {
             notifications.clear_blocked(machine, Some(id));
@@ -161,27 +186,24 @@ fn reconcile_local(
 ) {
     let mut fresh = HashMap::new();
     for pane in list {
-        let title = pane.notification_title();
-        let status = State::parse(pane.status());
         let prior = last_known.remove(&pane.pane_id);
         let state = match prior {
-            Some(mut prior) if recovering && prior.terminal == pane.terminal_id => {
-                prior.title = title;
-                prior.transition(notifications, LOCAL, &pane.pane_id, status);
+            Some(mut prior)
+                if (recovering || prior.team_pending) && prior.terminal == pane.terminal_id =>
+            {
+                // Keep the team's pending completion across subscription rebuilds.
+                prior.update(notifications, LOCAL, &pane);
                 prior
             }
             old => {
+                let state = PaneState::new(&pane);
                 if old.is_some_and(|old| {
-                    old.terminal != pane.terminal_id
-                        || (old.status == State::Blocked && status != State::Blocked)
+                    old.terminal != state.terminal
+                        || (old.status == State::Blocked && state.status != State::Blocked)
                 }) {
                     notifications.clear_blocked(LOCAL, Some(&pane.pane_id));
                 }
-                PaneState {
-                    terminal: pane.terminal_id,
-                    title,
-                    status,
-                }
+                state
             }
         };
         fresh.insert(pane.pane_id, state);
@@ -227,12 +249,14 @@ async fn watch_generation(
             Some("pane.agent_status_changed") => {
                 if let Some(id) = data["pane_id"].as_str() {
                     if let Some(pane) = panes.get_mut(id) {
-                        pane.transition(
-                            notifications,
-                            LOCAL,
-                            id,
-                            State::parse(data["agent_status"].as_str()),
-                        );
+                        let activity = PaneActivity {
+                            status: data["agent_status"].as_str(),
+                            is_pi: data
+                                .get("agent")
+                                .map_or(pane.is_pi, |agent| agent.as_str() == Some("pi")),
+                            active_team_token: pane.active_team_token,
+                        };
+                        pane.transition(notifications, LOCAL, id, activity);
                     }
                 }
             }
@@ -247,7 +271,20 @@ async fn watch_generation(
             Some("pane_updated") => {
                 if let Ok(pane) = serde_json::from_value::<Pane>(data["pane"].clone()) {
                     if let Some(existing) = panes.get_mut(&pane.pane_id) {
-                        existing.title = pane.notification_title();
+                        if existing.terminal == pane.terminal_id {
+                            let activity = pane.activity();
+                            if activity.has_active_team()
+                                || (existing.is_pi && existing.active_team_token)
+                                || existing.team_pending
+                            {
+                                existing.update(notifications, LOCAL, &pane);
+                            } else {
+                                // Ordinary panes keep using their status-change subscription.
+                                existing.title = pane.notification_title();
+                                existing.is_pi = activity.is_pi;
+                                existing.active_team_token = activity.active_team_token;
+                            }
+                        }
                     }
                 }
             }
@@ -256,6 +293,21 @@ async fn watch_generation(
                 if let Some(id) = data[if moved { "previous_pane_id" } else { "pane_id" }].as_str()
                 {
                     notifications.clear_blocked(LOCAL, Some(id));
+                    if moved {
+                        let destination = data["pane"]["pane_id"]
+                            .as_str()
+                            .zip(data["pane"]["terminal_id"].as_str());
+                        if let Some((new_id, terminal)) = destination {
+                            if new_id != id
+                                && panes.get(id).is_some_and(|pane| {
+                                    pane.team_pending && pane.terminal == terminal
+                                })
+                            {
+                                let prior = panes.remove(id).unwrap();
+                                panes.insert(new_id.into(), prior);
+                            }
+                        }
+                    }
                 }
                 if event["event"] != "pane_exited" {
                     return Ok(());

@@ -1345,7 +1345,7 @@ async fn generation(
                 match panes {
                     // An in-flight poll may have read the list just before the close.
                     Ok(_) if cache.close_revision != revision => continue,
-                    Ok(panes) => {
+                    Ok((panes, display)) => {
                         failures = 0;
                         cache.state = None;
                         cache.stale = false;
@@ -1356,7 +1356,7 @@ async fn generation(
                                 .as_secs(),
                         );
                         statuses.update(&entry.notifications, &host, &panes);
-                        cache.panes = panes;
+                        cache.panes = display;
                         cache.platform = Some(platform);
                         cache.herdr = Some(herdr.clone());
                         cache.retire = Some(retire.clone());

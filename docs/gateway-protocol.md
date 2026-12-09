@@ -123,6 +123,10 @@ Serve·Proxy·LAN의 `PUT`, `GET`, `DELETE /api/app/v1/push-registration`에는 
 | `GET /api/ws` | 인증 및 Origin 검사를 통과하면 WebSocket으로 업그레이드한다. 한 연결은 한 번의 attach를 맡는다. |
 | `GET /api/graphics` | 인증 및 Origin 검사를 통과하면 로컬 또는 허용된 저장 머신 pane의 별도 그래픽 WebSocket으로 업그레이드한다. |
 
+로컬과 원격 pane 모두 `agent`가 `pi`이고 herdr 상태가 `idle` 또는 `done`일 때 `team_state`가 `working`, `waiting`, `needs-you` 중 하나이면 pane의 `agentStatus`를 `working`으로 내려준다. 그 밖에는 herdr 상태를 그대로 쓴다. `blocked`는 바뀌지 않으며, 워크스페이스 상태에는 이 규칙을 적용하지 않는다. herdr의 `PaneInfo.tokens`에는 토큰을 보고한 `source`가 없다. 따라서 pi-team이 아닌 다른 출처에서 같은 이름과 값을 쓰면 그 pi pane의 완료 알림도 보류될 수 있다.
+
+웹과 Android 푸시도 같은 상태를 기준으로 판단한다. 팀을 기다리는 pi가 턴을 끝내거나 다시 시작해도 유효 상태가 `working`인 동안에는 완료 알림을 예약하지 않는다. 팀 토큰이 `done`으로 바뀌거나 삭제되거나 pane의 에이전트가 pi가 아니게 되어 유효 상태가 `idle` 또는 `done`으로 돌아가면 완료 알림을 한 번 예약한다. `needs-you`가 herdr의 `blocked`보다 먼저 도착해도 완료 알림을 예약하지 않는다. herdr가 `blocked`를 보고하면 도착 순서와 관계없이 기존대로 입력 필요 알림을 예약한다. 질문을 해결한 뒤에는 팀 작업이 끝나야 완료 알림을 예약한다. 팀 토큰이 없는 pane의 기존 알림 조건은 그대로다.
+
 ### pane과 탭 닫기
 
 `POST /api/close`는 터미널에 attach하지 않고 herdr의 pane이나 탭을 닫는다. `/api/session`의 `capabilities`에 `pane-close`가 있을 때만 닫기 UI를 표시하고 요청을 보낸다. 성공하면 204(본문 없음)를 반환한다.

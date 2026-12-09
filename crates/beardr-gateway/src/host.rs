@@ -296,8 +296,36 @@ impl Pane {
             })
     }
 
-    pub fn status(&self) -> Option<&str> {
-        self.agent_status.as_deref()
+    pub fn activity(&self) -> PaneActivity<'_> {
+        PaneActivity {
+            status: self.agent_status.as_deref(),
+            is_pi: self.agent.as_deref() == Some("pi"),
+            active_team_token: matches!(
+                self.tokens.get("team_state").and_then(Value::as_str),
+                Some("working" | "waiting" | "needs-you")
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct PaneActivity<'a> {
+    pub status: Option<&'a str>,
+    pub is_pi: bool,
+    pub active_team_token: bool,
+}
+
+impl<'a> PaneActivity<'a> {
+    pub fn has_active_team(self) -> bool {
+        self.is_pi && self.active_team_token
+    }
+
+    pub fn effective(self) -> Option<&'a str> {
+        if matches!(self.status, Some("idle" | "done")) && self.has_active_team() {
+            Some("working")
+        } else {
+            self.status
+        }
     }
 }
 
@@ -507,7 +535,7 @@ impl Herdr {
         }
     }
 
-    pub async fn remote_list(&self, host: &str) -> Result<Vec<Value>, MachineError> {
+    pub async fn remote_list(&self, host: &str) -> Result<(Vec<Pane>, Vec<Value>), MachineError> {
         let mut reply = self
             .rpc("session.snapshot", json!({}))
             .await
@@ -522,17 +550,19 @@ impl Herdr {
         if !machines::supported(snapshot) {
             return Err(MachineError::Incompatible);
         }
-        let panes = serde_json::from_value(snapshot["panes"].take())
+        let panes: Vec<Pane> = serde_json::from_value(snapshot["panes"].take())
             .map_err(|_| MachineError::Incompatible)?;
-        self.project_list(
-            panes,
-            &snapshot["workspaces"],
-            &snapshot["tabs"],
-            &snapshot["agents"],
-            host,
-            self.remote.as_ref().unwrap().platform,
-        )
-        .map_err(|_| MachineError::Incompatible)
+        let display = self
+            .project_list(
+                &panes,
+                &snapshot["workspaces"],
+                &snapshot["tabs"],
+                &snapshot["agents"],
+                host,
+                self.remote.as_ref().unwrap().platform,
+            )
+            .map_err(|_| MachineError::Incompatible)?;
+        Ok((panes, display))
     }
 
     pub async fn list(&self) -> Result<Value> {
@@ -549,7 +579,7 @@ impl Herdr {
             }
         )?;
         Ok(Value::Array(self.project_list(
-            panes,
+            &panes,
             &workspaces["workspaces"],
             &tabs["tabs"],
             &agents["agents"],
@@ -560,7 +590,7 @@ impl Herdr {
 
     fn project_list(
         &self,
-        panes: Vec<Pane>,
+        panes: &[Pane],
         workspaces: &Value,
         tabs: &Value,
         agents: &Value,
@@ -647,7 +677,7 @@ fn named(list: &HashMap<&str, &Value>, id: &str) -> Value {
 }
 
 fn project_list(
-    panes: Vec<Pane>,
+    panes: &[Pane],
     workspaces: &Value,
     tabs: &Value,
     agents: &Value,
@@ -714,7 +744,7 @@ fn project_list(
     let tabs = index(tabs, "tab_id")?;
     let agents = index(agents, "pane_id").unwrap_or_default();
     Ok(panes
-        .into_iter()
+        .iter()
         .map(|pane| {
             // An explicit rename wins, then the reported or terminal title, then the agent display name.
             let label = pane.notification_title();
@@ -745,7 +775,7 @@ fn project_list(
                     }
                 }
             }
-            let status = agent_status(pane.agent_status.as_deref());
+            let status = agent_status(pane.activity().effective());
             if let Some(status) = status {
                 item["agentStatus"] = json!(status);
             } else if item.get("agentName").is_none() {
@@ -957,7 +987,7 @@ mod tests {
             {"pane_id":"w2:p2","terminal_id":"t4","agent_status":"unknown","state_change_seq":9007199254740992u64}
         ]);
         let list = project_list(
-            panes,
+            &panes,
             &workspaces,
             &tabs,
             &agents,
@@ -994,6 +1024,63 @@ mod tests {
     }
 
     #[test]
+    fn pane_list_uses_effective_team_status_without_changing_herdr_group_status() {
+        let cases = [
+            (Some("pi"), "idle", json!("working"), Some("working")),
+            (Some("pi"), "idle", json!("waiting"), Some("working")),
+            (Some("pi"), "idle", json!("needs-you"), Some("working")),
+            (Some("pi"), "idle", json!("done"), Some("idle")),
+            (Some("pi"), "idle", Value::Null, Some("idle")),
+            (Some("pi"), "idle", json!(true), Some("idle")),
+            (Some("pi"), "blocked", json!("waiting"), Some("blocked")),
+            (Some("pi"), "blocked", json!("needs-you"), Some("blocked")),
+            (Some("pi"), "done", json!("waiting"), Some("working")),
+            (Some("pi"), "done", json!("needs-you"), Some("working")),
+            (Some("pi"), "done", json!("working"), Some("working")),
+            (Some("pi"), "done", json!("done"), Some("done")),
+            (Some("pi"), "done", Value::Null, Some("done")),
+            (Some("codex"), "done", json!("waiting"), Some("done")),
+            (Some("codex"), "done", json!("needs-you"), Some("done")),
+            (Some("pi"), "unknown", json!("waiting"), None),
+            (Some("claude"), "idle", json!("waiting"), Some("idle")),
+            (Some("codex"), "idle", json!("working"), Some("idle")),
+            (None, "idle", json!("waiting"), Some("idle")),
+        ];
+        let panes: Vec<Pane> = cases
+            .iter()
+            .enumerate()
+            .map(|(id, (agent, raw, token, _))| {
+                serde_json::from_value(json!({
+                    "pane_id":format!("w1:p{id}"), "terminal_id":format!("t{id}"),
+                    "workspace_id":"w1", "tab_id":"w1:t1", "agent":agent, "agent_status":raw,
+                    "state_labels":{"working":"Running the team", "idle":"Idle"},
+                    "tokens":{"team_state":token},
+                }))
+                .unwrap()
+            })
+            .collect();
+        let workspaces = json!([{"workspace_id":"w1","agent_status":"idle"}]);
+        for host in ["local", "ssh:remote"] {
+            let list = project_list(
+                &panes,
+                &workspaces,
+                &json!([]),
+                &Value::Null,
+                host,
+                "Host",
+                "linux",
+            )
+            .unwrap();
+            for (pane, (_, _, _, expected)) in list.iter().zip(&cases) {
+                assert_eq!(pane["agentStatus"].as_str(), *expected);
+                assert_eq!(pane["workspace"]["agentStatus"], "idle");
+                assert!(pane.get("tokens").is_none());
+            }
+            assert_eq!(list[0]["summary"], "Running the team");
+        }
+    }
+
+    #[test]
     fn shell_display_metadata_preserves_full_label_and_exports_only_the_directory_name() {
         let title = format!("~/example/{}demo - fish", "parent/".repeat(16));
         let panes: Value = json!([
@@ -1004,9 +1091,10 @@ mod tests {
             {"pane_id":"p3","terminal_id":"t3","workspace_id":"w1","tab_id":"tab1",
              "agent":"pi","title":"Agent title","cwd":"/example/agent"}
         ]);
+        let panes: Vec<Pane> = serde_json::from_value(panes).unwrap();
         for host in ["local", "machine"] {
             let list = project_list(
-                serde_json::from_value(panes.clone()).unwrap(),
+                &panes,
                 &json!([]),
                 &json!([]),
                 &Value::Null,
@@ -1043,7 +1131,7 @@ mod tests {
             {"workspace_id":"child","label":"Worktree","worktree":worktree(true)}
         ]);
         let list = project_list(
-            panes,
+            &panes,
             &workspaces,
             &json!([]),
             &Value::Null,
