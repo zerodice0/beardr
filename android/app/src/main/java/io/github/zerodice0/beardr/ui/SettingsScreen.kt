@@ -39,6 +39,28 @@ internal const val DPAD_KEY = "dpad"
 internal data class KeyCap(val name: String, val value: String, val latch: Boolean = false, val action: Boolean = false) {
     val isDpad get() = value == DPAD_KEY && !latch && !action
 }
+
+internal class KeyEditorOrder(private val entries: List<KeyCap>) {
+    private val movable: List<Int>
+    val displayIndices: List<Int>
+
+    init {
+        val (ordinary, fixed) = entries.indices.partition { !entries[it].isDpad }
+        movable = ordinary
+        displayIndices = ordinary + fixed
+    }
+
+    fun canMove(position: Int, delta: Int): Boolean =
+        position in movable.indices && position + delta in movable.indices
+
+    fun move(position: Int, delta: Int): List<KeyCap> {
+        if (!canMove(position, delta)) return entries
+        val from = movable[position]
+        val to = movable[position + delta]
+        return entries.toMutableList().apply { set(from, entries[to]); set(to, entries[from]) }
+    }
+}
+
 private val dpad = KeyCap(DPAD_SYMBOL, DPAD_KEY)
 private val modifiers = listOf("Ctrl", "Alt", "Shift", "Super")
 private val arrows = listOf(KeyCap("←", "left"), KeyCap("↓", "down"), KeyCap("↑", "up"), KeyCap("→", "right"))
@@ -414,8 +436,8 @@ internal fun EditKeys(keys: KeyPreferences, profile: KeyProfile, bindingPath: St
             }
             Heading("등록된 키", 14)
             if (entries.isEmpty()) Copy("등록된 키가 없습니다. 위에서 새 키를 추가하세요.", color = Ink.dim)
-            val (fixed, movable) = entries.indices.partition { entries[it].isDpad }
-            (movable + fixed).forEachIndexed { position, i ->
+            val order = KeyEditorOrder(entries)
+            order.displayIndices.forEachIndexed { position, i ->
                 val item = entries[i]
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (!item.isDpad) Copy("${position + 1}.", size = 11, mono = true, color = Ink.dim)
@@ -429,12 +451,12 @@ internal fun EditKeys(keys: KeyPreferences, profile: KeyProfile, bindingPath: St
                             mono = !item.isDpad, color = Ink.mint)
                     }
                     if (!item.isDpad) {
-                        fun move(delta: Int) {
-                            val to = movable[position + delta]
-                            keys.save(profile, entries.toMutableList().apply { set(i, entries[to]); set(to, item) })
+                        IconTap("↑", "${item.name} 위로", enabled = order.canMove(position, -1), framed = true) {
+                            keys.save(profile, order.move(position, -1))
                         }
-                        IconTap("↑", "${item.name} 위로", enabled = position > 0, framed = true) { move(-1) }
-                        IconTap("↓", "${item.name} 아래로", enabled = position < movable.lastIndex, framed = true) { move(1) }
+                        IconTap("↓", "${item.name} 아래로", enabled = order.canMove(position, 1), framed = true) {
+                            keys.save(profile, order.move(position, 1))
+                        }
                     }
                     Action("삭제", label = "${item.name} 삭제") { keys.save(profile, entries.filterIndexed { index, _ -> index != i }) }
                 }

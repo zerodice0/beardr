@@ -74,7 +74,7 @@ private val stateNames = mapOf("blocked" to "응답 필요", "done" to "미확�
 private val stateColors = mapOf("working" to Ink.amber, "blocked" to Ink.coral, "done" to Ink.mint)
 private val KeyBarActionSize = 48.dp
 
-private data class KeyBarActions(val attachImage: Boolean, val showKeyboard: Boolean, val dpad: KeyCap?, val gutter: Dp) {
+internal data class KeyBarActions(val attachImage: Boolean, val showKeyboard: Boolean, val dpad: KeyCap?, val gutter: Dp) {
     val trailingCount get() = 1 + (if (showKeyboard) 1 else 0) + (if (attachImage) 1 else 0)
     val count get() = trailingCount + (if (dpad != null) 1 else 0)
 
