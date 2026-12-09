@@ -232,7 +232,7 @@ internal fun Diagnosis(steps: Map<Stage, Diagnostic>, running: Boolean, ready: B
             !ready -> Copy("연결 실패", Modifier.semantics { liveRegion = LiveRegionMode.Polite }, color = Ink.amber)
         }
         if (recovery != null) Action("${recovery.shortName}에 다시 연결", Modifier.fillMaxWidth(),
-            label = "다시 연결: ${recovery.origin}") { reconnect(recovery) }
+            label = "다시 연결: ${recovery.displayOrigin}") { reconnect(recovery) }
         if (retry != null) Action("다시 시도", Modifier.fillMaxWidth(), outline = true, onClick = retry)
         Seam()
     }

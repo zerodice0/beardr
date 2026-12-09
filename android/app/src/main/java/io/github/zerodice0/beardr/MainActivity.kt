@@ -67,7 +67,9 @@ import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     private enum class Route { FIRST, LOADING, HOSTS, ADD, SCAN, MANUAL, CONFIRM, HELP, DEMO, DIAGNOSIS, TERMINAL }
-    private data class HostSelection(val target: HostIdentity, val recovery: HostIdentity?, val fromSettings: Boolean)
+    private data class HostSelection(val target: HostIdentity, val recovery: HostIdentity?, val fromSettings: Boolean,
+        val needsPairing: Boolean = false, val openOnSuccess: Boolean = !fromSettings)
+    private val pairingPages = setOf(Route.ADD, Route.SCAN, Route.MANUAL, Route.CONFIRM, Route.HELP)
 
     private var route by mutableStateOf(Route.LOADING)
     private var settings by mutableStateOf(false)
@@ -75,7 +77,6 @@ class MainActivity : ComponentActivity() {
     // Keep the live workbench mounted while the add-host screens cover it.
     private var setupRoute by mutableStateOf<Route?>(null)
     private val visibleRoute get() = setupRoute ?: route
-    private var pairingClient: Gateway? = null
     private var licenses by mutableStateOf(false)
     private var inlineImages by mutableStateOf(true)
     private var dialog by mutableStateOf<(@Composable () -> Unit)?>(null)
@@ -107,7 +108,8 @@ class MainActivity : ComponentActivity() {
         if (granted && host != null) changePush(host, true)
     }
     private lateinit var keys: KeyPreferences
-    private var gateway: Gateway? = null
+    private val connection = HostConnection<Gateway>()
+    private val gateway get() = connection.current
     private var currentHost: HostIdentity? = null
     private var catalog by mutableStateOf(PaneCatalog())
     private var paneRefresh: PaneRefresh? = null
@@ -219,7 +221,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun navigate(next: Route) {
-        if (setupRoute != null && next in setOf(Route.ADD, Route.SCAN, Route.MANUAL, Route.CONFIRM, Route.HELP, Route.DIAGNOSIS, Route.DEMO)) {
+        val inPairingForms = visibleRoute in pairingPages
+        if (setupRoute != null && next in pairingPages) {
             setupRoute = next
         } else {
             endSetup()
@@ -230,7 +233,7 @@ class MainActivity : ComponentActivity() {
             route = next
         }
         if (next != Route.CONFIRM) pairing = null
-        if (next != Route.DIAGNOSIS) hostSelection = null
+        if (next != Route.DIAGNOSIS && !(inPairingForms && next in pairingPages)) hostSelection = null
         notice = null
         licenses = false
         settings = false
@@ -240,18 +243,20 @@ class MainActivity : ComponentActivity() {
     private fun endSetup() {
         if (setupRoute == null) return
         setupRoute = null
-        pairingClient?.close()
-        pairingClient = null
         addAddress = null
         pairing = null
         notice = null
     }
 
     private fun clearConnection() {
+        connection.close()
+        resetConnectionState()
+    }
+
+    private fun resetConnectionState() {
         epoch++
         clearPaneRefresh()
-        gateway?.close(); gateway = null; currentHost = null
-        pendingPush = null; deferredRestore = null
+        currentHost = null
         catalog = PaneCatalog()
     }
 
@@ -374,6 +379,13 @@ class MainActivity : ComponentActivity() {
     private fun forgetHost(host: HostIdentity, pairAgain: Boolean) {
         if (removingHost) return
         removingHost = true
+        val activeHost = currentHost
+        val destination = hostRemovalDestination(host, activeHost, settings && route == Route.TERMINAL, pairAgain)
+        val removingActiveHost = savedHostFor(host, listOfNotNull(activeHost)) != null
+        if (removingActiveHost) {
+            terminal.close()
+            clearConnection()
+        }
         work.launch {
             val (result, updatedHosts) = try {
                 withContext(NonCancellable + Dispatchers.IO) {
@@ -391,11 +403,12 @@ class MainActivity : ComponentActivity() {
                 dialog = null
             }
             if (result == HostRemoval.LOCAL_FAILURE) {
+                if (removingActiveHost) showHosts()
                 setStatus("credential_store_failed", "기기 인증 정보를 삭제하지 못했습니다.")
                 return@launch
             }
             savedHosts = checkNotNull(updatedHosts)
-            when (hostRemovalDestination(host, currentHost, settings && route == Route.TERMINAL, pairAgain)) {
+            when (destination) {
                 HostRemovalDestination.KEEP_SETTINGS -> Unit
                 HostRemovalDestination.PAIR_OVER_SETTINGS -> {
                     addHostFromSettings()
@@ -442,6 +455,7 @@ class MainActivity : ComponentActivity() {
     private fun showDemo() {
         launchTask?.cancel()
         navigate(Route.DEMO)
+        clearConnection()
     }
 
     private fun exitDemo() {
@@ -496,24 +510,40 @@ class MainActivity : ComponentActivity() {
         connectSelectedHost(HostSelection(host, recoveryHost(currentHost, host, savedHosts), fromSettings))
     }
 
+    private fun submitPairing(input: PairingInput) {
+        if (visibleRoute != Route.CONFIRM || pairing !== input) return
+        val previousAttempt = hostSelection?.takeIf { it.needsPairing }
+        val recovery = currentHost?.let { savedHostFor(it, savedHosts) } ?: previousAttempt?.recovery
+        val selection = HostSelection(input.host, recovery,
+            fromSettings = setupRoute != null || previousAttempt?.fromSettings == true, needsPairing = true, openOnSuccess = false)
+        connect(input.host, input, selection = selection)
+    }
+
+    private fun retryConnection(selection: HostSelection) {
+        if (route != Route.DIAGNOSIS || running || ready || hostSelection != selection) return
+        if (selection.needsPairing) {
+            // A pairing secret may have been consumed even when the response did not arrive.
+            showAdd()
+            hostSelection = selection
+        } else connectSelectedHost(selection)
+    }
+
     private fun connectSelectedHost(selection: HostSelection) = connect(selection.target, null, selection = selection)
 
     private fun connect(host: HostIdentity, input: PairingInput?, restore: LastPane? = null,
         previousHost: HostIdentity? = null, notification: LastPane? = null, selection: HostSelection? = null) {
-        if (!requireLanSupport(host)) return
+        if (removingHost || !requireLanSupport(host)) return
         val startedAt = SystemClock.elapsedRealtime()
         val autoOpen = restore != null || notification != null
-        val preserveConnection = setupRoute != null && input != null
-        if (!preserveConnection) endSetup()
+        endSetup()
         navigate(Route.DIAGNOSIS)
         hostSelection = selection
-        if (!preserveConnection) clearConnection()
+        resetConnectionState()
         val ticket = epoch
         steps.clear(); running = true; ready = false
-        val client = Gateway(host, SignedGatewayAuth(host, store, previousHost = previousHost))
-        if (preserveConnection) pairingClient = client
-        else { gateway = client; currentHost = host }
-        fun active() = ticket == epoch && !isDestroyed && (!preserveConnection || pairingClient === client)
+        val client = connection.replace { Gateway(host, SignedGatewayAuth(host, store, previousHost = previousHost)) }
+        currentHost = host
+        fun active() = ticket == epoch && !isDestroyed && gateway === client
         work.launch {
             val result = runCatching {
                 client.list(input) { entry -> runOnUiThread {
@@ -531,18 +561,7 @@ class MainActivity : ComponentActivity() {
             runOnUiThread {
                 if (!active()) return@runOnUiThread
                 running = false; ready = result.isSuccess
-                if (preserveConnection) {
-                    pairingClient = null
-                    if (!ready) {
-                        client.close()
-                        return@runOnUiThread
-                    }
-                    endSetup()
-                    navigate(Route.DIAGNOSIS)
-                    clearConnection()
-                    gateway = client
-                    currentHost = host
-                }
+                if (client.pairingCompleted) hostSelection = selection?.copy(needsPairing = false)
                 catalog = result.getOrElse { PaneCatalog() }
                 if (ready) push.refresh(host, recentCheckOk = true, connected = true)
                 when {
@@ -555,10 +574,10 @@ class MainActivity : ComponentActivity() {
                         val remembered = restore?.takeIf { it.gateway(listOf(host)) != null } ?: store.rememberedPane(host)
                         enterWorkbench(remembered, notification, startedAt, restoring = true)
                     }
-                    ready && selection != null && !selection.fromSettings ->
+                    ready && selection?.openOnSuccess == true ->
                         enterWorkbench(store.rememberedPane(host), null, startedAt, restoring = false, showPanel = false)
                     else -> {
-                        if (!ready) { client.close(); gateway = null; currentHost = null }
+                        if (!ready) { connection.close(); currentHost = null }
                         if (client.oldRegistrationRevocationUnconfirmed) {
                             setStatus("app_revoke_unconfirmed", "기기 목록에서 이전 등록을 해지하세요")
                         }
@@ -569,7 +588,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openWorkbench() = enterWorkbench(store.rememberedPane(currentHost), null, SystemClock.elapsedRealtime(),
-        restoring = false, showPanel = hostSelection == null)
+        restoring = false, showPanel = hostSelection?.fromSettings != true)
 
     private fun enterWorkbench(remembered: LastPane?, notification: LastPane?, startedAt: Long,
         restoring: Boolean, showPanel: Boolean = !restoring) {
@@ -766,7 +785,7 @@ class MainActivity : ComponentActivity() {
             removingHost -> Unit
             dialog != null -> dialog = null
             licenses -> licenses = false
-            setupRoute == Route.ADD || setupRoute == Route.DIAGNOSIS -> cancelSetup()
+            setupRoute == Route.ADD -> cancelSetup()
             setupRoute != null -> showAdd()
             settings -> settings = false
             agentPicker -> agentPicker = false
@@ -774,6 +793,7 @@ class MainActivity : ComponentActivity() {
             route in setOf(Route.MANUAL, Route.CONFIRM, Route.HELP, Route.SCAN) -> showAdd()
             route == Route.FIRST -> firstConsent(CrashConsent.OFF)
             route == Route.DIAGNOSIS && hostSelection?.fromSettings == true -> returnToHostSettings()
+            route == Route.ADD && hostSelection?.needsPairing == true -> navigate(Route.DIAGNOSIS)
             route == Route.ADD && savedHosts.isEmpty() -> finish()
             route == Route.HOSTS || route == Route.LOADING -> finish()
             else -> showHosts()
@@ -790,9 +810,8 @@ class MainActivity : ComponentActivity() {
                 showAdd(); setStatus("pairing_input_invalid", "카메라를 열 수 없습니다. 직접 입력으로 연결하세요.")
             }, ::back, notice)
             Route.MANUAL -> ManualPair(manualHost, manualExternal, ::confirm, ::back, notice)
-            Route.CONFIRM -> pairing?.let { input -> ConfirmPair(input, { connect(input.host, input) }, ::back) }
+            Route.CONFIRM -> pairing?.let { input -> ConfirmPair(input, { submitPairing(input) }, ::back) }
             Route.HELP -> Install(::back)
-            Route.DIAGNOSIS -> Diagnosis(steps, running, ready, ::openWorkbench, ::share, ::back, notice, backLabel = "설정")
             else -> Unit
         }
     }
@@ -854,12 +873,16 @@ class MainActivity : ComponentActivity() {
                     Route.DIAGNOSIS -> {
                         val selection = hostSelection
                         val failed = selection?.takeIf { !running && !ready }
-                        val recovery = failed?.recovery?.takeIf { it in savedHosts }
+                        val recovery = failed?.recovery?.let { savedHostFor(it, savedHosts) }
                         Diagnosis(steps, running, ready, ::openWorkbench, ::share, ::back, showNotice,
                             host = selection?.target,
-                            retry = failed?.let { attempt -> { connectSelectedHost(attempt) } },
+                            retry = failed?.let { attempt -> { retryConnection(attempt) } },
                             recovery = recovery,
-                            reconnect = { connectSelectedHost(HostSelection(it, null, fromSettings = false)) },
+                            reconnect = {
+                                if (route == Route.DIAGNOSIS && !running && !ready) {
+                                    connectSelectedHost(HostSelection(it, null, fromSettings = false))
+                                }
+                            },
                             backLabel = if (selection?.fromSettings == true) "설정" else "호스트 목록")
                     }
                     Route.TERMINAL -> Workbench(terminal, keys, selected, previous, catalog.visiblePanes,
@@ -900,8 +923,7 @@ class MainActivity : ComponentActivity() {
                     Box(Modifier.matchParentSize().pointerInput(Unit) {
                         awaitPointerEventScope { while (true) awaitPointerEvent().changes.forEach { it.consume() } }
                     })
-                    if (page == Route.DEMO) DemoScreen(resumed, ::exitDemo)
-                    else Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).imePadding()) {
+                    Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).imePadding()) {
                         SetupContent(page, showNotice, privacyPolicy)
                     }
                 }

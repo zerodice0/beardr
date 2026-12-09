@@ -6,6 +6,8 @@ import io.github.zerodice0.beardr.storage.CredentialCipher
 import io.github.zerodice0.beardr.storage.LastPane
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class HostTransitionTest {
@@ -44,6 +46,30 @@ class HostTransitionTest {
         assertEquals(HostRemovalDestination.OPEN_HOSTS,
             hostRemovalDestination(moved, lan, inSettings = true, pairAgain = false))
         assertNull(recoveryHost(lan, moved, listOf(lan)))
+    }
+
+    @Test fun `the old connection closes before a replacement is opened`() {
+        val connection = HostConnection<AutoCloseable>()
+        var closed = false
+        val old = connection.replace { AutoCloseable { closed = true } }
+        assertSame(old, connection.current)
+        val replacement = connection.replace {
+            assertTrue(closed)
+            assertNull(connection.current)
+            AutoCloseable {}
+        }
+        assertSame(replacement, connection.current)
+        connection.close()
+        assertNull(connection.current)
+    }
+
+    @Test fun `pairing recovery can reuse the same credential even if the LAN address changed`() {
+        val lan = requireNotNull(HostIdentity.parse("https://192.168.0.2", "1".repeat(64)))
+        val moved = requireNotNull(lan.lanAddress("https://192.168.0.3"))
+        assertEquals(current, savedHostFor(current, listOf(current, other)))
+        assertEquals(lan, savedHostFor(lan, listOf(lan)))
+        assertEquals(moved, savedHostFor(lan, listOf(moved)))
+        assertNull(savedHostFor(lan, listOf(other)))
     }
 
     @Test fun `switch uses the target host history and falls back when its last pane is gone`() {

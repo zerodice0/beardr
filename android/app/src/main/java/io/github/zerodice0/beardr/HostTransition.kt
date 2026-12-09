@@ -8,6 +8,27 @@ import io.github.zerodice0.beardr.storage.LastPane
 internal fun recoveryHost(current: HostIdentity?, target: HostIdentity, saved: List<HostIdentity>): HostIdentity? =
     current?.takeIf { CredentialCipher.id(it) != CredentialCipher.id(target) && it in saved }
 
+// Resolve by credential so re-pairing the same LAN host can recover at its new address.
+internal fun savedHostFor(host: HostIdentity, saved: List<HostIdentity>): HostIdentity? =
+    saved.firstOrNull { CredentialCipher.id(it) == CredentialCipher.id(host) }
+
+/** The activity owns one workbench/diagnosis connection, even while setup covers the terminal. */
+internal class HostConnection<C : AutoCloseable> {
+    var current: C? = null
+        private set
+
+    fun replace(open: () -> C): C {
+        close()
+        return open().also { current = it }
+    }
+
+    fun close() {
+        val previous = current
+        current = null
+        previous?.close()
+    }
+}
+
 internal enum class HostRemovalDestination { KEEP_SETTINGS, PAIR_OVER_SETTINGS, OPEN_PAIRING, OPEN_HOSTS }
 
 internal fun hostRemovalDestination(removed: HostIdentity, current: HostIdentity?, inSettings: Boolean,

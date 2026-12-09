@@ -35,6 +35,15 @@ class EntryTest {
         ui.runOnIdle { assertEquals(true, confirmed) }
     }
 
+    @Test fun cancelPairingConfirmationDoesNotSubmit() {
+        var submitted = false
+        var canceled = false
+        val input = requireNotNull(Pairing.manual("https://example.org", "012345"))
+        ui.setContent { BeardrTheme { ConfirmPair(input, { submitted = true }, { canceled = true }) } }
+        ui.onNodeWithText("취소").performScrollTo().performClick()
+        ui.runOnIdle { assertEquals(true, canceled); assertEquals(false, submitted) }
+    }
+
     @Test fun keyEditorShowsGroupedSpecialKeysAndRejectsClear() {
         ui.setContent {
             BeardrTheme {
@@ -102,8 +111,8 @@ class EntryTest {
     }
 
     @Test fun panelKeepsBrandForOneHostAndExpandsForTwoHosts() {
-        val current = requireNotNull(HostIdentity.parse("https://desktop.example.test"))
-        val other = requireNotNull(HostIdentity.parse("https://laptop.example.test"))
+        val current = requireNotNull(HostIdentity.parse("https://xn--bj0bj06e.example.test"))
+        val other = requireNotNull(HostIdentity.parse("https://xn--bcher-kva.example.test"))
         val hosts = mutableStateOf(listOf(current))
         val selected = mutableListOf<HostIdentity>()
         var settingsOpened = 0
@@ -115,10 +124,10 @@ class EntryTest {
             }
         }
         ui.onNodeWithText("beardr").assertIsDisplayed()
-        val header = ui.onNodeWithContentDescription("호스트 선택: ${current.origin}")
+        val header = ui.onNodeWithContentDescription("호스트 선택: https://한글.example.test")
         header.assertDoesNotExist()
         ui.runOnIdle { hosts.value = listOf(current, other) }
-        val target = ui.onNodeWithText(other.origin)
+        val target = ui.onNodeWithText("https://bücher.example.test")
         val manage = ui.onNodeWithText("설정에서 호스트 관리")
         target.assertDoesNotExist()
         manage.assertDoesNotExist()
@@ -133,8 +142,8 @@ class EntryTest {
     }
 
     @Test fun settingsShowsTheCurrentHostAndOffersManagementActions() {
-        val current = requireNotNull(HostIdentity.parse("https://desktop.example.test"))
-        val other = requireNotNull(HostIdentity.parse("https://laptop.example.test"))
+        val current = requireNotNull(HostIdentity.parse("https://xn--bj0bj06e.example.test"))
+        val other = requireNotNull(HostIdentity.parse("https://xn--bcher-kva.example.test"))
         val calls = mutableListOf<String>()
         ui.setContent {
             BeardrTheme {
@@ -147,16 +156,16 @@ class EntryTest {
             }
         }
         ui.onNodeWithText("현재 연결").assertIsDisplayed()
-        ui.onNodeWithText(current.origin).assertIsDisplayed()
-        ui.onNodeWithContentDescription("연결 진단: ${other.origin}").performScrollTo().performClick()
-        ui.onNodeWithContentDescription("호스트 관리: ${other.origin}").performScrollTo().performClick()
+        ui.onNodeWithText("https://한글.example.test").assertIsDisplayed()
+        ui.onNodeWithContentDescription("연결 진단: https://bücher.example.test").performScrollTo().performClick()
+        ui.onNodeWithContentDescription("호스트 관리: https://bücher.example.test").performScrollTo().performClick()
         ui.onNodeWithText("호스트 추가").performScrollTo().performClick()
         ui.runOnIdle { assertEquals(listOf("diagnose:${other.origin}", "manage:${other.origin}", "add"), calls) }
     }
 
     @Test fun failedHostDiagnosisOffersRetryAndRecovery() {
-        val target = requireNotNull(HostIdentity.parse("https://laptop.example.test"))
-        val previous = requireNotNull(HostIdentity.parse("https://desktop.example.test"))
+        val target = requireNotNull(HostIdentity.parse("https://xn--bcher-kva.example.test"))
+        val previous = requireNotNull(HostIdentity.parse("https://xn--bj0bj06e.example.test"))
         var retried = false
         var recovered: HostIdentity? = null
         ui.setContent {
@@ -167,7 +176,7 @@ class EntryTest {
         }
         ui.onNodeWithText("연결 실패").assertIsDisplayed()
         ui.onNodeWithText("다시 시도").performScrollTo().performClick()
-        ui.onNodeWithContentDescription("다시 연결: ${previous.origin}").performScrollTo().performClick()
+        ui.onNodeWithContentDescription("다시 연결: https://한글.example.test").performScrollTo().performClick()
         ui.runOnIdle { assertEquals(true, retried); assertEquals(previous, recovered) }
     }
 

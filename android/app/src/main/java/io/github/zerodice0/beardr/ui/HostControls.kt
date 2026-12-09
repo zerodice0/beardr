@@ -59,7 +59,7 @@ internal data class SettingsHostActions(
 internal fun HostPickerHeader(host: HostIdentity, expanded: Boolean, modifier: Modifier = Modifier, toggle: () -> Unit) {
     val shape = RoundedCornerShape(6.dp)
     Tap(modifier.semantics { stateDescription = if (expanded) "펼침" else "접힘" },
-        label = "호스트 선택: ${host.origin}", onClick = toggle) { pressed ->
+        label = "호스트 선택: ${host.displayOrigin}", onClick = toggle) { pressed ->
         Row(Modifier.fillMaxWidth().background(if (pressed || expanded) Ink.keyPressed else Ink.key, shape)
             .padding(horizontal = 8.dp, vertical = 9.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -102,8 +102,8 @@ internal fun SettingsHostRows(actions: SettingsHostActions) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically) {
             HostCaption(host, Modifier.weight(1f), current = host == actions.current)
-            Action("진단", label = "연결 진단: ${host.origin}") { actions.diagnose(host) }
-            IconTap("⋯", "호스트 관리: ${host.origin}") { actions.manage(host) }
+            Action("진단", label = "연결 진단: ${host.displayOrigin}") { actions.diagnose(host) }
+            IconTap("⋯", "호스트 관리: ${host.displayOrigin}") { actions.manage(host) }
         }
         Seam()
     }

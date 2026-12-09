@@ -1,6 +1,8 @@
 package io.github.zerodice0.beardr.connection
 
 import io.github.zerodice0.beardr.GraphicsResult
+import io.github.zerodice0.beardr.HostConnection
+import io.github.zerodice0.beardr.savedHostFor
 import io.github.zerodice0.beardr.diagnostics.Diagnostic
 import io.github.zerodice0.beardr.diagnostics.Stage
 import io.github.zerodice0.beardr.storage.StoredCredential
@@ -63,14 +65,14 @@ class GatewayTest {
         val store = TestCredentialStore(keys)
         val auth = SignedGatewayAuth(host, store, keys::signer, elapsed = { 0 }, wallSeconds = { 1_700_000_000 }, previousHost = previousHost)
         private val trusted = HandshakeCertificates.Builder().addTrustedCertificate(cert.certificate).build()
-        fun gatewayWith(auth: GatewayAuth) = Gateway(host, auth, OkHttpClient.Builder()
+        fun gatewayWith(auth: GatewayAuth, target: HostIdentity = host) = Gateway(target, auth, OkHttpClient.Builder()
             .dns(object : Dns { override fun lookup(hostname: String) = listOf(InetAddress.getLoopbackAddress()) })
             .apply {
                 if (host.fingerprint != null) socketFactory(object : SocketFactory() {
                     override fun createSocket() = object : Socket() {
                         override fun connect(endpoint: SocketAddress, timeout: Int) {
                             val address = endpoint as InetSocketAddress
-                            check(address.hostString == "192.168.1.2" && address.port == server.port)
+                            check(address.hostString == target.name && address.port == server.port)
                             super.connect(InetSocketAddress(InetAddress.getLoopbackAddress(), address.port), timeout)
                         }
                     }
@@ -202,6 +204,99 @@ class GatewayTest {
             assertEquals("unauthenticated", failure.code)
             assertTrue(failure.guidance.contains("새 QR"))
             assertNull(store.moved)
+        }
+    }
+
+    @Test fun failedPairingClosesTheLiveConnectionAndAllowsRecoveryWithStoredCredentials() = Fixture.run {
+        val connection = HostConnection<Gateway>()
+        connection.replace { gateway }
+        try {
+            next("[]")
+            assertEquals(emptyList<Pane>(), gateway.listPanes())
+            assertEquals("/api/panes", takeProtected()!!.path)
+            val previous = store.credential
+            next("""{"error":{"code":"pairing_code_invalid"}}""", 400)
+            val attempt = connection.replace { gatewayWith(auth) }
+            val input = Pairing.manual(host.origin, "012345")!!
+            assertTrue(runCatching { attempt.list(input) {} }.exceptionOrNull() is GatewayFailure)
+            assertEquals(AppSignature.PAIR, takeProtected()!!.path)
+            assertFalse(attempt.pairingCompleted)
+            assertSame(previous, store.credential)
+            assertTrue(runCatching { gateway.listPanes() }.exceptionOrNull() is IOException)
+            connection.close()
+            assertNull(connection.current)
+            assertSame(host, savedHostFor(host, listOf(host)))
+            val restored = connection.replace { gatewayWith(auth) }
+            nextSession()
+            next("""{"id":"${"a".repeat(64)}"}""")
+            next("[]")
+            next("[]")
+            restored.list(null) {}
+            assertEquals("/api/session", takeProtected()!!.path)
+        } finally {
+            connection.close()
+        }
+    }
+
+    @Test fun rePairingStopsOldGatewayBeforeReplacingItsKeyForHttpsAndMovedLan() {
+        val cert = HeldCertificate.Builder().addSubjectAlternativeName("fixture.example.test").build()
+        val pin = MessageDigest.getInstance("SHA-256").digest(cert.keyPair.public.encoded).toHex()
+        for (fingerprint in listOf(null, pin)) Fixture.run(fingerprint, cert) {
+            val previous = if (fingerprint == null) host else host.lanAddress("https://192.168.1.1:${server.port}")!!
+            val previousAuth = SignedGatewayAuth(previous, store, keys::signer, elapsed = { 0 }, wallSeconds = { 1_700_000_000 })
+                .apply { restore() }
+            val old = gatewayWith(previousAuth, previous)
+            val connection = HostConnection<Gateway>()
+            connection.replace { old }
+            try {
+                next("[]")
+                assertEquals(emptyList<Pane>(), old.listPanes())
+                assertEquals(previous.origin, takeProtected()!!.getHeader("Beardr-Origin"))
+                val replacementAuth = SignedGatewayAuth(host, store, keys::signer, elapsed = { 0 }, wallSeconds = { 1_700_000_000 })
+                val start = server.requestCount
+                val attempt = connection.replace { gatewayWith(replacementAuth) }
+                // The old gateway must already be unusable when the replacement is created.
+                assertTrue(runCatching { old.listPanes() }.exceptionOrNull() is IOException)
+                assertEquals(start, server.requestCount)
+                assertTrue(keys.contains(TEST_HOST_ID))
+                nextPair()
+                if (fingerprint != null) next("", 204)
+                nextSession()
+                val input = Pairing.manual(host.origin, "012345", fingerprint = fingerprint)!!
+                if (fingerprint == null) {
+                    next("""{"id":"${"a".repeat(64)}"}""")
+                    next("[]")
+                    next("[]")
+                    attempt.list(input) {}
+                    assertSame(attempt, connection.current)
+                } else {
+                    // Authentication is saved even when subsequent diagnosis fails.
+                    next("{}")
+                    val error = runCatching { attempt.list(input) {} }.exceptionOrNull() as GatewayFailure
+                    assertEquals("gateway_version_unsupported", error.code)
+                }
+                assertTrue(attempt.pairingCompleted)
+                assertFalse(keys.contains(TEST_HOST_ID))
+                assertEquals(AppSignature.PAIR, takeProtected()!!.path)
+                if (fingerprint != null) {
+                    val revoke = takeProtected()!!
+                    assertEquals(AppSignature.DEVICE, revoke.path)
+                    assertEquals(TEST_HOST_ID, revoke.getHeader("Beardr-Host-Id"))
+                }
+                assertEquals("/api/session", takeProtected()!!.path)
+                assertEquals("/api/build", takeProtected()!!.path)
+                if (fingerprint == null) return@run
+                assertEquals(host, savedHostFor(previous, listOf(host)))
+                val restored = connection.replace { gatewayWith(replacementAuth) }
+                nextSession()
+                next("""{"id":"${"a".repeat(64)}"}""")
+                next("[]")
+                next("[]")
+                restored.list(null) {}
+                assertEquals("/api/session", takeProtected()!!.path)
+            } finally {
+                connection.close()
+            }
         }
     }
 

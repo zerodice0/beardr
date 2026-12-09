@@ -60,6 +60,8 @@ data class Pane(val host: String, val terminal: String, val label: String, val i
 class Gateway internal constructor(private val host: HostIdentity, private val auth: GatewayAuth,
     transport: OkHttpClient = OkHttpClient()) : AutoCloseable {
     internal val isLan get() = host.fingerprint != null
+    @Volatile internal var pairingCompleted = false
+        private set
     @Volatile internal var oldRegistrationRevocationUnconfirmed = false
         private set
     private val base = host.origin.toHttpUrl()
@@ -111,13 +113,17 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
         return checked.newBuilder().addInterceptor { chain ->
             val request = chain.request()
             try {
+                if (closed.get()) throw IOException("Gateway closed")
                 if (request.tag(SignedWrite::class.java) == null || request.header("Signature") != null) chain.proceed(request)
                 else {
                     val revoking = request.method == "DELETE" && request.url.encodedPath == AppSignature.DEVICE
                     if (revoking || request.url.encodedPath == AppSignature.PUSH) auth.restore()
                     auth.execute(request, { challenge ->
                         send(checked, challenge).also { if (revoking) checkRevokeUnauthorized(it) }
-                    }, chain::proceed)
+                    }) { signed ->
+                        if (closed.get()) throw IOException("Gateway closed")
+                        chain.proceed(signed)
+                    }
                 }
             } catch (error: IOException) {
                 throw error
@@ -159,6 +165,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             fun request(path: String): Response = send(builder(path).authenticated())
             if (input != null) {
                 oldRegistrationRevocationUnconfirmed = !auth.pair(input, ::send)
+                pairingCompleted = true
             } else {
                 // A local Keystore failure belongs to authentication, not the DNS stage.
                 try { auth.restore() } catch (failure: GatewayFailure) {
