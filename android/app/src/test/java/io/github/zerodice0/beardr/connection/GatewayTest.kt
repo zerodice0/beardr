@@ -582,7 +582,7 @@ class GatewayTest {
     @Test fun scrollPositionAndBottomReportAuthoritativeOffsetsInOrder() = Fixture.run {
         val frames = LinkedBlockingQueue<JSONObject>()
         val sockets = LinkedBlockingQueue<WebSocket>()
-        val offsets = LinkedBlockingQueue<Long>()
+        val offsets = LinkedBlockingQueue<Pair<Long, Long>>()
         server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) { sockets.add(webSocket) }
             override fun onMessage(webSocket: WebSocket, text: String) { frames.add(JSONObject(text)) }
@@ -591,7 +591,7 @@ class GatewayTest {
         gateway.attach(Pane("local", "terminal", "test", "pane"), 80, 24, object : Gateway.Session.Callbacks {
             override fun output(bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) = consume()
             override fun status(code: String, guidance: String) = Unit
-            override fun scrollOffset(offset: Long) { offsets.add(offset) }
+            override fun scrollOffset(offset: Long, revision: Long) { offsets.add(offset to revision) }
         }).use { session ->
             fun frame() = frames.poll(2, SECONDS) ?: error("No client frame")
             val socket = sockets.poll(2, SECONDS)!!
@@ -600,15 +600,15 @@ class GatewayTest {
             assertEquals("pty-ack", frame().getString("type"))
             socket.send("""{"type":"input-ready"}""")
             assertEquals("resize", frame().getString("type"))
-            session.scrollPosition()
+            session.scrollPosition(0)
             val initial = frame()
             assertEquals("position", initial.getJSONObject("scroll").getString("action"))
             session.scroll(2, 3, 4)
-            session.scrollPosition()
-            session.scrollPosition()
-            session.scrollBottom()
+            session.scrollPosition(1)
+            session.scrollPosition(1)
+            session.scrollBottom(1)
             socket.send("""{"type":"input-accepted","id":${initial.getLong("id")},"offsetFromBottom":0}""")
-            assertEquals(0L, offsets.poll(2, SECONDS))
+            assertEquals(0L to 0L, offsets.poll(2, SECONDS))
             val wheel = frame()
             assertEquals("wheel", wheel.getJSONObject("scroll").getString("action"))
             socket.send("""{"type":"input-accepted","id":${wheel.getLong("id")}}""")
@@ -616,7 +616,7 @@ class GatewayTest {
                 val request = frame()
                 assertEquals(action, request.getJSONObject("scroll").getString("action"))
                 socket.send("""{"type":"input-accepted","id":${request.getLong("id")},"offsetFromBottom":$offset}""")
-                assertEquals(offset, offsets.poll(2, SECONDS))
+                assertEquals(offset to 1L, offsets.poll(2, SECONDS))
             }
             assertNull(frames.poll(100, TimeUnit.MILLISECONDS))
         }
@@ -649,6 +649,75 @@ class GatewayTest {
     }
 
     @Test fun rendererRecoveryWaitsForReleaseAndRepeatsTakeover() = checkRendererRecovery(true, "normal")
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun wheelImmediatelyInvalidatesMousePositionAndRejectsOlderOffsets() = Fixture.run {
+        val dispatcher = StandardTestDispatcher()
+        val frames = LinkedBlockingQueue<JSONObject>()
+        val sockets = LinkedBlockingQueue<WebSocket>()
+        val offsets = mutableListOf<Long>()
+        server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) { sockets.add(webSocket) }
+            override fun onMessage(webSocket: WebSocket, text: String) { frames.add(JSONObject(text)) }
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
+        }))
+        fun frame(type: String) = checkNotNull(frames.poll(2, SECONDS)).also { assertEquals(type, it.getString("type")) }
+        fun scrollFrame(action: String) = frame("scroll").also { assertEquals(action, it.getJSONObject("scroll").getString("action")) }
+        suspend fun waitUntil(condition: () -> Boolean) = withTimeout(2_000) {
+            while (!condition()) {
+                dispatcher.scheduler.advanceTimeBy(10)
+                dispatcher.scheduler.runCurrent()
+                delay(10)
+            }
+        }
+        Dispatchers.setMain(dispatcher)
+        val connection = testTerminalConnection(mutableListOf()) { offsets.add(it) }
+        try {
+            connection.select(gateway, Pane("local", "terminal", "test", "pane"), {}, null)
+            connection.setForeground(true)
+            connection.resize(80, 24)
+            connection.setRendererReady(true)
+            dispatcher.scheduler.runCurrent()
+            frame("attach")
+            val socket = checkNotNull(sockets.poll(2, SECONDS))
+            socket.send("""{"type":"snapshot","data":"","offset":0}""")
+            frame("pty-ack")
+            socket.send("""{"type":"input-ready"}""")
+            frame("resize")
+            fun accept(request: JSONObject, offset: Long? = null) {
+                val reply = JSONObject().put("type", "input-accepted").put("id", request.getLong("id"))
+                if (offset != null) reply.put("offsetFromBottom", offset)
+                assertTrue(socket.send(reply.toString()))
+            }
+            waitUntil { frames.isNotEmpty() }
+            accept(scrollFrame("position"), 0)
+            waitUntil { connection.mouseScrollRevisionAtBottom == 0L }
+
+            connection.scroll(1, 0, 0)
+            assertNull(connection.mouseScrollRevisionAtBottom)
+            accept(scrollFrame("wheel"))
+            waitUntil { frames.isNotEmpty() }
+            val stalePosition = scrollFrame("position")
+            connection.scroll(1, 0, 0)
+            accept(stalePosition, 0)
+            accept(scrollFrame("wheel"))
+            dispatcher.scheduler.runCurrent()
+            assertNull(connection.mouseScrollRevisionAtBottom)
+            assertEquals(listOf(0L), offsets)
+
+            waitUntil { frames.isNotEmpty() }
+            accept(scrollFrame("position"), 5)
+            waitUntil { offsets.lastOrNull() == 5L }
+            assertNull(connection.mouseScrollRevisionAtBottom)
+            connection.scrollBottom()
+            accept(scrollFrame("bottom"), 0)
+            waitUntil { connection.mouseScrollRevisionAtBottom == 2L }
+        } finally {
+            connection.destroy()
+            dispatcher.scheduler.runCurrent()
+            Dispatchers.resetMain()
+        }
+    }
 
     @Test fun rendererRecoveryDoesNotEscalateAnOrdinaryAttach() = checkRendererRecovery(false, "normal")
 
@@ -793,14 +862,14 @@ class GatewayTest {
         }
     }
 
-    private fun testTerminalConnection(statuses: MutableList<String>) =
+    private fun testTerminalConnection(statuses: MutableList<String>, reportScroll: (Long) -> Unit = {}) =
         TerminalConnection(object : TerminalConnection.Listener {
             override fun invalidated(generation: Int) = Unit
             override fun attaching(pane: Pane) = Unit
             override fun output(generation: Int, bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) = consume()
             override fun status(code: String, guidance: String, retry: Boolean) { statuses.add(code) }
             override fun inputReady(canAttachImage: Boolean) = Unit
-            override fun scrollOffset(offset: Long) = Unit
+            override fun scrollOffset(offset: Long) = reportScroll(offset)
             override fun clearGraphics(epoch: Long) = Unit
             override fun renderGraphics(epoch: Long, frame: GraphicsFrame, consumed: (GraphicsResult?) -> Unit) = Unit
             override fun graphicsStatus(message: String) = Unit

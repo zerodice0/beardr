@@ -32,7 +32,9 @@ import kotlin.math.roundToInt
 internal class TerminalInputView(context: Context, private val surface: TerminalSurface, private val onText: (String) -> Unit,
     private val onKeys: (String) -> Unit, private val onScroll: (Int, Int, Int) -> Unit,
     private val onPinch: (Int?) -> Unit, private val onFont: (Int) -> Unit, private val onInteract: () -> Unit,
-    private val onLink: (TerminalLink) -> Unit, private val onCopy: ((String) -> Unit)? = null) : FrameLayout(context) {
+    private val onLink: (TerminalLink) -> Unit,
+    private val mouseTarget: (Int, Int) -> TerminalMouseTarget? = { _, _ -> null },
+    private val onCopy: ((String) -> Unit)? = null) : FrameLayout(context) {
     private val imm = context.getSystemService(InputMethodManager::class.java)
     private val preedit = TextView(context).apply {
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
@@ -71,7 +73,7 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
         get() = tapTargets.paneAgent
         set(value) { tapTargets.paneAgent = value }
     var caretCoveredInWindow: ((Float, Float) -> Boolean)? = null
-    private data class Tap(var firstKeyboardHit: Boolean = false, var firstLink: TerminalLink? = null)
+    private class Tap(var first: TerminalTapTarget = TerminalTapTarget(null, false))
     private var tap: Tap? = null
     private val hold = Runnable { if (!dragging && pinch == null) { tap = null; selection.start(lastX, lastY) } }
     private data class Pinch(val first: Int, val second: Int, val span: Float, val base: Int,
@@ -164,7 +166,7 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
             y >= cursor[1] && y <= cursor[1] + cursor[3]
     }
 
-    private fun readTapTarget(x: Float, y: Float, result: (TerminalLink?, Boolean) -> Unit) =
+    private fun readTapTarget(x: Float, y: Float, result: (TerminalTapTarget) -> Unit) =
         tapTargets.readTapTarget(x, y, cellSize[0], cellSize[1], insideCursor(x, y), ::caretVisibleAt, result)
 
     private fun caretVisibleAt(x: Float, y: Float): Boolean {
@@ -200,10 +202,7 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
                 if (!dismissSelection) {
                     val next = Tap()
                     tap = next
-                    readTapTarget(startX, startY) { link, keyboardHit ->
-                        next.firstLink = link
-                        next.firstKeyboardHit = keyboardHit
-                    }
+                    readTapTarget(startX, startY) { next.first = it }
                 }
                 if (onCopy != null) postDelayed(hold, 500)
             }
@@ -225,26 +224,33 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
             MotionEvent.ACTION_UP -> {
                 removeCallbacks(hold)
                 val isTap = !dragging && !moved && !movedForTap && event.eventTime - downTime <= 300
-                if (isTap && dismissDpadOnTap?.invoke() == true) {
-                    tap = null
-                } else if (selection.active) {
-                    if (dragging || moved) selection.extend(event.x, event.y)
-                    selection.finish()
-                } else if (isTap) {
-                    val candidate = tap
-                    if (candidate != null) {
-                        readTapTarget(event.x, event.y) { last, keyboardHit ->
-                            if (tap !== candidate) return@readTapTarget
-                            tap = null
-                            if (last != null && last == candidate.firstLink) onLink(last)
-                            else if (last == null && candidate.firstLink == null && candidate.firstKeyboardHit && keyboardHit) performClick()
-                        }
+                val dismissedDpad = isTap && dismissDpadOnTap?.invoke() == true
+                val candidate = tap
+                when (terminalTouchRelease(isTap, dismissedDpad, selection.active, candidate != null)) {
+                    TerminalTouchRelease.IGNORE -> tap = null
+                    TerminalTouchRelease.FINISH_SELECTION -> {
+                        if (dragging || moved) selection.extend(event.x, event.y)
+                        selection.finish()
                     }
-                } else tap = null
+                    TerminalTouchRelease.RESOLVE_TAP -> if (candidate != null) resolveTap(candidate, event.x, event.y)
+                }
             }
         }
         return true
     }
+    private fun resolveTap(candidate: Tap, x: Float, y: Float) = resolveTerminalTap(x, y,
+        mouseTarget = { mouseTarget(cellSize[0], cellSize[1]) },
+        readTarget = { readTapTarget(x, y, it) },
+        takeCandidate = {
+            if (tap !== candidate) null else {
+                tap = null
+                candidate.first
+            }
+        },
+        openLink = onLink,
+        externalInput = ::sendExternalInput,
+        sendClick = onText,
+        openKeyboard = { performClick() })
     private fun handlePinch(event: MotionEvent): Boolean {
         val action = event.actionMasked
         val gesture = pinch ?: run {
@@ -293,11 +299,12 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
     }
 
     override fun performClick(): Boolean { super.performClick(); showKeyboard(); return true }
+    private fun sendExternalInput(action: () -> Unit) { connection?.externalInput(action) ?: action() }
+
     fun sendKey(key: String, raw: String? = null) {
-        fun send(action: () -> Unit) { connection?.externalInput(action) ?: action() }
         when (val input = resolveTerminalKey(key, raw)) {
-            is TerminalKeyInput.Text -> send { emitText(input.value) }
-            is TerminalKeyInput.Chord -> send { emitKey(input.value) }
+            is TerminalKeyInput.Text -> sendExternalInput { emitText(input.value) }
+            is TerminalKeyInput.Chord -> sendExternalInput { emitKey(input.value) }
             is TerminalKeyInput.Notice -> keyNotice(input.message)
         }
     }
@@ -466,11 +473,8 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
 
         fun externalInput(action: () -> Unit) {
             edit {
-                finishComposingText()
-                // Raw keys, paste and external insertion may move the terminal
-                // cursor or run commands; they are not editable terminal history.
-                clearContext()
-                action()
+                // External input may move the cursor or run commands; it isn't editable terminal history.
+                dispatchTerminalExternalInput({ finishComposingText() }, ::clearContext, action)
                 true
             }
         }

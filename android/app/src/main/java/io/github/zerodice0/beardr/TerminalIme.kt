@@ -14,6 +14,12 @@ internal fun preeditAnchor(positions: IntArray?, width: Int, height: Int): Preed
 internal fun terminalImeBindingLive(valid: Boolean, current: Boolean, ready: Boolean,
     bindingGeneration: Int, generation: Int): Boolean = valid && current && ready && bindingGeneration == generation
 
+internal inline fun dispatchTerminalExternalInput(finishComposition: () -> Unit, clearContext: () -> Unit, send: () -> Unit) {
+    finishComposition()
+    clearContext()
+    send()
+}
+
 /** One check after the normal view focus handoff, using the binding present at that time. */
 internal class TerminalImeRequest {
     private var pending = false

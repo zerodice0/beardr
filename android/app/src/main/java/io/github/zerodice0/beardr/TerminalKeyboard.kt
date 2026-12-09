@@ -20,10 +20,10 @@ internal fun piEditorRows(cursorRow: Int, cols: Int, rows: Int, lineAt: (Int) ->
     return if (top >= 0 && bottom < rows && bottom - top <= maxLines + 1) (top + 1) until bottom else null
 }
 
-internal data class TerminalTapTarget(val link: TerminalLink?, val keyboardHit: Boolean, val caretRow: Int? = null)
+internal data class TerminalTapTarget(val link: TerminalLinkHit?, val keyboardHit: Boolean, val caretRow: Int? = null)
 
 internal inline fun terminalTapTarget(col: Int, row: Int, pi: Boolean, cursorHit: Boolean, atBottom: Boolean,
-    link: TerminalLink?, snapshotText: () -> TerminalTextGrid?): TerminalTapTarget {
+    link: TerminalLinkHit?, snapshotText: () -> TerminalTextGrid?): TerminalTapTarget {
     if (link != null || !atBottom) return TerminalTapTarget(link, false)
     if (pi) {
         val grid = snapshotText()
@@ -40,10 +40,10 @@ internal class TerminalTapTargets(private val lookup: (Int, Int, Boolean, Boolea
     var paneAgent: String? = null
 
     fun readTapTarget(x: Float, y: Float, cellWidth: Int, cellHeight: Int, cursorHit: Boolean,
-        caretVisible: (Float, Float) -> Boolean, result: (TerminalLink?, Boolean) -> Unit) {
+        caretVisible: (Float, Float) -> Boolean, result: (TerminalTapTarget) -> Unit) {
         lookup(floor(x / cellWidth).toInt(), floor(y / cellHeight).toInt(), paneAgent == "pi", cursorHit) { target ->
             val hit = target.keyboardHit && (target.caretRow?.let { caretVisible(x, (it + .5f) * cellHeight) } ?: true)
-            result(target.link, hit)
+            result(target.copy(keyboardHit = hit))
         }
     }
 }

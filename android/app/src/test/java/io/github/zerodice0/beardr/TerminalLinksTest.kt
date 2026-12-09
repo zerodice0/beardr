@@ -106,11 +106,21 @@ class TerminalLinksTest {
         val label = "문서 열기".toByteArray()
         fun payload(row: Int, uriSize: Int = uri.size) = ByteBuffer.allocate(11 + uri.size + label.size)
             .order(ByteOrder.LITTLE_ENDIAN).put(1).putInt(row).putShort(3).putInt(uriSize).put(uri).put(label).array()
-        val first = TerminalLinks.decode(payload(7), 4)
-        assertEquals(TerminalLink(String(uri), "osc:7:3", "example.test"), first)
-        assertEquals(first, TerminalLinks.decode(payload(7), 9))
-        assertEquals(first?.copy(key = "osc:8:3"), TerminalLinks.decode(payload(8), 4))
-        assertNull(TerminalLinks.decode(payload(7, Int.MAX_VALUE), 4))
+        val first = TerminalLink(String(uri), "osc:7:3", "example.test")
+        assertEquals(TerminalLinkHit.Open(first), TerminalLinks.decode(payload(7), 4))
+        assertEquals(TerminalLinkHit.Open(first), TerminalLinks.decode(payload(7), 9))
+        assertEquals(TerminalLinkHit.Open(first.copy(key = "osc:8:3")), TerminalLinks.decode(payload(8), 4))
+        assertEquals(TerminalLinkHit.Blocked, TerminalLinks.decode(payload(7, Int.MAX_VALUE), 4))
+    }
+
+    @Test fun blockedOscDoesNotBecomeAnUnlinkedCellEvenOverAnHttpLabel() {
+        val uri = "mailto:a@example.test".toByteArray()
+        val label = "https://visible.test/docs".toByteArray()
+        val payload = ByteBuffer.allocate(11 + uri.size + label.size).order(ByteOrder.LITTLE_ENDIAN)
+            .put(1).putInt(7).putShort(3).putInt(uri.size).put(uri).put(label).array()
+        assertEquals(TerminalLinkHit.Blocked, TerminalLinks.decode(payload, 4))
+        assertEquals(TerminalLinkHit.Blocked, TerminalLinks.decode(byteArrayOf(1), 4))
+        assertNull(TerminalLinks.decode(null, 4))
     }
 
     @Test fun softWrapJoinsRealRowsAndBothHalvesHaveTheSameTapIdentity() {

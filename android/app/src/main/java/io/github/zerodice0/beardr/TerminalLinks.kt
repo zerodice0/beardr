@@ -9,6 +9,11 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 internal data class TerminalLink(val url: String, val key: String, val confirmationHost: String? = null)
 
+internal sealed interface TerminalLinkHit {
+    data class Open(val link: TerminalLink) : TerminalLinkHit
+    data object Blocked : TerminalLinkHit
+}
+
 internal object TerminalLinks {
     // JavaScript’s URL patterns use ASCII word and digit classes; Android’s regex engine does not.
     private val anyUrl = Regex("""(?:https?://|mailto:|ftp://|ssh://|git://|tel:|magnet:|gemini://|gopher://|news:)[A-Za-z0-9_.\-~:/?#@!$&*+,;=%]+""", RegexOption.IGNORE_CASE)
@@ -169,21 +174,28 @@ internal object TerminalLinks {
 
     private fun http(uri: String): String? = uri.takeIf { it.length <= maxLinkBytes }?.toHttpUrlOrNull()?.toString()
 
-    fun decode(bytes: ByteArray?, col: Int): TerminalLink? {
-        if (bytes == null || bytes.size < 11) return null
+    private fun decodeExplicit(bytes: ByteArray): TerminalLink? {
+        if (bytes.size < 11) return null
         val input = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).apply { position(1) }
-        if (bytes[0].toInt() == 1) {
-            val row = input.int
-            val start = input.short.toInt()
-            val uriSize = input.int
-            if (row < 0 || start !in 0 until 500 || uriSize !in 1..minOf(maxLinkBytes, input.remaining()) ||
-                input.remaining() - uriSize > maxLinkBytes) return null
-            val uri = String(bytes, input.position(), uriSize, Charsets.UTF_8)
-            input.position(input.position() + uriSize)
-            val label = String(bytes, input.position(), input.remaining(), Charsets.UTF_8)
-            return explicit(uri, label, "osc:$row:$start")
+        val row = input.int
+        val start = input.short.toInt()
+        val uriSize = input.int
+        if (row < 0 || start !in 0 until 500 || uriSize !in 1..minOf(maxLinkBytes, input.remaining()) ||
+            input.remaining() - uriSize > maxLinkBytes) return null
+        val uri = String(bytes, input.position(), uriSize, Charsets.UTF_8)
+        input.position(input.position() + uriSize)
+        val label = String(bytes, input.position(), input.remaining(), Charsets.UTF_8)
+        return explicit(uri, label, "osc:$row:$start")
+    }
+
+    fun decode(bytes: ByteArray?, col: Int): TerminalLinkHit? {
+        if (bytes == null) return null
+        // Native can return just the OSC 8 tag when no destination can be decoded.
+        if (bytes.firstOrNull()?.toInt() == 1) {
+            return decodeExplicit(bytes)?.let { TerminalLinkHit.Open(it) } ?: TerminalLinkHit.Blocked
         }
-        if (bytes[0].toInt() != 0) return null
+        if (bytes.size < 11 || bytes[0].toInt() != 0) return null
+        val input = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).apply { position(1) }
         val first = input.int
         val cols = input.short.toInt()
         val count = input.short.toInt()
@@ -206,7 +218,9 @@ internal object TerminalLinks {
             }
             Row(cells, wrapped)
         }
-        return if (input.hasRemaining()) null else hit(lines, first, row, col)
+        if (input.hasRemaining()) return null
+        if (lines[row].cells[col].explicit) return TerminalLinkHit.Blocked
+        return hit(lines, first, row, col)?.let { TerminalLinkHit.Open(it) }
     }
 
     fun hit(rows: List<Row>, first: Int, row: Int, col: Int): TerminalLink? {

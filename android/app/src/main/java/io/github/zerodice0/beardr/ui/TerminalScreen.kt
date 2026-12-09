@@ -6,6 +6,7 @@ import io.github.zerodice0.beardr.GraphicsResult
 import io.github.zerodice0.beardr.copyTerminalText
 import io.github.zerodice0.beardr.TerminalInputView
 import io.github.zerodice0.beardr.TerminalLink
+import io.github.zerodice0.beardr.TerminalMouseTarget
 import io.github.zerodice0.beardr.TerminalSurface
 import io.github.zerodice0.beardr.connection.GRAPHICS_IDLE
 import io.github.zerodice0.beardr.connection.Gateway
@@ -106,7 +107,13 @@ internal class TerminalScreen(private val activity: Activity, private val record
                 }
             }, connection::rendererContextLost)
             input = TerminalInputView(activity, surface, connection::text, connection::keys, connection::scroll,
-                { pinchFont = it }, setFont, connection::interact, onLink) { copyTerminalText(activity, it) }
+                { pinchFont = it }, setFont, connection::interact, onLink,
+                mouseTarget = { cellWidth, cellHeight ->
+                    TerminalMouseTarget(grid.first, grid.second, cellWidth, cellHeight, inputReady,
+                        connection.mouseScrollRevisionAtBottom)
+                }) {
+                copyTerminalText(activity, it)
+            }
             input.setImeReady(false)
         }
         open = true

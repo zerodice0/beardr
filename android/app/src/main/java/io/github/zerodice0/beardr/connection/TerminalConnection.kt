@@ -40,6 +40,8 @@ internal class TerminalConnection(private val listener: Listener) {
     private var resizing: Job? = null
     private var readingScroll: Job? = null
     private var atBottom = false
+    private var scrollRevision = 0L
+    val mouseScrollRevisionAtBottom: Long? get() = scrollRevision.takeIf { atBottom }
     private var session: Gateway.Session? = null
     private class SnapshotRecovery(val takeOver: Boolean, val released: Deferred<Boolean>, var failed: Boolean = false)
     private var snapshotRecovery: SnapshotRecovery? = null
@@ -111,12 +113,14 @@ internal class TerminalConnection(private val listener: Listener) {
     fun keys(key: String) { interact(); session?.keys(key) }
     fun scroll(steps: Int, col: Int, row: Int) {
         val (cols, rows) = size ?: return
-        if (cols > 0 && rows > 0) session?.scroll(steps, col.coerceIn(0, cols - 1), row.coerceIn(0, rows - 1))
+        val attached = session ?: return
         atBottom = false
+        scrollRevision++
+        attached.scroll(steps, col.coerceIn(0, cols - 1), row.coerceIn(0, rows - 1))
         refreshScroll()
     }
 
-    fun scrollBottom() { session?.scrollBottom() }
+    fun scrollBottom() { session?.scrollBottom(scrollRevision) }
 
     private fun refreshScroll() {
         if (readingScroll?.isActive == true) return
@@ -124,7 +128,7 @@ internal class TerminalConnection(private val listener: Listener) {
         readingScroll = scope.launch {
             // The wheel response acknowledges a write; herdr still has to render its viewport.
             delay(110)
-            if (session === attached) attached.scrollPosition()
+            if (session === attached) attached.scrollPosition(scrollRevision)
         }
     }
 
@@ -199,9 +203,10 @@ internal class TerminalConnection(private val listener: Listener) {
                             refreshScroll()
                         }
                     }
-                    override fun scrollOffset(offset: Long) {
+                    override fun scrollOffset(offset: Long, revision: Long) {
                         scope.launch {
-                            if (ticket != generation) return@launch
+                            // A reply to a query queued before a wheel cannot confirm its resulting position.
+                            if (ticket != generation || revision != scrollRevision) return@launch
                             atBottom = offset == 0L
                             listener.scrollOffset(offset)
                         }

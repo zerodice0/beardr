@@ -492,7 +492,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             fun status(code: String, guidance: String)
             fun ended(code: String, guidance: String) = status(code, guidance)
             fun inputReady(canAttachImage: Boolean) = Unit
-            fun scrollOffset(offset: Long) = Unit
+            fun scrollOffset(offset: Long, revision: Long) = Unit
         }
         private var socket: WebSocket? = null
         private var snapshotRelease: CompletableDeferred<Boolean>? = null
@@ -505,10 +505,11 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
         private var acked = 0L
         private var nextId = 0L
         private var pending: Long? = null
-        private var pendingScroll: String? = null
+        private data class ScrollRead(val action: String, val revision: Long)
+        private var pendingScroll: ScrollRead? = null
         private var pendingSince = 0L
         private sealed interface Input {
-            data class Frame(val value: JSONObject) : Input
+            data class Frame(val value: JSONObject, val scroll: ScrollRead?) : Input
             data class Image(val call: Call, val result: CompletableDeferred<Boolean>) : Input
         }
         private val queue = ArrayDeque<Input>()
@@ -582,14 +583,14 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                                 else -> throw IllegalArgumentException()
                             }
                             require(offset >= 0)
-                            callbacks.scrollOffset(offset)
+                            callbacks.scrollOffset(offset, scroll.revision)
                         }
                         if (type == "error") {
                             if (msg.optString("code") == "pane_not_found") {
                                 finishStreamError("pane_not_found")
                                 return
                             }
-                            if (scroll != "position") callbacks.status("WS_INPUT_REJECTED", "입력이 거부되었습니다. 다시 보내지 않았습니다.")
+                            if (scroll?.action != "position") callbacks.status("WS_INPUT_REJECTED", "입력이 거부되었습니다. 다시 보내지 않았습니다.")
                         }
                         drain()
                     }
@@ -614,16 +615,14 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
         fun keys(vararg keys: String) { input(json("type" to "send-keys", "keys" to JSONArray(keys.toList()))) }
         fun scroll(steps: Int, column: Int, row: Int) = input(json("type" to "scroll", "scroll" to
             json("action" to "wheel", "steps" to steps, "column" to column, "row" to row, "modifiers" to 0)))
-        fun scrollBottom() = input(json("type" to "scroll", "scroll" to json("action" to "bottom")))
-        fun scrollPosition() = input(json("type" to "scroll", "scroll" to json("action" to "position")))
-        @Synchronized private fun input(frame: JSONObject) {
+        fun scrollBottom(revision: Long) = input(json("type" to "scroll", "scroll" to json("action" to "bottom")), ScrollRead("bottom", revision))
+        fun scrollPosition(revision: Long) = input(json("type" to "scroll", "scroll" to json("action" to "position")), ScrollRead("position", revision))
+        @Synchronized private fun input(frame: JSONObject, scroll: ScrollRead? = null) {
             if (stopped || !ready) return
-            val scroll = scrollWithOffset(frame)
             // A wheel or another command can make a pending position stale. Only
             // coalesce adjacent requests so a later query still observes that input.
             val queued = queue.lastOrNull() as? Input.Frame
-            if (scroll != null && (queue.isEmpty() && pendingScroll == scroll ||
-                queued != null && scrollWithOffset(queued.value) == scroll)) return
+            if (scroll != null && (queue.isEmpty() && pendingScroll == scroll || queued?.scroll == scroll)) return
             if (pending != null && (System.nanoTime() / 1_000_000) - pendingSince > 10_000) {
                 finish("WS_INPUT_TIMEOUT", "입력 응답이 없어 연결을 종료했습니다. 입력을 다시 보내지 않았습니다.")
                 return
@@ -632,11 +631,9 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                 callbacks.status("WS_INPUT_LIMIT", "처리할 수 있는 입력 크기 또는 대기 한도를 넘었습니다.")
                 return
             }
-            queue.add(Input.Frame(frame))
+            queue.add(Input.Frame(frame, scroll))
             drain()
         }
-        private fun scrollWithOffset(frame: JSONObject) = frame.optJSONObject("scroll")?.optString("action")
-            ?.takeIf { it == "position" || it == "bottom" }
 
         private fun drain() {
             if (stopped || !ready || pending != null || uploading != null || queue.isEmpty()) return
@@ -644,7 +641,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                 is Input.Frame -> {
                     nextId = (nextId + 1) and 0xffffffffL
                     pending = nextId
-                    pendingScroll = scrollWithOffset(next.value)
+                    pendingScroll = next.scroll
                     pendingSince = (System.nanoTime() / 1_000_000)
                     send(next.value.put("id", nextId))
                 }

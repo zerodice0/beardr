@@ -13,7 +13,7 @@ class TerminalTapTargetsTest {
 
     private inner class Reader {
         var atBottom = true
-        var link: TerminalLink? = null
+        var link: TerminalLinkHit? = null
         var text: TerminalTextGrid? = grid
         var textReads = 0
         val targets = TerminalTapTargets { col, row, pi, cursorHit, result ->
@@ -22,9 +22,9 @@ class TerminalTapTargetsTest {
             result(terminalTapTarget(col, row, pi, cursorHit, atBottom, link) { textReads++; text })
         }
 
-        fun tap(cursorHit: Boolean = false, visible: (Float, Float) -> Boolean = { _, _ -> true }): Pair<TerminalLink?, Boolean> {
-            var target: Pair<TerminalLink?, Boolean>? = null
-            targets.readTapTarget(191f, 63f, 10, 20, cursorHit, visible) { link, hit -> target = link to hit }
+        fun tap(cursorHit: Boolean = false, visible: (Float, Float) -> Boolean = { _, _ -> true }): Pair<TerminalLinkHit?, Boolean> {
+            var target: Pair<TerminalLinkHit?, Boolean>? = null
+            targets.readTapTarget(191f, 63f, 10, 20, cursorHit, visible) { target = it.link to it.keyboardHit }
             return checkNotNull(target)
         }
     }
@@ -51,7 +51,7 @@ class TerminalTapTargetsTest {
             assertTrue(reader.tap(cursorHit = true).second)
         }
         reader.atBottom = false
-        reader.link = TerminalLink("https://example.test/", "osc")
+        reader.link = TerminalLinkHit.Open(TerminalLink("https://example.test/", "osc"))
         assertEquals(reader.link to false, reader.tap(cursorHit = true))
         assertEquals(1, reader.textReads)
     }
