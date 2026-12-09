@@ -1,8 +1,22 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createJoystick, joystickDirection, type Direction } from '../src/dpad-gesture.ts';
+import { nextDpadMode } from '../src/dpad.ts';
 import { directionKey, parseKeybindings, resolveEntry } from '../src/keybar-model.ts';
 import type { Latch } from '../src/keys.ts';
+
+test('selecting mouse mode closes the directions, dismissal preserves mouse mode, and the trigger only disables it', () => {
+  const open = nextDpadMode('closed', 'trigger');
+  assert.equal(open, 'directions');
+  assert.equal(nextDpadMode(open, 'dismiss'), 'closed');
+  const mouse = nextDpadMode(open, 'select-mouse');
+  assert.equal(mouse, 'mouse');
+  assert.equal(nextDpadMode(mouse, 'dismiss'), 'mouse');
+  const off = nextDpadMode(mouse, 'trigger');
+  assert.equal(off, 'closed');
+  assert.equal(nextDpadMode(off, 'select-mouse'), 'closed');
+  assert.equal(nextDpadMode(off, 'trigger'), 'directions');
+});
 
 function clock() {
   let time = 0;

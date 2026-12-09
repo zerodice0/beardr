@@ -11,7 +11,7 @@ import { checkKeyboardViewport } from './keyboard-viewport-browser.ts';
 import { checkPaneShortcuts } from './pane-shortcuts-browser.ts';
 import { checkSidebar, checkTerminalRows, closeSettings, openSettings } from './sidebar-browser.ts';
 import { checkTerminalControls } from './terminal-controls-browser.ts';
-import { checkDesktopLinks as checkKeyboardBranchDesktopLinks, checkKeyboardOpen, checkPiKeyboardOpen } from './terminal-keyboard-browser.ts';
+import { checkDesktopLinks as checkKeyboardBranchDesktopLinks, checkKeyboardOpen, checkPiKeyboardOpen, checkTouchMouseMode } from './terminal-keyboard-browser.ts';
 import { checkTerminalFontFallback } from './terminal-font-browser.ts';
 import { checkDesktopLinks, checkMobileLinks, checkMobileSelection } from './terminal-touch-browser.ts';
 
@@ -736,6 +736,7 @@ try {
       assert.equal(await dpadPhone.evaluate(name => localStorage.getItem(name), piStorage), legacy);
       await checkDpad(dpadPhone);
     } finally { await dpadPhone.close(); }
+    await checkTouchMouseMode(browser, origin);
     await checkKeyboardOpen(browser, origin);
     await checkPiKeyboardOpen(browser, origin);
     await checkKeyboardBranchDesktopLinks(browser, origin);

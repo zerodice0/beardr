@@ -7,8 +7,8 @@ declare global {
   interface Window {
     keyboardFixture: {
       ready: (allowed: boolean) => void; write: (data: string, snapshotRole?: 'observer' | 'writer') => void;
-      end: () => void; historyOffset: number;
-      inputs: DemoInput[]; scrolls: TerminalScroll[];
+      end: () => void; historyOffset: number; holdPosition?: Promise<void>; releasePosition?: () => void;
+      inputs: DemoInput[]; scrolls: TerminalScroll[]; closed: boolean; holdRelease?: Promise<void>;
     };
     keyboardFixtureAgent?: 'pi';
     openedTerminalLinks: unknown[][];
@@ -17,7 +17,7 @@ declare global {
   }
 }
 
-async function setupFixture(page: Page, agent?: 'pi', initialRole: 'observer' | 'writer' = 'observer') {
+async function setupFixture(page: Page, agent?: 'pi', initialRole: 'observer' | 'writer' = 'observer', mouseTest = false) {
   await page.addInitScript(() => {
     window.openedTerminalLinks = [];
     const open = window.open.bind(window);
@@ -33,27 +33,38 @@ async function setupFixture(page: Page, agent?: 'pi', initialRole: 'observer' | 
       class KeyboardTransport extends FakeTransport {
         async listPanes() {
           return (await super.listPanes()).map(pane => ({ ...pane, agent: window.keyboardFixtureAgent,
-            label: window.keyboardFixtureAgent ? 'Fixture pi' : 'Fixture shell' }));
+            label: ${mouseTest} ? pane.label : window.keyboardFixtureAgent ? 'Fixture pi' : 'Fixture shell' }));
         }
         attach() {
           let controller, offset = 0;
           const inputs = [], scrolls = [];
           const keyboardFixture = window.keyboardFixture = {
-            inputs, scrolls, historyOffset: 0,
+            inputs, scrolls, historyOffset: 0, closed: false,
             write(text, snapshotRole) {
               const data = new TextEncoder().encode(text);
               controller.enqueue({ data, offset: offset += data.byteLength, snapshotRole });
             },
           };
+          if (${mouseTest}) keyboardFixture.holdPosition = new Promise(resolve => { keyboardFixture.releasePosition = resolve; });
           const inputReady = new Promise(resolve => { keyboardFixture.ready = resolve; });
-          const ended = new Promise(resolve => { keyboardFixture.end = () => resolve({ kind: 'normal' }); });
+          const ended = new Promise(resolve => { keyboardFixture.end = () => {
+            if (keyboardFixture.closed) return;
+            keyboardFixture.closed = true;
+            resolve({ kind: 'normal' });
+            controller.close();
+          }; });
           const output = new ReadableStream({ start(value) { controller = value; } });
           keyboardFixture.write('\\x1b[2J\\x1b[5;10H\\x1b[?25h', '${initialRole}');
-          return { output, inputReady, ended, close: () => controller.close(), resize() {}, ack() {},
-            async write(data) { inputs.push({ kind: 'raw', data }); },
+          return { output, inputReady, ended, close: keyboardFixture.end, resize() {}, ack() {},
+            async write(data) {
+              if (keyboardFixture.holdRelease && data.endsWith('m')) await keyboardFixture.holdRelease;
+              if (keyboardFixture.closed) throw new Error('stream closed');
+              inputs.push({ kind: 'raw', data });
+            },
             async sendKeys(keys) { inputs.push({ kind: 'logical', keys }); },
             async scroll(request) {
               scrolls.push(request);
+              if (request.action === 'position' && keyboardFixture.holdPosition) await keyboardFixture.holdPosition;
               if (request.action === 'bottom') keyboardFixture.historyOffset = 0;
               return keyboardFixture.historyOffset;
             },
@@ -90,6 +101,189 @@ function cellPosition(page: Page, col: number, row: number) {
     const { left, top, width, height } = element.getBoundingClientRect();
     return { x: left + (col - 0.5) * width / cols, y: top + (row - 0.5) * height / rows };
   }, [col, row]);
+}
+
+export async function checkTouchMouseMode(browser: Browser, origin: string) {
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    await setupFixture(page, undefined, 'writer', true);
+    const canvas = page.locator('#terminal canvas');
+    const pad = page.getByRole('button', { name: '방향키', exact: true });
+    const on = page.getByRole('button', { name: '마우스 모드 켜기', exact: true });
+    const off = page.getByRole('button', { name: '마우스 모드 끄기', exact: true });
+    const panel = page.locator('#direction-pad');
+    const bottom = page.locator('#terminal-bottom');
+    const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd' | 'touchCancel', points: { x: number; y: number }[] = []) =>
+      cdp.send('Input.dispatchTouchEvent', { type, touchPoints: points.map((point, id) => ({ ...point, id })) });
+    const inputs = () => page.evaluate(() => window.keyboardFixture.inputs);
+    const wheels = () => page.evaluate(() => window.keyboardFixture.scrolls.filter(scroll => scroll.action === 'wheel').length);
+    const ready = () => page.locator('#connection-indicator[data-ready="true"]').waitFor();
+    const reports = (from: number) => inputs().then(inputs => inputs.slice(from).map(input => input.kind === 'raw' && input.data));
+    const drag = async (from: { x: number; y: number }, to: { x: number; y: number }) => {
+      await touch('touchStart', [from]);
+      await touch('touchMove', [to]);
+      await touch('touchEnd');
+    };
+
+    await page.goto(origin);
+    await canvas.waitFor();
+    await page.evaluate(() => window.keyboardFixture.ready(true));
+    await ready();
+    await page.waitForFunction(() => window.keyboardFixture.scrolls.some(request => request.action === 'position'));
+    await pad.press('Space');
+    await on.press('Enter');
+    await panel.waitFor({ state: 'hidden' });
+    await off.waitFor();
+    assert.equal(await off.evaluate(button => document.activeElement === button), true);
+    assert.equal(await off.locator('svg[aria-hidden="true"]').count(), 1);
+    const keybarToggle = page.locator('#toggle-keybar');
+    await keybarToggle.tap();
+    await off.waitFor({ state: 'hidden' });
+    await keybarToggle.tap();
+    await off.waitFor();
+    const offBox = await off.boundingBox();
+    assert.ok(offBox);
+    const offX = offBox.x + offBox.width / 2, offY = offBox.y + offBox.height / 2;
+    await drag({ x: offX, y: offY }, { x: offX, y: offY - 45 });
+    assert.equal(await off.isVisible(), true, 'A swipe must not disable mouse mode or send an arrow');
+    const start = await cellPosition(page, 10, 5);
+    const end = await cellPosition(page, 19, 10);
+    await page.touchscreen.tap(start.x, start.y);
+    await drag(start, end);
+    assert.deepEqual(await inputs(), [], 'An unconfirmed viewport must not send clicks or drags');
+    await page.evaluate(() => {
+      window.keyboardFixture.historyOffset = 3;
+      window.keyboardFixture.releasePosition?.();
+    });
+    await bottom.waitFor();
+    const beforeScroll = await wheels();
+    await drag(start, end);
+    assert.ok(await wheels() > beforeScroll, 'Dragging in scrollback still sends wheel input');
+    assert.deepEqual(await inputs(), [], 'A host scrollback view must not send a pointer report');
+    await bottom.tap();
+    await bottom.waitFor({ state: 'hidden' });
+
+    const open = page.getByRole('button', { name: '키보드 열기', exact: true });
+    await open.tap();
+    await cdp.send('Input.imeSetComposition', { text: '값', selectionStart: 1, selectionEnd: 1 });
+    const preedit = page.locator('.ghostty-composition-view');
+    await preedit.waitFor();
+    const beforeDrag = (await inputs()).length;
+    const liveWheels = await wheels();
+    await touch('touchStart', [start]);
+    await touch('touchMove', [{ ...start, x: start.x + 3 }]);
+    assert.deepEqual(await reports(beforeDrag), [], 'Movement below the drag threshold does not press');
+    await touch('touchMove', [end]);
+    await touch('touchMove', [{ ...end, x: end.x + 1 }]);
+    await touch('touchMove', [{ x: 0, y: end.y }]);
+    await touch('touchEnd');
+    assert.deepEqual(await reports(beforeDrag), ['값', '\x1b[<0;10;5M', '\x1b[<32;19;10M', '\x1b[<32;1;10M', '\x1b[<0;1;10m']);
+    await preedit.waitFor({ state: 'hidden' });
+
+    const beforeCancel = (await inputs()).length;
+    await touch('touchStart', [start]);
+    await touch('touchCancel');
+    assert.deepEqual(await reports(beforeCancel), [], 'Cancellation before a press does not send a release');
+    await touch('touchStart', [start]);
+    await touch('touchMove', [end]);
+    await touch('touchCancel');
+    assert.deepEqual(await reports(beforeCancel), ['\x1b[<0;10;5M', '\x1b[<32;19;10M', '\x1b[<0;19;10m']);
+    const beforePinch = (await inputs()).length;
+    const second = { x: end.x + 60, y: end.y + 50 };
+    await touch('touchStart', [start]);
+    await touch('touchMove', [end]);
+    await touch('touchStart', [end, second]);
+    assert.deepEqual(await reports(beforePinch), ['\x1b[<0;10;5M', '\x1b[<32;19;10M', '\x1b[<0;19;10m']);
+    await touch('touchMove', [end, { ...second, x: second.x + 20 }]);
+    await touch('touchEnd');
+    assert.equal((await inputs()).length, beforePinch + 3, 'Pinch ownership cannot produce a second release');
+
+    await page.evaluate(() => window.keyboardFixture.write('\x1b[5;10Hword\x1b[5;10H'));
+    const heldStart = await cellPosition(page, 10, 5);
+    const heldEnd = await cellPosition(page, 19, 10);
+    const beforeHold = (await inputs()).length;
+    await touch('touchStart', [heldStart]);
+    await page.waitForTimeout(600);
+    assert.equal(await page.locator('.terminal-touch-highlight:visible').count(), 0);
+    await touch('touchMove', [heldEnd]);
+    await touch('touchEnd');
+    assert.deepEqual(await reports(beforeHold), ['\x1b[<0;10;5M', '\x1b[<32;19;10M', '\x1b[<0;19;10m']);
+    await page.touchscreen.tap(heldStart.x, heldStart.y);
+    assert.equal((await reports(beforeHold)).at(-1), '\x1b[<0;10;5M\x1b[<0;10;5m');
+    assert.equal(await wheels(), liveWheels, 'Mouse gestures must not generate wheel or inertia');
+
+    const oldStream = await page.evaluateHandle(() => window.keyboardFixture);
+    const beforeSwitch = (await inputs()).length;
+    await touch('touchStart', [heldStart]);
+    await touch('touchMove', [heldEnd]);
+    await oldStream.evaluate(old => {
+      let accept: () => void;
+      old.holdRelease = new Promise<void>(resolve => { accept = resolve; });
+      new MutationObserver((_changes, observer) => {
+        if (old === window.keyboardFixture) return;
+        observer.disconnect();
+        accept();
+      }).observe(document.querySelector('#terminal')!, { childList: true, subtree: true });
+    });
+    await page.locator('#pane-chips').getByRole('button', { name: /셸$/u }).evaluate((button: HTMLButtonElement) => button.click());
+    await touch('touchEnd');
+    await page.locator('#terminal textarea[aria-label="셸 터미널 입력"]').waitFor();
+    await page.waitForFunction(old => old.closed, oldStream);
+    assert.deepEqual(await oldStream.evaluate((old, from) => old.inputs.slice(from).map(input => input.kind === 'raw' && input.data), beforeSwitch),
+      ['\u001b[<0;10;5M', '\u001b[<32;19;10M', '\u001b[<0;19;10m'], 'Switching panes must release the last drag cell on the old stream before closing it');
+    await oldStream.dispose();
+    await off.waitFor();
+    await panel.waitFor({ state: 'hidden' });
+    const otherStart = await cellPosition(page, 10, 5);
+    const otherEnd = await cellPosition(page, 19, 10);
+    await drag(otherStart, otherEnd);
+    assert.deepEqual(await inputs(), [], 'The mode persists across panes, but not the old pane’s input rights');
+    await page.evaluate(() => {
+      window.keyboardFixture.write('', 'observer');
+      window.keyboardFixture.ready(false);
+    });
+    await page.getByText('보기 중 · 입력권 대기', { exact: true }).waitFor();
+    await drag(otherStart, otherEnd);
+    assert.deepEqual(await inputs(), [], 'An observer must not report mouse drags');
+    await off.tap();
+    await pad.waitFor();
+    await panel.waitFor({ state: 'hidden' });
+    await page.locator('#connection-action').tap();
+    await page.evaluate(() => {
+      window.keyboardFixture.ready(true);
+      window.keyboardFixture.releasePosition?.();
+    });
+    await ready();
+    await pad.tap();
+    await on.tap();
+    await off.waitFor();
+    await touch('touchStart', [await cellPosition(page, 10, 5)]);
+    await touch('touchMove', [await cellPosition(page, 19, 10)]);
+    await page.waitForFunction(() => window.keyboardFixture.inputs.length === 2);
+    const disconnected = await page.evaluateHandle(() => window.keyboardFixture);
+    await disconnected.evaluate(old => old.end());
+    await page.getByText('연결 종료', { exact: true }).waitFor();
+    await page.locator('#connection-action').evaluate((button: HTMLButtonElement) => button.click());
+    await touch('touchEnd');
+    assert.equal(await disconnected.evaluate(old => old.inputs.length), 2, 'A disconnected stream cannot accept a release');
+    await disconnected.dispose();
+    assert.deepEqual(await inputs(), [], 'Reconnecting must not send the old drag release to the new stream');
+    await off.tap();
+    await pad.waitFor();
+    await panel.waitFor({ state: 'hidden' });
+    await page.evaluate(() => window.keyboardFixture.ready(true));
+    await ready();
+    await pad.tap();
+    await on.tap();
+    await off.waitFor();
+    await page.reload();
+    await pad.waitFor();
+    console.log('Touch mouse mode: SGR drag, IME, clamping, cancel and pinch release, old-stream release, reconnect and disconnected toggle');
+  } finally {
+    await cdp.detach();
+    await page.close();
+  }
 }
 
 export async function checkKeyboardOpen(browser: Browser, origin: string) {

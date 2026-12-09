@@ -204,12 +204,12 @@ test('directional pad corners retain empty slots and are stored per profile with
   const values = new Map<string, string>();
   const storage = { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => { values.set(key, value); } };
   assert.deepEqual(loadDpadCorners(storage, 'pi'), defaultDpadCorners);
-  const customized = { nw: '', ne: 'f2', sw: 'tab', se: 'right' };
+  const customized = { nw: '', ne: 'f2', sw: 'tab' };
   assert.equal(saveDpadCorners(storage, 'pi', customized), true);
   assert.deepEqual(loadDpadCorners(storage, 'pi'), customized);
   assert.deepEqual(loadDpadCorners(storage, 'shell'), defaultDpadCorners);
   assert.equal(values.size, 1);
-  storage.setItem('beardr.keybar.dpad.v1:pi', '{"nw":"dpad","ne":"delete","sw":null,"se":""}');
+  storage.setItem('beardr.keybar.dpad.v1:pi', '{"nw":"dpad","ne":"delete","sw":null,"se":"right"}');
   assert.deepEqual(loadDpadCorners(storage, 'pi'), { ...defaultDpadCorners, ne: 'delete' });
   assert.equal(saveDpadCorners(storage, 'pi', { ...defaultDpadCorners }), true);
   assert.deepEqual(loadDpadCorners(storage, 'pi'), defaultDpadCorners);

@@ -254,9 +254,10 @@ button:not(:disabled):hover { border-color: rgba(255, 255, 255, .24); }
   user-select: none; touch-action: manipulation;
 }
 #direction-pad button:focus-visible { outline-offset: -2px; }
-#direction-pad button:not([aria-disabled='true']):active { color: var(--mint); background: var(--key-pressed); }
-#direction-pad button[aria-disabled='true'] { color: var(--faint); cursor: help; }
+#direction-pad button:not(:disabled, [aria-disabled='true']):active { color: var(--mint); background: var(--key-pressed); }
+#direction-pad button:is(:disabled, [aria-disabled='true']) { color: var(--faint); cursor: help; }
 #direction-pad .dpad-glyph { font-size: 18px; }
+.mouse-icon { width: 18px; height: 18px; vertical-align: middle; }
 .terminal-stage:has(#direction-pad:not([hidden])) #terminal-bottom { bottom: calc(3 * var(--dpad-cell) + 2 * var(--dpad-gap) + 12px); }
 /* The key bar is an aid, so it shares the terminal background and stays quieter
    than the text above it. Rows keep 44px touch targets; the drawn caps are 28px. */
@@ -299,9 +300,9 @@ button:not(:disabled):hover { border-color: rgba(255, 255, 255, .24); }
 .key-controls .keycap:focus-visible::before { outline: 2px solid var(--mint); outline-offset: 1px; }
 .key-controls .keycap:active::before { background: rgba(255, 255, 255, .14); }
 .key-controls .keycap:not([aria-disabled='true']):active { color: var(--glyph); }
-/* A fixed modifier or open directional pad stays lit. */
-.key-controls .keycap:is([aria-pressed='true'], [aria-expanded='true']) { color: var(--mint); }
-.key-controls .keycap:is([aria-pressed='true'], [aria-expanded='true'], .dpad-dragging)::before { background: rgba(145, 221, 203, .16); border-color: rgba(145, 221, 203, .6); }
+/* A fixed modifier, open directional pad, or active mouse mode stays lit. */
+.key-controls .keycap:is([aria-pressed='true'], [aria-expanded='true'], .mouse-mode) { color: var(--mint); }
+.key-controls .keycap:is([aria-pressed='true'], [aria-expanded='true'], .dpad-dragging, .mouse-mode)::before { background: rgba(145, 221, 203, .16); border-color: rgba(145, 221, 203, .6); }
 .key-controls .dpad-trigger { width: var(--touch); padding-inline: 3px; touch-action: none; }
 .key-controls .dpad-trigger.dpad-dragging > :first-child { visibility: hidden; }
 .key-controls .dpad-trigger .dpad-hint { position: absolute; inset: 0; display: grid; place-items: center; color: var(--mint); pointer-events: none; }

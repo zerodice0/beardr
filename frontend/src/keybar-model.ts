@@ -26,10 +26,10 @@ const specialLabels = new Map([
 ]);
 export const specialKeyLabel = (value: string) => specialLabels.get(value) ?? specialKey(value).label;
 
-export const cornerLabels = { nw: '왼쪽 위', ne: '오른쪽 위', sw: '왼쪽 아래', se: '오른쪽 아래' } as const;
+export const cornerLabels = { nw: '왼쪽 위', ne: '오른쪽 위', sw: '왼쪽 아래' } as const;
 export type DpadCorner = keyof typeof cornerLabels;
 export type DpadCorners = Record<DpadCorner, string>;
-export const defaultDpadCorners: Readonly<DpadCorners> = { nw: 'esc', ne: 'backspace', sw: 'tab', se: '' };
+export const defaultDpadCorners: Readonly<DpadCorners> = { nw: 'esc', ne: 'backspace', sw: 'tab' };
 const cornerValues = new Set(specialKeys.flatMap(([, values]) => [...values]).filter(value => value !== 'dpad'));
 
 export function isCornerValue(value: unknown): value is string {

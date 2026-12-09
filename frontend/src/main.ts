@@ -23,7 +23,7 @@ import { bindTerminalPinch } from './terminal-pinch.ts';
 import { clampFontSize, loadTerminalPreferences, MAX_FONT_SIZE, MIN_FONT_SIZE, saveTerminalPreferences } from './terminal-preferences.ts';
 import { bindTerminalScroll } from './terminal-scroll.ts';
 import { createTerminalSelection } from './terminal-selection.ts';
-import { bindTerminalTouch, touchClickReport } from './terminal-touch.ts';
+import { bindTerminalTouch, canReportTouch } from './terminal-touch.ts';
 import { bindTerminalViewport } from './terminal-viewport.ts';
 import { hostAllowsPane, type CloseTarget, type HostStatus, type NamedId, type PaneInfo, type Stream, type StreamEnd, type Transport } from './transport.ts';
 import { GatewayError } from './web-transport.ts';
@@ -193,7 +193,7 @@ export async function start(transport: Transport, options: {
     try { graphicsCheckbox.checked = storage?.getItem(graphicsPreference) !== 'false'; } catch { /* Keep the default if storage is blocked. */ }
   }
   let session: { pane: PaneInfo; terminal: Terminal; events: AbortController; stream?: Stream; cancelPaste?: () => void;
-    checkSelection?: () => void; focusKeyboard?: () => void;
+    checkSelection?: () => void; focusKeyboard?: () => void; takeDragRelease?: () => string | undefined;
     graphics?: ReturnType<typeof connectTerminalGraphics>; graphicsViewer?: GraphicsViewer; connected?: boolean;
     scroll?: ReturnType<typeof bindTerminalScroll>;
     observer?: ResizeObserver; fitToContainer?: () => void; finished?: boolean; attempt: number } | undefined;
@@ -383,8 +383,10 @@ export async function start(transport: Transport, options: {
   let refreshButtons: (() => void)[] = [];
   const dpad = bindDpad(byId('direction-pad'), byId('key-actions'), {
     enabled: () => ready && !preferences.keybarCollapsed,
+    mouseModeAvailable: !options.demo,
     resolve,
     press: pressKey,
+    onMouseModeChange: renderBar,
   });
   terminalBottom.addEventListener('click', () => dpad.close());
   const paneButtons = new Map<string, HTMLButtonElement>();
@@ -596,7 +598,7 @@ export async function start(transport: Transport, options: {
         button.title = `${item.label} 고정`;
       } else if (item.type === 'dpad') {
         label.setAttribute('aria-hidden', 'true');
-        button.setAttribute('aria-disabled', String(!ready));
+        button.setAttribute('aria-disabled', String(!ready && !dpad.mouseMode));
         button.title = name;
         dpad.configure(profileCorners(paneProfile(session?.pane.agent)));
         dpadAction.append(button);
@@ -634,6 +636,8 @@ export async function start(transport: Transport, options: {
   function detach() {
     cancelReconnect();
     const current = session;
+    const release = current?.takeDragRelease?.();
+    const canRelease = ready && !current?.finished;
     session = undefined;
     ready = false;
     openKeyboard.disabled = true;
@@ -643,7 +647,13 @@ export async function start(transport: Transport, options: {
     current?.observer?.disconnect();
     current?.events.abort();
     imageAttachment.setTarget();
-    current?.stream?.close();
+    const stream = current?.stream;
+    if (stream && release && canRelease) {
+      // Closing now would discard the queued release. Don't wait indefinitely for an old stream.
+      const deadline = setTimeout(() => stream.close(), 300);
+      const close = () => { clearTimeout(deadline); stream.close(); };
+      void stream.write(release).then(close, close);
+    } else stream?.close();
     current?.graphics?.stop();
     current?.terminal.dispose();
     container.replaceChildren();
@@ -839,7 +849,7 @@ export async function start(transport: Transport, options: {
         focusInput: () => terminal.focus(),
       });
       if (canvas && selection) {
-        const options = { signal: current.events.signal };
+        const linkListeners = { signal: current.events.signal };
         let pendingLink: string | undefined;
         let copyAttempt = 0;
         let copyResetTimer: number | undefined;
@@ -858,18 +868,18 @@ export async function start(transport: Transport, options: {
           copyAttempt++;
           resetLinkCopy();
           terminalLinkDialog.close();
-          if (session === current && !options.signal.aborted) terminal.focus();
+          if (session === current && !linkListeners.signal.aborted) terminal.focus();
         }
         terminalLinkDialog.addEventListener('cancel', event => {
           event.preventDefault();
           closeLinkDialog();
-        }, options);
+        }, linkListeners);
         terminalLinkDialog.addEventListener('submit', event => {
           event.preventDefault();
           const link = pendingLink;
           closeLinkDialog();
           if (link && event.submitter instanceof HTMLButtonElement && event.submitter.value === 'open') openTerminalLink(link);
-        }, options);
+        }, linkListeners);
         terminalLinkCopy.addEventListener('click', async () => {
           const link = pendingLink;
           if (!link || !terminalLinkDialog.open) return;
@@ -893,8 +903,8 @@ export async function start(transport: Transport, options: {
             terminalLinkCopyStatus.classList.remove('visually-hidden');
             terminalLinkCopyStatus.textContent = '자동으로 복사하지 못했습니다. 주소를 직접 복사하세요.';
           }
-        }, options);
-        options.signal.addEventListener('abort', () => {
+        }, linkListeners);
+        linkListeners.signal.addEventListener('abort', () => {
           if (terminalLinkDialog.open) closeLinkDialog();
         }, { once: true });
         const openLink = (hit: LinkHit) => {
@@ -909,17 +919,23 @@ export async function start(transport: Transport, options: {
           if (input?.hasAttribute('inputmode')) input.inputMode = 'none';
           terminalLinkDialog.showModal();
         };
-        const liveTouch = () => session === current && ready && !pinching() && (current.scroll?.atBottom() ?? true);
-        bindTerminalTouch(container, canvas, current.events.signal, terminalLinkHit(terminal, canvas), openLink, selection, {
-          hit: point => liveTouch() && keyboardTargetHit(terminal, canvas, point, paneProfile(current.pane.agent) === 'pi'),
+        const touchReady = () => session === current && ready && !pinching();
+        const hostAtBottom = () => current.scroll?.atBottom();
+        current.takeDragRelease = bindTerminalTouch(container, canvas, current.events.signal, terminalLinkHit(terminal, canvas), openLink, selection, {
+          hit: point => touchReady() && (hostAtBottom() ?? true) &&
+            keyboardTargetHit(terminal, canvas, point, paneProfile(current.pane.agent) === 'pi'),
           open: focusKeyboard,
-        }, dpad, point => {
-          if (!liveTouch() || terminal.getViewportY() !== 0) return;
-          const report = touchClickReport(point, grid());
-          if (!report) return;
-          // Ghostty emits the commit synchronously into the same input queue.
-          terminal.commitComposition();
-          void send({ kind: 'raw', value: report }, current);
+        }, dpad, {
+          grid,
+          enabled: () => dpad.mouseMode,
+          available: () => canReportTouch(touchReady() && !terminalLinkDialog.open,
+            hostAtBottom() === true && terminal.getViewportY() === 0, !!options.demo),
+          stopScroll: () => current.scroll?.reset(),
+          send(data, first) {
+            // Ghostty emits the commit synchronously into the same input queue.
+            if (first) terminal.commitComposition();
+            void send({ kind: 'raw', value: data }, current);
+          },
         });
       }
       syncGraphics();

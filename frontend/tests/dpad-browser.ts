@@ -36,7 +36,7 @@ export async function checkDpad(page: Page) {
   await noKeyboard();
   assert.deepEqual(await logical(), []);
   assert.deepEqual(await overlay.getByRole('button').evaluateAll(buttons => buttons.map(button => button.getAttribute('aria-label'))),
-    ['Esc', '위', 'Backspace', '왼쪽', 'Enter', '오른쪽', 'Tab', '아래']);
+    ['Esc', '위', 'Backspace', '왼쪽', 'Enter', '오른쪽', 'Tab', '아래', '마우스 모드 켜기']);
   const panelBox = await overlay.boundingBox();
   assert.ok(panelBox);
   assert.deepEqual([panelBox.width, panelBox.height], [140, 140]);
@@ -46,10 +46,12 @@ export async function checkDpad(page: Page) {
     const box = button.getBoundingClientRect();
     return box.width === 44 && box.height === 44;
   })));
+  const mouse = overlay.getByRole('button', { name: '마우스 모드 켜기', exact: true });
+  assert.equal(await mouse.locator('svg[aria-hidden="true"]').count(), 1);
   assert.equal(await overlay.evaluate(el => {
     const { right, bottom } = el.getBoundingClientRect();
-    return el.contains(document.elementFromPoint(right - 20, bottom - 20));
-  }), false, 'The empty corner must let taps reach the terminal');
+    return document.elementFromPoint(right - 20, bottom - 20)?.closest('button')?.dataset.cell;
+  }), 'mouse', 'The bottom-right corner is the fixed mouse cell');
   const border = () => pad.evaluate(button => getComputedStyle(button, '::before').borderTopColor);
   const openBorder = await border();
   await page.screenshot({ path: `${evidence}open-390x844.png` });
@@ -170,6 +172,25 @@ export async function checkDpad(page: Page) {
       await touch('touchMove', tx, ty);
     } finally { await touch('touchEnd'); }
     assert.equal(await toggle.getAttribute('aria-expanded'), 'true', 'Moving beyond 9px must cancel a tap even after returning');
+
+    await pad.tap();
+    const beforeMode = await page.evaluate(() => window.demoInputs.length);
+    assert.equal(await mouse.isDisabled(), true);
+    const mouseBox = await mouse.boundingBox();
+    assert.ok(mouseBox);
+    await page.touchscreen.tap(mouseBox.x + mouseBox.width / 2, mouseBox.y + mouseBox.height / 2);
+    await mouse.dispatchEvent('click', { detail: 0 });
+    assert.equal(await overlay.isVisible(), true, 'The demo mouse cell cannot change modes');
+    assert.equal(await page.getByRole('button', { name: '마우스 모드 끄기', exact: true }).count(), 0);
+    await pad.tap();
+    const terminal = await page.locator('#terminal canvas').first().boundingBox();
+    assert.ok(terminal);
+    await touch('touchStart', terminal.x + 80, terminal.y + 80);
+    await touch('touchMove', terminal.x + 80, terminal.y + 160);
+    await touch('touchEnd');
+    await page.touchscreen.tap(terminal.x + 80, terminal.y + 80);
+    assert.equal(await page.evaluate(() => window.demoInputs.length), beforeMode, 'The demo must not send touch mouse reports');
+    await expanded(false);
   } finally { await cdp.detach(); }
 
   await openSettings(page);
@@ -186,9 +207,10 @@ export async function checkDpad(page: Page) {
     fields.map(field => (field as HTMLInputElement).value)), ['^C', 'Esc', '줄바꿈', 'Ctrl', 'Alt', 'Shift', '✥']);
   assert.equal(await special.locator('optgroup[label="이동"] option[value="dpad"]').textContent(), '십자키');
   const settings = dialog.getByRole('group', { name: '십자키', exact: true });
-  const corner = settings.getByRole('combobox', { name: '오른쪽 아래', exact: true });
+  const corner = settings.getByRole('combobox', { name: '왼쪽 위', exact: true });
+  assert.equal(await settings.getByRole('combobox', { name: '오른쪽 아래', exact: true }).count(), 0);
   assert.deepEqual(await settings.getByRole('combobox').evaluateAll(selects =>
-    selects.map(select => (select as HTMLSelectElement).value)), ['esc', 'backspace', 'tab', '']);
+    selects.map(select => (select as HTMLSelectElement).value)), ['esc', 'backspace', 'tab']);
   await page.screenshot({ path: `${evidence}editor-390x844.png` });
   const choices = (selector: typeof special) => selector.locator('optgroup option').evaluateAll(options =>
     options.map(option => (option as HTMLOptionElement).value));
@@ -238,6 +260,6 @@ export async function checkDpad(page: Page) {
   await openSettings(page);
   await page.getByRole('button', { name: '키 바 편집', exact: true }).click();
   await dialog.getByRole('button', { name: '기본값으로 되돌리기', exact: true }).click();
-  assert.equal(await corner.inputValue(), '');
-  console.log('Directional pad: mobile toggle, taps, repeat, drag, modifier latch, profile settings and captures');
+  assert.equal(await corner.inputValue(), 'esc');
+  console.log('Directional pad: mobile toggle, taps, repeat, drag, modifier latch, profile settings, disabled demo mouse cell and captures');
 }
