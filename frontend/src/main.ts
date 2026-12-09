@@ -23,7 +23,7 @@ import { bindTerminalPinch } from './terminal-pinch.ts';
 import { clampFontSize, loadTerminalPreferences, MAX_FONT_SIZE, MIN_FONT_SIZE, saveTerminalPreferences } from './terminal-preferences.ts';
 import { bindTerminalScroll } from './terminal-scroll.ts';
 import { createTerminalSelection } from './terminal-selection.ts';
-import { bindTerminalTouch } from './terminal-touch.ts';
+import { bindTerminalTouch, touchClickReport } from './terminal-touch.ts';
 import { bindTerminalViewport } from './terminal-viewport.ts';
 import { hostAllowsPane, type CloseTarget, type HostStatus, type NamedId, type PaneInfo, type Stream, type StreamEnd, type Transport } from './transport.ts';
 import { GatewayError } from './web-transport.ts';
@@ -830,8 +830,9 @@ export async function start(transport: Transport, options: {
       };
       fitTerminal();
       const stream = current.stream = transport.attach(pane.host.id, pane.terminalId, terminal.cols, terminal.rows, { takeover, focus });
+      const grid = () => ({ rect: (canvas ?? container).getBoundingClientRect(), cols: terminal.cols, rows: terminal.rows });
       if (stream.scroll) current.scroll = bindTerminalScroll(container, terminalBottom, {
-        grid: () => ({ rect: (canvas ?? container).getBoundingClientRect(), cols: terminal.cols, rows: terminal.rows }),
+        grid,
         active: () => session === current && ready,
         pinching, send: stream.scroll, signal: current.events.signal,
         reportError: error => showNotice(`터미널을 스크롤하지 못했습니다. ${message(error)}`),
@@ -908,11 +909,18 @@ export async function start(transport: Transport, options: {
           if (input?.hasAttribute('inputmode')) input.inputMode = 'none';
           terminalLinkDialog.showModal();
         };
+        const liveTouch = () => session === current && ready && !pinching() && (current.scroll?.atBottom() ?? true);
         bindTerminalTouch(container, canvas, current.events.signal, terminalLinkHit(terminal, canvas), openLink, selection, {
-          hit: point => session === current && ready && !pinching() && (current.scroll?.atBottom() ?? true) &&
-            keyboardTargetHit(terminal, canvas, point, paneProfile(current.pane.agent) === 'pi'),
+          hit: point => liveTouch() && keyboardTargetHit(terminal, canvas, point, paneProfile(current.pane.agent) === 'pi'),
           open: focusKeyboard,
-        }, dpad);
+        }, dpad, point => {
+          if (!liveTouch() || terminal.getViewportY() !== 0) return;
+          const report = touchClickReport(point, grid());
+          if (!report) return;
+          // Ghostty emits the commit synchronously into the same input queue.
+          terminal.commitComposition();
+          void send({ kind: 'raw', value: report }, current);
+        });
       }
       syncGraphics();
       imageAttachment.setTarget(stream);

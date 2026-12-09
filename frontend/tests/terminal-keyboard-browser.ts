@@ -6,7 +6,8 @@ import type { TerminalScroll } from '../src/transport.ts';
 declare global {
   interface Window {
     keyboardFixture: {
-      ready: (allowed: boolean) => void; write: (data: string) => void; end: () => void; historyOffset: number;
+      ready: (allowed: boolean) => void; write: (data: string, snapshotRole?: 'observer' | 'writer') => void;
+      end: () => void; historyOffset: number;
       inputs: DemoInput[]; scrolls: TerminalScroll[];
     };
     keyboardFixtureAgent?: 'pi';
@@ -16,7 +17,7 @@ declare global {
   }
 }
 
-async function setupFixture(page: Page, agent?: 'pi') {
+async function setupFixture(page: Page, agent?: 'pi', initialRole: 'observer' | 'writer' = 'observer') {
   await page.addInitScript(() => {
     window.openedTerminalLinks = [];
     const open = window.open.bind(window);
@@ -47,7 +48,7 @@ async function setupFixture(page: Page, agent?: 'pi') {
           const inputReady = new Promise(resolve => { keyboardFixture.ready = resolve; });
           const ended = new Promise(resolve => { keyboardFixture.end = () => resolve({ kind: 'normal' }); });
           const output = new ReadableStream({ start(value) { controller = value; } });
-          keyboardFixture.write('\\x1b[2J\\x1b[5;10H\\x1b[?25h', 'observer');
+          keyboardFixture.write('\\x1b[2J\\x1b[5;10H\\x1b[?25h', '${initialRole}');
           return { output, inputReady, ended, close: () => controller.close(), resize() {}, ack() {},
             async write(data) { inputs.push({ kind: 'raw', data }); },
             async sendKeys(keys) { inputs.push({ kind: 'logical', keys }); },
@@ -96,7 +97,7 @@ export async function checkKeyboardOpen(browser: Browser, origin: string) {
   const cdp = await page.context().newCDPSession(page);
   try {
     const setKeyboardViewport = await mockKeyboardViewport(page);
-    await setupFixture(page);
+    await setupFixture(page, undefined, 'writer');
     const canvas = page.locator('#terminal canvas');
     const editor = page.locator('#terminal textarea');
     const open = page.getByRole('button', { name: '키보드 열기', exact: true });
@@ -120,33 +121,49 @@ export async function checkKeyboardOpen(browser: Browser, origin: string) {
     const inputs = () => page.evaluate(() => window.keyboardFixture.inputs);
 
     await page.goto(origin);
+    await canvas.waitFor();
+    await page.getByText('연결 중', { exact: true }).waitFor();
+    await tap(10, 5);
+    assert.deepEqual(await inputs(), [], 'A tap before input-ready must not send a click');
+    await page.evaluate(() => window.keyboardFixture.write('', 'observer'));
     await page.getByText('보기 중 · 입력권 대기', { exact: true }).waitFor();
     await page.evaluate(() => window.keyboardFixture.ready(false));
     assert.equal(await open.isDisabled(), true);
     await open.tap({ force: true });
     await tap(10, 5);
     await noEditor('Both routes must stay closed in an observer pane');
-    assert.deepEqual(await inputs(), []);
+    assert.deepEqual(await inputs(), [], 'An observer tap must not send a click');
 
     await page.reload();
     await canvas.waitFor();
     await page.evaluate(() => window.keyboardFixture.ready(true));
     await ready();
+    await page.waitForFunction(() => window.keyboardFixture.scrolls.some(request => request.action === 'position'));
     await noEditor('A writable attach does not open the keyboard automatically');
     await keyboardSuppressed('The idle editor suppresses the soft keyboard');
+    await page.evaluate(() => window.keyboardFixture.write('\x1b[?1000h\x1b[?1006h'));
+    await settle();
     await tap(19, 5);
     await tap(10, 9);
     await noEditor('Other cells on the cursor row and column must stay closed');
     const ordinary = await position(19, 5);
+    const adjacent = await position(20, 5);
     await canvas.evaluate((target, { x, y }) => {
-      const changedTouches = [new Touch({ identifier: 1, target, clientX: x, clientY: y })];
-      target.dispatchEvent(new TouchEvent('touchstart', { bubbles: true, touches: changedTouches }));
-      target.dispatchEvent(new TouchEvent('touchend', { bubbles: true, cancelable: false, changedTouches }));
-    }, ordinary);
+      const finger = (clientX: number) => [new Touch({ identifier: 1, target, clientX, clientY: y })];
+      target.dispatchEvent(new TouchEvent('touchstart', { bubbles: true, touches: finger(x - 1) }));
+      target.dispatchEvent(new TouchEvent('touchend', { bubbles: true, cancelable: false, changedTouches: finger(x + 1) }));
+    }, { x: (ordinary.x + adjacent.x) / 2, y: ordinary.y });
     await noEditor('Even a non-cancelable ordinary tap must not reach Ghostty focus');
+    assert.deepEqual(await inputs(), [
+      { kind: 'raw', data: '\x1b[<0;19;5M\x1b[<0;19;5m' },
+      { kind: 'raw', data: '\x1b[<0;10;9M\x1b[<0;10;9m' },
+      { kind: 'raw', data: '\x1b[<0;20;5M\x1b[<0;20;5m' },
+    ], 'Each tap must send exactly one SGR press and release at the cell where the finger lifts');
+    await page.evaluate(() => window.keyboardFixture.write('\x1b[?1000l\x1b[?1006l'));
+    await settle();
     await page.locator('#keybar').getByRole('button', { name: 'Esc', exact: true }).tap();
     await noEditor('A normal key bar action should send a key without focusing the editor');
-    await page.waitForFunction(() => window.keyboardFixture.inputs.length === 1);
+    const beforeGestures = await inputs();
 
     const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd' | 'touchCancel', points: { x: number; y: number }[]) =>
       cdp.send('Input.dispatchTouchEvent', { type, touchPoints: points.map((point, id) => ({ ...point, id })) });
@@ -167,6 +184,7 @@ export async function checkKeyboardOpen(browser: Browser, origin: string) {
     await touch('touchStart', [cursor]);
     await touch('touchCancel', []);
     await keyboardSuppressed('Cancelled cursor tap');
+    assert.deepEqual(await inputs(), beforeGestures, 'Pad dismissal, drag and cancellation must not send clicks');
     // Simulate leaked renderer/compatibility focus on either package version.
     await canvas.evaluate(target => {
       target.dispatchEvent(new Event('touchend', { bubbles: true, cancelable: true }));
@@ -176,6 +194,7 @@ export async function checkKeyboardOpen(browser: Browser, origin: string) {
     await keyboardSuppressed('Renderer focus cannot open a soft keyboard');
     await page.keyboard.press('x');
     await page.waitForFunction(() => window.keyboardFixture.inputs.some(input => input.kind === 'raw' && input.data === 'x'));
+    const beforeLinks = await inputs();
     await editor.blur();
     await page.evaluate(text => window.keyboardFixture.write(text),
       `\x1b[5;10H${linkText(oscUrl, oscUrl)}\x1b[6;1H😀 ${autoUrl}\x1b[7;1H${linkText('mailto:a@example.test', 'https://cover.test/label')}\x1b[5;10H`);
@@ -243,6 +262,7 @@ export async function checkKeyboardOpen(browser: Browser, origin: string) {
     await tap(10, 5);
     await page.locator('.terminal-touch-highlight:visible').first().waitFor({ state: 'hidden' });
     await noEditor('Dismissing a selection on the cursor must not open the keyboard');
+    assert.deepEqual(await inputs(), beforeLinks, 'Links, scrollback, pinch, holds and selection dismissal must not send clicks');
 
     // The cursor still fits the grid but is clipped from the actual canvas surface.
     const edge = await position(10, 5);
@@ -253,8 +273,11 @@ export async function checkKeyboardOpen(browser: Browser, origin: string) {
 
     await toggle.tap();
     assert.equal(await open.isVisible(), false);
+    const beforeCursorTap = (await inputs()).length;
     await tap(10, 5);
     await keyboardEnabled();
+    assert.deepEqual((await inputs()).slice(beforeCursorTap), [{ kind: 'raw', data: '\x1b[<0;10;5M\x1b[<0;10;5m' }],
+      'A live cursor tap must open the keyboard and send one click');
     const focusEvents = () => editor.getAttribute('data-focus-events');
     await editor.evaluate(el => {
       el.dataset.focusEvents = '';
@@ -284,10 +307,9 @@ export async function checkKeyboardOpen(browser: Browser, origin: string) {
     await setKeyboardViewport(600);
     await setKeyboardViewport(924);
     assert.equal(await mode(), 'text', 'Viewport restoration must not change the mode during IME');
-    const beforeTap = await inputs();
-    await tap(10, 5);
     await open.tap();
     assert.equal(await focusEvents(), ' blur focus blur focus', 'Opening the keyboard must not blur during IME');
+    const beforeTap = await inputs();
     await tap(4, 6);
     assert.deepEqual(await openedLinks(page), [openArgs(oscUrl), openArgs(autoUrl), openArgs(autoUrl)]);
     await keyboardEnabled();
@@ -298,6 +320,18 @@ export async function checkKeyboardOpen(browser: Browser, origin: string) {
     await page.waitForFunction(() => window.keyboardFixture.inputs.some(input => input.kind === 'raw' && input.data === '한글'));
     assert.deepEqual((await inputs()).slice(beforeTap.length), [{ kind: 'raw', data: '한글' }]);
     await page.waitForFunction(() => document.querySelector('textarea')?.inputMode === 'none');
+
+    await open.tap();
+    await cdp.send('Input.imeSetComposition', { text: '값', selectionStart: 1, selectionEnd: 1 });
+    await preedit.waitFor();
+    assert.equal(await preedit.textContent(), '값');
+    const beforeClick = (await inputs()).length;
+    await tap(19, 9);
+    assert.deepEqual((await inputs()).slice(beforeClick), [
+      { kind: 'raw', data: '값' },
+      { kind: 'raw', data: '\x1b[<0;19;9M\x1b[<0;19;9m' },
+    ], 'Tapping a panel must commit the pending syllable before sending the SGR click');
+    await preedit.waitFor({ state: 'hidden' });
 
     await editor.blur();
     await page.evaluate(() => window.keyboardFixture.write('\x1b[8;12H\x1b[?25l'));
@@ -334,8 +368,10 @@ export async function checkKeyboardOpen(browser: Browser, origin: string) {
     await setKeyboardViewport(924);
     await page.evaluate(() => window.keyboardFixture.end());
     await open.locator('xpath=self::*[@disabled]').waitFor();
+    const beforeEndedTap = await inputs();
     await tap(12, 8);
     await noEditor('An ended stream cannot open the keyboard');
+    assert.deepEqual(await inputs(), beforeEndedTap, 'An ended stream cannot send a click');
     await page.context().route(autoUrl, route => route.fulfill({ body: 'Link destination', contentType: 'text/plain' }));
     await page.evaluate(() => { window.allowTerminalPopup = true; });
     const [popup] = await Promise.all([page.waitForEvent('popup'), tap(4, 6)]);
@@ -370,7 +406,7 @@ export async function checkKeyboardOpen(browser: Browser, origin: string) {
     });
     assert.deepEqual([beforeBlur, focusedAfterBlur, modeAfterBlur], ['text', false, 'none'],
       'Native blur must clear text mode even when the renderer still reports composition');
-    console.log('Mobile terminal taps: HTTP(S), OSC 8, real popup, gestures, keyboard focus and native-editor IME');
+    console.log('Mobile terminal taps: SGR click and suppression, HTTP(S), OSC 8, real popup, keyboard focus and native-editor IME');
   } finally {
     await cdp.detach();
     await page.close();

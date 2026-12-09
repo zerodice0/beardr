@@ -232,7 +232,7 @@ export function terminalLinkHit(terminal: Terminal, canvas: HTMLCanvasElement) {
     length: codepoints.length,
     getCell: x => ({ getCodepoint: () => codepoints[x] }),
   }) } } });
-  return (point: TerminalPoint): LinkHit | undefined => {
+  return (point: TerminalPoint): LinkHit | 'blocked' | undefined => {
     const wasm = terminal.wasmTerm;
     if (!wasm || document.elementFromPoint(point.clientX, point.clientY) !== canvas) return;
     const hit = terminalCell(terminal, canvas, point);
@@ -244,8 +244,8 @@ export function terminalLinkHit(terminal: Terminal, canvas: HTMLCanvasElement) {
     const line = buffer.getLine(bufferRow);
     if (!line?.getCell(col)) return;
     const oscCol = col > 0 && line.getCell(col - 1)?.getWidth() === 2 ? col - 1 : col;
-    // An explicit OSC 8 destination takes precedence even over a URL label.
-    if (line.getCell(oscCol)?.getHyperlinkId()) return osc8Link(terminal, bufferRow, oscCol, line, viewportStart);
+    // A blocked OSC 8 destination still occupies the cell, even over a URL label.
+    if (line.getCell(oscCol)?.getHyperlinkId()) return osc8Link(terminal, bufferRow, oscCol, line, viewportStart) ?? 'blocked';
 
     // Prefer real VT wrap metadata; otherwise check whether a redraw left a
     // URL at the edge with a plausible continuation on the next physical row.
@@ -270,11 +270,12 @@ export function terminalLinkHit(terminal: Terminal, canvas: HTMLCanvasElement) {
         if (code > 0xffff) extraUtf16++;
       }
     }
-    let hitLink: LinkHit | undefined;
+    let hitLink: LinkHit | 'blocked' | undefined;
     urls.provideLinks(start, links => {
       const match = links?.find(({ range }) => offset >= range.start.x && offset <= range.end.x);
-      const link = match && httpUrl(match.text);
-      if (match && link) hitLink = { link, key: `${buffer.type}:url:${start}:${match.range.start.x}` };
+      if (!match) return;
+      const link = httpUrl(match.text);
+      hitLink = link ? { link, key: `${buffer.type}:url:${start}:${match.range.start.x}` } : 'blocked';
     });
     return hitLink;
   };

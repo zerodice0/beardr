@@ -9,8 +9,18 @@ const COAST_TIME = 135;
 const LINES_PER_WHEEL = 3;
 
 type Point = { clientX: number; clientY: number };
-type Grid = { rect: DOMRect; cols: number; rows: number };
+export type TerminalGrid = { rect: Pick<DOMRect, 'left' | 'top' | 'width' | 'height'>; cols: number; rows: number };
 type Finger = { id: number; point: Point; axis?: 'x' | 'y'; time: number; speed: number; pixels: number };
+
+export function terminalGridCell(point: Point, { rect, cols, rows }: TerminalGrid) {
+  if (rect.width <= 0 || rect.height <= 0 || cols <= 0 || rows <= 0) return;
+  const cell = (value: number, span: number, count: number) =>
+    Math.min(count - 1, Math.max(0, Math.floor(value / span * count)));
+  return {
+    column: cell(point.clientX - rect.left, rect.width, cols),
+    row: cell(point.clientY - rect.top, rect.height, rows),
+  };
+}
 
 export function scrollAxis(dx: number, dy: number) {
   if (Math.hypot(dx, dy) < LOCK_DISTANCE) return undefined;
@@ -33,7 +43,7 @@ function claim(event: Event) {
 }
 
 export function bindTerminalScroll(element: HTMLElement, button: HTMLButtonElement, options: {
-  grid: () => Grid; active: () => boolean; pinching: () => boolean;
+  grid: () => TerminalGrid; active: () => boolean; pinching: () => boolean;
   send: (request: TerminalScroll) => Promise<number | undefined>;
   reportError: (error: unknown) => void; focusInput: () => void; signal: AbortSignal;
 }) {
@@ -85,14 +95,12 @@ export function bindTerminalScroll(element: HTMLElement, button: HTMLButtonEleme
       readPosition();
     });
   };
-  function wheel(steps: number, point: Point, grid: Grid, modifiers = 0) {
-    if (!active() || !steps || !grid.rect.width || !grid.rect.height) return;
-    const cell = (value: number, span: number, count: number) =>
-      Math.min(count - 1, Math.max(0, Math.floor(value / span * count)));
-    const column = cell(point.clientX - grid.rect.left, grid.rect.width, grid.cols);
-    const row = cell(point.clientY - grid.rect.top, grid.rect.height, grid.rows);
+  function wheel(steps: number, point: Point, grid: TerminalGrid, modifiers = 0) {
+    if (!active() || !steps) return;
+    const cell = terminalGridCell(point, grid);
+    if (!cell) return;
     const batched = pending?.modifiers === modifiers ? pending.steps : 0;
-    pending = { steps: Math.max(-MAX_STEPS, Math.min(MAX_STEPS, batched + steps)), row, column, modifiers };
+    pending = { steps: Math.max(-MAX_STEPS, Math.min(MAX_STEPS, batched + steps)), ...cell, modifiers };
     flush();
   }
   function stopInertia() {

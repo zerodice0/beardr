@@ -1,4 +1,5 @@
 import type { LinkHit, TerminalPoint, terminalLinkHit } from './terminal-links.ts';
+import { terminalGridCell, type TerminalGrid } from './terminal-scroll.ts';
 import type { createTerminalSelection } from './terminal-selection.ts';
 
 const TAP_TIME = 300;
@@ -6,13 +7,23 @@ const TAP_SLOP = 8;
 const HOLD_TIME = 500;
 const moved = (a: TerminalPoint, b: TerminalPoint) => Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) >= TAP_SLOP;
 
+export function touchClickReport(point: TerminalPoint, grid: TerminalGrid): string | undefined {
+  const cell = terminalGridCell(point, grid);
+  if (!cell) return;
+  const coordinate = `${cell.column + 1};${cell.row + 1}`;
+  return `\x1b[<0;${coordinate}M\x1b[<0;${coordinate}m`;
+}
+
 export function bindTerminalTouch(container: HTMLElement, canvas: HTMLCanvasElement, signal: AbortSignal,
   linkAt: ReturnType<typeof terminalLinkHit>, openLink: (hit: LinkHit) => void, selection: ReturnType<typeof createTerminalSelection>,
   keyboard: { hit: (point: TerminalPoint) => boolean; open: () => void },
-  dpad: { readonly open: boolean; close: (restoreFocus?: boolean) => void }) {
-  type Stroke = { start: Touch; point: Touch; time: number; target: ReturnType<typeof linkAt> | 'cursor';
+  dpad: { readonly open: boolean; close: (restoreFocus?: boolean) => void }, sendClick: (point: TerminalPoint) => void) {
+  const targetAt = (point: TerminalPoint) => {
+    const link = linkAt(point);
+    return { link, cursor: typeof link !== 'object' && keyboard.hit(point) };
+  };
+  type Stroke = { start: Touch; point: Touch; time: number; target?: ReturnType<typeof targetAt>;
     cancelled: boolean; held: boolean; dragged: boolean; dismiss: boolean };
-  const targetAt = (point: TerminalPoint) => linkAt(point) ?? (keyboard.hit(point) ? 'cursor' : undefined);
   let tap: Stroke | undefined;
   let holdTimer = 0;
   const capture = { capture: true, signal };
@@ -61,7 +72,7 @@ export function bindTerminalTouch(container: HTMLElement, canvas: HTMLCanvasElem
     // Keep Ghostty's built-in modifier click from bypassing the OSC 8 check.
     claim(event);
     const hit = linkAt(event);
-    if (hit) openLink(hit);
+    if (typeof hit === 'object') openLink(hit);
   }, cancellable);
   document.addEventListener('touchstart', event => {
     const start = event.touches[0];
@@ -130,13 +141,16 @@ export function bindTerminalTouch(container: HTMLElement, canvas: HTMLCanvasElem
     const alreadyClaimed = event.defaultPrevented;
     handledTouch = event.timeStamp;
     claim(event);
-    if (alreadyClaimed) return;
+    if (alreadyClaimed || !tapped) return;
     const start = candidate.target;
-    if (!start || !tapped) return;
     const target = targetAt(end);
-    if (start === 'cursor' && target === 'cursor') keyboard.open();
-    else if (typeof start === 'object' && typeof target === 'object' && target.key === start.key && target.link === start.link) {
-      openLink({ ...target, confirmHost: start.confirmHost ?? target.confirmHost });
+    const from = start?.link;
+    const to = target.link;
+    if (typeof from === 'object' && typeof to === 'object' && to.key === from.key && to.link === from.link) {
+      openLink({ ...to, confirmHost: from.confirmHost ?? to.confirmHost });
+    } else {
+      if (!from && !to) sendClick(end);
+      if (start?.cursor && target.cursor) keyboard.open();
     }
   }, cancellable);
   document.addEventListener('touchcancel', () => {
