@@ -1,6 +1,6 @@
 id = "io.github.zerodice0.beardr"
 name = "beardr"
-version = "0.1.2"
+version = "0.1.3"
 # Direct-attach readiness and busy/takeover diagnostics depend on herdr 0.9.x output (tested with 0.9.5).
 min_herdr_version = "0.9.5"
 description = "View and control herdr panes from your browser over Tailscale Serve"

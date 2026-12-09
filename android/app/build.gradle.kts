@@ -71,8 +71,8 @@ android {
         applicationId = "io.github.zerodice0.beardr"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.2"
+        versionCode = 2
+        versionName = "0.1.3"
         buildConfigField("String", "PUSH_RELAY_ORIGIN", pushRelayLiteral)
         buildConfigField("String", "PRIVACY_POLICY_URL", privacyPolicyLiteral)
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
