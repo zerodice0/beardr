@@ -53,7 +53,7 @@ internal class TerminalGraphics {
                 forgotten.add(asset.id)
                 continue
             }
-            val texture = upload(asset, frame.bytes)
+            val texture = upload(asset, frame.assetBytes(asset))
             if (texture == null) { rejected.add(asset.id); continue }
             textures[asset.id] = texture
             loaded.add(asset.id)

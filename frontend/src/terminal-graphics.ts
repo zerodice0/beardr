@@ -4,7 +4,9 @@ import type { PaneInfo } from './transport.ts';
 type Graphics = NonNullable<IRenderable['graphics']>;
 type Image = NonNullable<ReturnType<Graphics['getPixels']>>;
 type Draw = ReturnType<Graphics['getPlacements']>[number];
-type Asset = Pick<Image, 'width' | 'height' | 'format'> & { id: string; byteLength: number };
+type Asset = Pick<Image, 'width' | 'height' | 'format'> & {
+  id: string; byteLength: number; encoding?: 'zlib'; decodedByteLength?: number;
+};
 type Placement = Pick<Draw, 'row' | 'col' | 'sourceWidth' | 'sourceHeight' | 'sourceX' | 'sourceY' | 'offsetX' | 'offsetY' | 'z'> & {
   id: string; cols: number; rows: number;
 };
@@ -17,7 +19,14 @@ const frameAssets = 64;
 const limit = 4096;
 const maxCacheAssets = 256;
 
+export const graphicsZlibCapability = 'graphics-zlib';
 export const graphicsPreference = 'beardr.inline-images.v1';
+
+export function graphicsCompression(supported: boolean): 'zlib' | undefined {
+  if (supported && typeof DecompressionStream === 'function') {
+    try { new DecompressionStream('deflate'); return 'zlib'; } catch { /* No zlib support. */ }
+  }
+}
 export const graphicsReplaced = '다른 창이나 기기에서 인라인 이미지를 사용 중입니다. 이 창을 다시 보거나 터미널을 조작하면 자동으로 가져옵니다.';
 export type GraphicsViewer = { id: string; replaced?: boolean };
 
@@ -35,7 +44,7 @@ export function pngMatches(asset: Asset, bytes: Uint8Array): boolean {
     header.getUint32(16) === asset.width && header.getUint32(20) === asset.height;
 }
 
-export function parseGraphicsFrame(data: unknown) {
+export function parseGraphicsFrame(data: unknown, compression?: 'zlib') {
   if (!(data instanceof ArrayBuffer) || data.byteLength < 4 || data.byteLength > 4 + frameBytes + metadataBytes) {
     throw new Error('graphics frame size');
   }
@@ -62,9 +71,17 @@ export function parseGraphicsFrame(data: unknown) {
   const images = new Map<string, { asset: Asset; bytes: Uint8Array<ArrayBuffer> }>();
   for (const asset of scene.assets) {
     if (!asset || !key(asset.id) || images.has(asset.id) || !int(asset.width, 1, limit) ||
-        !int(asset.height, 1, limit) || !int(asset.format, 0, 2) || !int(asset.byteLength, 1, data.byteLength - offset) ||
-        (asset.format < 2 && asset.byteLength !== asset.width * asset.height * (3 + asset.format))) {
+        !int(asset.height, 1, limit) || !int(asset.format, 0, 2) || !int(asset.byteLength, 1, data.byteLength - offset)) {
       throw new Error('invalid graphics asset');
+    }
+    const expected = asset.width * asset.height * (3 + asset.format);
+    if (asset.encoding !== undefined || asset.decodedByteLength !== undefined) {
+      if (compression !== 'zlib' || asset.encoding !== 'zlib' || asset.format === 2 ||
+          !int(asset.decodedByteLength, 1, frameBytes) || asset.decodedByteLength !== expected) {
+        throw new Error('invalid graphics encoding');
+      }
+    } else if (asset.format < 2 && asset.byteLength !== expected) {
+      throw new Error('invalid graphics asset length');
     }
     decoded += rgbaSize(asset);
     if (decoded > frameBytes) throw new Error('graphics decoded frame size');
@@ -73,6 +90,37 @@ export function parseGraphicsFrame(data: unknown) {
   }
   if (offset !== data.byteLength) throw new Error('graphics frame length');
   return { scene, images };
+}
+
+// Called only after the complete frame's declared and dimension-derived sizes are bounded.
+export async function inflateGraphicsAsset(bytes: Uint8Array<ArrayBuffer>, length: number) {
+  let offset = 0;
+  const input = new ReadableStream<Uint8Array<ArrayBuffer>>({
+    pull(controller) {
+      // Limit how much output a single input chunk can make the decoder buffer.
+      const end = Math.min(bytes.length, offset + 4096);
+      controller.enqueue(bytes.subarray(offset, end));
+      offset = end;
+      if (offset === bytes.length) controller.close();
+    },
+  });
+  const reader = input.pipeThrough(new DecompressionStream('deflate')).getReader();
+  const output = new Uint8Array(length);
+  let written = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value.length > length - written) throw new Error('graphics zlib output exceeds declared length');
+      output.set(value, written);
+      written += value.length;
+    }
+    if (written !== length) throw new Error('graphics zlib output length mismatch');
+    return output;
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
 }
 
 export function discardGraphicsAssets(cache: ReadonlyMap<string, number>, visible: ReadonlySet<string>,
@@ -91,7 +139,7 @@ export function discardGraphicsAssets(cache: ReadonlyMap<string, number>, visibl
 
 async function pixels(asset: Asset, bytes: Uint8Array<ArrayBuffer>): Promise<Image | undefined> {
   const { width, height, format } = asset;
-  if (format !== 2) return { width, height, format, bytes: bytes.slice() };
+  if (format !== 2) return { width, height, format, bytes: asset.encoding ? bytes : bytes.slice() };
   // Both the advertised and IHDR sizes must fit before asking Chromium to decode.
   if (!pngMatches(asset, bytes)) return;
   try {
@@ -111,7 +159,7 @@ async function pixels(asset: Asset, bytes: Uint8Array<ArrayBuffer>): Promise<Ima
 
 /** Supplies the pinned ghostty-web renderer with a pane's external graphics only. */
 export function connectTerminalGraphics(terminal: Terminal, pane: Pick<PaneInfo, 'host' | 'terminalId'>,
-  viewer: GraphicsViewer, status: (text: string) => void): { stop(): void; refresh(): void } {
+  viewer: GraphicsViewer, status: (text: string) => void, supportsZlib: () => boolean): { stop(): void; refresh(): void } {
   const { host: { id: hostId }, terminalId } = pane;
   const buffer = terminal.wasmTerm;
   if (!buffer) return { stop() {}, refresh() {} };
@@ -217,18 +265,25 @@ export function connectTerminalGraphics(terminal: Terminal, pane: Pick<PaneInfo,
   function open() {
     if (stopped) return;
     const socket = ws = new WebSocket(url);
+    let assetCompression: 'zlib' | undefined;
     socket.binaryType = 'arraybuffer';
     socket.addEventListener('open', () => {
       if (ws !== socket) return;
       const next = geometry();
       sentGeometry = JSON.stringify(next);
-      socket.send(JSON.stringify({ type: 'graphics-attach', hostId, terminalId, viewerId: viewer.id, geometry: next }));
+      assetCompression = graphicsCompression(supportsZlib());
+      socket.send(JSON.stringify({ type: 'graphics-attach', hostId, terminalId, viewerId: viewer.id, geometry: next, assetCompression }));
     });
     socket.addEventListener('close', event => reconnect(socket, event.code === 4001));
     socket.addEventListener('message', async ({ data }: MessageEvent<unknown>) => {
       if (stopped || ws !== socket || typeof data === 'string') return;
       try {
-        const { scene, images: incoming } = parseGraphicsFrame(data);
+        const { scene, images: incoming } = parseGraphicsFrame(data, assetCompression);
+        for (const entry of incoming.values()) {
+          if (entry.asset.decodedByteLength === undefined) continue;
+          entry.bytes = await inflateGraphicsAsset(entry.bytes, entry.asset.decodedByteLength);
+          if (stopped || ws !== socket) return;
+        }
         const visible = new Set(scene.placements.map(p => p.id));
         const retained = new Set(scene.retained);
         const live = (id: string) => visible.has(id) || retained.has(id);

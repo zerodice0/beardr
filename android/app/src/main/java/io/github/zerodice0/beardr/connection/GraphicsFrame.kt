@@ -4,6 +4,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.zip.Inflater
 
 internal const val GRAPHICS_CACHE_BYTES = 64 * 1024 * 1024
 internal const val GRAPHICS_CACHE_ASSETS = 256
@@ -33,11 +34,13 @@ internal data class GraphicsPlacement(val id: String, val col: Int, val row: Int
 
 internal data class GraphicsFrame(val scene: GraphicsGeometry, val visible: Boolean, val more: Boolean,
     val assets: List<GraphicsAsset>, val placements: List<GraphicsPlacement>, val retained: Set<String>,
-    val omitted: Set<String>, val bytes: ByteArray) {
+    val omitted: Set<String>, private val bytes: ByteArray, private val inflated: Map<String, ByteArray>) {
+    fun assetBytes(asset: GraphicsAsset): ByteArray = inflated[asset.id] ?: bytes
+
     companion object {
         const val MAX_BYTES = 4 + METADATA_BYTES + FRAME_BYTES
 
-        fun parse(bytes: ByteArray): GraphicsFrame {
+        fun parse(bytes: ByteArray, zlib: Boolean = false): GraphicsFrame {
             require(bytes.size in 4..MAX_BYTES)
             val metadata = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).int
             require(metadata in 0..minOf(METADATA_BYTES, bytes.size - 4))
@@ -47,13 +50,27 @@ internal data class GraphicsFrame(val scene: GraphicsGeometry, val visible: Bool
             val grid = GraphicsGeometry(scene.int("cols", 0, 1000), scene.int("rows", 0, 600),
                 scene.int("cellWidth", 0, 256), scene.int("cellHeight", 0, 256))
             val ids = hashSetOf<String>()
+            val compressed = mutableMapOf<String, Pair<Int, Int>>()
             var decoded = 0
             val assets = scene.array("assets", 64) { i -> getJSONObject(i).run {
-                val asset = GraphicsAsset(id(get("id")), int("width", 1, LIMIT), int("height", 1, LIMIT),
-                    int("format", 0, 2), offset, int("byteLength", 1, bytes.size - offset))
-                require(ids.add(asset.id))
-                require(asset.format == 2 || asset.length == asset.width * asset.height * (3 + asset.format))
-                offset += asset.length
+                val assetId = id(get("id"))
+                val width = int("width", 1, LIMIT)
+                val height = int("height", 1, LIMIT)
+                val format = int("format", 0, 2)
+                val wireLength = int("byteLength", 1, bytes.size - offset)
+                val expected = width * height * (3 + format)
+                require(ids.add(assetId))
+                val asset = if (has("encoding") || has("decodedByteLength")) {
+                    require(zlib && get("encoding") == "zlib" && format < 2)
+                    val length = int("decodedByteLength", 1, FRAME_BYTES)
+                    require(length == expected)
+                    compressed[assetId] = offset to wireLength
+                    GraphicsAsset(assetId, width, height, format, 0, length)
+                } else {
+                    require(format == 2 || wireLength == expected)
+                    GraphicsAsset(assetId, width, height, format, offset, wireLength)
+                }
+                offset += wireLength
                 decoded += asset.cost
                 require(decoded <= FRAME_BYTES)
                 asset
@@ -69,9 +86,35 @@ internal data class GraphicsFrame(val scene: GraphicsGeometry, val visible: Bool
                     int("sourceHeight", 1, LIMIT - y), int("offsetX", 0, grid.cellWidth - 1),
                     int("offsetY", 0, grid.cellHeight - 1), int("z", Int.MIN_VALUE, Int.MAX_VALUE))
             } }
-            return GraphicsFrame(grid, scene.get("visible") as Boolean, scene.get("more") as Boolean, assets,
-                placements, scene.array("retained", LIMIT) { id(get(it)) }.toSet(),
-                scene.array("omitted", LIMIT) { id(get(it)) }.toSet(), bytes)
+            val visible = scene.get("visible") as Boolean
+            val more = scene.get("more") as Boolean
+            val retained = scene.array("retained", LIMIT) { id(get(it)) }.toSet()
+            val omitted = scene.array("omitted", LIMIT) { id(get(it)) }.toSet()
+            val inflated = buildMap {
+                for (asset in assets) {
+                    val (start, length) = compressed[asset.id] ?: continue
+                    put(asset.id, inflate(bytes, start, length, asset.length))
+                }
+            }
+            return GraphicsFrame(grid, visible, more, assets, placements, retained, omitted, bytes, inflated)
+        }
+
+        private fun inflate(bytes: ByteArray, offset: Int, size: Int, length: Int): ByteArray {
+            val output = ByteArray(length)
+            val inflater = Inflater()
+            try {
+                inflater.setInput(bytes, offset, size)
+                var written = 0
+                while (written < length && !inflater.finished()) {
+                    val count = inflater.inflate(output, written, length - written)
+                    require(count > 0)
+                    written += count
+                }
+                // Permit only the stream trailer after the declared pixels, never more output.
+                require(written == length && (inflater.finished() || inflater.inflate(ByteArray(1)) == 0) &&
+                    inflater.finished() && inflater.remaining == 0)
+                return output
+            } finally { inflater.end() }
         }
 
         private fun id(value: Any): String = (value as String).also { require(it.length in 1..128) }

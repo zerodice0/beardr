@@ -108,6 +108,7 @@ export type CloseTarget = { kind: 'pane'; hostId: string; paneId: string; termin
   | { kind: 'tab'; hostId: string; tabId: string; terminalIds: string[] };
 
 export interface Transport {
+  readonly supportsGraphicsZlib?: boolean;
   /** Defined only when the gateway advertises pane-close. No attachment is needed. */
   closeTarget?(target: CloseTarget): Promise<void>;
   closePrograms?(target: CloseTarget): Promise<Record<string, string>>;

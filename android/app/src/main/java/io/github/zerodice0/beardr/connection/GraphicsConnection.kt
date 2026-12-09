@@ -15,6 +15,7 @@ import java.util.UUID
 
 internal const val GRAPHICS_IDLE = "pane에 연결하면 인라인 이미지를 표시합니다."
 internal const val GRAPHICS_DISABLED = "이 기능을 끈 동안 pi에서는 PI_IMAGE_PROTOCOL=none으로 이미지 전송을 끌 수 있습니다."
+private const val ZLIB_CAPABILITY = "graphics-zlib"
 
 /** Shares the terminal's lifecycle, not its socket or flow control. State is owned by Main. */
 internal class GraphicsConnection(private val scope: CoroutineScope, private val clear: (Long) -> Unit,
@@ -137,19 +138,22 @@ internal class GraphicsConnection(private val scope: CoroutineScope, private val
         val ticket = epoch
         connecting = scope.launch {
             delay(wait)
+            val zlib = selection.gateway.supports(ZLIB_CAPABILITY)
             try {
                 socket = selection.gateway.graphics(object : WebSocketListener() {
                     override fun onOpen(webSocket: WebSocket, response: Response) { scope.launch {
                         if (ticket != epoch || socket !== webSocket) return@launch
                         val grid = geometry ?: return@launch
-                        if (webSocket.send(JSONObject().put("type", "graphics-attach").put("hostId", selection.pane.host)
+                        val attach = JSONObject().put("type", "graphics-attach").put("hostId", selection.pane.host)
                             .put("terminalId", selection.pane.terminal).put("viewerId", selection.viewer)
-                            .put("geometry", grid.json()).toString())) sent = grid
+                            .put("geometry", grid.json())
+                        if (zlib) attach.put("assetCompression", "zlib")
+                        if (webSocket.send(attach.toString())) sent = grid
                     } }
 
                     override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
                         val frame = if (bytes.size <= GraphicsFrame.MAX_BYTES) {
-                            runCatching { GraphicsFrame.parse(bytes.toByteArray()) }.getOrNull()
+                            runCatching { GraphicsFrame.parse(bytes.toByteArray(), zlib) }.getOrNull()
                         } else null
                         scope.launch {
                             if (ticket != epoch || socket !== webSocket) return@launch

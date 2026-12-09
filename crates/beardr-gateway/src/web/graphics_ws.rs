@@ -1,5 +1,5 @@
 use super::{GatewayAccess, Shared};
-use crate::graphics::{self, Geometry};
+use crate::graphics::{self, AssetCompression, Geometry};
 use anyhow::{bail, Context, Result};
 use axum::{
     extract::{
@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::{path::PathBuf, time::Duration};
 use tokio::{
-    sync::{watch, Mutex},
+    sync::{watch, Mutex, Semaphore},
     time::{interval_at, timeout, Instant},
 };
 
@@ -70,9 +70,8 @@ struct Viewport {
 }
 
 impl Viewport {
-    fn observe(&mut self, scene: &graphics::Scene<'_>) {
-        let pane = scene.pane_geometry();
-        if scene.grid == self.size.grid()
+    fn observe(&mut self, grid: (u32, u32), pane: Geometry) {
+        if grid == self.size.grid()
             && pane.cell_width == self.size.cell_width
             && pane.cell_height == self.size.cell_height
             && pane.cols > 0
@@ -128,6 +127,31 @@ const IO_LIMIT: Duration = Duration::from_secs(4);
 const PING_INTERVAL: Duration = Duration::from_secs(10);
 const PONG_TIMEOUT: Duration = Duration::from_secs(5);
 const REPLACED: u16 = 4001;
+// A replaced socket can leave a blocking encode in progress. Keep its permit
+// until that work ends so repeated replacements cannot pile up blocking jobs.
+static COMPRESSOR: Semaphore = Semaphore::const_new(1);
+
+struct EncodedScene {
+    grid: (u32, u32),
+    pane: Geometry,
+    packets: Vec<Vec<u8>>,
+}
+
+fn encode_scene(
+    bytes: &[u8],
+    pane: &str,
+    previous: &mut Vec<u8>,
+    compression: Option<AssetCompression>,
+) -> Result<Option<EncodedScene>> {
+    let Some(scene) = graphics::scene(bytes, pane)? else {
+        return Ok(None);
+    };
+    Ok(Some(EncodedScene {
+        grid: scene.grid,
+        pane: scene.pane_geometry(),
+        packets: scene.encode(previous, compression)?,
+    }))
+}
 
 pub(super) async fn upgrade(
     State(app): State<Shared>,
@@ -199,6 +223,7 @@ enum Client {
         terminal_id: String,
         viewer_id: Option<String>,
         geometry: Geometry,
+        asset_compression: Option<AssetCompression>,
     },
     #[serde(rename = "graphics-resize")]
     Resize { geometry: Geometry },
@@ -211,18 +236,26 @@ async fn run(
     app: &super::App,
     access: &crate::auth::Access,
 ) -> Result<Option<u16>> {
-    let (host_id, terminal_id, viewer, browser) = match timeout(IO_LIMIT, ws.recv()).await? {
-        Some(Ok(Message::Text(text))) => match serde_json::from_str::<Client>(&text)? {
-            Client::Attach {
-                host_id,
-                terminal_id,
-                viewer_id,
-                geometry,
-            } => (host_id, terminal_id, viewer_id, geometry.validate()?),
-            _ => bail!("expected graphics attach"),
-        },
-        _ => return Ok(None),
-    };
+    let (host_id, terminal_id, viewer, browser, compression) =
+        match timeout(IO_LIMIT, ws.recv()).await? {
+            Some(Ok(Message::Text(text))) => match serde_json::from_str::<Client>(&text)? {
+                Client::Attach {
+                    host_id,
+                    terminal_id,
+                    viewer_id,
+                    geometry,
+                    asset_compression,
+                } => (
+                    host_id,
+                    terminal_id,
+                    viewer_id,
+                    geometry.validate()?,
+                    asset_compression,
+                ),
+                _ => bail!("expected graphics attach"),
+            },
+            _ => return Ok(None),
+        };
     if terminal_id.is_empty() || terminal_id.len() > 128 {
         bail!("invalid graphics terminal");
     }
@@ -261,7 +294,7 @@ async fn run(
         _ = superseded => Ok(Some(REPLACED)),
         result = async {
             let mut slot = app.graphics.active.lock().await;
-            serve(ws, &herdr, socket, target, (viewer, browser), &mut slot, || {
+            serve(ws, &herdr, socket, target, (viewer, browser), compression, &mut slot, || {
                 app.touch(access).map_err(|err| anyhow::anyhow!("app authorization: {err:?}"))
             }).await
         } => result.map(|()| None),
@@ -274,6 +307,7 @@ async fn serve(
     socket: PathBuf,
     target: SurfaceTarget,
     (viewer, browser): (Option<String>, Geometry),
+    compression: Option<AssetCompression>,
     previous: &mut Option<PreviousSurface>,
     touch: impl Fn() -> Result<()>,
 ) -> Result<()> {
@@ -356,12 +390,27 @@ async fn serve(
                 }
             }
         }
-        let Some(scene) = graphics::scene(&bytes, &pane)? else {
+        let scene = if compression.is_some() {
+            let permit = COMPRESSOR.acquire().await?;
+            let pane = pane.clone();
+            let (input, previous, encoded) = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let result = encode_scene(&bytes, &pane, &mut last_packet, compression);
+                (bytes, last_packet, result)
+            })
+            .await?;
+            bytes = input;
+            last_packet = previous;
+            encoded?
+        } else {
+            encode_scene(&bytes, &pane, &mut last_packet, None)?
+        };
+        let Some(scene) = scene else {
             continue;
         };
-        viewport.observe(&scene);
+        viewport.observe(scene.grid, scene.pane);
         let mut resize = None;
-        for payload in scene.encode(&mut last_packet)? {
+        for payload in scene.packets {
             timeout(IO_LIMIT, ws.send(Message::Binary(payload.into()))).await??;
             // Keep the scene together even if a resize arrives between chunks.
             let Some(next) = timeout(IO_LIMIT, ack(ws, &mut pong_deadline, nonce)).await?? else {
@@ -412,6 +461,30 @@ async fn ack(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asset_compression_requires_an_explicit_zlib_attach_option() {
+        let mut attach = json!({"type":"graphics-attach", "terminalId":"t", "geometry":{
+            "cols":80, "rows":24, "cellWidth":10, "cellHeight":17
+        }});
+        assert!(matches!(
+            serde_json::from_value(attach.clone()).unwrap(),
+            Client::Attach {
+                asset_compression: None,
+                ..
+            }
+        ));
+        attach["assetCompression"] = json!("zlib");
+        assert!(matches!(
+            serde_json::from_value(attach.clone()).unwrap(),
+            Client::Attach {
+                asset_compression: Some(AssetCompression::Zlib),
+                ..
+            }
+        ));
+        attach["assetCompression"] = json!("unknown");
+        assert!(serde_json::from_value::<Client>(attach).is_err());
+    }
 
     #[tokio::test]
     async fn replacement_wakes_previous_lease_even_before_it_gets_the_slot() {

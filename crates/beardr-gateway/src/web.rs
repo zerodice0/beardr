@@ -823,6 +823,7 @@ const CAPABILITIES: &[&str] = &[
     "video-attach",
     "pane-close",
     "pane-close-programs",
+    crate::graphics::ZLIB_CAPABILITY,
 ];
 
 async fn session(

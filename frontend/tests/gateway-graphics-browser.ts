@@ -279,7 +279,75 @@ async function testViewedTabGraphics() {
   });
 }
 
+export async function testGraphicsCompression() {
+  await withGateway(evidence, async ({ origin, root, herdr }) => {
+    const pane = JSON.parse(herdr('api', 'snapshot')).result.snapshot.focused_pane_id as string;
+    const pixels = Buffer.alloc(64 * 64 * 4);
+    for (let i = 0; i < pixels.length; i += 4) { pixels[i] = 255; pixels[i + 3] = 255; }
+    const segments = pixels.toString('base64').match(/.{1,4096}/g)!;
+    const kitty = segments.map((data, i) => `\x1b_G${i === 0 ? 'a=T,t=d,f=32,s=64,v=64,i=2,c=6,r=3,q=2,' : ''}m=${+(i < segments.length - 1)};${data}\x1b\\`).join('');
+    await writeFile(join(root, 'rgba.kitty'), kitty);
+    herdr('pane', 'run', pane, `printf '\\033[2J\\033[3;3H'; cat '${join(root, 'rgba.kitty')}'`);
+    const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH || undefined,
+      args: ['--no-proxy-server', '--host-resolver-rules=MAP *.beardr.test.ts.net 127.0.0.1', ...(process.platform === 'linux'
+        ? ['--use-gl=angle', '--use-angle=gl-egl', '--ignore-gpu-blocklist', '--enable-gpu-rasterization'] : [])] });
+    try {
+      let baseline: Awaited<ReturnType<typeof colors>> | undefined;
+      let rawBytes = 0;
+      for (const mode of ['no-capability', 'no-decoder', 'zlib'] as const) {
+        const page = await browser.newPage({ ignoreHTTPSErrors: true, viewport: { width: 1080, height: 720 } });
+        try {
+          if (mode === 'no-capability') await page.addInitScript(() => {
+            const fetch = window.fetch.bind(window);
+            window.fetch = async (...args) => {
+              const response = await fetch(...args);
+              if (new URL(response.url).pathname !== '/api/session' || !response.ok) return response;
+              const json = await response.json();
+              json.capabilities = json.capabilities.filter((name: string) => name !== 'graphics-zlib');
+              return Response.json(json);
+            };
+          });
+          if (mode === 'no-decoder') await page.addInitScript(() => Object.defineProperty(window, 'DecompressionStream', { value: undefined }));
+          let attach: { assetCompression?: string } | undefined;
+          let image: { bytes: number; encoding?: string } | undefined;
+          let acks = 0;
+          page.on('websocket', ws => {
+            if (new URL(ws.url()).pathname !== '/api/graphics') return;
+            ws.on('framesent', ({ payload }) => {
+              if (typeof payload !== 'string') return;
+              const msg = JSON.parse(payload);
+              if (msg.type === 'graphics-attach') attach = msg;
+              if (msg.type === 'graphics-ack') acks++;
+            });
+            ws.on('framereceived', ({ payload }) => {
+              if (!Buffer.isBuffer(payload)) return;
+              const scene = JSON.parse(payload.toString('utf8', 4, 4 + payload.readUInt32LE()));
+              const asset = scene.assets.find((entry: { width: number; height: number; format: number }) =>
+                entry.width === 64 && entry.height === 64 && entry.format === 1);
+              if (asset) image = { bytes: payload.length, encoding: asset.encoding };
+            });
+          });
+          await page.goto(`https://owner.${origin}/`);
+          await until(async () => !!image && acks > 0 && (await colors(page)).red > 100, `RGBA asset was not drawn (${mode})`);
+          assert.ok(attach && image);
+          const expected = mode === 'zlib' ? 'zlib' : undefined;
+          assert.equal(attach.assetCompression, expected);
+          assert.equal(image.encoding, expected);
+          const visible = await colors(page);
+          if (baseline) {
+            assert.deepEqual([visible.red, visible.x, visible.y], [baseline.red, baseline.x, baseline.y]);
+            if (mode === 'zlib') assert.ok(image.bytes < rawBytes);
+            else assert.equal(image.bytes, rawBytes);
+          } else { baseline = visible; rawBytes = image.bytes; }
+          console.log(`RGBA graphics ${mode}: ${image.bytes} graphics message bytes; ${visible.red} red pixels at ${visible.x},${visible.y}`);
+        } finally { await page.close(); }
+      }
+    } finally { await browser.close(); }
+  });
+}
+
 export async function testGatewayGraphics() {
+  await testGraphicsCompression();
   await testViewedTabGraphics();
   await withGateway(evidence, async ({ origin, root, herdr, rpc, stopGateway, startGateway }) => {
     const first = JSON.parse(herdr('api', 'snapshot')).result.snapshot.focused_pane_id as string;
@@ -952,5 +1020,6 @@ exec '${python}' "$@"
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   if (process.argv.includes('--remote')) await testRemoteGraphics(process.argv.includes('--visibility'));
   else if (process.argv.includes('--focus')) await testViewedTabGraphics();
+  else if (process.argv.includes('--compression')) await testGraphicsCompression();
   else await testGatewayGraphics();
 }

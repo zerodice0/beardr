@@ -215,7 +215,7 @@ export async function start(transport: Transport, options: {
       const viewer = current.graphicsViewer ??= { id: crypto.randomUUID() };
       current.graphics = connectTerminalGraphics(current.terminal, current.pane, viewer, text => {
         if (session === current) graphicsStatus.textContent = text;
-      });
+      }, () => transport.supportsGraphicsZlib === true);
     }
   }
   graphicsCheckbox.addEventListener('change', () => {

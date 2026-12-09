@@ -4,9 +4,13 @@
 //! Wire layout reference: herdr v0.9.5 src/protocol/{wire,endpoint}.rs.
 
 use anyhow::{bail, ensure, Context, Result};
-use serde::Serialize;
+use flate2::{Compress, Compression, FlushCompress, Status};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::path::{Path, PathBuf};
+use std::{
+    borrow::Cow,
+    path::{Path, PathBuf},
+};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
 
@@ -23,6 +27,22 @@ const MAX_ROWS: u32 = 600;
 const MAX_METADATA_BYTES: usize = 3 * 1024 * 1024;
 const MAX_PLACEMENTS: usize = 4096;
 const MAX_DIMENSION: u32 = 4096;
+const ZLIB_LEVEL: u32 = 3;
+pub const ZLIB_CAPABILITY: &str = "graphics-zlib";
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AssetCompression {
+    Zlib,
+}
+
+fn zlib(pixels: &[u8], level: u32) -> Result<Option<Vec<u8>>> {
+    // A stream cannot save bandwidth if it doesn't finish within this budget.
+    let mut output = Vec::with_capacity(pixels.len());
+    let mut codec = Compress::new(Compression::new(level), true);
+    let status = codec.compress_vec(pixels, &mut output, FlushCompress::Finish)?;
+    Ok((status == Status::StreamEnd && output.len() < pixels.len()).then_some(output))
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -297,6 +317,7 @@ impl<'a> Reader<'a> {
             height,
             format,
             byte_length,
+            encoding: None,
         }))
     }
 }
@@ -309,6 +330,15 @@ struct AssetKey {
     height: u32,
     format: u32,
     byte_length: u64,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    encoding: Option<AssetEncoding>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AssetEncoding {
+    encoding: AssetCompression,
+    decoded_byte_length: u64,
 }
 
 impl AssetKey {
@@ -365,13 +395,17 @@ impl Scene<'_> {
         }
     }
 
-    pub fn encode(mut self, previous: &mut Vec<u8>) -> Result<Vec<Vec<u8>>> {
+    pub fn encode(
+        mut self,
+        previous: &mut Vec<u8>,
+        compression: Option<AssetCompression>,
+    ) -> Result<Vec<Vec<u8>>> {
         let assets = std::mem::take(&mut self.meta.assets);
         let sources = std::mem::take(&mut self.pixels);
         let mut packets = Vec::new();
         let mut batch = Vec::new();
         let mut decoded = 0;
-        for (asset, pixels) in assets.into_iter().zip(sources) {
+        for (mut asset, pixels) in assets.into_iter().zip(sources) {
             let cost = asset.decoded_bytes();
             if decoded + cost > MAX_IMAGE_BYTES {
                 self.meta.more = true;
@@ -384,8 +418,19 @@ impl Scene<'_> {
                 decoded = 0;
             }
             decoded += cost;
+            let mut data = Cow::Borrowed(pixels);
+            if let Some(codec @ AssetCompression::Zlib) = compression.filter(|_| asset.format < 2) {
+                if let Some(compressed) = zlib(pixels, ZLIB_LEVEL)? {
+                    asset.encoding = Some(AssetEncoding {
+                        encoding: codec,
+                        decoded_byte_length: asset.byte_length,
+                    });
+                    asset.byte_length = compressed.len() as u64;
+                    data = Cow::Owned(compressed);
+                }
+            }
             self.meta.assets.push(asset);
-            batch.push(pixels);
+            batch.push(data);
         }
         self.meta.more = false;
         if let Some(packet) = self.packet(&batch, previous)? {
@@ -394,7 +439,7 @@ impl Scene<'_> {
         Ok(packets)
     }
 
-    fn packet(&self, pixels: &[&[u8]], previous: &mut Vec<u8>) -> Result<Option<Vec<u8>>> {
+    fn packet(&self, pixels: &[Cow<'_, [u8]>], previous: &mut Vec<u8>) -> Result<Option<Vec<u8>>> {
         let meta = serde_json::to_vec(&self.meta)?;
         ensure!(
             meta.len() <= MAX_METADATA_BYTES,
@@ -630,36 +675,107 @@ mod tests {
         assert!(scene.meta.retained.is_empty());
         let placement = &scene.meta.placements[0];
         assert_eq!((placement.col, placement.row, placement.z), (1, 2, -1));
-        let mut frames = scene.encode(&mut Vec::new()).unwrap();
+        let mut frames = scene.encode(&mut Vec::new(), None).unwrap();
         let encoded = frames.remove(0);
         let len = u32::from_le_bytes(encoded[..4].try_into().unwrap()) as usize;
         assert_eq!(&encoded[4 + len..], b"a\0\0\xff");
     }
 
     #[test]
+    fn zlib_changes_only_opted_in_assets_and_leaves_png_and_expanding_assets_raw() {
+        use std::io::Read;
+        let pixels = vec![0x42; 64 * 64 * 4];
+        let png = vec![0; 64];
+        let wire = surface();
+        let encode = |compression| {
+            let mut scene = scene(&wire, "a").unwrap().unwrap();
+            for (id, width, height, format, data) in [
+                ("rgb", 64, 64, 0, &pixels[..64 * 64 * 3]),
+                ("rgba", 64, 64, 1, pixels.as_slice()),
+                ("png", 64, 64, 2, png.as_slice()),
+            ] {
+                scene.meta.assets.push(AssetKey {
+                    id: id.into(),
+                    width,
+                    height,
+                    format,
+                    byte_length: data.len() as u64,
+                    encoding: None,
+                });
+                scene.pixels.push(data);
+            }
+            scene
+                .encode(&mut Vec::new(), compression)
+                .unwrap()
+                .remove(0)
+        };
+        let raw = encode(None);
+        let compressed = encode(Some(AssetCompression::Zlib));
+        assert!(compressed.len() < raw.len());
+        let unpack = |frame: &[u8]| {
+            let metadata_end = 4 + u32::from_le_bytes(frame[..4].try_into().unwrap()) as usize;
+            let meta: serde_json::Value = serde_json::from_slice(&frame[4..metadata_end]).unwrap();
+            (meta, metadata_end)
+        };
+        let (raw_meta, raw_start) = unpack(&raw);
+        let (compressed_meta, mut start) = unpack(&compressed);
+        let legacy_metadata = std::str::from_utf8(&raw[4..raw_start]).unwrap();
+        assert!(legacy_metadata
+            .contains(r#"{"id":"rgb","width":64,"height":64,"format":0,"byteLength":12288}"#));
+        let raw_assets = raw_meta["assets"].as_array().unwrap();
+        let mut restored = Vec::new();
+        for (i, asset) in compressed_meta["assets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+        {
+            let end = start + asset["byteLength"].as_u64().unwrap() as usize;
+            if i == 1 || i == 2 {
+                assert_eq!(asset["encoding"], "zlib");
+                assert_eq!(asset["decodedByteLength"], raw_assets[i]["byteLength"]);
+                assert_eq!(asset["id"], raw_assets[i]["id"]);
+                flate2::read::ZlibDecoder::new(&compressed[start..end])
+                    .read_to_end(&mut restored)
+                    .unwrap();
+            } else {
+                assert_eq!(asset, &raw_assets[i]);
+                restored.extend_from_slice(&compressed[start..end]);
+            }
+            start = end;
+        }
+        assert_eq!(start, compressed.len());
+        assert_eq!(restored, raw[raw_start..]);
+    }
+
+    #[test]
     fn decoded_scene_budget_splits_large_images_without_dropping_the_second() {
         let bytes = surface();
         let mut scene = scene(&bytes, "a").unwrap().unwrap();
+        let pixels = vec![0; 2048 * 2048 * 4];
         for id in 0..2 {
             scene.meta.assets.push(AssetKey {
                 id: id.to_string(),
                 width: 2048,
                 height: 2048,
-                format: 2,
-                byte_length: 1,
+                format: 1,
+                byte_length: pixels.len() as u64,
+                encoding: None,
             });
-            scene.pixels.push(b"p");
+            scene.pixels.push(&pixels);
         }
-        let frames = scene.encode(&mut Vec::new()).unwrap();
+        let frames = scene
+            .encode(&mut Vec::new(), Some(AssetCompression::Zlib))
+            .unwrap();
         assert_eq!(frames.len(), 2);
         for (index, frame) in frames.iter().enumerate() {
             let len = u32::from_le_bytes(frame[..4].try_into().unwrap()) as usize;
             let meta: serde_json::Value = serde_json::from_slice(&frame[4..4 + len]).unwrap();
             assert_eq!(meta["more"], index == 0);
-            assert_eq!(
-                meta["assets"].as_array().unwrap().last().unwrap()["id"],
-                index.to_string()
-            );
+            let asset = meta["assets"].as_array().unwrap().last().unwrap();
+            assert_eq!(asset["id"], index.to_string());
+            assert_eq!(asset["encoding"], "zlib");
+            assert_eq!(asset["decodedByteLength"], pixels.len());
         }
     }
 

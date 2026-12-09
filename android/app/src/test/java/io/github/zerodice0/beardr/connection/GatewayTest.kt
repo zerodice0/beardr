@@ -1371,6 +1371,30 @@ class GatewayTest {
         assertNull(server.takeRequest(200, TimeUnit.MILLISECONDS))
     }
 
+    @Test fun graphicsAttachUsesZlibOnlyAfterGatewayAdvertisesIt() = Fixture.run {
+        for (advertised in listOf(false, true, false)) {
+            nextSession(if (advertised) """["graphics-zlib"]""" else null)
+            gateway.refreshCapabilities()
+            val messages = Channel<JSONObject>(Channel.UNLIMITED)
+            server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                override fun onMessage(webSocket: WebSocket, text: String) { messages.trySend(JSONObject(text)) }
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
+            }))
+            coroutineScope {
+                val graphics = GraphicsConnection(this, {}, { _, _, _ -> error("Unexpected scene") }, {})
+                try {
+                    graphics.select(gateway, Pane("local", "terminal", "test", "pane"))
+                    graphics.resize(GraphicsGeometry(80, 24, 10, 17))
+                    graphics.attached()
+                    val attach = withTimeout(3000) { messages.receive() }
+                    assertEquals("graphics-attach", attach.getString("type"))
+                    assertEquals(advertised, attach.has("assetCompression"))
+                    if (advertised) assertEquals("zlib", attach.getString("assetCompression"))
+                } finally { graphics.detach(); messages.close() }
+            }
+        }
+    }
+
     @Test fun websocketDoesNotReplayAnUpgradeAfterGatewayClockHold() = Fixture.run {
         server.enqueue(appError(503, "app_auth_unavailable"))
         val failures = LinkedBlockingQueue<GatewayFailure>()
