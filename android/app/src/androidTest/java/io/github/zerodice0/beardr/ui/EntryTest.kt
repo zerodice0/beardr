@@ -4,6 +4,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertWidthIsAtLeast
@@ -13,6 +14,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.unit.dp
+import io.github.zerodice0.beardr.connection.HostIdentity
 import io.github.zerodice0.beardr.connection.Pairing
 import io.github.zerodice0.beardr.connection.Pane
 import io.github.zerodice0.beardr.connection.PaneCatalog
@@ -97,6 +99,68 @@ class EntryTest {
                 .updateSelection(pane.value)
         }
         title.assertExists()
+    }
+
+    @Test fun panelKeepsBrandForOneHostAndExpandsForTwoHosts() {
+        val current = requireNotNull(HostIdentity.parse("https://desktop.example.test"))
+        val other = requireNotNull(HostIdentity.parse("https://laptop.example.test"))
+        val hosts = mutableStateOf(listOf(current))
+        val selected = mutableListOf<HostIdentity>()
+        ui.setContent {
+            BeardrTheme {
+                Panel(280.dp, null, null, emptyList(), {}, {}, {},
+                    hostPicker = HostPicker.forHosts(hosts.value, current) { selected.add(it) })
+            }
+        }
+        ui.onNodeWithText("beardr").assertIsDisplayed()
+        val header = ui.onNodeWithContentDescription("호스트 선택: ${current.origin}")
+        header.assertDoesNotExist()
+        ui.runOnIdle { hosts.value = listOf(current, other) }
+        val target = ui.onNodeWithText(other.origin)
+        target.assertDoesNotExist()
+        header.assertIsDisplayed().performClick()
+        target.assertIsDisplayed().performClick()
+        target.assertDoesNotExist()
+        ui.runOnIdle { assertEquals(listOf(other), selected) }
+    }
+
+    @Test fun settingsShowsTheCurrentHostAndOffersManagementActions() {
+        val current = requireNotNull(HostIdentity.parse("https://desktop.example.test"))
+        val other = requireNotNull(HostIdentity.parse("https://laptop.example.test"))
+        val calls = mutableListOf<String>()
+        ui.setContent {
+            BeardrTheme {
+                val context = LocalContext.current
+                SettingsScreen(remember(context) { KeyPreferences(context) }, null, false, CrashConsent.OFF,
+                    {}, {}, {}, {}, {}, false, "", {}, PiBindings(), "", null, false,
+                    false, emptyMap(), emptyList(), false, { _, _ -> }, privacyPolicy = null,
+                    hostActions = SettingsHostActions(listOf(current, other), current,
+                        { calls.add("diagnose:${it.origin}") }, { calls.add("manage:${it.origin}") }, { calls.add("add") }))
+            }
+        }
+        ui.onNodeWithText("현재 연결").assertIsDisplayed()
+        ui.onNodeWithText(current.origin).assertIsDisplayed()
+        ui.onNodeWithContentDescription("연결 진단: ${other.origin}").performScrollTo().performClick()
+        ui.onNodeWithContentDescription("호스트 관리: ${other.origin}").performScrollTo().performClick()
+        ui.onNodeWithText("호스트 추가").performScrollTo().performClick()
+        ui.runOnIdle { assertEquals(listOf("diagnose:${other.origin}", "manage:${other.origin}", "add"), calls) }
+    }
+
+    @Test fun failedHostDiagnosisOffersRetryAndRecovery() {
+        val target = requireNotNull(HostIdentity.parse("https://laptop.example.test"))
+        val previous = requireNotNull(HostIdentity.parse("https://desktop.example.test"))
+        var retried = false
+        var recovered: HostIdentity? = null
+        ui.setContent {
+            BeardrTheme {
+                Diagnosis(emptyMap(), false, false, {}, {}, {}, host = target, retry = { retried = true },
+                    recovery = previous, reconnect = { recovered = it })
+            }
+        }
+        ui.onNodeWithText("연결 실패").assertIsDisplayed()
+        ui.onNodeWithText("다시 시도").performScrollTo().performClick()
+        ui.onNodeWithContentDescription("다시 연결: ${previous.origin}").performScrollTo().performClick()
+        ui.runOnIdle { assertEquals(true, retried); assertEquals(previous, recovered) }
     }
 
     @Test fun privacyPolicyRowIsShownOnlyWhenConfigured() {

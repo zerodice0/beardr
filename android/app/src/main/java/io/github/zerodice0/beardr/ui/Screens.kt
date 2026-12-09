@@ -221,8 +221,21 @@ internal fun Install(back: () -> Unit) = Page("설치 안내", back) {
 
 @Composable
 internal fun Diagnosis(steps: Map<Stage, Diagnostic>, running: Boolean, ready: Boolean, next: () -> Unit,
-    share: () -> Unit, back: () -> Unit, notice: @Composable () -> Unit = {}) = Page("연결 진단", back) {
+    share: () -> Unit, back: () -> Unit, notice: @Composable () -> Unit = {}, host: HostIdentity? = null,
+    retry: (() -> Unit)? = null, recovery: HostIdentity? = null, reconnect: (HostIdentity) -> Unit = {},
+    backLabel: String = "호스트 목록") = Page("연결 진단", back) {
     notice()
+    if (host != null) {
+        HostCaption(host)
+        when {
+            running -> Copy("연결 중", color = Ink.amber)
+            !ready -> Copy("연결 실패", Modifier.semantics { liveRegion = LiveRegionMode.Polite }, color = Ink.amber)
+        }
+        if (recovery != null) Action("${recovery.shortName}에 다시 연결", Modifier.fillMaxWidth(),
+            label = "다시 연결: ${recovery.origin}") { reconnect(recovery) }
+        if (retry != null) Action("다시 시도", Modifier.fillMaxWidth(), outline = true, onClick = retry)
+        Seam()
+    }
     Stage.entries.forEach { stage ->
         val entry = steps[stage]
         val error = entry?.code
@@ -245,9 +258,10 @@ internal fun Diagnosis(steps: Map<Stage, Diagnostic>, running: Boolean, ready: B
         }
         Seam()
     }
-    if (ready) Action("pane 목록 열기", Modifier.fillMaxWidth(), primary = true, onClick = next)
+    if (ready) Action(if (host == null) "pane 목록 열기" else "터미널 열기",
+        Modifier.fillMaxWidth(), primary = true, onClick = next)
     Action("진단 정보 공유", Modifier.fillMaxWidth(), onClick = share)
-    Action("호스트 목록", Modifier.fillMaxWidth(), onClick = back)
+    Action(backLabel, Modifier.fillMaxWidth(), onClick = back)
 }
 
 internal const val CrashExplanation = "동의하면 Firebase에 앱 크래시와 기기 정보를 보냅니다. 앱은 터미널 내용, 주소, 토큰을 보고에 직접 추가하지 않습니다."

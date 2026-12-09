@@ -11,6 +11,40 @@ internal data class LastPane(val gatewayId: String, val hostId: String, val pane
     fun select(panes: List<Pane>): Pane? = find(panes) ?: panes.firstOrNull { !exact && it.selectable }
 }
 
+/** Keep the last-viewed keys for app launch and remember each gateway independently. */
+internal class LastPaneHistory(private val read: (String) -> String?) {
+    fun latest(): LastPane? = read("gateway")?.let { readPane(it, "host", "pane") }
+
+    fun forGateway(id: String): LastPane? =
+        latest()?.takeIf { it.gatewayId == id } ?: readPane(id, "host:$id", "pane:$id")
+
+    fun updated(pane: LastPane): Map<String, String> = buildMap {
+        // Preserve the pre-upgrade entry before replacing the global keys with a different gateway.
+        val previous = latest()
+        if (previous != null && previous.gatewayId != pane.gatewayId) {
+            put("host:${previous.gatewayId}", previous.hostId)
+            put("pane:${previous.gatewayId}", previous.paneId)
+        }
+        put("gateway", pane.gatewayId)
+        put("host", pane.hostId)
+        put("pane", pane.paneId)
+        put("host:${pane.gatewayId}", pane.hostId)
+        put("pane:${pane.gatewayId}", pane.paneId)
+    }
+
+    fun removedKeys(id: String): List<String> = buildList {
+        add("host:$id")
+        add("pane:$id")
+        if (read("gateway") == id) addAll(listOf("gateway", "host", "pane"))
+    }
+
+    private fun readPane(id: String, hostKey: String, paneKey: String): LastPane? {
+        val host = read(hostKey) ?: return null
+        val pane = read(paneKey) ?: return null
+        return LastPane(id, host, pane)
+    }
+}
+
 /** Wait briefly for an unavailable remembered remote, without blocking the first usable pane. */
 internal class DeferredPaneRestore(private val target: LastPane, private val startedAt: Long) {
     private var pending = true

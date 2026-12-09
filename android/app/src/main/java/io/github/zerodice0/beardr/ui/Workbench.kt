@@ -151,7 +151,7 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
     drawer: Boolean, picking: Boolean, toggleDrawer: () -> Unit, closeDrawer: () -> Unit, openAgents: () -> Unit,
     closeAgents: () -> Unit, choose: (Pane) -> Unit, settings: (() -> Unit)?, notice: @Composable () -> Unit,
     bindings: PiBindings, covered: Boolean, images: ImageAttachment = NoImageAttachment, exitDemo: (() -> Unit)? = null,
-    closePane: ((CloseTarget) -> Unit)? = null, closePreview: ClosePreview? = null) {
+    closePane: ((CloseTarget) -> Unit)? = null, closePreview: ClosePreview? = null, hostPicker: HostPicker? = null) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val rail = maxWidth >= 840.dp
         val railWidth = 280.dp
@@ -207,7 +207,8 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
         }
         Row(Modifier.fillMaxSize()) {
             if (rail) {
-                Panel(railWidth, current, recent, panes, choose, openAgents, settings, demo = exitDemo != null, openClose = openClose)
+                Panel(railWidth, current, recent, panes, choose, openAgents, settings, demo = exitDemo != null,
+                    openClose = openClose, hostPicker = hostPicker)
                 Box(Modifier.fillMaxHeight().width(railSeam).background(Ink.seam))
             }
             Column(Modifier.weight(1f).fillMaxHeight()) {
@@ -305,7 +306,7 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
                 onClickLabel = "pane 목록 닫기", onClick = closeDrawer))
             Row {
                 Panel(drawerWidth, current, recent, panes, choose, openAgents, settings, closeDrawer, demo = exitDemo != null,
-                    openClose = openClose, notice = notice)
+                    openClose = openClose, notice = notice, hostPicker = hostPicker)
                 Box(Modifier.fillMaxHeight().width(1.dp).background(Ink.edge))
             }
         }
@@ -602,30 +603,53 @@ private fun Modifier.workbenchTopInset(): Modifier = windowInsetsPadding(
 )
 
 @Composable
-private fun Panel(width: Dp, selected: Pane?, recent: Pane?, panes: List<Pane>, choose: (Pane) -> Unit,
+private fun PanelAgents(modifier: Modifier, openAgents: () -> Unit) {
+    Tap(Modifier.fillMaxWidth().then(modifier), onClick = openAgents) { pressed ->
+        val shape = RoundedCornerShape(6.dp)
+        Box(Modifier.fillMaxWidth().heightIn(min = 44.dp).background(if (pressed) Ink.keyPressed else Ink.key, shape)
+            .border(1.dp, Ink.edge, shape).padding(horizontal = 8.dp), contentAlignment = Alignment.CenterStart) {
+            Copy("에이전트 선택", size = 12, weight = Strong)
+        }
+    }
+}
+
+@Composable
+internal fun Panel(width: Dp, selected: Pane?, recent: Pane?, panes: List<Pane>, choose: (Pane) -> Unit,
     openAgents: () -> Unit, settings: (() -> Unit)?, close: (() -> Unit)? = null, demo: Boolean = false,
-    openClose: ((Pane) -> Unit)? = null, notice: @Composable () -> Unit = {}) {
+    openClose: ((Pane) -> Unit)? = null, notice: @Composable () -> Unit = {}, hostPicker: HostPicker? = null) {
+    var hostsExpanded by remember(hostPicker?.current) { mutableStateOf(false) }
+    val expandedHosts = hostPicker?.takeIf { hostsExpanded }
+    val paneScroll = rememberScrollState()
+    val expandedScroll = if (expandedHosts != null) rememberScrollState() else null
     Column(Modifier.width(width).fillMaxHeight().background(Ink.bezel)
         .then(if (close != null) Modifier.pointerInput(Unit) {
             // Join hit testing behind the controls so blank panel space won't hit the scrim.
             awaitPointerEventScope { while (true) awaitPointerEvent() }
         } else Modifier)) {
-        Row(Modifier.fillMaxWidth().workbenchTopInset().height(48.dp).padding(start = 16.dp),
+        Row(Modifier.fillMaxWidth().workbenchTopInset().height(48.dp).padding(start = if (hostPicker == null) 16.dp else 8.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.weight(1f)) { Mark(size = 16) }
+            if (hostPicker == null) Box(Modifier.weight(1f)) { Mark(size = 16) }
+            else HostPickerHeader(hostPicker.current, hostsExpanded, Modifier.weight(1f).padding(end = if (close == null) 8.dp else 0.dp)) {
+                hostsExpanded = !hostsExpanded
+            }
             if (demo) Copy("데모", Modifier.padding(end = 8.dp), color = Ink.mint, size = 12, weight = Strong)
             if (close != null) IconTap("×", "pane 목록 닫기", action = close)
         }
-        Tap(Modifier.fillMaxWidth().padding(horizontal = 8.dp), onClick = openAgents) { pressed ->
-            val shape = RoundedCornerShape(6.dp)
-            Box(Modifier.fillMaxWidth().heightIn(min = 44.dp).background(if (pressed) Ink.keyPressed else Ink.key, shape)
-                .border(1.dp, Ink.edge, shape).padding(horizontal = 8.dp), contentAlignment = Alignment.CenterStart) {
-                Copy("에이전트 선택", size = 12, weight = Strong)
-            }
+        if (expandedHosts == null) {
+            PanelAgents(Modifier.padding(horizontal = 8.dp), openAgents)
+            Box(Modifier.padding(horizontal = 16.dp)) { notice() }
         }
-        Box(Modifier.padding(horizontal = 16.dp)) { notice() }
-        Column(Modifier.weight(1f).verticalScroll(rememberScrollState())
+        Column(Modifier.weight(1f).verticalScroll(expandedScroll ?: paneScroll)
             .padding(start = 8.dp, end = 8.dp, top = 3.dp, bottom = 8.dp)) {
+            if (expandedHosts != null) {
+                HostPickerList(expandedHosts) {
+                    hostsExpanded = false
+                    expandedHosts.select(it)
+                }
+                Spacer(Modifier.height(4.dp))
+                PanelAgents(Modifier, openAgents)
+                Box(Modifier.padding(horizontal = 8.dp)) { notice() }
+            }
             if (recent != null) {
                 Copy("최근 pane", Modifier.padding(start = 8.dp, top = 8.dp), size = 12, color = Ink.dim, weight = FontWeight.SemiBold)
                 TreePaneRow(recent, selected, choose, openClose, 0, recent.drawerName, recent.place)

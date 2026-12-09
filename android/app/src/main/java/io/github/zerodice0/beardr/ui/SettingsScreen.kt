@@ -210,12 +210,16 @@ internal fun SettingsScreen(keys: KeyPreferences, pane: Pane?, available: Boolea
     notice: @Composable () -> Unit, inlineImages: Boolean, graphicsMessage: String, changeImages: (Boolean) -> Unit,
     bindings: PiBindings, bindingPath: String, reloadBindings: ((String) -> Unit)?, pushAvailable: Boolean,
     pushPermitted: Boolean, pushStatus: Map<String, PushStatus>, pushHosts: List<HostIdentity>, pushBusy: Boolean,
-    changePush: (HostIdentity, Boolean) -> Unit, privacyPolicy: (() -> Unit)?) {
+    changePush: (HostIdentity, Boolean) -> Unit, privacyPolicy: (() -> Unit)?, hostActions: SettingsHostActions? = null) {
     var imageDetails by remember { mutableStateOf(false) }
     var profile by remember(pane?.host, pane?.terminal) { mutableStateOf(KeyProfile.forPane(pane)) }
     var editingProfile by remember { mutableStateOf<KeyProfile?>(null) }
     Page("설정", back) {
         notice()
+        if (hostActions != null) {
+            Section("호스트") { SettingsHostRows(hostActions) }
+            Seam()
+        }
         Section("키 바 단축키") {
             Copy("프로필", color = Ink.dim)
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {

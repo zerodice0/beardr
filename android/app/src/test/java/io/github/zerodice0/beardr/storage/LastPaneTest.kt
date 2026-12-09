@@ -45,6 +45,39 @@ class LastPaneTest {
         assertNull(restore.take(listOf(wrongHost), now = 31_000L))
     }
 
+    @Test fun historyPreservesTheLegacyPaneWhenFirstVisitingAnotherGateway() {
+        val other = LastPane("another-gateway", "remote", "w2:p1")
+        val values = mutableMapOf("gateway" to target.gatewayId, "host" to target.hostId, "pane" to target.paneId)
+        val history = LastPaneHistory(values::get)
+        assertEquals(target, history.latest())
+        assertEquals(target, history.forGateway(target.gatewayId))
+        assertNull(history.forGateway(other.gatewayId))
+
+        values.putAll(history.updated(other))
+        assertEquals(other, history.latest())
+        assertEquals(other, history.forGateway(other.gatewayId))
+        assertEquals(target, history.forGateway(target.gatewayId))
+
+        val next = target.copy(paneId = first.id)
+        values.putAll(history.updated(next))
+        assertEquals(next, history.latest())
+        assertEquals(next, history.forGateway(target.gatewayId))
+        assertEquals(other, history.forGateway(other.gatewayId))
+    }
+
+    @Test fun forgettingTheMostRecentGatewayKeepsOtherGatewayHistory() {
+        val other = LastPane("another-gateway", "remote", "w2:p1")
+        val values = mutableMapOf<String, String>()
+        val history = LastPaneHistory(values::get)
+        values.putAll(history.updated(other))
+        values.putAll(history.updated(target))
+
+        history.removedKeys(target.gatewayId).forEach { values.remove(it) }
+        assertNull(history.latest())
+        assertNull(history.forGateway(target.gatewayId))
+        assertEquals(other, history.forGateway(other.gatewayId))
+    }
+
     @Test fun notificationTargetTakesPrecedence() {
         val notification = target.copy(paneId = first.id, exact = true)
         assertEquals(notification, launchPaneTarget(notification, target))
