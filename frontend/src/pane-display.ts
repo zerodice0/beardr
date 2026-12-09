@@ -1,4 +1,4 @@
-import { paneColors, type AgentStatus, type PaneColor, type PaneGroup } from './transport.ts';
+import type { AgentStatus, PaneGroup } from './transport.ts';
 
 /** herdr's agent states in the words its sidebar implies. */
 export const statusNames: Record<AgentStatus, string> = {
@@ -23,10 +23,6 @@ export function displayText(value: unknown, max = 160): string {
 
 export function agentStatus(value: unknown): AgentStatus | undefined {
   return typeof value === 'string' && Object.hasOwn(statusNames, value) ? value as AgentStatus : undefined;
-}
-
-export function paneColor(value: unknown): PaneColor | undefined {
-  return paneColors.find(color => color === value);
 }
 
 /** The drawer alone shortens shell titles; the shared pane label is unchanged. */

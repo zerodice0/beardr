@@ -25,6 +25,32 @@ class KeyEditorTest {
         assertNull(rawNavigation("shift+tab"))
     }
 
+    @Test fun showsTheDirectionalPadLastButKeepsItsSavedIndexWhenMovingKeys() {
+        val esc = KeyCap("Esc", "esc")
+        val dpad = KeyCap(DPAD_SYMBOL, DPAD_KEY)
+        val tab = KeyCap("Tab", "tab")
+        val enter = KeyCap("Enter", "enter")
+        val entries = listOf(esc, dpad, tab, enter)
+        val order = KeyEditorOrder(entries)
+
+        assertEquals(listOf(0, 2, 3, 1), order.displayIndices)
+        assertTrue(order.canMove(0, 1))
+        assertTrue(order.canMove(1, -1))
+        assertEquals(listOf(tab, dpad, esc, enter), order.move(0, 1))
+        assertEquals(listOf(tab, dpad, esc, enter), order.move(1, -1))
+        assertFalse(order.canMove(0, -1))
+        assertFalse(order.canMove(2, 1))
+        assertFalse(order.canMove(3, -1))
+        assertEquals(entries, order.move(3, -1))
+    }
+
+    @Test fun allowsReorderingWithoutADirectionalPad() {
+        val entries = listOf(KeyCap("Esc", "esc"), KeyCap("Tab", "tab"))
+        val order = KeyEditorOrder(entries)
+        assertEquals(listOf(0, 1), order.displayIndices)
+        assertEquals(entries.reversed(), order.move(1, -1))
+    }
+
     @Test fun rejectsClearAndIncompleteChords() {
         assertFalse(validChord(chordFromEditor("Clear (전송 불가)", "", setOf("Ctrl"))))
         assertFalse(validChord(chordFromEditor("", "ab", emptySet())))

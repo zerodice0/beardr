@@ -72,8 +72,17 @@ import kotlinx.coroutines.launch
 
 private val stateNames = mapOf("blocked" to "응답 필요", "done" to "미확인 완료", "working" to "작업 중", "idle" to "대기", "unknown" to "상태 알 수 없음")
 private val stateColors = mapOf("working" to Ink.amber, "blocked" to Ink.coral, "done" to Ink.mint)
-private val ticks = mapOf("red" to 0xFFF7768E, "orange" to 0xFFFF9E64, "yellow" to 0xFFE0AF68, "green" to 0xFF9ECE6A,
-    "blue" to 0xFF7AA2F7, "purple" to 0xFFBB9AF7, "cyan" to 0xFF7DCFFF, "magenta" to 0xFFFF7AC6)
+private val KeyBarActionSize = 48.dp
+
+internal data class KeyBarActions(val attachImage: Boolean, val showKeyboard: Boolean, val dpad: KeyCap?, val gutter: Dp) {
+    val trailingCount get() = 1 + (if (showKeyboard) 1 else 0) + (if (attachImage) 1 else 0)
+    val count get() = trailingCount + (if (dpad != null) 1 else 0)
+
+    fun overlayEnd(width: Dp): Dp {
+        val center = gutter + KeyBarActionSize * trailingCount + KeyBarActionSize / 2
+        return (center - DpadOverlaySize / 2).coerceIn(0.dp, (width - DpadOverlaySize).coerceAtLeast(0.dp))
+    }
+}
 private val invisible = Regex("[\\u200b\\u200e\\u200f\\u061c\\ufeff\\u202a-\\u202e\\u2066-\\u2069]")
 private val spaces = Regex("[\\p{Cc}\\s]+")
 internal fun display(value: String, limit: Int = 80): String {
@@ -145,6 +154,9 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
     closePane: ((CloseTarget) -> Unit)? = null, closePreview: ClosePreview? = null) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val rail = maxWidth >= 840.dp
+        val railWidth = 280.dp
+        val railSeam = 1.dp
+        val terminalWidth = if (rail) maxWidth - railWidth - railSeam else maxWidth
         val wide = maxWidth >= 600.dp
         val drawerWidth = (maxWidth - 48.dp).coerceIn(0.dp, 320.dp)
         var sheet by remember { mutableStateOf<Pane?>(null) }
@@ -160,11 +172,16 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
         val recent = previous?.let { prior -> reachable.firstOrNull { it.identity == prior.identity && it.identity != current?.identity } }
         val profile = KeyProfile.forPane(current)
         val caps = keys.bars[profile].orEmpty()
+        val configuration = LocalConfiguration.current
+        val hardware = configuration.keyboard == Configuration.KEYBOARD_QWERTY &&
+            configuration.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO
+        val actions = KeyBarActions(images.available || images.busy, !hardware, caps.firstOrNull { it.isDpad },
+            if (wide) 8.dp else 2.dp)
         val enabled = pane != null && terminal.inputReady
         var held by remember(pane?.identity, profile, enabled, keys.collapsed) { mutableStateOf(emptySet<String>()) }
         var keyNotice by remember(pane?.identity, enabled) { mutableStateOf<String?>(null) }
         LaunchedEffect(caps) { held = retainKeyBarLatches(held, caps) }
-        val dpadAvailable = enabled && !keys.collapsed && caps.any { it.isDpad } && !drawer && !picking && !covered && sheet == null && confirm == null
+        val dpadAvailable = enabled && !keys.collapsed && actions.dpad != null && !drawer && !picking && !covered && sheet == null && confirm == null
         var dpadOpen by remember(pane?.identity, profile, dpadAvailable) { mutableStateOf(false) }
         val sendChord: (String, Boolean) -> Unit = { chord, action ->
             val actual = keyBarChord(chord, action, held)
@@ -190,8 +207,8 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
         }
         Row(Modifier.fillMaxSize()) {
             if (rail) {
-                Panel(280.dp, current, recent, panes, choose, openAgents, settings, demo = exitDemo != null, openClose = openClose)
-                Box(Modifier.fillMaxHeight().width(1.dp).background(Ink.seam))
+                Panel(railWidth, current, recent, panes, choose, openAgents, settings, demo = exitDemo != null, openClose = openClose)
+                Box(Modifier.fillMaxHeight().width(railSeam).background(Ink.seam))
             }
             Column(Modifier.weight(1f).fillMaxHeight()) {
                 Header(current, recent, siblings, !rail, toggleDrawer, choose, exitDemo)
@@ -256,8 +273,10 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
                             Action("맨 아래로 ↓", Modifier.padding(end = 6.dp, bottom = 6.dp), takeFocus = false,
                                 onClick = terminal::scrollBottom)
                         }
-                        if (dpadOpen) Box(Modifier.padding(end = 8.dp, bottom = 6.dp)) {
-                            DpadOverlay(keys.corners[profile].orEmpty(), sendDpad)
+                        if (dpadOpen) {
+                            Box(Modifier.padding(end = actions.overlayEnd(terminalWidth), bottom = 6.dp)) {
+                                DpadOverlay(keys.corners[profile].orEmpty(), sendDpad)
+                            }
                         }
                         if (keys.collapsed) Tap(Modifier.size(48.dp).onGloballyPositioned { overlays.expandHandle = it },
                             label = "키 바 펼치기", takeFocus = false,
@@ -275,7 +294,7 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
                     Copy(it, Modifier.fillMaxWidth().background(Ink.bezel).padding(horizontal = 8.dp, vertical = 6.dp)
                         .semantics { liveRegion = LiveRegionMode.Polite }, color = Ink.amber, size = 12)
                 }
-                if (!keys.collapsed) TerminalBar(terminal, keys, current, wide, images, bindings, caps,
+                if (!keys.collapsed) TerminalBar(terminal, keys, current, wide, images, actions, bindings, caps,
                     held, toggleLatch = { held = if (it in held) held - it else held + it }, sendChord = sendChord,
                     dpadOpen = dpadOpen, dpadAvailable = dpadAvailable,
                     toggleDpad = { dpadOpen = !dpadOpen }, sendDpad = sendDpad)
@@ -460,28 +479,23 @@ private fun ConnectionBand(status: TerminalStatus, retry: () -> Unit, takeOver: 
 
 @Composable
 private fun TerminalBar(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: Pane?, wide: Boolean, images: ImageAttachment,
-    bindings: PiBindings, caps: List<KeyCap>, held: Set<String>, toggleLatch: (String) -> Unit,
+    actions: KeyBarActions, bindings: PiBindings, caps: List<KeyCap>, held: Set<String>, toggleLatch: (String) -> Unit,
     sendChord: (String, Boolean) -> Unit, dpadOpen: Boolean, dpadAvailable: Boolean, toggleDpad: () -> Unit,
     sendDpad: (String) -> Unit) {
     val enabled = pane != null && terminal.inputReady
-    val configuration = LocalConfiguration.current
-    val hardware = configuration.keyboard == Configuration.KEYBOARD_QWERTY &&
-        configuration.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO
+    val scrollCaps = caps.filterNot { it.isDpad }
     val scroll = rememberScrollState()
     val scope = rememberCoroutineScope()
     if (keys.damaged) Copy("읽을 수 없던 키 바 원본을 따로 보관했습니다.", Modifier.padding(horizontal = 12.dp), size = 12, color = Ink.amber)
     Seam()
     BoxWithConstraints(Modifier.fillMaxWidth().background(Ink.screen)) {
-        val gutter = if (wide) 8.dp else 2.dp
-        val attachImage = images.available || images.busy
-        val actionCount = 1 + (if (hardware) 0 else 1) + (if (attachImage) 1 else 0)
         val unpagedWidth = with(LocalDensity.current) {
-            maxWidth.roundToPx() - 2 * gutter.roundToPx() - actionCount * 48.dp.roundToPx() - 1.dp.roundToPx()
+            maxWidth.roundToPx() - 2 * actions.gutter.roundToPx() - actions.count * KeyBarActionSize.roundToPx() - 1.dp.roundToPx()
         }
         // Compare with the viewport without arrows, so their own width never causes overflow.
         val measured = scroll.maxValue != Int.MAX_VALUE
         val showArrows = wide && measured && scroll.viewportSize + scroll.maxValue > unpagedWidth
-        Row(Modifier.fillMaxWidth().padding(horizontal = gutter),
+        Row(Modifier.fillMaxWidth().padding(horizontal = actions.gutter),
             verticalAlignment = Alignment.CenterVertically) {
             if (showArrows) IconTap("‹", "이전 키 보기", enabled = scroll.canScrollBackward, takeFocus = false) {
                 scope.launch { scroll.scrollTo((scroll.value - scroll.viewportSize).coerceAtLeast(0)) }
@@ -491,16 +505,7 @@ private fun TerminalBar(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: 
                     horizontalArrangement = Arrangement.spacedBy(if (wide) 4.dp else 2.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     if (caps.isEmpty()) Copy("표시할 키가 없습니다.", Modifier.padding(horizontal = 8.dp), color = Ink.faint, size = 12)
-                    caps.forEach { cap ->
-                        if (cap.isDpad) {
-                            DpadControl(label = "방향키", enabled = dpadAvailable, expanded = dpadOpen,
-                                send = sendDpad, tap = toggleDpad) { pressed, direction ->
-                                val arrow = DpadDirection.entries.firstOrNull { it.chord == direction }?.symbol
-                                KeyFace(arrow ?: cap.name, wide, dpadAvailable, pressed,
-                                    latched = arrow != null, outlined = dpadOpen || arrow != null)
-                            }
-                            return@forEach
-                        }
+                    scrollCaps.forEach { cap ->
                         val latched = cap.value in held && cap.latch
                         val chord = if (cap.action) bindings.chord(cap.value, pane?.hostPlatform.orEmpty()) else cap.value
                         val keyEnabled = enabled && chord != null
@@ -541,9 +546,17 @@ private fun TerminalBar(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: 
                 scope.launch { scroll.scrollTo((scroll.value + scroll.viewportSize).coerceAtMost(scroll.maxValue)) }
             }
             Box(Modifier.height(25.dp).width(1.dp).background(Ink.seam))
-            if (attachImage) IconTap(KeyBarIcons.Attach, "이미지·영상 첨부", enabled = !images.busy, takeFocus = false, action = images.pick)
-            if (!hardware) IconTap(KeyBarIcons.Keyboard, "키보드 열기", enabled = enabled, takeFocus = false) { terminal.input.showKeyboard() }
-            Tap(Modifier.size(48.dp), label = "키 바 접기", takeFocus = false, onClick = { keys.collapse(true) }) { pressed ->
+            actions.dpad?.let { cap ->
+                DpadControl(label = "방향키", enabled = dpadAvailable, expanded = dpadOpen,
+                    send = sendDpad, tap = toggleDpad) { pressed, direction ->
+                    val arrow = DpadDirection.entries.firstOrNull { it.chord == direction }?.symbol
+                    KeyFace(arrow ?: cap.name, wide, dpadAvailable, pressed,
+                        latched = arrow != null, outlined = dpadOpen || arrow != null)
+                }
+            }
+            if (actions.attachImage) IconTap(KeyBarIcons.Attach, "이미지·영상 첨부", enabled = !images.busy, takeFocus = false, action = images.pick)
+            if (actions.showKeyboard) IconTap(KeyBarIcons.Keyboard, "키보드 열기", enabled = enabled, takeFocus = false) { terminal.input.showKeyboard() }
+            Tap(Modifier.size(KeyBarActionSize), label = "키 바 접기", takeFocus = false, onClick = { keys.collapse(true) }) { pressed ->
                 Icon(KeyBarIcons.Chevron, contentDescription = null, tint = if (pressed) Ink.glyph else Ink.faint)
             }
         }
@@ -698,13 +711,8 @@ private fun TreePaneRow(p: Pane, current: Pane?, choose: (Pane) -> Unit, openClo
     Tap(Modifier.fillMaxWidth().clip(shape).alpha(if (p.selectable) 1f else .55f).semantics { selected = active },
         enabled = p.selectable, onClick = { choose(p) }, onLongClick = close, onLongClickLabel = "닫기 메뉴 열기") { pressed ->
         val shade = if (pressed) Ink.keyPressed else if (active) Ink.key else Color.Transparent
-        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).background(shade, shape).drawBehind {
-            ticks[p.color]?.let { tick ->
-                val inset = 10.dp.toPx()
-                drawRoundRect(Color(tick).copy(alpha = .85f), Offset(0f, inset),
-                    size.copy(width = 2.dp.toPx(), height = size.height - 2 * inset), CornerRadius(1.dp.toPx()))
-            }
-        }.treeBranch(depth, 4.dp).padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).background(shade, shape).treeBranch(depth, 4.dp)
+            .padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f).padding(vertical = 5.dp)) {
                 Copy(label, size = if (merged) 14 else 13, lines = 1)
                 if (secondary.isNotBlank()) Copy(secondary, size = 12, color = Ink.dim, lines = 1)

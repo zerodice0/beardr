@@ -12,7 +12,7 @@ import { dpadEntry, keyFace, loadDpadCorners, loadEntries, paneProfile, parseKey
 import { chordFromData, physicalChord, physicalOptionText, resolveChord, type Latch, type ResolvedKey } from './keys.ts';
 import { connectTerminalGraphics, graphicsPreference, graphicsReplaced, type GraphicsViewer } from './terminal-graphics.ts';
 import { bindPaneCloseGesture, createPaneClose, replacementPane } from './pane-close.ts';
-import { agentStatus, displayText, headingStateNames, paneColor, paneHeading, statusNames, tabName, terminalRowName, workspaceName } from './pane-display.ts';
+import { agentStatus, displayText, headingStateNames, paneHeading, statusNames, tabName, terminalRowName, workspaceName } from './pane-display.ts';
 import { bindPaneHeadingGesture } from './pane-heading-gesture.ts';
 import { createPaneShortcuts, paneKey } from './pane-shortcuts.ts';
 import './pane-shortcuts.css';
@@ -55,6 +55,7 @@ const terminalLinkCopy = byId<HTMLButtonElement>('terminal-link-copy');
 const terminalLinkCopyStatus = byId('terminal-link-copy-status');
 const bar = byId('keybar');
 const strip = byId('key-strip');
+const dpadAction = byId('dpad-action');
 const prevKeys = byId<HTMLButtonElement>('prev-keys');
 const nextKeys = byId<HTMLButtonElement>('next-keys');
 const notice = byId('key-notice');
@@ -380,7 +381,7 @@ export async function start(transport: Transport, options: {
   let ready = false;
   let cancelGestures: (() => void)[] = [];
   let refreshButtons: (() => void)[] = [];
-  const dpad = bindDpad(byId('direction-pad'), {
+  const dpad = bindDpad(byId('direction-pad'), byId('key-actions'), {
     enabled: () => ready && !preferences.keybarCollapsed,
     resolve,
     press: pressKey,
@@ -541,20 +542,22 @@ export async function start(transport: Transport, options: {
     openKeyboard.disabled = !ready;
     const previousScroll = bar.scrollLeft;
     let restoreFocus: HTMLButtonElement | undefined;
-    const pendingFocus = bar.contains(document.activeElement) && document.activeElement instanceof HTMLElement
-      ? document.activeElement.dataset.entryId : undefined;
+    const active = document.activeElement;
+    const pendingFocus = active instanceof HTMLElement && (bar.contains(active) || dpadAction.contains(active))
+      ? active.dataset.entryId : undefined;
     cancelGestures.forEach(cancel => cancel());
     dpad.close();
     cancelGestures = [];
     refreshButtons = [];
     bar.replaceChildren();
+    dpadAction.replaceChildren();
+    dpadAction.hidden = true;
     if (!entries.length) {
       const empty = document.createElement('li');
       empty.textContent = '표시할 키가 없습니다.';
       bar.append(empty);
     }
     for (const [index, item] of entries.entries()) {
-      const li = document.createElement('li');
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'keycap';
@@ -596,6 +599,8 @@ export async function start(transport: Transport, options: {
         button.setAttribute('aria-disabled', String(!ready));
         button.title = name;
         dpad.configure(profileCorners(paneProfile(session?.pane.agent)));
+        dpadAction.append(button);
+        dpadAction.hidden = false;
         cancelGestures.push(dpad.install(button));
       } else {
         let resolved = resolve(item);
@@ -613,8 +618,11 @@ export async function start(transport: Transport, options: {
         });
         cancelGestures.push(bindKeyGesture(button, () => pressKey(resolved), () => resolved.kind !== 'disabled' && resolved.repeats));
       }
-      li.append(button, description);
-      bar.append(li);
+      if (item.type !== 'dpad') {
+        const li = document.createElement('li');
+        li.append(button, description);
+        bar.append(li);
+      }
       if (item.id === pendingFocus) restoreFocus = button;
     }
     refreshButtons.forEach(refresh => refresh());
@@ -1005,7 +1013,6 @@ export async function start(transport: Transport, options: {
     target_changed: 'SSH 대상 변경 확인 필요', incompatible: '호환되지 않음',
   };
   let treeVersion = '';
-  const leadingColorSquare = /^[\u{1F7E5}-\u{1F7EB}\u2B1B\u2B1C]/u;
   function worktreeDetail(label: string, worktree: boolean, cls: string) {
     const detail = span(cls, label);
     if (worktree) {
@@ -1057,8 +1064,6 @@ export async function start(transport: Transport, options: {
     treeDepth(button, depth);
     button.dataset.state = state ?? 'none';
     button.dataset.paneId = pane.paneId;
-    const color = paneColor(pane.color);
-    if (color && !leadingColorSquare.test(label)) button.dataset.color = color;
     button.setAttribute('aria-labelledby', terminalName ? `${name.id} ${terminalName.id}` : name.id);
     const descriptionIds = [...disabledReasonId ? [disabledReasonId] : [], ...details.map(detail => detail.id)];
     button.disabled = disabledReasonId !== undefined;

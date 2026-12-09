@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { agentStatus, displayText, paneColor, paneHeading, tabName, terminalRowName, workspaceName } from '../src/pane-display.ts';
+import { agentStatus, displayText, paneHeading, tabName, terminalRowName, workspaceName } from '../src/pane-display.ts';
 
 test('pane text from herdr is cleaned and clamped before display', () => {
   assert.equal(displayText('a\x1b[31m\tb\n\u202ec\u200dd  '), 'a [31m b c\u200dd');
@@ -10,12 +10,10 @@ test('pane text from herdr is cleaned and clamped before display', () => {
   assert.equal(displayText({ toString: () => 'x' }), '');
 });
 
-test('only herdr agent states and named colours are accepted', () => {
+test('only herdr agent states are accepted', () => {
   assert.equal(agentStatus('blocked'), 'blocked');
   assert.equal(agentStatus('unknown'), undefined);
   assert.equal(agentStatus('toString'), undefined);
-  assert.equal(paneColor('orange'), 'orange');
-  assert.equal(paneColor('url(x)'), undefined);
 });
 
 test('workspaces show only their name and unnamed tabs do not get a title row', () => {

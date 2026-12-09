@@ -151,7 +151,7 @@ export async function checkKeyboardOpen(browser: Browser, origin: string) {
     const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd' | 'touchCancel', points: { x: number; y: number }[]) =>
       cdp.send('Input.dispatchTouchEvent', { type, touchPoints: points.map((point, id) => ({ ...point, id })) });
     const cursor = await position(10, 5);
-    const pad = page.locator('#keybar').getByRole('button', { name: '방향키', exact: true });
+    const pad = page.locator('#dpad-action').getByRole('button', { name: '방향키', exact: true });
     const padPanel = page.locator('#direction-pad');
     await pad.tap();
     await padPanel.waitFor();

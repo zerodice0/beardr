@@ -101,7 +101,7 @@ export async function checkMobileLinks(browser: Browser, origin: string) {
       `\x1b[9;${wrapStart}H${wrapped}\x1b[12;1Hhttps://hard.test/a\r\nnot-part-of-url`);
     await noEditor(page);
     const expected: string[][] = [];
-    const dpad = page.locator('#keybar').getByRole('button', { name: '방향키', exact: true });
+    const dpad = page.locator('#dpad-action').getByRole('button', { name: '방향키', exact: true });
     const padPanel = page.locator('#direction-pad');
     await dpad.tap();
     await padPanel.waitFor();
@@ -388,7 +388,7 @@ export async function checkDesktopLinks(browser: Browser, origin: string) {
     await click(osc);
     await click(auto);
     assert.deepEqual(await openedLinks(page), [], 'Plain desktop clicks must not open links');
-    const pad = page.locator('#keybar').getByRole('button', { name: '방향키', exact: true });
+    const pad = page.locator('#dpad-action').getByRole('button', { name: '방향키', exact: true });
     const padPanel = page.locator('#direction-pad');
     await pad.click();
     await padPanel.waitFor();

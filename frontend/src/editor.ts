@@ -97,19 +97,23 @@ export function createEditor() {
   function render(focusRow = -1, focusAction = 'name') {
     list.replaceChildren();
     byId('editor-empty').hidden = items.length > 0;
-    for (const [index, item] of items.entries()) {
+    const movable = items.flatMap((item, index) => item.type === 'dpad' ? [] : [index]);
+    const fixed = items.findIndex(item => item.type === 'dpad');
+    const order = fixed < 0 ? movable : [...movable, fixed];
+    for (const [position, index] of order.entries()) {
+      const item = items[index];
       const cell = document.createElement('li');
       const row = document.createElement('div');
       row.className = 'editor-row';
       const detail = document.createElement('code');
-      detail.textContent = item.type === 'dpad' ? '십자키' : item.value;
+      detail.textContent = item.type === 'dpad' ? '십자키 · 첨부 버튼 왼쪽에 고정' : item.value;
       const itemSummary = document.createElement('div');
       itemSummary.className = 'editor-item';
       const name = document.createElement('input');
       name.value = item.label;
       name.maxLength = 40;
       name.dataset.action = 'name';
-      name.setAttribute('aria-label', `${index + 1}번째 버튼 이름`);
+      name.setAttribute('aria-label', item.type === 'dpad' ? '십자키 버튼 이름' : `${position + 1}번째 버튼 이름`);
       name.addEventListener('change', () => {
         const trimmed = name.value.trim();
         if (trimmed) {
@@ -127,18 +131,20 @@ export function createEditor() {
       for (const [action, text, glyph, delta] of [
         ['up', '위로', '↑', -1], ['down', '아래로', '↓', 1], ['remove', '삭제', '삭제', 0],
       ] as const) {
+        if (item.type === 'dpad' && delta !== 0) continue;
+        const to = movable[position + delta];
         const button = document.createElement('button');
         button.type = 'button';
         button.textContent = glyph;
         button.title = text;
         button.setAttribute('aria-label', `${item.label} ${text}`);
         button.dataset.action = action;
-        button.disabled = delta !== 0 && !items[index + delta];
+        button.disabled = delta !== 0 && to === undefined;
         button.addEventListener('click', () => {
-          items.splice(index, 1);
-          if (delta !== 0) items.splice(index + delta, 0, item);
+          if (delta === 0) items.splice(index, 1);
+          else [items[index], items[to]] = [items[to], items[index]];
           save();
-          render(Math.min(index + delta, items.length - 1), delta === 0 ? 'name' : action);
+          render(Math.min(position + delta, items.length - 1), delta === 0 ? 'name' : action);
           if (!items.length) kind.focus();
         });
         buttons.append(button);
@@ -146,7 +152,7 @@ export function createEditor() {
       row.append(itemSummary, buttons);
       cell.append(row);
       list.append(cell);
-      if (focusRow === index) (row.querySelector<HTMLElement>(`[data-action=${focusAction}]:not(:disabled)`) ?? name).focus();
+      if (focusRow === position) (row.querySelector<HTMLElement>(`[data-action=${focusAction}]:not(:disabled)`) ?? name).focus();
     }
   }
 

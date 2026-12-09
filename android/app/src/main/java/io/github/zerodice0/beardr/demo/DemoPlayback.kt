@@ -17,7 +17,7 @@ internal class DemoCatalog(json: String) {
             Pane(hostId, pane.getString("terminalId"), pane.getString("label"), pane.getString("paneId"),
                 machine = host.getString("label"), workspace = workspace.getString("label"), workspaceId = workspace.getString("id"),
                 tab = tab.getString("label"), tabId = tab.getString("id"), agent = pane.optString("agent"),
-                agentStatus = pane.optString("agentStatus"), summary = pane.optString("summary"), color = pane.optString("color"),
+                agentStatus = pane.optString("agentStatus"), summary = pane.optString("summary"),
                 project = workspace.optString("repoName"), stateChange = pane.optLong("stateChangeSeq"),
                 hostStatus = if (hostId == "local") "local" else "connected", hostPlatform = host.getString("platform"))
         }.also { require(it.isNotEmpty()) }
