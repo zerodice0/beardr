@@ -34,6 +34,7 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
     private val onPinch: (Int?) -> Unit, private val onFont: (Int) -> Unit, private val onInteract: () -> Unit,
     private val onLink: (TerminalLink) -> Unit,
     private val mouseTarget: (Int, Int) -> TerminalMouseTarget? = { _, _ -> null },
+    private val mouseMode: () -> Boolean = { false },
     private val onCopy: ((String) -> Unit)? = null) : FrameLayout(context) {
     private val imm = context.getSystemService(InputMethodManager::class.java)
     private val preedit = TextView(context).apply {
@@ -75,7 +76,12 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
     var caretCoveredInWindow: ((Float, Float) -> Boolean)? = null
     private class Tap(var first: TerminalTapTarget = TerminalTapTarget(null, false))
     private var tap: Tap? = null
-    private val hold = Runnable { if (!dragging && pinch == null) { tap = null; selection.start(lastX, lastY) } }
+    private val mouseDrag = TerminalMouseDrag(::sendExternalInput, onText)
+    private val hold = Runnable {
+        if (!dragging && pinch == null && !mouseMode()) { tap = null; selection.start(lastX, lastY) }
+    }
+    private fun currentMouseTarget() = mouseTarget(cellSize[0], cellSize[1])
+    fun cancelMouseDrag() = mouseDrag.cancel()
     private data class Pinch(val first: Int, val second: Int, val span: Float, val base: Int,
         val x: Float, val y: Float, var preview: Float = base.toFloat(), var lifted: Boolean = false,
         var cancelled: Boolean = false)
@@ -94,10 +100,12 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
     fun clearSelection() { removeCallbacks(hold); selection.clear(); tap = null }
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
+        cancelMouseDrag()
         clearSelection()
         if (surface.observeCursor) cursorChanged()
     }
     override fun onDetachedFromWindow() {
+        cancelMouseDrag()
         cancelImeCheck()
         clearSelection()
         super.onDetachedFromWindow()
@@ -144,6 +152,7 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
         if (requestFocus()) scheduleImeCheck(showKeyboard = true)
     }
     fun closeEditor() {
+        cancelMouseDrag()
         cancelImeCheck()
         clearSelection()
         pinch?.let { cancelPreview(it) }
@@ -187,8 +196,9 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val action = event.actionMasked
-        if (action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_CANCEL) clearSelection()
-        if (action == MotionEvent.ACTION_DOWN) { cancelPinch(); onInteract() }
+        if (mouseDrag.interruptIf(cancelled = action == MotionEvent.ACTION_CANCEL,
+                extraPointer = action == MotionEvent.ACTION_POINTER_DOWN)) clearSelection()
+        if (action == MotionEvent.ACTION_DOWN) { mouseDrag.beginStroke(); cancelPinch(); onInteract() }
         if (handlePinch(event)) return true
         val moved = abs(event.y - startY) > slop || abs(event.x - startX) > slop
         val movedForTap = hypot(event.x - startX, event.y - startY) >= tapSlop
@@ -204,13 +214,19 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
                     tap = next
                     readTapTarget(startX, startY) { next.first = it }
                 }
-                if (onCopy != null) postDelayed(hold, 500)
+                if (onCopy != null && !mouseMode()) postDelayed(hold, 500)
             }
             MotionEvent.ACTION_MOVE -> {
                 lastX = event.x; lastY = event.y
-                if (moved) { dragging = true; removeCallbacks(hold) }
+                if (moved) {
+                    if (!dragging && !selection.active) mouseDrag.start(mouseMode(), startX, startY, ::currentMouseTarget)
+                    dragging = true
+                    removeCallbacks(hold)
+                }
                 if (moved || movedForTap) tap = null
-                if (selection.active) {
+                if (mouseDrag.ownsStroke) {
+                    mouseDrag.move(currentMouseTarget(), event.x, event.y)
+                } else if (selection.active) {
                     if (dragging) selection.extend(event.x, event.y)
                 } else if (dragging) {
                     val steps = ((scrollY - event.y) / cellSize[1].coerceAtLeast(1)).toInt().coerceIn(-32, 32)
@@ -223,6 +239,10 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
             }
             MotionEvent.ACTION_UP -> {
                 removeCallbacks(hold)
+                if (mouseDrag.ownsStroke) {
+                    mouseDrag.finish(currentMouseTarget(), event.x, event.y)
+                    return true
+                }
                 val isTap = !dragging && !moved && !movedForTap && event.eventTime - downTime <= 300
                 val dismissedDpad = isTap && dismissDpadOnTap?.invoke() == true
                 val candidate = tap
@@ -239,7 +259,7 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
         return true
     }
     private fun resolveTap(candidate: Tap, x: Float, y: Float) = resolveTerminalTap(x, y,
-        mouseTarget = { mouseTarget(cellSize[0], cellSize[1]) },
+        mouseTarget = ::currentMouseTarget,
         readTarget = { readTapTarget(x, y, it) },
         takeCandidate = {
             if (tap !== candidate) null else {

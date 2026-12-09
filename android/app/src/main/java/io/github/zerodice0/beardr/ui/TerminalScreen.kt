@@ -19,6 +19,8 @@ import io.github.zerodice0.beardr.connection.TerminalConnection
 /** Owns the native renderer and editor independently of Compose's layout and hierarchy. */
 internal class TerminalScreen(private val activity: Activity, private val record: (String) -> Unit,
     private val setFont: (Int) -> Unit, private val onLink: (TerminalLink) -> Unit) : WorkbenchTerminal {
+    private companion object { val runningMouseMode = MouseMode() }
+    override val mouseMode = runningMouseMode
     private lateinit var surface: TerminalSurface
     override lateinit var input: TerminalInputView
         private set
@@ -111,11 +113,12 @@ internal class TerminalScreen(private val activity: Activity, private val record
                 mouseTarget = { cellWidth, cellHeight ->
                     TerminalMouseTarget(grid.first, grid.second, cellWidth, cellHeight, inputReady,
                         connection.mouseScrollRevisionAtBottom)
-                }) {
+                }, mouseMode = { mouseMode.enabled }) {
                 copyTerminalText(activity, it)
             }
             input.setImeReady(false)
         }
+        input.cancelMouseDrag()
         open = true
         status = TerminalStatus("ws_connecting", "연결 중", false)
         connection.select(gateway, pane, viewed, initialFailure, focus)

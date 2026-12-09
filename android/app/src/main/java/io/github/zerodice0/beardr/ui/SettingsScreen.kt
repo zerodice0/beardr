@@ -357,6 +357,7 @@ internal fun EditKeys(keys: KeyPreferences, profile: KeyProfile, bindingPath: St
                                 keys.saveCorner(profile, corner, specials[label])
                             }
                         }
+                        if (row.size == 1) Spacer(Modifier.weight(1f))
                     }
                 }
             }

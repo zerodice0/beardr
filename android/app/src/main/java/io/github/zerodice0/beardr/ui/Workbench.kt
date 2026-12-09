@@ -74,9 +74,10 @@ private val stateNames = mapOf("blocked" to "응답 필요", "done" to "미확�
 private val stateColors = mapOf("working" to Ink.amber, "blocked" to Ink.coral, "done" to Ink.mint)
 private val KeyBarActionSize = 48.dp
 
-internal data class KeyBarActions(val attachImage: Boolean, val showKeyboard: Boolean, val dpad: KeyCap?, val gutter: Dp) {
+internal data class KeyBarActions(val attachImage: Boolean, val showKeyboard: Boolean, val dpad: KeyCap?, val gutter: Dp,
+    val mouseMode: Boolean = false) {
     val trailingCount get() = 1 + (if (showKeyboard) 1 else 0) + (if (attachImage) 1 else 0)
-    val count get() = trailingCount + (if (dpad != null) 1 else 0)
+    val count get() = trailingCount + (if (dpad != null || mouseMode) 1 else 0)
 
     fun overlayEnd(width: Dp): Dp {
         val center = gutter + KeyBarActionSize * trailingCount + KeyBarActionSize / 2
@@ -176,14 +177,26 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
         val configuration = LocalConfiguration.current
         val hardware = configuration.keyboard == Configuration.KEYBOARD_QWERTY &&
             configuration.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO
+        val mouseMode = terminal.mouseMode
         val actions = KeyBarActions(images.available || images.busy, !hardware, caps.firstOrNull { it.isDpad },
-            if (wide) 8.dp else 2.dp)
+            if (wide) 8.dp else 2.dp, mouseMode = mouseMode?.enabled == true)
         val enabled = pane != null && terminal.inputReady
         var held by remember(pane?.identity, profile, enabled, keys.collapsed) { mutableStateOf(emptySet<String>()) }
         var keyNotice by remember(pane?.identity, enabled) { mutableStateOf<String?>(null) }
         LaunchedEffect(caps) { held = retainKeyBarLatches(held, caps) }
-        val dpadAvailable = enabled && !keys.collapsed && actions.dpad != null && !drawer && !picking && !covered && sheet == null && confirm == null
+        val dpadAvailable = (actions.mouseMode || enabled && actions.dpad != null) &&
+            !keys.collapsed && !drawer && !picking && !covered && sheet == null && confirm == null
         var dpadOpen by remember(pane?.identity, profile, dpadAvailable) { mutableStateOf(false) }
+        fun changeDpad(change: (DpadMode) -> DpadMode) {
+            val current = DpadMode(dpadOpen, mouseMode?.enabled == true)
+            val next = change(current)
+            dpadOpen = next.open
+            if (mouseMode != null && current.mouse != next.mouse) {
+                mouseMode.enabled = next.mouse
+                terminal.input.cancelMouseDrag()
+                terminal.input.clearSelection()
+            }
+        }
         val sendChord: (String, Boolean) -> Unit = { chord, action ->
             val actual = keyBarChord(chord, action, held)
             val raw = if (action) null else when (actual) {
@@ -194,7 +207,7 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
             terminal.input.sendKey(actual, raw)
         }
         val sendDpad: (String) -> Unit = { sendChord(it, false) }
-        DpadBackHandler(dpadOpen) { dpadOpen = false }
+        DpadBackHandler(dpadOpen) { changeDpad(DpadMode::close) }
         var readout by remember { mutableStateOf(false) }
         var lastFont by remember { mutableIntStateOf(keys.font) }
         LaunchedEffect(keys.font, terminal.gridFont) {
@@ -248,7 +261,7 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
                                 input.keyNotice = { keyNotice = it }
                                 input.dismissDpadOnTap = {
                                     val wasOpen = dpadOpen
-                                    dpadOpen = false
+                                    changeDpad(DpadMode::close)
                                     wasOpen
                                 }
                             })
@@ -277,7 +290,8 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
                         }
                         if (dpadOpen) {
                             Box(Modifier.padding(end = actions.overlayEnd(terminalWidth), bottom = 6.dp)) {
-                                DpadOverlay(keys.corners[profile].orEmpty(), sendDpad)
+                                DpadOverlay(keys.corners[profile].orEmpty(), sendDpad,
+                                    selectMouse = if (mouseMode == null) null else { { changeDpad(DpadMode::selectMouse) } })
                             }
                         }
                         if (keys.collapsed) Tap(Modifier.size(48.dp).onGloballyPositioned { overlays.expandHandle = it },
@@ -299,7 +313,7 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
                 if (!keys.collapsed) TerminalBar(terminal, keys, current, wide, images, actions, bindings, caps,
                     held, toggleLatch = { held = if (it in held) held - it else held + it }, sendChord = sendChord,
                     dpadOpen = dpadOpen, dpadAvailable = dpadAvailable,
-                    toggleDpad = { dpadOpen = !dpadOpen }, sendDpad = sendDpad)
+                    toggleDpad = { changeDpad(DpadMode::tapKeyBar) }, sendDpad = sendDpad)
             }
         }
         if (!rail && drawer) {
@@ -548,7 +562,9 @@ private fun TerminalBar(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: 
                 scope.launch { scroll.scrollTo((scroll.value + scroll.viewportSize).coerceAtMost(scroll.maxValue)) }
             }
             Box(Modifier.height(25.dp).width(1.dp).background(Ink.seam))
-            actions.dpad?.let { cap ->
+            if (actions.mouseMode) {
+                MouseModeKey(Modifier.size(KeyBarActionSize), wide, dpadAvailable, active = true, onClick = toggleDpad)
+            } else actions.dpad?.let { cap ->
                 DpadControl(label = "방향키", enabled = dpadAvailable, expanded = dpadOpen,
                     send = sendDpad, tap = toggleDpad) { pressed, direction ->
                     val arrow = DpadDirection.entries.firstOrNull { it.chord == direction }?.symbol
@@ -574,7 +590,16 @@ internal fun retainKeyBarLatches(held: Set<String>, caps: List<KeyCap>): Set<Str
     held.intersect(caps.filter { it.latch }.map { it.value })
 
 @Composable
-private fun KeyFace(name: String, wide: Boolean, enabled: Boolean, pressed: Boolean, latched: Boolean, outlined: Boolean = false) {
+internal fun MouseModeKey(modifier: Modifier, wide: Boolean, enabled: Boolean, active: Boolean, onClick: () -> Unit) {
+    Tap(modifier.semantics { if (active) selected = true }, enabled = enabled,
+        label = if (active) "마우스 모드 끄기" else "마우스 모드 켜기", takeFocus = false, onClick = onClick) { pressed ->
+        KeyFace("", wide, enabled, pressed, latched = active, mouseIcon = true)
+    }
+}
+
+@Composable
+private fun KeyFace(name: String, wide: Boolean, enabled: Boolean, pressed: Boolean, latched: Boolean,
+    outlined: Boolean = false, mouseIcon: Boolean = false) {
     val fill = when {
         !enabled -> Color.Transparent
         latched -> Ink.mint.copy(alpha = .16f)
@@ -593,8 +618,9 @@ private fun KeyFace(name: String, wide: Boolean, enabled: Boolean, pressed: Bool
             drawRoundRect(Ink.edge, Offset(line / 2, line / 2), size.copy(width = size.width - line, height = size.height - line),
                 CornerRadius(5.dp.toPx()), style = Stroke(line, pathEffect = PathEffect.dashPathEffect(floatArrayOf(line * 2, line * 2))))
         } else Modifier).padding(horizontal = if (wide) 10.dp else 8.dp), contentAlignment = Alignment.Center) {
-        Copy(name, size = 13, mono = name.all { it.code < 128 || it in "←↓↑→⇧⌫" },
-            color = if (!enabled) Ink.faint else if (latched) Ink.mint else if (pressed) Ink.glyph else Ink.dim, lines = 1)
+        val tint = if (!enabled) Ink.faint else if (latched) Ink.mint else if (pressed) Ink.glyph else Ink.dim
+        if (mouseIcon) Icon(KeyBarIcons.Mouse, contentDescription = null, tint = tint)
+        else Copy(name, size = 13, mono = name.all { it.code < 128 || it in "←↓↑→⇧⌫" }, color = tint, lines = 1)
     }
 }
 

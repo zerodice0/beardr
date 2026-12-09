@@ -44,12 +44,30 @@ class DpadTest {
         assertEquals("esc", loadDpadCorner(DpadCorner.TOP_LEFT, null))
         assertEquals("backspace", loadDpadCorner(DpadCorner.TOP_RIGHT, null))
         assertEquals("tab", loadDpadCorner(DpadCorner.BOTTOM_LEFT, null))
-        assertNull(loadDpadCorner(DpadCorner.BOTTOM_RIGHT, null))
         assertNull(loadDpadCorner(DpadCorner.TOP_LEFT, ""))
-        assertEquals("delete", loadDpadCorner(DpadCorner.BOTTOM_RIGHT, "delete"))
-        assertEquals("clear", loadDpadCorner(DpadCorner.BOTTOM_RIGHT, "clear"))
+        assertEquals("delete", loadDpadCorner(DpadCorner.TOP_LEFT, "delete"))
+        assertEquals("clear", loadDpadCorner(DpadCorner.BOTTOM_LEFT, "clear"))
         assertEquals("esc", loadDpadCorner(DpadCorner.TOP_LEFT, "dpad"))
         assertEquals("Backspace", specialKeyLabel("backspace"))
+        assertEquals(setOf(0 to 0, 2 to 0, 0 to 2), DpadCorner.entries.map { it.column to it.row }.toSet())
+    }
+
+    @Test fun mouseCellClosesPanelAndKeyBarTurnsModeOffWithoutOpeningIt() {
+        val opened = DpadMode().tapKeyBar()
+        assertTrue(opened.open)
+        val mouse = opened.selectMouse()
+        assertTrue(mouse.mouse)
+        assertFalse(mouse.open)
+        val off = mouse.tapKeyBar()
+        assertFalse(off.mouse)
+        assertFalse(off.open)
+        assertTrue(off.tapKeyBar().open)
+    }
+
+    @Test fun closingPanelDoesNotChangeMouseMode() {
+        assertEquals(DpadMode(), DpadMode(open = true).close())
+        assertEquals(DpadMode(mouse = true), DpadMode(open = true, mouse = true).close())
+        assertFalse(MouseMode().enabled)
     }
 
     @Test fun directionUsesRadialDeadZoneAndHorizontalTieBreak() {
@@ -137,7 +155,7 @@ class DpadTest {
     }
 
     @Test fun unsupportedCornerTapIsNoticeOnlyAndDoesNotRepeat() = runTest {
-        val key = loadDpadCorner(DpadCorner.BOTTOM_RIGHT, "clear")!!
+        val key = loadDpadCorner(DpadCorner.BOTTOM_LEFT, "clear")!!
         val output = mutableListOf<TerminalKeyInput>()
         val gesture = DpadGesture<String>(this,
             { fail("Clear cannot repeat") }, { output += resolveTerminalKey(key) })

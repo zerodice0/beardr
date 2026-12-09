@@ -27,6 +27,8 @@ class KeyBarActionsTest {
         val collapseOnly = withoutKeyboard.copy(attachImage = false, dpad = null)
         assertEquals(1, collapseOnly.trailingCount)
         assertEquals(1, collapseOnly.count)
+        assertEquals(2, collapseOnly.copy(mouseMode = true).count)
+        assertEquals(actions.count, actions.copy(mouseMode = true).count)
     }
 
     @Test fun clampsTheOverlayToTheAvailableWidth() {

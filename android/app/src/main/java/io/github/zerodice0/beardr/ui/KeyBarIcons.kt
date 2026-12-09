@@ -19,9 +19,13 @@ internal object KeyBarIcons {
         strokePath("M5.5 8.5h1M9.5 8.5h1M13.5 8.5h1M6.5 11.5h7", 1.4f)
     }
     val Chevron = vector("Toggle key bar", size = 18) { strokePath("M5 8l5 5 5-5", 1.6f) }
+    val Mouse = vector("Mouse mode", size = 18, viewport = 24f) {
+        // Same outline as the web SVG: rect (5, 2), 14 × 20, radius 7, and a center stroke.
+        strokePath("M12 2a7 7 0 0 1 7 7v6a7 7 0 0 1-14 0V9a7 7 0 0 1 7-7Z M12 5v5", 2f)
+    }
 
-    private fun vector(name: String, size: Int = 20, draw: ImageVector.Builder.() -> Unit) =
-        ImageVector.Builder(name, size.dp, size.dp, 20f, 20f).apply(draw).build()
+    private fun vector(name: String, size: Int = 20, viewport: Float = 20f, draw: ImageVector.Builder.() -> Unit) =
+        ImageVector.Builder(name, size.dp, size.dp, viewport, viewport).apply(draw).build()
 
     private fun ImageVector.Builder.strokePath(data: String, width: Float) {
         addPath(addPathNodes(data), stroke = SolidColor(Color.Black), strokeLineWidth = width,

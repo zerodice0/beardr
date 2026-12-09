@@ -1,6 +1,13 @@
 package io.github.zerodice0.beardr.ui
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import io.github.zerodice0.beardr.TerminalInputView
+
+internal class MouseMode {
+    var enabled by mutableStateOf(false)
+}
 
 internal data class TerminalStatus(val code: String, val guidance: String, val retry: Boolean)
 
@@ -13,6 +20,7 @@ internal interface WorkbenchTerminal {
     val gridFont: Int?
     val pinchFont: Int?
     val scrolledBack: Boolean get() = false
+    val mouseMode: MouseMode? get() = null
     fun font(size: Int)
     fun retry() {}
     fun takeOver() {}

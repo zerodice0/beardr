@@ -11,9 +11,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
@@ -95,7 +97,12 @@ internal enum class DpadCorner(val label: String, val column: Int, val row: Int,
     TOP_LEFT("왼쪽 위", 0, 0, "esc"),
     TOP_RIGHT("오른쪽 위", 2, 0, "backspace"),
     BOTTOM_LEFT("왼쪽 아래", 0, 2, "tab"),
-    BOTTOM_RIGHT("오른쪽 아래", 2, 2, null);
+}
+
+internal data class DpadMode(val open: Boolean = false, val mouse: Boolean = false) {
+    fun close() = copy(open = false)
+    fun selectMouse() = DpadMode(mouse = true)
+    fun tapKeyBar() = if (mouse) DpadMode() else copy(open = !open)
 }
 
 @Composable
@@ -116,7 +123,7 @@ internal fun DpadBackHandler(open: Boolean, close: () -> Unit) {
 }
 
 @Composable
-internal fun DpadOverlay(corners: Map<DpadCorner, String?>, send: (String) -> Unit) {
+internal fun DpadOverlay(corners: Map<DpadCorner, String?>, send: (String) -> Unit, selectMouse: (() -> Unit)?) {
     Box(Modifier.size(DpadOverlaySize)) {
         DpadDirection.entries.forEach { direction ->
             DpadCell(direction.column, direction.row, direction.chord, direction.symbol, direction.label, send)
@@ -128,39 +135,50 @@ internal fun DpadOverlay(corners: Map<DpadCorner, String?>, send: (String) -> Un
                     specialKeyLabel(chord), send)
             }
         }
+        DpadCell(2, 2, label = "마우스 모드 켜기", onTap = selectMouse) { tint ->
+            Icon(KeyBarIcons.Mouse, contentDescription = null, tint = tint)
+        }
     }
 }
 
 @Composable
 private fun DpadCell(column: Int, row: Int, chord: String, symbol: String, label: String, send: (String) -> Unit) {
     // Even an unsupported key owns its cell's touch and can show an explanation.
+    DpadCell(column, row, label, onTap = { send(chord) }, fixed = chord, send = send) { tint ->
+        Copy(symbol, size = 13, color = if (chord == "clear") Ink.faint else tint, lines = 1)
+    }
+}
+
+@Composable
+private fun DpadCell(column: Int, row: Int, label: String, onTap: (() -> Unit)?,
+    fixed: String? = null, send: (String) -> Unit = {}, face: @Composable (Color) -> Unit) {
     DpadControl(Modifier.absoluteOffset((CellSize + CellGap) * column, (CellSize + CellGap) * row),
-        label, enabled = true, fixed = chord, send = send, tap = { send(chord) }) { pressed, _ ->
+        label, enabled = onTap != null, isCell = true, fixed = fixed, send = send, tap = { onTap?.invoke() }) { pressed, _ ->
         val shape = RoundedCornerShape(6.dp)
         Box(Modifier.size(CellSize)
             .background(if (pressed) Ink.keyPressed.copy(alpha = .82f) else Ink.key.copy(alpha = .82f), shape)
             .border(1.dp, if (pressed) Ink.mint else Ink.edge, shape), contentAlignment = Alignment.Center) {
-            Copy(symbol, size = 13, color = if (chord == "clear") Ink.faint else if (pressed) Ink.mint else Ink.glyph, lines = 1)
+            face(when { onTap == null -> Ink.faint; pressed -> Ink.mint; else -> Ink.glyph })
         }
     }
 }
 
 @Composable
 internal fun DpadControl(modifier: Modifier = Modifier, label: String, enabled: Boolean, expanded: Boolean? = null,
-    fixed: String? = null, send: (String) -> Unit, tap: () -> Unit,
+    isCell: Boolean = false, fixed: String? = null, send: (String) -> Unit, tap: () -> Unit,
     content: @Composable (pressed: Boolean, direction: String?) -> Unit) {
     val currentSend by rememberUpdatedState(send)
     val currentTap by rememberUpdatedState(tap)
     var pressed by remember { mutableStateOf(false) }
     var direction by remember { mutableStateOf<String?>(null) }
-    Box(modifier.size(if (fixed == null) TouchSize else CellSize)
+    Box(modifier.size(if (isCell) CellSize else TouchSize)
         .clearAndSetSemantics {
             contentDescription = label
             role = Role.Button
             if (expanded != null) selected = expanded
             if (enabled) onClick { currentTap(); true } else disabled()
         }
-        .then(if (!enabled) Modifier else Modifier.pointerInput(fixed) {
+        .then(if (!enabled) Modifier else Modifier.pointerInput(isCell, fixed) {
             coroutineScope {
                 val scope = this
                 val threshold = DEAD_ZONE_DP.dp.toPx()
@@ -178,13 +196,13 @@ internal fun DpadControl(modifier: Modifier = Modifier, label: String, enabled: 
                             val change = changes.firstOrNull { it.id == down.id } ?: break
                             if (change.isConsumed || changes.any { it.id != down.id && it.pressed }) break
                             change.consume()
-                            if (fixed != null && (change.position.x !in 0f..<size.width.toFloat() ||
+                            if (isCell && (change.position.x !in 0f..<size.width.toFloat() ||
                                     change.position.y !in 0f..<size.height.toFloat())) break
                             if (!change.pressed) {
                                 released = true
                                 break
                             }
-                            if (fixed == null) {
+                            if (!isCell) {
                                 val delta = change.position - down.position
                                 gesture.move(dpadDirection(delta.x, delta.y, threshold)?.chord)
                             }

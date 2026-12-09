@@ -12,12 +12,13 @@ internal fun terminalTouchRelease(isTap: Boolean, dismissedDpad: Boolean, select
 
 internal data class TerminalMouseTarget(val cols: Int, val rows: Int, val cellWidth: Int, val cellHeight: Int,
     val inputReady: Boolean, val scrollRevisionAtBottom: Long?) {
-    fun tapClick(x: Float, y: Float): String? {
+    fun cellAt(x: Float, y: Float): TerminalMouseCell? {
         if (!inputReady || scrollRevisionAtBottom == null || cols <= 0 || rows <= 0 || cellWidth <= 0 || cellHeight <= 0) return null
-        val col = (x / cellWidth).toInt().coerceIn(0, cols - 1) + 1
-        val row = (y / cellHeight).toInt().coerceIn(0, rows - 1) + 1
-        return "\u001b[<0;$col;${row}M\u001b[<0;$col;${row}m"
+        return TerminalMouseCell((x / cellWidth).toInt().coerceIn(0, cols - 1) + 1,
+            (y / cellHeight).toInt().coerceIn(0, rows - 1) + 1)
     }
+
+    fun tapClick(x: Float, y: Float): String? = cellAt(x, y)?.let { it.press() + it.release() }
 }
 
 internal fun resolveTerminalTap(x: Float, y: Float, mouseTarget: () -> TerminalMouseTarget?,
