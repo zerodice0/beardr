@@ -30,5 +30,20 @@ class HostPickerTest {
     @Test fun displayNameUsesFirstDnsLabelButPreservesLanAddress() {
         assertEquals("laptop", laptop.shortName)
         assertEquals("192.168.0.10", lan.shortName)
+        assertEquals(lan.origin, lan.displayOrigin)
+    }
+
+    @Test fun unicodeHostLabelDoesNotChangeCanonicalAddress() {
+        val host = requireNotNull(HostIdentity.parse("https://xn--bcher-kva.example.test:8443"))
+        assertEquals("bücher", host.shortName)
+        assertEquals("https://bücher.example.test:8443", host.displayOrigin)
+        assertEquals("https://xn--bcher-kva.example.test:8443", host.origin)
+        assertEquals("xn--bcher-kva.example.test", host.name)
+        assertEquals("한글.example.test", displayDnsName("xn--bj0bj06e.example.test"))
+    }
+
+    @Test fun undecodableLabelsRetainTheirAsciiSpelling() {
+        assertEquals("xn--not_valid.bücher.example", displayDnsName("xn--not_valid.xn--bcher-kva.example"))
+        assertEquals("xn--a.example", displayDnsName("xn--a.example"))
     }
 }

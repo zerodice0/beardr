@@ -1,0 +1,71 @@
+package io.github.zerodice0.beardr
+
+import io.github.zerodice0.beardr.connection.HostIdentity
+import io.github.zerodice0.beardr.connection.Pane
+import io.github.zerodice0.beardr.storage.CredentialCipher
+import io.github.zerodice0.beardr.storage.LastPane
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Test
+
+class HostTransitionTest {
+    private val current = requireNotNull(HostIdentity.parse("https://studio.example.test"))
+    private val other = requireNotNull(HostIdentity.parse("https://lab.example.test"))
+    private val first = Pane("local", "terminal-1", "First", "p1")
+    private val last = Pane("local", "terminal-2", "Last", "p2")
+    private val panes = listOf(first, last)
+
+    @Test fun `recovery targets only a different saved connection`() {
+        val saved = listOf(current, other)
+        assertEquals(current, recoveryHost(current, other, saved))
+        assertNull(recoveryHost(current, current, saved))
+        assertNull(recoveryHost(current, other, listOf(other)))
+        assertNull(recoveryHost(null, other, saved))
+    }
+
+    @Test fun `removing another host preserves terminal settings and can open pairing over them`() {
+        assertEquals(HostRemovalDestination.KEEP_SETTINGS,
+            hostRemovalDestination(other, current, inSettings = true, pairAgain = false))
+        assertEquals(HostRemovalDestination.PAIR_OVER_SETTINGS,
+            hostRemovalDestination(other, current, inSettings = true, pairAgain = true))
+        assertEquals(HostRemovalDestination.OPEN_HOSTS,
+            hostRemovalDestination(other, null, inSettings = true, pairAgain = false))
+        assertEquals(HostRemovalDestination.OPEN_HOSTS,
+            hostRemovalDestination(other, current, inSettings = false, pairAgain = false))
+    }
+
+    @Test fun `removing current host opens the host list or clean pairing including a changed LAN address`() {
+        assertEquals(HostRemovalDestination.OPEN_HOSTS,
+            hostRemovalDestination(current, current, inSettings = true, pairAgain = false))
+        assertEquals(HostRemovalDestination.OPEN_PAIRING,
+            hostRemovalDestination(current, current, inSettings = true, pairAgain = true))
+        val lan = requireNotNull(HostIdentity.parse("https://192.168.0.2", "1".repeat(64)))
+        val moved = requireNotNull(lan.lanAddress("https://192.168.0.3"))
+        assertEquals(HostRemovalDestination.OPEN_HOSTS,
+            hostRemovalDestination(moved, lan, inSettings = true, pairAgain = false))
+        assertNull(recoveryHost(lan, moved, listOf(lan)))
+    }
+
+    @Test fun `switch uses the target host history and falls back when its last pane is gone`() {
+        val forOther = LastPane(CredentialCipher.id(other), last.host, last.id)
+        assertEquals(last, initialPane(other, forOther, null, panes).restored)
+        val wrongHost = initialPane(current, forOther, null, panes)
+        assertNull(wrongHost.remembered)
+        assertNull(wrongHost.restored)
+        assertEquals(first, wrongHost.first)
+        val missing = initialPane(other, forOther, null, listOf(first))
+        assertNull(missing.restored)
+        assertEquals(first, missing.first)
+    }
+
+    @Test fun `notification takes precedence only on its gateway`() {
+        val remembered = LastPane(CredentialCipher.id(other), last.host, last.id)
+        val notification = LastPane(CredentialCipher.id(other), first.host, first.id, exact = true)
+        val target = initialPane(other, remembered, notification, panes)
+        assertEquals(first, target.notified)
+        assertEquals(first, target.restored)
+        val wrongGateway = notification.copy(gatewayId = CredentialCipher.id(current))
+        assertNull(initialPane(other, remembered, wrongGateway, panes).notified)
+        assertEquals(last, initialPane(other, remembered, wrongGateway, panes).restored)
+    }
+}

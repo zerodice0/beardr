@@ -151,7 +151,8 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
     drawer: Boolean, picking: Boolean, toggleDrawer: () -> Unit, closeDrawer: () -> Unit, openAgents: () -> Unit,
     closeAgents: () -> Unit, choose: (Pane) -> Unit, settings: (() -> Unit)?, notice: @Composable () -> Unit,
     bindings: PiBindings, covered: Boolean, images: ImageAttachment = NoImageAttachment, exitDemo: (() -> Unit)? = null,
-    closePane: ((CloseTarget) -> Unit)? = null, closePreview: ClosePreview? = null, hostPicker: HostPicker? = null) {
+    closePane: ((CloseTarget) -> Unit)? = null, closePreview: ClosePreview? = null, hostPicker: HostPicker? = null,
+    manageHosts: (() -> Unit)? = null) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val rail = maxWidth >= 840.dp
         val railWidth = 280.dp
@@ -208,7 +209,7 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
         Row(Modifier.fillMaxSize()) {
             if (rail) {
                 Panel(railWidth, current, recent, panes, choose, openAgents, settings, demo = exitDemo != null,
-                    openClose = openClose, hostPicker = hostPicker)
+                    openClose = openClose, hostPicker = hostPicker, manageHosts = manageHosts)
                 Box(Modifier.fillMaxHeight().width(railSeam).background(Ink.seam))
             }
             Column(Modifier.weight(1f).fillMaxHeight()) {
@@ -306,7 +307,7 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
                 onClickLabel = "pane 목록 닫기", onClick = closeDrawer))
             Row {
                 Panel(drawerWidth, current, recent, panes, choose, openAgents, settings, closeDrawer, demo = exitDemo != null,
-                    openClose = openClose, notice = notice, hostPicker = hostPicker)
+                    openClose = openClose, notice = notice, hostPicker = hostPicker, manageHosts = manageHosts)
                 Box(Modifier.fillMaxHeight().width(1.dp).background(Ink.edge))
             }
         }
@@ -616,7 +617,8 @@ private fun PanelAgents(modifier: Modifier, openAgents: () -> Unit) {
 @Composable
 internal fun Panel(width: Dp, selected: Pane?, recent: Pane?, panes: List<Pane>, choose: (Pane) -> Unit,
     openAgents: () -> Unit, settings: (() -> Unit)?, close: (() -> Unit)? = null, demo: Boolean = false,
-    openClose: ((Pane) -> Unit)? = null, notice: @Composable () -> Unit = {}, hostPicker: HostPicker? = null) {
+    openClose: ((Pane) -> Unit)? = null, notice: @Composable () -> Unit = {}, hostPicker: HostPicker? = null,
+    manageHosts: (() -> Unit)? = null) {
     var hostsExpanded by remember(hostPicker?.current) { mutableStateOf(false) }
     val expandedHosts = hostPicker?.takeIf { hostsExpanded }
     val paneScroll = rememberScrollState()
@@ -642,7 +644,8 @@ internal fun Panel(width: Dp, selected: Pane?, recent: Pane?, panes: List<Pane>,
         Column(Modifier.weight(1f).verticalScroll(expandedScroll ?: paneScroll)
             .padding(start = 8.dp, end = 8.dp, top = 3.dp, bottom = 8.dp)) {
             if (expandedHosts != null) {
-                HostPickerList(expandedHosts) {
+                val manage = manageHosts?.let { action -> { hostsExpanded = false; action() } }
+                HostPickerList(expandedHosts, manage) {
                     hostsExpanded = false
                     expandedHosts.select(it)
                 }

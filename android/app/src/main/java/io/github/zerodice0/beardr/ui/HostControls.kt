@@ -7,13 +7,30 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import io.github.zerodice0.beardr.connection.HostIdentity
+import java.net.IDN
 
+// Only decode a label when it round-trips to the canonical ASCII spelling.
+internal fun displayDnsName(asciiName: String): String = asciiName.split('.').joinToString(".") { label ->
+    if (!label.startsWith("xn--", ignoreCase = true)) return@joinToString label
+    runCatching {
+        val decoded = IDN.toUnicode(label, IDN.USE_STD3_ASCII_RULES)
+        decoded.takeIf { text ->
+            text.none { it == '.' || it.isWhitespace() || it.isISOControl() || Character.getType(it) == Character.FORMAT.toInt() } &&
+                IDN.toASCII(text, IDN.USE_STD3_ASCII_RULES).equals(label, ignoreCase = true)
+        }
+    }.getOrNull() ?: label
+}
+
+private val HostIdentity.displayName: String get() = if (fingerprint == null) displayDnsName(name) else name
 internal val HostIdentity.shortName: String
-    get() = name.let { if (fingerprint != null || it.all { ch -> ch in '0'..'9' || ch == '.' }) it else it.substringBefore('.') }
+    get() = displayName.let { if (fingerprint != null || it.all { ch -> ch in '0'..'9' || ch == '.' }) it else it.substringBefore('.') }
+internal val HostIdentity.displayOrigin: String
+    get() = if (displayName == name) origin else origin.replaceFirst("https://$name", "https://$displayName")
 
 internal class HostPicker private constructor(
     val hosts: List<HostIdentity>,
@@ -54,19 +71,26 @@ internal fun HostPickerHeader(host: HostIdentity, expanded: Boolean, modifier: M
 }
 
 @Composable
-internal fun HostPickerList(picker: HostPicker, choose: (HostIdentity) -> Unit) {
+internal fun HostPickerList(picker: HostPicker, manageHosts: (() -> Unit)? = null, choose: (HostIdentity) -> Unit) {
     val shape = RoundedCornerShape(6.dp)
     Column(Modifier.fillMaxWidth().background(Ink.key, shape).border(1.dp, Ink.edge, shape).padding(4.dp)) {
         for (host in picker.hosts) {
-            Tap(Modifier.fillMaxWidth(), onClick = { choose(host) }) { pressed ->
-                val current = host == picker.current
+            val current = host == picker.current
+            Tap(Modifier.fillMaxWidth().semantics { selected = current }, onClick = { choose(host) }) { pressed ->
                 Row(Modifier.fillMaxWidth().background(if (current || pressed) Ink.keyPressed else Ink.key, shape)
                     .padding(horizontal = 8.dp, vertical = 5.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    if (current) Copy("●", size = 9, color = Ink.mint)
+                    Box(Modifier.width(9.dp)) { if (current) Copy("●", size = 9, color = Ink.mint) }
                     HostCaption(host, Modifier.weight(1f))
                     if (current) Copy("현재", size = 11, color = Ink.mint)
                 }
+            }
+        }
+        if (manageHosts != null) {
+            Seam()
+            Tap(Modifier.fillMaxWidth(), onClick = manageHosts) { pressed ->
+                Copy("설정에서 호스트 관리", Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                    size = 12, color = if (pressed) Ink.glyph else Ink.mint)
             }
         }
     }
@@ -91,8 +115,9 @@ internal fun HostCaption(host: HostIdentity, modifier: Modifier = Modifier, curr
     Column(modifier) {
         Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
             Copy(host.shortName, Modifier.weight(1f, fill = false), size = 14, weight = Strong, lines = 1)
-            if (current) Copy("현재 연결", size = 11, color = Ink.mint, lines = 1)
+            if (current) Copy("현재 연결", Modifier.border(1.dp, Ink.mint, RoundedCornerShape(4.dp))
+                .padding(horizontal = 4.dp, vertical = 2.dp), size = 11, color = Ink.mint, lines = 1)
         }
-        Copy(host.origin, size = 11, color = Ink.dim, mono = true)
+        Copy(host.displayOrigin, size = 11, color = Ink.dim, mono = true)
     }
 }

@@ -106,10 +106,12 @@ class EntryTest {
         val other = requireNotNull(HostIdentity.parse("https://laptop.example.test"))
         val hosts = mutableStateOf(listOf(current))
         val selected = mutableListOf<HostIdentity>()
+        var settingsOpened = 0
         ui.setContent {
             BeardrTheme {
                 Panel(280.dp, null, null, emptyList(), {}, {}, {},
-                    hostPicker = HostPicker.forHosts(hosts.value, current) { selected.add(it) })
+                    hostPicker = HostPicker.forHosts(hosts.value, current) { selected.add(it) },
+                    manageHosts = { settingsOpened++ })
             }
         }
         ui.onNodeWithText("beardr").assertIsDisplayed()
@@ -117,8 +119,14 @@ class EntryTest {
         header.assertDoesNotExist()
         ui.runOnIdle { hosts.value = listOf(current, other) }
         val target = ui.onNodeWithText(other.origin)
+        val manage = ui.onNodeWithText("설정에서 호스트 관리")
         target.assertDoesNotExist()
+        manage.assertDoesNotExist()
         header.assertIsDisplayed().performClick()
+        manage.performScrollTo().assertIsDisplayed().performClick()
+        manage.assertDoesNotExist()
+        ui.runOnIdle { assertEquals(1, settingsOpened) }
+        header.performClick()
         target.assertIsDisplayed().performClick()
         target.assertDoesNotExist()
         ui.runOnIdle { assertEquals(listOf(other), selected) }
