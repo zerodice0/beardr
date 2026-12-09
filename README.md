@@ -13,6 +13,26 @@ herdr plugin install zerodice0/beardr --ref vX.Y.Z
 
 설치기는 체크아웃에 포함된 공개키로 서명과 아카이브를 검증합니다. 서명, 체크섬, 버전, 플랫폼, 커밋이 일치하지 않으면 설치를 중단합니다. 아카이브가 없거나 다운로드 서버에 닿을 수 없을 때만 소스에서 빌드합니다. 이때 `rust-toolchain.toml`에 지정한 Rust와 Cargo, Node.js 22.12 이상과 npm, C 컴파일러, OpenSSL 개발 헤더가 필요합니다(Linux에서는 `pkg-config`도 필요합니다). 릴리스 태그가 아닌 커밋을 받았거나, 작업 트리에 수정이 있거나, Git 정보 없이 소스를 풀었다면 처음부터 소스를 빌드합니다. 개발 체크아웃에서는 `./scripts/install-plugin.sh`를 직접 실행할 수 있습니다.
 
+### 소스 빌드에서 Android 앱 푸시 사용
+
+herdr 플러그인으로 설치하거나 업데이트할 때 Android 앱 푸시가 필요하면, 게이트웨이 호스트의 `${XDG_CONFIG_HOME:-$HOME/.config}/beardr/push-relay-origin`에 푸시 중계 서버 주소를 한 줄로 저장한 뒤 설치 명령을 실행하세요. 다음 소스 업데이트에서도 이 파일을 읽습니다. 아래 주소는 예시이며, 사용할 중계 서버의 주소로 바꿔야 합니다.
+
+```sh
+(
+  umask 077
+  config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/beardr"
+  mkdir -p "$config_dir" && printf '%s\n' 'https://relay.example.invalid' > "$config_dir/push-relay-origin"
+)
+```
+
+`./scripts/install-plugin.sh`를 직접 실행한다면 파일 대신 환경 변수 `BEARDR_PUSH_RELAY_ORIGIN`으로 주소를 지정할 수도 있습니다. 환경 변수가 파일보다 우선하며, 빈 값을 명시하면 파일을 무시합니다. 주소에는 `https://`와 호스트만 쓰세요. 포트와 끝의 `/` 하나는 허용하지만 경로, 인증 정보, 쿼리, 프래그먼트는 허용하지 않습니다.
+
+설정 경로가 끊어진 심볼릭 링크이거나 읽을 수 있는 일반 파일이 아니면 설치를 중단합니다. 주소가 없으면 소스 설치기는 Android 앱 푸시가 꺼진 상태로 빌드하며, 직접 실행한 경우 경고를 표시합니다. herdr 0.9.5는 성공한 빌드의 출력을 표시하지 않습니다.
+
+주소는 빌드할 때 실행 파일에 포함되므로, 주소를 바꾸면 소스로 다시 설치해야 합니다. 이 설정은 이미 빌드된 릴리스에는 적용되지 않습니다. herdr 0.9.5의 `plugin update`는 같은 커밋을 다시 빌드하지 않으므로, 주소만 바꿨다면 소스 빌드 대상 ref를 지정해 `herdr plugin install`을 다시 실행하세요.
+
+설치 또는 업데이트 후 새 게이트웨이를 시작하세요. `beardr-gateway status`에 `running`이 표시되고 `app_push_relay: This build has no app push relay`가 없는지 확인하세요. 이어서 `beardr-gateway doctor`에서 `app_push_relay: configured in this build`가 표시되는지 확인하세요.
+
 배포용 키 설정과 태그 보호는 [릴리스 절차](docs/release.ko.md)를 참고하세요.
 
 ## 데모 실행

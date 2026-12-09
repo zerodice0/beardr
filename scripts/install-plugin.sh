@@ -117,6 +117,48 @@ get_release() {
     tar --no-same-owner --no-same-permissions -xzf "$downloads/$archive" -C "$stage" || fail 'Cannot unpack the verified release archive.'
 }
 
+read_relay_origin() {
+    config_home=${XDG_CONFIG_HOME:-${HOME:+$HOME/.config}}
+    relay_file=${config_home:+$config_home/beardr/push-relay-origin}
+    node - "$relay_file" <<'JS'
+const fs = require("node:fs");
+const name = "BEARDR_PUSH_RELAY_ORIGIN";
+const file = process.argv[2];
+let value = process.env[name];
+let source = name;
+if (value === undefined && file) {
+    source = file;
+    try {
+        // A missing path is optional, but a dangling symlink is a configuration error.
+        const entry = fs.lstatSync(file, { throwIfNoEntry: false });
+        if (entry) {
+            const target = entry.isSymbolicLink() ? fs.statSync(file) : entry;
+            if (!target.isFile()) throw new Error("not a regular file");
+            // Do not block if the path is replaced by a FIFO before open.
+            const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+            try {
+                if (!fs.fstatSync(fd).isFile()) throw new Error("not a regular file");
+                value = fs.readFileSync(fd, "utf8").replace(/\r?\n$/, "");
+            } finally {
+                fs.closeSync(fd);
+            }
+        }
+    } catch (error) {
+        console.error(`beardr: Cannot read ${name} from ${file} (${error.code || error.message}).`);
+        process.exit(1);
+    }
+}
+if (value) {
+    // URL parses the host and port, but also normalizes inputs the relay rejects.
+    if (!/^https:\/\/[^/\\@?#]+\/?$/i.test(value) || /[\s\p{Cc}]/u.test(value) || !URL.parse(value)) {
+        console.error(`beardr: Invalid ${name} (${source}). Use an HTTPS origin with no path, credentials, query, or fragment.`);
+        process.exit(1);
+    }
+    process.stdout.write(value);
+}
+JS
+}
+
 build_source() {
     need cargo 'Install Rust and Cargo (stable) to build the plugin from source.'
     need node 'Install Node.js 22.12 or newer and npm to build the frontend from source.'
@@ -124,14 +166,24 @@ build_source() {
     need cc 'Install a C compiler (for example build-essential on Debian/Ubuntu or Xcode Command Line Tools on macOS).'
     node -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exit(major > 22 || (major === 22 && minor >= 12) ? 0 : 1);' ||
         fail 'Install Node.js 22.12 or newer to build the frontend from source.'
+    relay_origin=$(read_relay_origin) || exit 1
+    if [ -z "$relay_origin" ]; then
+        printf '%s\n' 'beardr: BEARDR_PUSH_RELAY_ORIGIN is not set; Android app push will be disabled in this build.' >&2
+    fi
     if [ "$os" = linux ] && [ -z "${OPENSSL_DIR:-}" ] &&
         [ -z "${OPENSSL_LIB_DIR:-}${OPENSSL_INCLUDE_DIR:-}" ]; then
         need pkg-config 'Install pkg-config and the OpenSSL development headers (for example libssl-dev on Debian/Ubuntu).'
         pkg-config --exists openssl || fail 'Install the OpenSSL development headers (for example libssl-dev on Debian/Ubuntu).'
     fi
     stage=$(mktemp -d "$install_dir/bundle.XXXXXXXX") || fail 'Cannot stage the source build.'
-    cargo build --locked --release --target-dir "$root/target" -p beardr-gateway ||
-        fail 'Gateway build failed. Check the Cargo error and install the OpenSSL development headers if needed (for example brew install openssl@3 on macOS).'
+    (
+        if [ -n "$relay_origin" ]; then
+            export BEARDR_PUSH_RELAY_ORIGIN="$relay_origin"
+        else
+            unset BEARDR_PUSH_RELAY_ORIGIN
+        fi
+        cargo build --locked --release --target-dir "$root/target" -p beardr-gateway
+    ) || fail 'Gateway build failed. Check the Cargo error and install the OpenSSL development headers if needed (for example brew install openssl@3 on macOS).'
     cp "$root/target/release/beardr-gateway" "$stage/beardr-gateway" || fail 'Cannot stage the built gateway.'
     (cd frontend && npm ci --ignore-scripts && npm run build -- --outDir "$stage/frontend/dist") ||
         fail 'Frontend build failed. Check npm output and Node.js version.'

@@ -6,6 +6,12 @@
 
 `v0.1.0` 태그는 macOS 빌드가 실패해 릴리스로 발행되지 않았습니다. 이 태그는 그대로 두며, 첫 배포 대상 버전은 `v0.1.1`입니다.
 
+## 소스 빌드로 배포
+
+1. Android 앱 푸시가 필요한 호스트에서는 플러그인을 설치하거나 업데이트하기 전에 [README의 중계 주소 설정](../README.md#소스-빌드에서-android-앱-푸시-사용)에 따라 주소를 저장소 밖의 `${XDG_CONFIG_HOME:-$HOME/.config}/beardr/push-relay-origin`에 한 줄로 저장합니다. `./scripts/install-plugin.sh`를 직접 실행할 때는 파일 대신 환경 변수 `BEARDR_PUSH_RELAY_ORIGIN`을 사용할 수 있습니다.
+2. 주소는 소스 빌드에 포함되며, 주소만 바꾼 경우 `herdr plugin update`는 같은 커밋의 빌드를 건너뜁니다. 이때는 소스 빌드 대상 ref를 지정해 `herdr plugin install`을 다시 실행합니다. 이미 빌드된 릴리스에는 이 설정이 적용되지 않습니다. 설치가 완료되면 새 게이트웨이 실행 파일로 시작합니다.
+3. Android 앱 푸시를 사용하는 호스트에서는 `beardr-gateway status`에 `running`이 표시되고 `app_push_relay: This build has no app push relay`가 없는지 확인합니다. `beardr-gateway doctor`에서 `app_push_relay: configured in this build`도 확인합니다. `This build has no app push relay`가 표시되면 주소를 지정해 다시 빌드합니다. 이 점검은 빌드에 중계 주소가 설정됐는지를 확인하며, 중계 서버나 FCM에 실제로 도달하는지까지 확인하지는 않습니다.
+
 ## 업데이트 시 인증 변경
 
 새 버전을 시작하면 이전에 자동 인증을 쓰던 설치도 Tailscale 소유자 자동 인증이 기본으로 꺼집니다. 이전 동작을 유지하도록 설정을 자동으로 옮기지 않습니다. 기존 페어링은 유지되며, 자동 인증으로만 쓰던 기기를 연결하려면 [PC의 herdr에서 **beardr: Phone setup**을 열어](../README.md#phone-setup을-여는-방법) QR 또는 코드를 발급받으세요. 예전 동작이 꼭 필요하면 호스트의 `beardr-gateway owner-auth enable`에서 경고를 읽고 `yes`를 입력하세요. 설정은 실행 중인 게이트웨이에 즉시 반영됩니다. 상태는 `beardr-gateway owner-auth status`로 확인합니다.

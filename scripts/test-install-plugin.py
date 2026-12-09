@@ -22,7 +22,7 @@ def executable(path, text):
 
 
 def main():
-    for name in ("git", "minisign"):
+    for name in ("git", "minisign", "node"):
         if not shutil.which(name):
             sys.exit(f"Install {name} before running this test.")
     minisign = shutil.which("minisign")
@@ -101,12 +101,12 @@ print('200', end='')
 ''')
         executable(bin_dir / "cc", "#!/bin/sh\nexit 0\n")
         executable(bin_dir / "pkg-config", '#!/bin/sh\n[ "$*" = "--exists openssl" ]\n')
-        executable(bin_dir / "node", "#!/bin/sh\nexit 0\n")
+        (bin_dir / "node").symlink_to(shutil.which("node"))
         cargo = bin_dir / "cargo"
         cargo_script = '''#!/bin/sh
 set -eu
 [ "$*" = "build --locked --release --target-dir $(pwd -P)/target -p beardr-gateway" ]
-printf 'cargo\\n' >> "$FIXTURE_LOG"
+printf 'cargo relay=%s\\n' "${BEARDR_PUSH_RELAY_ORIGIN-<unset>}" >> "$FIXTURE_LOG"
 mkdir -p target/release
 printf 'source binary\\n' > target/release/beardr-gateway
 chmod +x target/release/beardr-gateway
@@ -121,8 +121,14 @@ mkdir -p "$5"
 printf 'source frontend\\n' > "$5/index.html"
 ''')
         log = tmp / "build.log"
-        env = dict(os.environ, PATH=str(bin_dir), FIXTURE_ASSETS=str(assets), FIXTURE_LOG=str(log))
+        env = dict(os.environ, PATH=str(bin_dir), FIXTURE_ASSETS=str(assets), FIXTURE_LOG=str(log),
+                   HOME=str(tmp / "home"), XDG_CONFIG_HOME=str(tmp / "config home"))
         env.pop("FIXTURE_FAILURE", None)
+        env.pop("BEARDR_PUSH_RELAY_ORIGIN", None)
+        relay_file = Path(env["XDG_CONFIG_HOME"]) / "beardr/push-relay-origin"
+        no_relay = "Android app push will be disabled in this build."
+        invalid_relay = "Invalid BEARDR_PUSH_RELAY_ORIGIN"
+        unreadable_relay = "Cannot read BEARDR_PUSH_RELAY_ORIGIN"
         current = checkout / "target/beardr-install/current"
         archive = assets / name
         sums = assets / f"{name}.sha256"
@@ -141,17 +147,28 @@ printf 'source frontend\\n' > "$5/index.html"
             comment = f"beardr version={version} target={signed_target} commit={signed_commit}"
             run(minisign, "-S", "-s", secret, "-t", comment, "-m", sums, "-x", sig, stdin=subprocess.DEVNULL)
 
-        def check(label, message, *, ok=False, built=False, failure=None):
+        def check(label, message, *, ok=False, built=False, failure=None, relay_env=None, cargo_origin=None):
             old = os.readlink(current) if current.is_symlink() else None
             log.unlink(missing_ok=True)
-            test_env = dict(env, FIXTURE_FAILURE=failure) if failure else env
+            test_env = dict(env)
+            if failure:
+                test_env["FIXTURE_FAILURE"] = failure
+            if relay_env is not None:
+                test_env["BEARDR_PUSH_RELAY_ORIGIN"] = relay_env
             result = subprocess.run([checkout / "scripts/install-plugin.sh"], cwd=tmp, env=test_env,
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
             assert (result.returncode == 0) == ok and message in result.stdout, (label, result.returncode, result.stdout)
             assert log.is_file() == built, (label, result.stdout)
+            assert (no_relay in result.stdout) == (built and cargo_origin is None), (label, result.stdout)
             if built:
-                assert log.read_text().splitlines()[:2] == ["cargo", "npm ci --ignore-scripts"], log.read_text()
+                assert log.read_text().splitlines()[:2] == [
+                    f"cargo relay={cargo_origin or '<unset>'}", "npm ci --ignore-scripts"
+                ], log.read_text()
                 assert (current / "frontend/dist/index.html").read_text() == "source frontend\n"
+            if relay_env:
+                assert relay_env not in result.stdout, (label, result.stdout)
+            if cargo_origin:
+                assert cargo_origin not in result.stdout, (label, result.stdout)
             if not ok:
                 assert (os.readlink(current) if current.is_symlink() else None) == old, label
             assert not list(current.parent.glob("download.*")), label
@@ -227,6 +244,67 @@ printf 'source frontend\\n' > "$5/index.html"
         executable(cargo, cargo_script)
         run("git", "-C", checkout, "commit", "--allow-empty", "-qm", "development commit")
         check("untagged development commit", "No applicable clean release checkout", ok=True, built=True, failure="000:60")
+        check("missing relay warns and leaves Cargo env unset", no_relay, ok=True, built=True)
+        first_relay = "https://relay.example.invalid"
+        second_relay = "HTTPS://[2001:db8::1]:8443/"
+        for origin in (first_relay, second_relay):
+            check("relay passed from environment", "source build", ok=True, built=True,
+                  relay_env=origin, cargo_origin=origin)
+        relay_file.parent.mkdir(parents=True)
+        relay_file.write_text(first_relay + "\n")
+        check("relay passed from external file", "source build", ok=True, built=True, cargo_origin=first_relay)
+        home_relay_file = Path(env["HOME"]) / ".config/beardr/push-relay-origin"
+        home_relay_file.parent.mkdir(parents=True)
+        home_relay_file.write_text(second_relay + "\n")
+        xdg = env.pop("XDG_CONFIG_HOME")
+        check("relay file falls back to HOME", "source build", ok=True, built=True, cargo_origin=second_relay)
+        env["XDG_CONFIG_HOME"] = xdg
+        check("environment takes precedence over file", "source build", ok=True, built=True,
+              relay_env=second_relay, cargo_origin=second_relay)
+        check("empty environment override warns and leaves Cargo env unset", no_relay, ok=True, built=True,
+              relay_env="")
+        relay_file.write_bytes(first_relay.encode() + b"\r\n")
+        check("relay file accepts CRLF", "source build", ok=True, built=True, cargo_origin=first_relay)
+        relay_file.write_bytes(first_relay.encode() + b"\r")
+        check("relay file rejects CR-only line ending", invalid_relay)
+        relay_file.write_text(first_relay + "\n\n")
+        check("multiline relay file rejected", invalid_relay)
+        relay_file.chmod(0)
+        try:
+            if not os.access(relay_file, os.R_OK):
+                check("unreadable relay file rejected", unreadable_relay)
+            else:
+                print("SKIP: current user can read the relay file despite mode 000")
+        finally:
+            relay_file.chmod(0o600)
+        relay_file.unlink()
+        relay_file.symlink_to(home_relay_file)
+        check("relay symlink to a regular file works", "source build", ok=True, built=True, cargo_origin=second_relay)
+        relay_file.unlink()
+        relay_file.symlink_to(tmp / "missing relay target")
+        check("dangling relay symlink rejected", unreadable_relay)
+        relay_file.unlink()
+        relay_file.mkdir()
+        check("relay directory rejected", "not a regular file")
+        relay_file.rmdir()
+        os.mkfifo(relay_file)
+        check("relay FIFO rejected without blocking", "not a regular file")
+        relay_file.unlink()
+        for label, origin in (
+            ("HTTP", "http://relay.example.invalid"),
+            ("missing host", "https:///"),
+            ("extra slash", "https:///relay.example.invalid"),
+            ("path", first_relay + "/push"),
+            ("credentials", "https://user@relay.example.invalid"),
+            ("query", first_relay + "?"),
+            ("fragment", first_relay + "#"),
+            ("backslash", first_relay + "\\push"),
+            ("invalid port", first_relay + ":65536"),
+            ("invalid IPv6", "https://[2001:db8:::1]"),
+            ("embedded newline", "https://relay.ex\nample.invalid"),
+            ("trailing whitespace", first_relay + " "),
+        ):
+            check(f"relay origin rejects {label} before build", invalid_relay, relay_env=origin)
 
 
 if __name__ == "__main__":
