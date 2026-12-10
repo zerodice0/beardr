@@ -1,6 +1,6 @@
 import { isUnsupportedVideoAttachment, isVideoAttachment } from './attachment-media.ts';
 import { graphicsWindowCapability, graphicsZlibCapability } from './terminal-graphics.ts';
-import { orderedInput, type CloseTarget, type HostStatus, type OutputChunk, type PaneInfo, type Stream, type StreamEnd, type TerminalScroll, type Transport } from './transport.ts';
+import { type CloseTarget, type HostStatus, type OutputChunk, type PaneInfo, type Stream, type StreamEnd, type TerminalScroll, type Transport } from './transport.ts';
 
 export const MAX_IMAGE_BYTES = 32 * 1024 * 1024;
 export const MAX_VIDEO_BYTES = 200 * 1024 * 1024;
@@ -26,6 +26,11 @@ const errorText: Record<string, string> = {
   pane_send_failed: 'herdr가 입력을 받지 못했습니다. 자동으로 다시 보내지 않았습니다.',
   pane_not_found: '연결한 pane을 찾지 못해 스트림을 닫았습니다. pane 목록을 새로고침하세요.',
   input_not_ready: '호스트가 아직 입력을 받을 수 없습니다.',
+  input_queue_full: '입력 대기열이 가득 찼습니다.',
+  input_discarded: '대기하던 입력을 폐기했습니다.',
+  input_result_unknown: '연결이 끊겨 입력 결과를 확인하지 못했습니다. 자동으로 다시 보내지 않았습니다.',
+  input_window_full: '게이트웨이가 한꺼번에 처리할 수 있는 입력 한도를 넘었습니다.',
+  input_sequence: '게이트웨이와 입력 순서가 맞지 않습니다.',
   unknown_host: '이 머신은 더 이상 공유되지 않습니다.',
   machine_unavailable: '저장 머신에 연결할 수 없습니다.',
   machine_auth_required: '호스트에서 저장 머신의 SSH 인증을 확인하세요.',
@@ -127,6 +132,7 @@ export function uploadAttachment(query: URLSearchParams, token: string, file: Fi
 
 export class WebSocketTransport implements Transport {
   private supportsFocus = false;
+  private supportsInputPipeline = false;
   supportsGraphicsZlib = false;
   supportsGraphicsWindow = false;
   closeTarget?: (target: CloseTarget) => Promise<void>;
@@ -138,6 +144,7 @@ export class WebSocketTransport implements Transport {
 
   updateCapabilities(capabilities?: readonly string[]) {
     this.supportsFocus = Array.isArray(capabilities) && capabilities.includes('attach-focus');
+    this.supportsInputPipeline = Array.isArray(capabilities) && capabilities.includes('input-pipeline');
     this.supportsGraphicsZlib = Array.isArray(capabilities) && capabilities.includes(graphicsZlibCapability);
     this.supportsGraphicsWindow = Array.isArray(capabilities) && capabilities.includes(graphicsWindowCapability);
     this.closeTarget = Array.isArray(capabilities) && capabilities.includes('pane-close') ? async target => {
@@ -168,14 +175,14 @@ export class WebSocketTransport implements Transport {
   attach(hostId: string, terminalId: string, cols: number, rows: number, opts: { takeover?: boolean; focus?: false }): Stream {
     const url = new URL('/api/ws', location.href);
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
-    return webSocketStream(new WebSocket(url), { type: opts.takeover ? 'take-over' : 'attach', hostId, terminalId, cols, rows, focus: opts.focus }, this.supportsFocus);
+    return webSocketStream(new WebSocket(url), { type: opts.takeover ? 'take-over' : 'attach', hostId, terminalId, cols, rows, focus: opts.focus }, this.supportsFocus, this.supportsInputPipeline);
   }
 }
 
 type Attach = { type: 'attach' | 'take-over'; hostId: string; terminalId: string; cols: number; rows: number; focus?: false };
 
 type Input = { type: 'input'; data: string } | { type: 'send-keys'; keys: string[] } | { type: 'scroll'; scroll: TerminalScroll };
-type PendingInput = { id: number; expectOffset: boolean; resolve: (offset?: number) => void; reject: (error: unknown) => void };
+type PendingInput = { id: number; barrier: boolean; expectOffset: boolean; resolve: (offset?: number) => void; reject: (error: unknown) => void };
 
 function dimensions(cols: number, rows: number) {
   const clamp = (value: number, max: number) => Number.isFinite(value) ? Math.min(max, Math.max(1, Math.trunc(value))) : 1;
@@ -205,7 +212,7 @@ function endReason(reason: unknown, exitCode?: unknown): StreamEnd | undefined {
 }
 
 /** Each socket owns its output offsets and pending inputs; reconnect creates a fresh stream. */
-export function webSocketStream(socket: WebSocket, { focus, ...attach }: Attach, supportsFocus: boolean): Stream {
+export function webSocketStream(socket: WebSocket, { focus, ...attach }: Attach, supportsFocus: boolean, supportsInputPipeline = false): Stream {
   let controller!: ReadableStreamDefaultController<OutputChunk>;
   let reportReady!: (value: boolean) => void;
   let reportEnd!: (reason: StreamEnd) => void;
@@ -218,7 +225,12 @@ export function webSocketStream(socket: WebSocket, { focus, ...attach }: Attach,
   let receivedOffset = 0;
   let ackOffset = 0;
   let nextId = 0;
-  let pending: PendingInput | undefined;
+  let inputWindow = 1;
+  // A resumed attachment can inherit a prefix from a previous writer.
+  let prefixMayBePending = true;
+  const pending: PendingInput[] = [];
+  const queue: { command: Input | 'upload'; start: (barrier: boolean, maySetPrefix: boolean) => void; reject: (error: unknown) => void }[] = [];
+  let uploading = false;
   let imageToken: string | undefined;
   const uploads = new AbortController();
   let size = dimensions(attach.cols, attach.rows);
@@ -230,26 +242,27 @@ export function webSocketStream(socket: WebSocket, { focus, ...attach }: Attach,
     if (socket.readyState === WebSocket.OPEN) send({ type: 'focus-pane' });
   }
 
-  function finish(reason: StreamEnd) {
+  function finish(reason: StreamEnd, discard = false) {
     if (closed) return;
     closed = true;
     uploads.abort();
-    pending?.reject(new Error('입력 결과를 받기 전에 연결이 끊겼습니다. 입력을 다시 보내지 않았습니다.'));
-    pending = undefined;
+    const unresolved = new GatewayError(discard ? 'input_discarded' : 'input_result_unknown');
+    pending.splice(0).forEach(job => job.reject(unresolved));
+    queue.splice(0).forEach(job => job.reject(new GatewayError('input_discarded')));
     reportReady(false);
     reportEnd(reason);
     controller.close();
   }
 
-  function fail(error: unknown) {
-    finish({ kind: 'error', error });
+  function fail(error: unknown, discard = false) {
+    finish({ kind: 'error', error }, discard);
     socket.close();
   }
 
   socket.addEventListener('open', () => {
     if (closed) return;
     try {
-      send({ ...attach, ...size, focus: supportsFocus ? focus : undefined });
+      send({ ...attach, ...size, focus: supportsFocus ? focus : undefined, inputPipeline: supportsInputPipeline || undefined });
       if (pendingFocus) focusPane();
     } catch (error) { fail(error); }
   });
@@ -281,6 +294,10 @@ export function webSocketStream(socket: WebSocket, { focus, ...attach }: Attach,
         case 'input-ready':
           if (!seenSnapshot) throw invalid();
           if (!ready) {
+            if (supportsInputPipeline) {
+              if (!Number.isInteger(msg.inputWindow) || msg.inputWindow < 2 || msg.inputWindow > 8) throw invalid();
+              inputWindow = msg.inputWindow;
+            }
             if (typeof msg.imageToken === 'string' && /^[a-f0-9]{32}$/.test(msg.imageToken)) imageToken = msg.imageToken;
             ready = true;
             send({ type: 'resize', ...size });
@@ -293,14 +310,29 @@ export function webSocketStream(socket: WebSocket, { focus, ...attach }: Attach,
             fail(new GatewayError(typeof msg.code === 'string' ? msg.code : 'error'));
             break;
           }
-          const input = pending;
+          const error = new GatewayError(typeof msg.code === 'string' ? msg.code : 'error');
+          if (msg.type === 'error' && supportsInputPipeline && msg.discardAfter === false) {
+            fail(error);
+            break;
+          }
+          const input = pending[0];
           if (!input || msg.id !== input.id) throw invalid();
           const offset = msg.offsetFromBottom;
           if (msg.type === 'input-accepted' && input.expectOffset &&
             (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0)) throw invalid();
-          pending = undefined;
+          pending.shift();
           if (msg.type === 'input-accepted') input.resolve(input.expectOffset ? offset as number : undefined);
-          else input.reject(new GatewayError(typeof msg.code === 'string' ? msg.code : 'error'));
+          else {
+            input.reject(error);
+            const fatal = error.code === 'pane_not_found' || supportsInputPipeline && msg.discardAfter === true;
+            if (fatal) {
+              fail(error, supportsInputPipeline);
+              break;
+            }
+            // A failed PTY write or paste need not have consumed the prefix.
+            if (input.barrier) prefixMayBePending = true;
+          }
+          drain();
           break;
         }
         case 'pty-exit': {
@@ -315,21 +347,46 @@ export function webSocketStream(socket: WebSocket, { focus, ...attach }: Attach,
     } catch (error) { fail(error); }
   });
 
-  // Keep exactly one input in flight, even after a refusal. Never retry an input:
-  // a failed RPC or disconnected socket may have already queued part of it.
-  const enqueue = orderedInput(() => ready && !closed && socket.readyState === WebSocket.OPEN);
+  const canSend = () => ready && !closed && socket.readyState === WebSocket.OPEN;
+  function drain() {
+    while (canSend() && !uploading && pending.length < inputWindow && !pending.at(-1)?.barrier && queue.length) {
+      const { command, start } = queue[0];
+      // Isolate possible attach PTY traffic; don't duplicate herdr's escape parser.
+      const raw = command !== 'upload' && command.type === 'input' ? command.data : '';
+      const maySetPrefix = raw.includes('\x02') || raw.includes('\x1b');
+      const barrier = command === 'upload' || supportsInputPipeline && (maySetPrefix ||
+        (raw !== '' && prefixMayBePending) || (command.type === 'scroll' && command.scroll.action === 'wheel'));
+      if (barrier && pending.length) return;
+      queue.shift();
+      start(barrier, maySetPrefix);
+    }
+  }
+
+  function enqueue<T>(command: Input | 'upload', start: (resolve: (value: T) => void, reject: (error: unknown) => void,
+    barrier: boolean, maySetPrefix: boolean) => void): Promise<T> {
+    if (!canSend()) return Promise.reject(new GatewayError('input_not_ready'));
+    if (queue.length >= 64) return Promise.reject(new GatewayError('input_queue_full'));
+    return new Promise<T>((resolve, reject) => {
+      queue.push({ command, reject, start: (barrier, maySetPrefix) => start(resolve, reject, barrier, maySetPrefix) });
+      drain();
+    });
+  }
   const encoder = new TextEncoder();
-  const input = (data: Input) => enqueue(() => new Promise<number | undefined>((resolve, reject) => {
-    const id = nextId = (nextId + 1) >>> 0;
+  const input = (data: Input) => enqueue<number | undefined>(data, (resolve, reject, barrier, maySetPrefix) => {
+    const id = (nextId + 1) >>> 0;
     const frame = JSON.stringify({ ...data, id });
     // Count the JSON envelope, escapes and UTF-8, not UTF-16 code units.
     if (encoder.encode(frame).byteLength > 256 * 1024) {
       reject(new GatewayError('input_too_large'));
       return;
     }
-    pending = { id, resolve, reject, expectOffset: data.type === 'scroll' && data.scroll.action !== 'wheel' };
+    if ((data.type === 'input' && data.data !== '') || (data.type === 'scroll' && data.scroll.action === 'wheel')) {
+      prefixMayBePending = maySetPrefix;
+    }
+    nextId = id;
+    pending.push({ id, barrier, resolve, reject, expectOffset: data.type === 'scroll' && data.scroll.action !== 'wheel' });
     try { socket.send(frame); } catch (error) { fail(error); }
-  }));
+  });
 
   return {
     output: {
@@ -348,10 +405,12 @@ export function webSocketStream(socket: WebSocket, { focus, ...attach }: Attach,
     write: data => input({ type: 'input', data }).then(() => {}),
     sendKeys: keys => input({ type: 'send-keys', keys: [...keys] }).then(() => {}),
     scroll: scroll => input({ type: 'scroll', scroll }),
-    attachImage: (file, onProgress) => enqueue(() => {
-      if (!imageToken) throw new GatewayError('input_not_ready');
+    attachImage: (file, onProgress) => enqueue('upload', (resolve, reject) => {
+      if (!imageToken) { reject(new GatewayError('input_not_ready')); return; }
+      uploading = true;
       const query = new URLSearchParams({ hostId: attach.hostId, terminalId: attach.terminalId });
-      return uploadAttachment(query, imageToken, file, uploads.signal, onProgress);
+      Promise.resolve(uploadAttachment(query, imageToken, file, uploads.signal, onProgress))
+        .then(resolve, reject).finally(() => { uploading = false; drain(); });
     }),
     resize(cols, rows) {
       const next = dimensions(cols, rows);

@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     future::{pending, Future},
     hash::Hash,
     net::{IpAddr, Ipv4Addr},
@@ -818,6 +818,9 @@ async fn headers(req: axum::extract::Request, next: Next) -> Response {
 }
 
 /// Optional gateway features that clients may rely on. Unknown entries are ignored by clients.
+const INPUT_PIPELINE: &str = "input-pipeline";
+const INPUT_WINDOW: usize = 8;
+
 const CAPABILITIES: &[&str] = &[
     "attach-focus",
     "video-attach",
@@ -825,6 +828,7 @@ const CAPABILITIES: &[&str] = &[
     "pane-close-programs",
     crate::graphics::ZLIB_CAPABILITY,
     graphics_ws::WINDOW_CAPABILITY,
+    INPUT_PIPELINE,
 ];
 
 async fn session(
@@ -1621,6 +1625,8 @@ enum ClientMessage {
         rows: u16,
         #[serde(default = "focus_by_default")]
         focus: bool,
+        #[serde(default)]
+        input_pipeline: bool,
     },
     TakeOver {
         host_id: String,
@@ -1629,6 +1635,8 @@ enum ClientMessage {
         rows: u16,
         #[serde(default = "focus_by_default")]
         focus: bool,
+        #[serde(default)]
+        input_pipeline: bool,
     },
     Input {
         id: u32,
@@ -1785,6 +1793,17 @@ fn input_error_code(error: &anyhow::Error) -> &'static str {
     }
 }
 
+#[derive(Debug)]
+struct InputAuthorization(Failure);
+
+impl std::fmt::Display for InputAuthorization {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "app authorization: {:?}", self.0)
+    }
+}
+
+impl std::error::Error for InputAuthorization {}
+
 fn authorization_end(failure: Failure) -> End {
     match failure {
         Failure::Unavailable => End::AppAuthUnavailable,
@@ -1807,13 +1826,14 @@ async fn socket(ws: &mut WebSocket, app: &Shared, access: &Access) -> Result<End
         result = receive => result.map_err(|_| End::Error)??,
     };
     let takeover = matches!(attach, C::TakeOver { .. });
-    let (host_id, terminal_id, cols, rows, focus_on_attach) = match attach {
+    let (host_id, terminal_id, cols, rows, focus_on_attach, pipeline) = match attach {
         C::Attach {
             host_id,
             terminal_id,
             cols,
             rows,
             focus,
+            input_pipeline,
         }
         | C::TakeOver {
             host_id,
@@ -1821,7 +1841,8 @@ async fn socket(ws: &mut WebSocket, app: &Shared, access: &Access) -> Result<End
             cols,
             rows,
             focus,
-        } => (host_id, terminal_id, cols, rows, focus),
+            input_pipeline,
+        } => (host_id, terminal_id, cols, rows, focus, input_pipeline),
         _ => return Err(End::Error),
     };
     if terminal_id.len() > 128 || !dimensions(cols, rows) {
@@ -1863,7 +1884,7 @@ async fn socket(ws: &mut WebSocket, app: &Shared, access: &Access) -> Result<End
     let result = tokio::select! {
         biased;
         failure = app.unauthorized(access) => Err(authorization_end(failure)),
-        result = attached_socket(ws, app, access, &sub) => result,
+        result = attached_socket(ws, app, access, &sub, pipeline) => result,
     };
     if matches!(result, Err(End::Unauthenticated | End::AppAuthUnavailable)) {
         sub.detach();
@@ -1897,6 +1918,7 @@ async fn attached_socket(
     app: &Shared,
     access: &Access,
     sub: &Subscription,
+    pipeline: bool,
 ) -> Result<End, End> {
     use ClientMessage as C;
     send(ws, json!({"type":"snapshot", "offset":sub.replay.offset, "data":STANDARD.encode(&sub.replay.bytes),
@@ -1912,6 +1934,8 @@ async fn attached_socket(
         Pin<Box<dyn Future<Output = anyhow::Result<Option<u64>>> + Send + 'a>>,
     );
     let mut input: Option<Pending<'_>> = None;
+    let mut waiting: VecDeque<(u32, Input, bool)> = VecDeque::new();
+    let mut next_id = 1u32;
     loop {
         if let Some(reason) = sub.stopped() {
             return Err(reason);
@@ -1920,6 +1944,21 @@ async fn attached_socket(
         let deadline = ping.as_ref().map(|(_, deadline)| *deadline);
         if deadline.is_some_and(|deadline| time::Instant::now() >= deadline) {
             return Err(End::HeartbeatTimeout);
+        }
+        if input.is_none() {
+            if let Some((id, command, valid)) = waiting.pop_front() {
+                if !valid {
+                    reject_input(ws, id, "input_not_ready").await?;
+                    continue;
+                }
+                input = Some((
+                    id,
+                    Box::pin(sub.input(command, || {
+                        app.touch(access)
+                            .map_err(|err| InputAuthorization(err).into())
+                    })),
+                ));
+            }
         }
         tokio::select! {
             _ = heartbeat.tick(), if deadline.is_none() => {
@@ -1937,6 +1976,16 @@ async fn attached_socket(
                         let mut reply = json!({"type":"input-accepted", "id":id});
                         if let Some(offset) = offset { reply["offsetFromBottom"] = offset.into(); }
                         send(ws, reply).await?;
+                    },
+                    (id, Err(error)) if pipeline => {
+                        // Takeover can acquire the input lock while this future is waiting for it.
+                        // A retired writer must still see the takeover reason, not an input error.
+                        if sub.stopped() == Some(End::Takeover) {
+                            return Err(End::Takeover);
+                        }
+                        if let Some(end) = complete_pipeline_input_error(ws, id, error).await? {
+                            return Err(end);
+                        }
                     },
                     (_, Err(error)) if error.is::<MachineError>() => return Err(End::Machine(error.downcast::<MachineError>().unwrap())),
                     (id, Err(error)) if error.is::<PaneNotFound>() => {
@@ -1991,7 +2040,18 @@ async fn attached_socket(
                     _ => return Err(End::Error),
                 };
                 if let Some((id, command, valid)) = request {
-                    if valid && input.is_none() && app.active(access) {
+                    if pipeline {
+                        if id != next_id {
+                            return pipeline_violation(ws, id, "input_sequence").await;
+                        }
+                        if waiting.len() + usize::from(input.is_some()) == INPUT_WINDOW {
+                            // Stop polling the active operation before reporting overflow.
+                            // Its outcome is unknown, but no queued operation will start.
+                            return pipeline_violation(ws, id, "input_window_full").await;
+                        }
+                        next_id = next_id.wrapping_add(1);
+                        waiting.push_back((id, command, valid));
+                    } else if valid && input.is_none() && app.active(access) {
                         input = Some((id, Box::pin(sub.input(command, || {
                             app.touch(access).map_err(|err| anyhow::anyhow!("app authorization: {err:?}"))
                         }))));
@@ -2003,6 +2063,7 @@ async fn attached_socket(
             event = next(sub, &mut updates, ready) => match event? {
                 Event::Ready => {
                     let mut message = json!({"type":"input-ready"});
+                    if pipeline { message["inputWindow"] = INPUT_WINDOW.into(); }
                     if let Some(token) = sub.image_token(access) {
                         message["imageToken"] = token.into();
                     }
@@ -2013,6 +2074,50 @@ async fn attached_socket(
             },
         }
     }
+}
+
+// Report the oldest input's failure without retrying it. Only failures that
+// invalidate the stream stop the queue; validation and execution errors do not.
+async fn complete_pipeline_input_error(
+    ws: &mut WebSocket,
+    id: u32,
+    error: anyhow::Error,
+) -> Result<Option<End>, End> {
+    if let Some(auth) = error.downcast_ref::<InputAuthorization>() {
+        return Ok(Some(authorization_end(auth.0)));
+    }
+    let fatal = if let Some(machine) = error.downcast_ref::<MachineError>() {
+        Some((machine.code(), End::Machine(*machine)))
+    } else if error.is::<PaneNotFound>() {
+        Some(("pane_not_found", End::Normal))
+    } else {
+        None
+    };
+    if let Some((code, end)) = fatal {
+        send(
+            ws,
+            json!({"type":"error", "id":id, "code":code, "discardAfter":true}),
+        )
+        .await?;
+        return Ok(Some(end));
+    }
+    reject_input(ws, id, input_error_code(&error)).await?;
+    Ok(None)
+}
+
+async fn reject_input(ws: &mut WebSocket, id: u32, code: &str) -> Result<(), End> {
+    send(ws, json!({"type":"error", "id":id, "code":code})).await
+}
+
+// The offending frame need not be the oldest outstanding input. An active
+// write can have an unknown outcome; the waiting queue is never replayed.
+async fn pipeline_violation(ws: &mut WebSocket, id: u32, code: &str) -> Result<End, End> {
+    send(
+        ws,
+        json!({"type":"error", "id":id, "code":code, "discardAfter":false}),
+    )
+    .await?;
+    Ok(End::Normal)
 }
 
 #[cfg(test)]

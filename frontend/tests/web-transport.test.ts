@@ -17,10 +17,10 @@ class TestSocket extends EventTarget {
   }
   receive(data: object) { this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(data) })); }
 }
-function attach(type: 'attach' | 'take-over' = 'attach', focus?: false, supportsFocus = true) {
+function attach(type: 'attach' | 'take-over' = 'attach', focus?: false, supportsFocus = true, supportsInputPipeline = false) {
   const socket = new TestSocket();
   const stream = webSocketStream(socket as unknown as WebSocket,
-    { type, hostId: 'local', terminalId: 'term-1', cols: 80, rows: 24, focus }, supportsFocus);
+    { type, hostId: 'local', terminalId: 'term-1', cols: 80, rows: 24, focus }, supportsFocus, supportsInputPipeline);
   return { socket, stream };
 }
 
@@ -57,6 +57,168 @@ test('attachment waits for input-ready; raw and logical input share a host-confi
   await next;
   stream.close();
   assert.deepEqual(await stream.ended, { kind: 'normal' });
+});
+
+test('pipelined input rejects only the failed frame and drains the window in order', async () => {
+  const { socket, stream } = attach('attach', undefined, true, true);
+  socket.open();
+  assert.equal(socket.sent[0].inputPipeline, true);
+  socket.receive(snapshot);
+  socket.receive({ ...ready, inputWindow: 3 });
+  const startup = stream.write('first');
+  socket.receive({ type: 'input-accepted', id: 1 });
+  await startup;
+  const first = stream.write('한');
+  const second = stream.write('글');
+  const keys = stream.sendKeys(['ctrl+c', 'alt+x']);
+  const errorCode = (code: string) => (error: unknown) => error instanceof GatewayError && error.code === code;
+  const rejected = assert.rejects(keys, errorCode('pane_send_failed'));
+  const later = stream.write('later');
+  const paste = stream.write('\x1b[200~내용\x1b[201~');
+  assert.deepEqual(socket.sent.slice(3), [
+    { type: 'input', id: 2, data: '한' }, { type: 'input', id: 3, data: '글' },
+    { type: 'send-keys', id: 4, keys: ['ctrl+c', 'alt+x'] },
+  ]);
+  socket.receive({ type: 'input-accepted', id: 2 });
+  assert.deepEqual(socket.sent.at(-1), { type: 'input', id: 5, data: 'later' });
+  socket.receive({ type: 'input-accepted', id: 3 });
+  assert.equal(socket.sent.at(-1)?.id, 5);
+  socket.receive({ type: 'error', id: 4, code: 'pane_send_failed' });
+  assert.equal(socket.sent.at(-1)?.id, 5);
+  socket.receive({ type: 'input-accepted', id: 5 });
+  assert.deepEqual(socket.sent.at(-1), { type: 'input', id: 6, data: '\x1b[200~내용\x1b[201~' });
+  socket.receive({ type: 'input-accepted', id: 6 });
+  await Promise.all([first, second, rejected, later, paste]);
+  const stillOpen = stream.write('still open');
+  assert.deepEqual(socket.sent.at(-1), { type: 'input', id: 7, data: 'still open' });
+  socket.receive({ type: 'input-accepted', id: 7 });
+  await stillOpen;
+  stream.close();
+  assert.equal((await stream.ended).kind, 'normal');
+
+  const next = attach('attach', undefined, true, true);
+  next.socket.open();
+  next.socket.receive(snapshot);
+  next.socket.receive({ ...ready, inputWindow: 2 });
+  const input = next.stream.write('new connection');
+  assert.deepEqual(next.socket.sent.at(-1), { type: 'input', id: 1, data: 'new connection' });
+  next.socket.receive({ type: 'input-accepted', id: 1 });
+  await input;
+  next.stream.close();
+});
+
+test('possible attach PTY input waits for results on both sides even on failure', async () => {
+  const { socket, stream } = attach('take-over', undefined, true, true);
+  socket.open();
+  socket.receive(snapshot);
+  socket.receive({ ...ready, inputWindow: 8 });
+  const wheel = { action: 'wheel', steps: 1, column: 0, row: 0, modifiers: 0 } as const;
+  const writes = [stream.write('first'), stream.write('\x02'), stream.write('f'), stream.write('after prefix'),
+    stream.scroll!(wheel), stream.write('after wheel'), stream.write('plain'), stream.write('\x1b[5~'), stream.write('after PgUp')];
+  const rejected = [writes[0], writes[4]].map(write => assert.rejects(write, { code: 'input_failed' }));
+  const expected = [
+    { type: 'input', data: 'first' }, { type: 'input', data: '\x02' }, { type: 'input', data: 'f' },
+    { type: 'input', data: 'after prefix' }, { type: 'scroll', scroll: wheel }, { type: 'input', data: 'after wheel' },
+    { type: 'input', data: 'plain' }, { type: 'input', data: '\x1b[5~' }, { type: 'input', data: 'after PgUp' },
+  ];
+  expected.forEach((frame, index) => {
+    const id = index + 1;
+    assert.equal(socket.sent.length, 2 + id);
+    assert.deepEqual(socket.sent.at(-1), { ...frame, id });
+    socket.receive(index === 0 || index === 4 ? { type: 'error', id, code: 'input_failed' } : { type: 'input-accepted', id });
+  });
+  await Promise.all([...writes.filter((_, index) => index !== 0 && index !== 4), ...rejected]);
+  stream.close();
+});
+
+test('pipeline overflow identifies a non-head frame and leaves sent outcomes unknown', async () => {
+  const { socket, stream } = attach('attach', undefined, true, true);
+  socket.open();
+  socket.receive(snapshot);
+  socket.receive({ ...ready, inputWindow: 2 });
+  const codeIs = (code: string) => (error: unknown) => error instanceof GatewayError && error.code === code;
+  const sent = [stream.sendKeys(['a']), stream.sendKeys(['b'])].map(job => assert.rejects(job, codeIs('input_result_unknown')));
+  const queued = assert.rejects(stream.sendKeys(['c']), codeIs('input_discarded'));
+  socket.receive({ type: 'error', id: 3, code: 'input_window_full', discardAfter: false });
+  await Promise.all([...sent, queued]);
+  const end = await stream.ended;
+  assert.equal(end.kind, 'error');
+  if (end.kind === 'error') assert.ok(codeIs('input_window_full')(end.error));
+  assert.deepEqual(socket.sent.slice(2).map(frame => frame.id), [1, 2]);
+});
+
+for (const code of ['machine_auth_required', 'input_failed']) test(`an ordered terminal error (${code}) still discards the tail`, async () => {
+  const { socket, stream } = attach('attach', undefined, true, true);
+  socket.open();
+  socket.receive(snapshot);
+  socket.receive({ ...ready, inputWindow: 2 });
+  const codeIs = (code: string) => (error: unknown) => error instanceof GatewayError && error.code === code;
+  const first = assert.rejects(stream.sendKeys(['a']), codeIs(code));
+  const tail = assert.rejects(stream.sendKeys(['b']), codeIs('input_discarded'));
+  socket.receive({ type: 'error', id: 1, code, discardAfter: true });
+  await Promise.all([first, tail]);
+  const end = await stream.ended;
+  assert.equal(end.kind, 'error');
+  if (end.kind === 'error') assert.ok(codeIs(code)(end.error));
+});
+
+test('inputWindow must be a supported integer on opted-in sockets only', async () => {
+  for (const [optIn, window, accepted] of [
+    [true, undefined, false], [true, 1, false], [true, 2, true], [true, 8, true],
+    [true, 9, false], [true, 3.5, false], [true, '3', false], [false, 9, true],
+  ] as const) {
+    const { socket, stream } = attach('attach', undefined, true, optIn);
+    socket.open();
+    socket.receive(snapshot);
+    socket.receive({ ...ready, inputWindow: window });
+    assert.equal(await stream.inputReady, accepted);
+    stream.close();
+  }
+});
+
+test('upload drains the whole window and blocks later input until HTTP finishes', async t => {
+  const requests: TestUpload[] = [];
+  class TestUpload extends EventTarget {
+    upload = new EventTarget();
+    status = 200;
+    response = { usedFallback: false };
+    open() {}
+    setRequestHeader() {}
+    send() { requests.push(this); }
+    abort() { this.dispatchEvent(new Event('abort')); }
+    finish() {
+      this.dispatchEvent(new Event('load'));
+      this.dispatchEvent(new Event('loadend'));
+    }
+  }
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'XMLHttpRequest');
+  Object.defineProperty(globalThis, 'XMLHttpRequest', { value: TestUpload, configurable: true });
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, 'XMLHttpRequest', original);
+    else Reflect.deleteProperty(globalThis, 'XMLHttpRequest');
+  });
+  const { socket, stream } = attach('attach', undefined, true, true);
+  socket.open();
+  socket.receive(snapshot);
+  socket.receive({ ...ready, inputWindow: 2, imageToken: 'a'.repeat(32) });
+  const first = stream.sendKeys(['a']);
+  const second = stream.sendKeys(['b']);
+  const upload = stream.attachImage!(new File(['fixture'], 'file.png', { type: 'image/png' }));
+  const later = stream.write('after upload');
+  assert.equal(socket.sent.at(-1)?.id, 2);
+  assert.equal(requests.length, 0);
+  socket.receive({ type: 'input-accepted', id: 1 });
+  assert.equal(requests.length, 0);
+  socket.receive({ type: 'input-accepted', id: 2 });
+  assert.equal(requests.length, 1);
+  assert.equal(socket.sent.at(-1)?.id, 2);
+  requests[0].finish();
+  assert.deepEqual(await upload, { usedFallback: false });
+  await setImmediate();
+  assert.deepEqual(socket.sent.at(-1), { type: 'input', id: 3, data: 'after upload' });
+  socket.receive({ type: 'input-accepted', id: 3 });
+  await Promise.all([first, second, later]);
+  stream.close();
 });
 
 test('automatic reconnect opts out of focus; explicit open and takeover omit the field', () => {
