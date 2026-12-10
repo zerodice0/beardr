@@ -118,7 +118,7 @@ class EntryTest {
         var settingsOpened = 0
         ui.setContent {
             BeardrTheme {
-                Panel(280.dp, null, null, emptyList(), {}, {}, {},
+                Panel(280.dp, null, emptyList(), emptyList(), {}, {}, {},
                     hostPicker = HostPicker.forHosts(hosts.value, current) { selected.add(it) },
                     manageHosts = { settingsOpened++ })
             }

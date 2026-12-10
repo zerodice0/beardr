@@ -19,7 +19,8 @@ import io.github.zerodice0.beardr.connection.TerminalConnection
 
 /** Owns the native renderer and editor independently of Compose's layout and hierarchy. */
 internal class TerminalScreen(private val activity: Activity, private val record: (String) -> Unit,
-    private val setFont: (Int) -> Unit, private val onLink: (TerminalLink) -> Unit) : WorkbenchTerminal {
+    private val setFont: (Int) -> Unit, private val onLink: (TerminalLink) -> Unit,
+    private val onDisplayChanged: () -> Unit) : WorkbenchTerminal {
     private companion object { val runningMouseMode = MouseMode() }
     override val mouseMode = runningMouseMode
     private lateinit var surface: TerminalSurface
@@ -27,6 +28,16 @@ internal class TerminalScreen(private val activity: Activity, private val record
         private set
     private var open = false
     private var paused = true
+    var displayed = false
+        private set
+    val connected get() = connection.connected
+
+    private fun updateDisplayed(value: Boolean) {
+        if (value == displayed) return
+        displayed = value
+        onDisplayChanged()
+    }
+
     // A new token for each attach attempt, even when the pane has not changed.
     class AttachAttempt(val pane: Pane)
     var attachAttempt by mutableStateOf<AttachAttempt?>(null)
@@ -80,7 +91,10 @@ internal class TerminalScreen(private val activity: Activity, private val record
             surface.receiveGraphics(epoch, frame, consumed)
         override fun graphicsStatus(message: String) { graphicsMessage = message }
 
+        override fun disconnected() { updateDisplayed(false) }
+
         override fun invalidated(generation: Int) {
+            updateDisplayed(false)
             attachAttempt = null
             scrolledBack = false
             inputReady = false
@@ -107,6 +121,7 @@ internal class TerminalScreen(private val activity: Activity, private val record
                 record(event)
                 if (event == "NATIVE_RENDER_ERROR") {
                     connection.rendererFailed()
+                    updateDisplayed(false)
                     status = TerminalStatus(event.lowercase(), "네이티브 렌더러가 화면을 그리지 못했습니다.", true)
                 }
             }, connection::rendererContextLost)
@@ -123,7 +138,10 @@ internal class TerminalScreen(private val activity: Activity, private val record
         input.cancelMouseDrag()
         open = true
         status = TerminalStatus("ws_connecting", "연결 중", false)
-        connection.select(gateway, pane, viewed, initialFailure, focus, ticket)
+        connection.select(gateway, pane, {
+            viewed()
+            updateDisplayed(connection.canDisplaySnapshot)
+        }, initialFailure, focus, ticket)
         // The next AndroidView layout reports the grid before any first attach.
         if (input.isAttachedToWindow) connection.start()
     }

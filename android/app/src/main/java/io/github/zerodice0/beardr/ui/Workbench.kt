@@ -151,7 +151,7 @@ private class TerminalOverlays {
 }
 
 @Composable
-internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: Pane?, previous: Pane?, panes: List<Pane>,
+internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: Pane?, recent: List<Pane>, panes: List<Pane>,
     drawer: Boolean, picking: Boolean, toggleDrawer: () -> Unit, closeDrawer: () -> Unit, openAgents: () -> Unit,
     closeAgents: () -> Unit, choose: (Pane) -> Unit, settings: (() -> Unit)?, notice: @Composable () -> Unit,
     bindings: PiBindings, covered: Boolean, images: ImageAttachment = NoImageAttachment, exitDemo: (() -> Unit)? = null,
@@ -174,7 +174,6 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
         val siblings = if (current != null && reachable.any { it.identity == current.identity }) {
             reachable.filter { it.group == current.group }
         } else emptyList()
-        val recent = previous?.let { prior -> reachable.firstOrNull { it.identity == prior.identity && it.identity != current?.identity } }
         val profile = KeyProfile.forPane(current)
         val caps = keys.bars[profile].orEmpty()
         val configuration = LocalConfiguration.current
@@ -229,7 +228,7 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
                 Box(Modifier.fillMaxHeight().width(railSeam).background(Ink.seam))
             }
             Column(Modifier.weight(1f).fillMaxHeight()) {
-                Header(current, recent, siblings, !rail, toggleDrawer, choose, exitDemo)
+                Header(current, recent.firstOrNull(), siblings, !rail, toggleDrawer, choose, exitDemo)
                 if (current != null && siblings.size > 1) {
                     ChipStrip(siblings, current, choose,
                         closePane?.let { { target ->
@@ -649,7 +648,7 @@ private fun PanelAgents(modifier: Modifier, openAgents: () -> Unit) {
 }
 
 @Composable
-internal fun Panel(width: Dp, selected: Pane?, recent: Pane?, panes: List<Pane>, choose: (Pane) -> Unit,
+internal fun Panel(width: Dp, selected: Pane?, recent: List<Pane>, panes: List<Pane>, choose: (Pane) -> Unit,
     openAgents: () -> Unit, settings: (() -> Unit)?, close: (() -> Unit)? = null, demo: Boolean = false,
     openClose: ((Pane) -> Unit)? = null, notice: @Composable () -> Unit = {}, hostPicker: HostPicker? = null,
     manageHosts: (() -> Unit)? = null) {
@@ -687,9 +686,9 @@ internal fun Panel(width: Dp, selected: Pane?, recent: Pane?, panes: List<Pane>,
                 PanelAgents(Modifier, openAgents)
                 Box(Modifier.padding(horizontal = 8.dp)) { notice() }
             }
-            if (recent != null) {
+            if (recent.isNotEmpty()) {
                 Copy("최근 pane", Modifier.padding(start = 8.dp, top = 8.dp), size = 12, color = Ink.dim, weight = FontWeight.SemiBold)
-                TreePaneRow(recent, selected, choose, openClose, 0, recent.drawerName, recent.place)
+                for (pane in recent) TreePaneRow(pane, selected, choose, openClose, 0, pane.drawerName, pane.place)
                 Seam()
             }
             if (panes.isEmpty()) Copy("열 수 있는 pane 없음", Modifier.padding(8.dp), color = Ink.dim)

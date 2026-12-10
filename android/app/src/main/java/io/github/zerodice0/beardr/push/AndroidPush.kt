@@ -21,13 +21,13 @@ import io.github.zerodice0.beardr.MainActivity
 import io.github.zerodice0.beardr.R
 import io.github.zerodice0.beardr.connection.Gateway
 import io.github.zerodice0.beardr.connection.HostIdentity
+import io.github.zerodice0.beardr.connection.Pane
 import io.github.zerodice0.beardr.connection.SignedGatewayAuth
 import io.github.zerodice0.beardr.storage.CredentialCipher
 import io.github.zerodice0.beardr.storage.IdentityStore
 import io.github.zerodice0.beardr.storage.LastPane
 import io.github.zerodice0.beardr.storage.StoredCredential
 import java.io.IOException
-import java.security.MessageDigest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -61,6 +61,8 @@ internal class AndroidPush private constructor(private val context: Context) {
     private val lifecycle = relay?.let { PushLifecycle(state, it, ::now) }
     val available = tokens != null && lifecycle != null
     private val notifications = context.getSystemService(NotificationManager::class.java)
+    private val notificationLock = Any()
+    private var viewedTags: PaneNotificationTags? = null
     private val jobs = context.getSystemService(JobScheduler::class.java)
     private val tokenMutex = Mutex()
     private var runningJob = false
@@ -224,12 +226,25 @@ internal class AndroidPush private constructor(private val context: Context) {
         }
     }
 
+    fun viewing(host: HostIdentity?, pane: Pane?, revisit: Boolean) {
+        if (!available) return
+        val tags = if (host != null && pane != null) paneNotificationTags(CredentialCipher.id(host), pane.host, pane.id) else null
+        synchronized(notificationLock) {
+            if (tags == viewedTags && !revisit) return
+            viewedTags = tags
+            if (tags != null) {
+                notifications.cancel(tags.pane, NOTIFICATION_ID)
+                notifications.cancel(tags.summary, NOTIFICATION_ID)
+            }
+        }
+    }
+
     // POST_NOTIFICATIONS is declared only in the Firebase overlay; receive() also checks availability.
     @SuppressLint("NotificationPermission")
     private fun show(localId: String, hostLabel: String, slot: PushSlot, message: PushMessage) {
         notifications.createNotificationChannel(NotificationChannel(CHANNEL, "pane 알림", NotificationManager.IMPORTANCE_DEFAULT))
         if (!permitted()) return
-        val tag = "$localId:${pushB64(MessageDigest.getInstance("SHA-256").digest(message.tag.encodeToByteArray()))}"
+        val tag = notificationTag(localId, message.tag)
         val target = JSONObject().put("localId", localId).put("epoch", slot.epoch).put("id", slot.registration?.relay?.id)
             .put("machine", message.machine).put("pane", message.pane)
         val launch = Intent(context, MainActivity::class.java).setAction(TAP).setData(Uri.parse("beardr-push:$tag"))
@@ -242,8 +257,12 @@ internal class AndroidPush private constructor(private val context: Context) {
             .setContentTitle(message.title).setContentText(message.body).setSubText(hostLabel)
             .setContentIntent(pending).setAutoCancel(true).setPublicVersion(publicVersion)
             .setVisibility(Notification.VISIBILITY_PRIVATE).build()
-        if (Build.VERSION.SDK_INT < 33 || context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
-            PackageManager.PERMISSION_GRANTED) notifications.notify(tag, 1, notification)
+        // Serialize posting with the view transition so a racing delivery cannot outlive its cancellation.
+        synchronized(notificationLock) {
+            if (viewedTags?.suppresses(tag) == true) return
+            if (Build.VERSION.SDK_INT < 33 || context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED) notifications.notify(tag, NOTIFICATION_ID, notification)
+        }
     }
 
     fun tap(intent: Intent): LastPane? {
@@ -266,6 +285,7 @@ internal class AndroidPush private constructor(private val context: Context) {
 
     companion object {
         private const val CHANNEL = "beardr-pane"
+        private const val NOTIFICATION_ID = 1
         private const val JOB = 0x626561
         internal const val TAP = "io.github.zerodice0.beardr.PUSH_TAP"
         private fun now() = System.currentTimeMillis() / 1000

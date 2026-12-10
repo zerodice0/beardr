@@ -24,6 +24,8 @@ import io.github.zerodice0.beardr.TerminalInputView
 import io.github.zerodice0.beardr.TerminalSurface
 import io.github.zerodice0.beardr.connection.Pane
 import io.github.zerodice0.beardr.connection.PaneCatalog
+import io.github.zerodice0.beardr.connection.RecentPanes
+import io.github.zerodice0.beardr.connection.recentId
 import io.github.zerodice0.beardr.ui.Copy
 import io.github.zerodice0.beardr.ui.DpadCorner
 import io.github.zerodice0.beardr.ui.Ink
@@ -56,7 +58,7 @@ internal fun DemoScreen(resumed: Boolean, exit: () -> Unit) {
     }
     var panes by remember(terminal) { mutableStateOf(terminal.catalog.panes) }
     val current = terminal.pane.takeIf { pane -> panes.any { it.identity == pane.identity } }
-    var previous by remember { mutableStateOf<Pane?>(null) }
+    var recent by remember(terminal) { mutableStateOf(RecentPanes()) }
     var drawer by remember { mutableStateOf(false) }
     var picking by remember { mutableStateOf(false) }
     fun close() { terminal.input.closeEditor(); exit() }
@@ -71,11 +73,16 @@ internal fun DemoScreen(resumed: Boolean, exit: () -> Unit) {
     DisposableEffect(terminal) { onDispose(terminal::close) }
     Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom))
         .imePadding()) {
-        Workbench(terminal, keys, current, previous, panes, drawer, picking,
+        Workbench(terminal, keys, current, recent.pruned(System.currentTimeMillis()).visible(current, panes), panes, drawer, picking,
             toggleDrawer = { terminal.input.closeEditor(); drawer = !drawer }, closeDrawer = { drawer = false },
             openAgents = { terminal.input.closeEditor(); picking = true }, closeAgents = { picking = false },
             choose = { pane ->
-                if (pane != terminal.pane) { previous = terminal.pane; terminal.select(pane) }
+                if (pane.identity != current?.identity) {
+                    val now = System.currentTimeMillis()
+                    current?.let { recent = recent.viewed(it.recentId, now) }
+                    recent = recent.viewed(pane.recentId, now)
+                    terminal.select(pane)
+                }
                 drawer = false
                 picking = false
             }, settings = null, notice = {}, bindings = PiBindings(terminal.catalog.bindings(terminal.pane.host)), covered = false,
@@ -83,12 +90,13 @@ internal fun DemoScreen(resumed: Boolean, exit: () -> Unit) {
                 if (target.stillMatches(panes)) {
                     val removed = target.members.map { it.identity }.toSet()
                     panes = panes.filterNot { it.identity in removed }
-                    if (previous?.identity in removed) previous = null
+                    recent = recent.without(target.members.map { it.recentId }.toSet())
                     if (current != null && current.identity in removed) {
                         val replacement = PaneCatalog(panes).afterClose(current)
-                        if (replacement != null) terminal.select(replacement)
-                        else { drawer = true; terminal.close() }
-                        previous = null
+                        if (replacement != null) {
+                            recent = recent.viewed(replacement.recentId, System.currentTimeMillis())
+                            terminal.select(replacement)
+                        } else { drawer = true; terminal.close() }
                     }
                 }
             })
