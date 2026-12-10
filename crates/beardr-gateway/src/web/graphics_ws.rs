@@ -11,10 +11,10 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use std::{path::PathBuf, time::Duration};
+use std::{collections::VecDeque, path::PathBuf, time::Duration};
 use tokio::{
     sync::{watch, Mutex, Semaphore},
-    time::{interval_at, timeout, Instant},
+    time::{interval_at, timeout, timeout_at, Instant},
 };
 
 // Only one surface is active, even when an older socket is blocked on its peer.
@@ -123,6 +123,50 @@ impl Viewport {
     }
 }
 
+pub(super) const WINDOW_CAPABILITY: &str = "graphics-window";
+const WINDOW_PACKETS: usize = 4;
+// The entire wire window fits in the existing maximum size of one packet.
+const WINDOW_BYTES: usize = graphics::MAX_BROWSER_FRAME;
+
+struct PacketWindow {
+    limit: usize,
+    pending: VecDeque<(usize, Instant)>,
+    bytes: usize,
+}
+
+impl PacketWindow {
+    fn new(enabled: bool) -> Self {
+        Self {
+            limit: if enabled { WINDOW_PACKETS } else { 1 },
+            pending: VecDeque::new(),
+            bytes: 0,
+        }
+    }
+
+    fn fits(&self, bytes: usize) -> bool {
+        self.pending.len() < self.limit && bytes <= WINDOW_BYTES - self.bytes
+    }
+
+    fn sent(&mut self, bytes: usize) {
+        debug_assert!(self.fits(bytes));
+        self.pending.push_back((bytes, Instant::now() + IO_LIMIT));
+        self.bytes += bytes;
+    }
+
+    fn ack(&mut self) -> Result<()> {
+        let (bytes, _) = self
+            .pending
+            .pop_front()
+            .context("unexpected graphics ack")?;
+        self.bytes -= bytes;
+        Ok(())
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.pending.front().map(|&(_, deadline)| deadline)
+    }
+}
+
 const IO_LIMIT: Duration = Duration::from_secs(4);
 const PING_INTERVAL: Duration = Duration::from_secs(10);
 const PONG_TIMEOUT: Duration = Duration::from_secs(5);
@@ -224,6 +268,8 @@ enum Client {
         viewer_id: Option<String>,
         geometry: Geometry,
         asset_compression: Option<AssetCompression>,
+        #[serde(default)]
+        packet_window: bool,
     },
     #[serde(rename = "graphics-resize")]
     Resize { geometry: Geometry },
@@ -236,7 +282,7 @@ async fn run(
     app: &super::App,
     access: &crate::auth::Access,
 ) -> Result<Option<u16>> {
-    let (host_id, terminal_id, viewer, browser, compression) =
+    let (host_id, terminal_id, viewer, browser, compression, window) =
         match timeout(IO_LIMIT, ws.recv()).await? {
             Some(Ok(Message::Text(text))) => match serde_json::from_str::<Client>(&text)? {
                 Client::Attach {
@@ -245,12 +291,14 @@ async fn run(
                     viewer_id,
                     geometry,
                     asset_compression,
+                    packet_window,
                 } => (
                     host_id,
                     terminal_id,
                     viewer_id,
                     geometry.validate()?,
                     asset_compression,
+                    packet_window,
                 ),
                 _ => bail!("expected graphics attach"),
             },
@@ -294,7 +342,7 @@ async fn run(
         _ = superseded => Ok(Some(REPLACED)),
         result = async {
             let mut slot = app.graphics.active.lock().await;
-            serve(ws, &herdr, socket, target, (viewer, browser), compression, &mut slot, || {
+            serve(ws, &herdr, socket, target, (viewer, browser), (compression, window), &mut slot, || {
                 app.touch(access).map_err(|err| anyhow::anyhow!("app authorization: {err:?}"))
             }).await
         } => result.map(|()| None),
@@ -307,7 +355,7 @@ async fn serve(
     socket: PathBuf,
     target: SurfaceTarget,
     (viewer, browser): (Option<String>, Geometry),
-    compression: Option<AssetCompression>,
+    (compression, window): (Option<AssetCompression>, bool),
     previous: &mut Option<PreviousSurface>,
     touch: impl Fn() -> Result<()>,
 ) -> Result<()> {
@@ -350,6 +398,7 @@ async fn serve(
     let mut heartbeat = interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
     let mut pong_deadline = None;
     let mut nonce = 0u8;
+    let mut pending = PacketWindow::new(window);
     loop {
         // Never cancel a partial read just to service a WebSocket event or resize.
         {
@@ -367,6 +416,7 @@ async fn serve(
                         pong_deadline = Some(Instant::now() + PONG_TIMEOUT);
                     }
                     _ = wait_deadline(deadline) => bail!("graphics pong timed out"),
+                    _ = wait_deadline(pending.deadline()) => bail!("graphics ack timed out"),
                     msg = ws.recv() => {
                         let Some(msg) = msg.transpose()? else { return Ok(()); };
                         match msg {
@@ -377,6 +427,7 @@ async fn serve(
                                     viewport.request(geometry);
                                     viewport.apply(&mut writer, previous).await?;
                                 }
+                                Client::Ack if window => pending.ack()?,
                                 _ => bail!("unexpected graphics message"),
                             },
                             Message::Ping(_) => {},
@@ -411,12 +462,37 @@ async fn serve(
         viewport.observe(scene.grid, scene.pane);
         let mut resize = None;
         for payload in scene.packets {
-            timeout(IO_LIMIT, ws.send(Message::Binary(payload.into()))).await??;
-            // Keep the scene together even if a resize arrives between chunks.
-            let Some(next) = timeout(IO_LIMIT, ack(ws, &mut pong_deadline, nonce)).await?? else {
-                return Ok(());
-            };
-            resize = next.or(resize);
+            let size = payload.len();
+            if size > WINDOW_BYTES {
+                bail!("graphics packet exceeds the wire limit");
+            }
+            // ACKs release credit only. Never discard or replace an encoded scene:
+            // herdr may send a reference to an asset first delivered in that scene.
+            while !pending.fits(size) {
+                let deadline = pending.deadline().expect("full graphics window");
+                let Some(next) = timeout_at(deadline, ack(ws, &mut pong_deadline, nonce)).await??
+                else {
+                    return Ok(());
+                };
+                pending.ack()?;
+                resize = next.or(resize);
+            }
+            let deadline = pending
+                .deadline()
+                .unwrap_or_else(|| Instant::now() + IO_LIMIT);
+            timeout_at(deadline, ws.send(Message::Binary(payload.into()))).await??;
+            pending.sent(size);
+            if !window {
+                // Legacy clients must see exactly one packet at a time. As before,
+                // keep the scene together if a resize arrives between its chunks.
+                let deadline = pending.deadline().expect("sent graphics packet");
+                let Some(next) = timeout_at(deadline, ack(ws, &mut pong_deadline, nonce)).await??
+                else {
+                    return Ok(());
+                };
+                pending.ack()?;
+                resize = next.or(resize);
+            }
         }
         if let Some(geometry) = resize {
             touch()?;
@@ -484,6 +560,53 @@ mod tests {
         ));
         attach["assetCompression"] = json!("unknown");
         assert!(serde_json::from_value::<Client>(attach).is_err());
+    }
+
+    #[test]
+    fn window_requires_opt_in_and_legacy_answers_one_at_a_time() {
+        let mut attach = json!({"type":"graphics-attach", "terminalId":"t", "geometry":{
+            "cols":80, "rows":24, "cellWidth":10, "cellHeight":17
+        }});
+        let client = |attach| match serde_json::from_value(attach).unwrap() {
+            Client::Attach { packet_window, .. } => PacketWindow::new(packet_window),
+            _ => panic!("expected attach"),
+        };
+        let mut legacy = client(attach.clone());
+        assert!(legacy.ack().is_err());
+        legacy.sent(1);
+        assert!(!legacy.fits(1));
+        legacy.ack().unwrap();
+        assert!(legacy.fits(1));
+        attach["packetWindow"] = json!(true);
+        let mut window = client(attach);
+        for _ in 0..WINDOW_PACKETS {
+            assert!(window.fits(1));
+            window.sent(1);
+        }
+        assert!(!window.fits(1));
+        window.ack().unwrap();
+        assert!(window.fits(1));
+    }
+
+    #[test]
+    fn fifo_ack_returns_only_oldest_credit_and_new_socket_starts_empty() {
+        let mut original = PacketWindow::new(true);
+        original.sent(1);
+        let deadline = original.deadline();
+        original.sent(WINDOW_BYTES - 1);
+        assert_eq!(original.deadline(), deadline);
+        assert!(!original.fits(1));
+        original.ack().unwrap();
+        assert!(original.fits(1));
+        assert!(!original.fits(2));
+        original.ack().unwrap();
+        assert!(original.fits(WINDOW_BYTES));
+        assert_eq!(original.deadline(), None);
+        original.sent(WINDOW_BYTES);
+        let mut replacement = PacketWindow::new(true);
+        assert!(replacement.ack().is_err());
+        assert!(replacement.fits(WINDOW_BYTES));
+        assert!(!original.fits(1));
     }
 
     #[tokio::test]

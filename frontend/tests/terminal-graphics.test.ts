@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { deflateSync } from 'node:zlib';
-import { discardGraphicsAssets, graphicsCompression, graphicsZlibCapability, inflateGraphicsAsset, parseGraphicsFrame, pngMatches } from '../src/terminal-graphics.ts';
+import { discardGraphicsAssets, GraphicsInbox, graphicsCompression, graphicsPacketWindow, graphicsWindowCapability, graphicsZlibCapability, inflateGraphicsAsset, parseGraphicsFrame, pngMatches } from '../src/terminal-graphics.ts';
 import { WebSocketTransport } from '../src/web-transport.ts';
 
 type Asset = { id: string; width: number; height: number; format: number; byteLength: number;
@@ -91,4 +91,67 @@ test('graphics cache keeps visible images and evicts retained assets only under 
   assert.deepEqual(discardGraphicsAssets(cache, visible, retained, 16, 1, 1, 14), ['gone']);
   assert.deepEqual(discardGraphicsAssets(cache, visible, retained, 16, 6, 1, 14), ['gone', 'retained']);
   assert.deepEqual(discardGraphicsAssets(cache, visible, retained, 16, 20, 1, 14), ['gone', 'retained']);
+});
+
+
+test('graphics window opt-in is omitted for old gateways', () => {
+  const transport = new WebSocketTransport([graphicsZlibCapability]);
+  assert.equal(JSON.stringify({ packetWindow: graphicsPacketWindow(transport.supportsGraphicsWindow) }), '{}');
+  transport.updateCapabilities([graphicsWindowCapability]);
+  assert.equal(JSON.stringify({ packetWindow: graphicsPacketWindow(transport.supportsGraphicsWindow) }), '{"packetWindow":true}');
+  transport.updateCapabilities(undefined);
+  assert.equal(transport.supportsGraphicsWindow, false);
+});
+
+test('graphics applies and ACKs in wire order despite async decoding', async () => {
+  const inbox = new GraphicsInbox(true);
+  const events: string[] = [];
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const apply = async (bytes: ArrayBuffer) => {
+    const id = new DataView(bytes).getUint32(0);
+    if (id === 1) await blocked;
+    events.push(`apply ${id}`);
+  };
+  let finish!: () => void;
+  const done = new Promise<void>(resolve => { finish = resolve; });
+  const ack = () => { events.push('ack'); if (events.length === 8) finish(); };
+  for (let id = 1; id <= 4; id++) {
+    const bytes = new ArrayBuffer(4);
+    new DataView(bytes).setUint32(0, id);
+    inbox.offer(bytes, apply, ack, () => assert.fail('window rejected four packets'));
+  }
+  assert.deepEqual(events, []);
+  release();
+  await done;
+  assert.deepEqual(events, ['apply 1', 'ack', 'apply 2', 'ack', 'apply 3', 'ack', 'apply 4', 'ack']);
+});
+
+test('graphics reconnect drops queued packets and prevents stale ACK', async () => {
+  const old = new GraphicsInbox(true);
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  let applied = 0;
+  const apply = () => { applied++; return blocked; };
+  const unexpected = () => assert.fail('old socket ACKed or overflowed');
+  old.offer(new ArrayBuffer(4), apply, unexpected, unexpected);
+  old.offer(new ArrayBuffer(4), apply, unexpected, unexpected);
+  old.close();
+  release();
+  await blocked;
+  assert.equal(applied, 1);
+  const fresh = new GraphicsInbox(true);
+  await new Promise<void>(resolve => fresh.offer(new ArrayBuffer(4), async () => { applied++; }, resolve, unexpected));
+  assert.equal(applied, 2);
+});
+
+test('graphics inbox bounds active plus queued wire bytes and packet count', () => {
+  const blocked = () => new Promise<void>(() => {});
+  for (const [window, size, capacity] of [[false, 4, 1], [true, 4, 4], [true, 17 * 1024 * 1024, 1]] as const) {
+    const inbox = new GraphicsInbox(window);
+    const bytes = new ArrayBuffer(size);
+    let failures = 0;
+    for (let id = 0; id < capacity + 1; id++) inbox.offer(bytes, blocked, () => {}, () => { failures++; });
+    assert.equal(failures, 1);
+  }
 });

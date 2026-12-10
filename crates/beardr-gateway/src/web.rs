@@ -824,6 +824,7 @@ const CAPABILITIES: &[&str] = &[
     "pane-close",
     "pane-close-programs",
     crate::graphics::ZLIB_CAPABILITY,
+    graphics_ws::WINDOW_CAPABILITY,
 ];
 
 async fn session(

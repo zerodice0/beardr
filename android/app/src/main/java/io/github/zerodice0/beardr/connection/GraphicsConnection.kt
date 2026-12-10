@@ -2,10 +2,16 @@ package io.github.zerodice0.beardr.connection
 
 import io.github.zerodice0.beardr.GraphicsResult
 import kotlinx.coroutines.CancellationException
+import kotlin.coroutines.resume
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -16,6 +22,7 @@ import java.util.UUID
 internal const val GRAPHICS_IDLE = "pane에 연결하면 인라인 이미지를 표시합니다."
 internal const val GRAPHICS_DISABLED = "이 기능을 끈 동안 pi에서는 PI_IMAGE_PROTOCOL=none으로 이미지 전송을 끌 수 있습니다."
 private const val ZLIB_CAPABILITY = "graphics-zlib"
+internal const val GRAPHICS_WINDOW_CAPABILITY = "graphics-window"
 
 /** Shares the terminal's lifecycle, not its socket or flow control. State is owned by Main. */
 internal class GraphicsConnection(private val scope: CoroutineScope, private val clear: (Long) -> Unit,
@@ -30,6 +37,9 @@ internal class GraphicsConnection(private val scope: CoroutineScope, private val
     private var sent: GraphicsGeometry? = null
     private var socket: WebSocket? = null
     private var connecting: Job? = null
+    private var inbox: GraphicsInbox? = null
+    private var consuming: Job? = null
+    private val decodeLock = Mutex()
     private var resizing: Job? = null
     private var backoff = 250L
     private val retried = hashSetOf<String>()
@@ -100,6 +110,8 @@ internal class GraphicsConnection(private val scope: CoroutineScope, private val
         epoch++
         connecting?.cancel(); connecting = null
         resizing?.cancel(); resizing = null
+        inbox?.close(); inbox = null
+        consuming?.cancel(); consuming = null
         socket?.close(1000, null); socket = null
         sent = null
         if (clearRetryHistory) retried.clear()
@@ -139,6 +151,9 @@ internal class GraphicsConnection(private val scope: CoroutineScope, private val
         connecting = scope.launch {
             delay(wait)
             val zlib = selection.gateway.supports(ZLIB_CAPABILITY)
+            val window = selection.gateway.supports(GRAPHICS_WINDOW_CAPABILITY)
+            val incoming = GraphicsInbox(window)
+            inbox = incoming
             try {
                 socket = selection.gateway.graphics(object : WebSocketListener() {
                     override fun onOpen(webSocket: WebSocket, response: Response) { scope.launch {
@@ -148,34 +163,21 @@ internal class GraphicsConnection(private val scope: CoroutineScope, private val
                             .put("terminalId", selection.pane.terminal).put("viewerId", selection.viewer)
                             .put("geometry", grid.json())
                         if (zlib) attach.put("assetCompression", "zlib")
+                        if (window) attach.put("packetWindow", true)
                         if (webSocket.send(attach.toString())) sent = grid
                     } }
 
                     override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                        val frame = if (bytes.size <= GraphicsFrame.MAX_BYTES) {
-                            runCatching { GraphicsFrame.parse(bytes.toByteArray(), zlib) }.getOrNull()
-                        } else null
-                        scope.launch {
-                            if (ticket != epoch || socket !== webSocket) return@launch
-                            if (frame == null) { reopen(); return@launch }
-                            val live = frame.placements.mapTo(frame.retained.toMutableSet()) { it.id }
-                            retried.retainAll(live)
-                            render(ticket, frame) { result -> scope.launch consumption@{
-                                if (ticket != epoch || socket !== webSocket) return@consumption
-                                if (result == null) { reopen(); return@consumption }
-                                retried.removeAll(result.loaded)
-                                if (retried.addAll(result.retry)) { reopen(); return@consumption }
-                                backoff = 250L
-                                val requested = sent
-                                status(when {
-                                    !frame.visible -> "선택한 pane이 herdr에서 표시 중인 탭에 없어 이미지가 보이지 않습니다. 필요하면 herdr에서 해당 탭을 열어 주세요."
-                                    result.missing -> "메모리 한도 또는 이미지 형식 때문에 일부 이미지를 표시할 수 없습니다."
-                                    requested != null && (frame.scene.cols < requested.cols || frame.scene.rows < requested.rows) ->
-                                        "herdr의 pane 표시 영역을 벗어난 이미지는 잘릴 수 있습니다."
-                                    else -> ""
-                                })
-                                webSocket.send("""{"type":"graphics-ack"}""")
-                            } }
+                        when (incoming.offer(bytes)) {
+                            GraphicsInbox.Offer.START -> scope.launch {
+                                if (ticket != epoch || socket !== webSocket) return@launch
+                                consuming = scope.launch { consume(webSocket, ticket, incoming, zlib) }
+                            }
+                            GraphicsInbox.Offer.OVERFLOW -> {
+                                incoming.close()
+                                scope.launch { if (ticket == epoch && socket === webSocket) reopen() }
+                            }
+                            GraphicsInbox.Offer.QUEUED, GraphicsInbox.Offer.CLOSED -> Unit
                         }
                     }
 
@@ -193,6 +195,43 @@ internal class GraphicsConnection(private val scope: CoroutineScope, private val
             } catch (_: Exception) {
                 if (ticket == epoch) reopen()
             }
+        }
+    }
+
+    private suspend fun consume(webSocket: WebSocket, ticket: Long, incoming: GraphicsInbox, zlib: Boolean) {
+        while (ticket == epoch && socket === webSocket) {
+            val bytes = incoming.next() ?: return
+            // Decode only the head. A canceled parse finishes before a replacement
+            // socket can allocate its decoded frame.
+            val frame = decodeLock.withLock {
+                withContext(Dispatchers.Default) {
+                    runCatching { GraphicsFrame.parse(bytes.toByteArray(), zlib) }.getOrNull()
+                }
+            }
+            if (frame == null) { reopen(); return }
+            val live = frame.placements.mapTo(frame.retained.toMutableSet()) { it.id }
+            retried.retainAll(live)
+            // TerminalSurface has a single pending slot. Don't submit another
+            // scene until the GL thread has applied this one.
+            val result = suspendCancellableCoroutine<GraphicsResult?> { done ->
+                render(ticket, frame) { done.resume(it) }
+            }
+            if (ticket != epoch || socket !== webSocket) return
+            if (result == null) { reopen(); return }
+            retried.removeAll(result.loaded)
+            if (retried.addAll(result.retry)) { reopen(); return }
+            backoff = 250L
+            val requested = sent
+            status(when {
+                !frame.visible -> "선택한 pane이 herdr에서 표시 중인 탭에 없어 이미지가 보이지 않습니다. 필요하면 herdr에서 해당 탭을 열어 주세요."
+                result.missing -> "메모리 한도 또는 이미지 형식 때문에 일부 이미지를 표시할 수 없습니다."
+                requested != null && (frame.scene.cols < requested.cols || frame.scene.rows < requested.rows) ->
+                    "herdr의 pane 표시 영역을 벗어난 이미지는 잘릴 수 있습니다."
+                else -> ""
+            })
+            // Give the inbox credit before exposing it to the sender.
+            if (!incoming.consumed()) return
+            if (!webSocket.send("""{"type":"graphics-ack"}""")) { reopen(); return }
         }
     }
 }

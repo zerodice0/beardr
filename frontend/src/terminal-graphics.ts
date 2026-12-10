@@ -15,11 +15,65 @@ type Scene = { visible: boolean; cols: number; rows: number; cellWidth: number; 
 const frameBytes = 30 * 1024 * 1024;
 const cacheBytes = 64 * 1024 * 1024;
 const metadataBytes = 3 * 1024 * 1024;
+const maxWireBytes = 4 + frameBytes + metadataBytes;
 const frameAssets = 64;
 const limit = 4096;
 const maxCacheAssets = 256;
 
 export const graphicsZlibCapability = 'graphics-zlib';
+export const graphicsWindowCapability = 'graphics-window';
+
+export function graphicsPacketWindow(supported: boolean): true | undefined {
+  // Older gateways reject unrecognized fields in graphics-attach.
+  return supported ? true : undefined;
+}
+
+/** One consumer per socket; async PNG decoding/inflation must not reorder scenes. */
+export class GraphicsInbox {
+  private packets: ArrayBuffer[] = [];
+  private active = false;
+  private closed = false;
+  private bytes = 0;
+  private limit: number;
+
+  constructor(window: boolean) { this.limit = window ? 4 : 1; }
+
+  close() {
+    this.closed = true;
+    this.packets = [];
+    this.bytes = 0;
+  }
+
+  offer(data: unknown, apply: (data: ArrayBuffer) => Promise<void>, ack: () => void, fail: () => void) {
+    if (this.closed) return;
+    if (!(data instanceof ArrayBuffer) || data.byteLength < 4 || data.byteLength > maxWireBytes - this.bytes ||
+        this.packets.length + Number(this.active) >= this.limit) {
+      this.close();
+      fail();
+      return;
+    }
+    this.bytes += data.byteLength;
+    this.packets.push(data);
+    if (!this.active) void this.consume(apply, ack, fail);
+  }
+
+  private async consume(apply: (data: ArrayBuffer) => Promise<void>, ack: () => void, fail: () => void) {
+    this.active = true;
+    try {
+      while (!this.closed) {
+        const data = this.packets.shift();
+        if (!data) break;
+        await apply(data);
+        if (this.closed) break;
+        this.bytes -= data.byteLength;
+        ack();
+      }
+    } catch {
+      if (!this.closed) { this.close(); fail(); }
+    } finally { this.active = false; }
+  }
+}
+
 export const graphicsPreference = 'beardr.inline-images.v1';
 
 export function graphicsCompression(supported: boolean): 'zlib' | undefined {
@@ -45,7 +99,7 @@ export function pngMatches(asset: Asset, bytes: Uint8Array): boolean {
 }
 
 export function parseGraphicsFrame(data: unknown, compression?: 'zlib') {
-  if (!(data instanceof ArrayBuffer) || data.byteLength < 4 || data.byteLength > 4 + frameBytes + metadataBytes) {
+  if (!(data instanceof ArrayBuffer) || data.byteLength < 4 || data.byteLength > maxWireBytes) {
     throw new Error('graphics frame size');
   }
   const size = new DataView(data).getUint32(0, true);
@@ -159,7 +213,8 @@ async function pixels(asset: Asset, bytes: Uint8Array<ArrayBuffer>): Promise<Ima
 
 /** Supplies the pinned ghostty-web renderer with a pane's external graphics only. */
 export function connectTerminalGraphics(terminal: Terminal, pane: Pick<PaneInfo, 'host' | 'terminalId'>,
-  viewer: GraphicsViewer, status: (text: string) => void, supportsZlib: () => boolean): { stop(): void; refresh(): void } {
+  viewer: GraphicsViewer, status: (text: string) => void, supportsZlib: () => boolean,
+  supportsWindow: () => boolean): { stop(): void; refresh(): void } {
   const { host: { id: hostId }, terminalId } = pane;
   const buffer = terminal.wasmTerm;
   if (!buffer) return { stop() {}, refresh() {} };
@@ -203,6 +258,7 @@ export function connectTerminalGraphics(terminal: Terminal, pane: Pick<PaneInfo,
   const url = new URL('/api/graphics', location.href);
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
   let ws: WebSocket | undefined;
+  let inbox: GraphicsInbox | undefined;
   let stopped = false;
   let retry: ReturnType<typeof setTimeout> | undefined;
   let resize: ReturnType<typeof setTimeout> | undefined;
@@ -228,6 +284,8 @@ export function connectTerminalGraphics(terminal: Terminal, pane: Pick<PaneInfo,
     stopped = true;
     clearTimeout(retry);
     clearTimeout(resize);
+    inbox?.close();
+    inbox = undefined;
     ws?.close();
     ws = undefined;
     forgetScene();
@@ -251,6 +309,8 @@ export function connectTerminalGraphics(terminal: Terminal, pane: Pick<PaneInfo,
   function reconnect(socket: WebSocket, replaced = false) {
     if (stopped || ws !== socket) return;
     ws = undefined;
+    inbox?.close();
+    inbox = undefined;
     socket.close();
     forgetScene();
     if (replaced) {
@@ -272,69 +332,74 @@ export function connectTerminalGraphics(terminal: Terminal, pane: Pick<PaneInfo,
       const next = geometry();
       sentGeometry = JSON.stringify(next);
       assetCompression = graphicsCompression(supportsZlib());
-      socket.send(JSON.stringify({ type: 'graphics-attach', hostId, terminalId, viewerId: viewer.id, geometry: next, assetCompression }));
+      const packetWindow = graphicsPacketWindow(supportsWindow());
+      inbox = new GraphicsInbox(packetWindow === true);
+      socket.send(JSON.stringify({ type: 'graphics-attach', hostId, terminalId, viewerId: viewer.id, geometry: next,
+        assetCompression, packetWindow }));
     });
     socket.addEventListener('close', event => reconnect(socket, event.code === 4001));
-    socket.addEventListener('message', async ({ data }: MessageEvent<unknown>) => {
+    const apply = async (data: ArrayBuffer) => {
+      const { scene, images: incoming } = parseGraphicsFrame(data, assetCompression);
+      for (const entry of incoming.values()) {
+        if (entry.asset.decodedByteLength === undefined) continue;
+        entry.bytes = await inflateGraphicsAsset(entry.bytes, entry.asset.decodedByteLength);
+        if (stopped || ws !== socket) return;
+      }
+      const visible = new Set(scene.placements.map(p => p.id));
+      const retained = new Set(scene.retained);
+      const live = (id: string) => visible.has(id) || retained.has(id);
+      for (const set of [forgotten, rejected, retried]) for (const id of set) if (!live(id)) set.delete(id);
+      for (const id of scene.omitted) if (live(id)) forgotten.add(id);
+      const additions = [...incoming.values()]
+        .filter(({ asset }) => visible.has(asset.id) && !assets.has(asset.id) && !rejected.has(asset.id));
+      const cache = new Map([...assets].map(([id, entry]) => [id, rgbaSize(entry.image)]));
+      const cost = additions.reduce((total, { asset }) => total + rgbaSize(asset), 0);
+      for (const id of discardGraphicsAssets(cache, visible, retained, byteCount, cost, additions.length)) {
+        const entry = assets.get(id)!;
+        assets.delete(id);
+        images.delete(entry.id);
+        generations.delete(entry.id);
+        byteCount -= cache.get(id)!;
+        if (retained.has(id)) forgotten.add(id);
+      }
+      for (const { asset, bytes } of additions) {
+        const cost = rgbaSize(asset);
+        if (byteCount + cost > cacheBytes || assets.size >= maxCacheAssets) { forgotten.add(asset.id); continue; }
+        const image = await pixels(asset, bytes);
+        if (stopped || ws !== socket) return;
+        if (!image) { rejected.add(asset.id); continue; }
+        forgotten.delete(asset.id);
+        retried.delete(asset.id);
+        const id = ++nextId;
+        const generation = BigInt(id);
+        assets.set(asset.id, { image, id, generation });
+        generations.set(id, generation);
+        images.set(id, image);
+        byteCount += cost;
+      }
+      for (const id of incoming.keys()) if (retained.has(id) && !visible.has(id) && !assets.has(id)) forgotten.add(id);
+      cellWidth = scene.cellWidth || 1;
+      cellHeight = scene.cellHeight || 1;
+      placements = scene.visible ? scene.placements : [];
+      changed = true;
+      const missing = [...visible].filter(id => !assets.has(id) && !rejected.has(id) && forgotten.has(id));
+      const recoverable = missing.filter(id => !retried.has(id));
+      if (!scene.more && recoverable.length) {
+        for (const id of recoverable) retried.add(id);
+        reconnect(socket);
+        return;
+      }
+      delay = 250;
+      const requested = geometry();
+      status(!scene.visible ? '선택한 pane이 herdr에서 표시 중인 탭에 없어 이미지가 보이지 않습니다. 필요하면 herdr에서 해당 탭을 열어 주세요.' :
+        missing.length || [...visible].some(id => rejected.has(id)) ? '메모리 한도 또는 이미지 형식 때문에 일부 이미지를 표시할 수 없습니다.' :
+        scene.cols < requested.cols || scene.rows < requested.rows ? 'herdr의 pane 표시 영역을 벗어난 이미지는 잘릴 수 있습니다.' : '');
+    };
+    const ack = () => socket.send('{"type":"graphics-ack"}');
+    const fail = () => reconnect(socket);
+    socket.addEventListener('message', ({ data }: MessageEvent<unknown>) => {
       if (stopped || ws !== socket || typeof data === 'string') return;
-      try {
-        const { scene, images: incoming } = parseGraphicsFrame(data, assetCompression);
-        for (const entry of incoming.values()) {
-          if (entry.asset.decodedByteLength === undefined) continue;
-          entry.bytes = await inflateGraphicsAsset(entry.bytes, entry.asset.decodedByteLength);
-          if (stopped || ws !== socket) return;
-        }
-        const visible = new Set(scene.placements.map(p => p.id));
-        const retained = new Set(scene.retained);
-        const live = (id: string) => visible.has(id) || retained.has(id);
-        for (const set of [forgotten, rejected, retried]) for (const id of set) if (!live(id)) set.delete(id);
-        for (const id of scene.omitted) if (live(id)) forgotten.add(id);
-        const additions = [...incoming.values()]
-          .filter(({ asset }) => visible.has(asset.id) && !assets.has(asset.id) && !rejected.has(asset.id));
-        const cache = new Map([...assets].map(([id, entry]) => [id, rgbaSize(entry.image)]));
-        const cost = additions.reduce((total, { asset }) => total + rgbaSize(asset), 0);
-        for (const id of discardGraphicsAssets(cache, visible, retained, byteCount, cost, additions.length)) {
-          const entry = assets.get(id)!;
-          assets.delete(id);
-          images.delete(entry.id);
-          generations.delete(entry.id);
-          byteCount -= cache.get(id)!;
-          if (retained.has(id)) forgotten.add(id);
-        }
-        for (const { asset, bytes } of additions) {
-          const cost = rgbaSize(asset);
-          if (byteCount + cost > cacheBytes || assets.size >= maxCacheAssets) { forgotten.add(asset.id); continue; }
-          const image = await pixels(asset, bytes);
-          if (stopped || ws !== socket) return;
-          if (!image) { rejected.add(asset.id); continue; }
-          forgotten.delete(asset.id);
-          retried.delete(asset.id);
-          const id = ++nextId;
-          const generation = BigInt(id);
-          assets.set(asset.id, { image, id, generation });
-          generations.set(id, generation);
-          images.set(id, image);
-          byteCount += cost;
-        }
-        for (const id of incoming.keys()) if (retained.has(id) && !visible.has(id) && !assets.has(id)) forgotten.add(id);
-        cellWidth = scene.cellWidth || 1;
-        cellHeight = scene.cellHeight || 1;
-        placements = scene.visible ? scene.placements : [];
-        changed = true;
-        const missing = [...visible].filter(id => !assets.has(id) && !rejected.has(id) && forgotten.has(id));
-        const recoverable = missing.filter(id => !retried.has(id));
-        if (!scene.more && recoverable.length) {
-          for (const id of recoverable) retried.add(id);
-          reconnect(socket);
-          return;
-        }
-        delay = 250;
-        const requested = geometry();
-        status(!scene.visible ? '선택한 pane이 herdr에서 표시 중인 탭에 없어 이미지가 보이지 않습니다. 필요하면 herdr에서 해당 탭을 열어 주세요.' :
-          missing.length || [...visible].some(id => rejected.has(id)) ? '메모리 한도 또는 이미지 형식 때문에 일부 이미지를 표시할 수 없습니다.' :
-          scene.cols < requested.cols || scene.rows < requested.rows ? 'herdr의 pane 표시 영역을 벗어난 이미지는 잘릴 수 있습니다.' : '');
-        socket.send('{"type":"graphics-ack"}');
-      } catch { reconnect(socket); }
+      inbox?.offer(data, apply, ack, fail);
     });
   }
   status('인라인 이미지 연결 중');
