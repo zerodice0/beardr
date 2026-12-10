@@ -664,7 +664,7 @@ private fun ColumnScope.PanelList(scroll: ScrollState, reveal: Boolean, onReveal
         val target = row?.takeIf { it.isAttached } ?: return@LaunchedEffect
         try {
             val top = container.localPositionOf(target, Offset.Zero).y.roundToInt()
-            val offset = paneRevealOffset(scroll.value, scroll.maxValue, container.size.height, top, target.size.height)
+            val offset = paneRevealOffset(scroll.value, scroll.maxValue, top)
             if (offset != scroll.value) scroll.scrollTo(offset)
         } finally {
             // User input may cancel scrollTo, but the list still needs to be drawn.
