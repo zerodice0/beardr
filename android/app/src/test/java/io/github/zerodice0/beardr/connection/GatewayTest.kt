@@ -788,6 +788,59 @@ class GatewayTest {
     @Test fun rendererRecoveryWaitsForReleaseAndRepeatsTakeover() = checkRendererRecovery(true, "normal")
 
     @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun imeTargetResizeSendsImmediatelyAndCancelsPendingResize() = Fixture.run {
+        val dispatcher = StandardTestDispatcher()
+        val scheduler = dispatcher.scheduler
+        val frames = LinkedBlockingQueue<JSONObject>()
+        val sockets = LinkedBlockingQueue<WebSocket>()
+        server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) { sockets.add(webSocket) }
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                val frame = JSONObject(text)
+                if (frame.getString("type") != "scroll") frames.add(frame)
+            }
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
+        }))
+        fun frame(type: String) = checkNotNull(frames.poll(2, SECONDS)).also { assertEquals(type, it.getString("type")) }
+        fun assertSize(cols: Int, rows: Int) = frame("resize").let {
+            assertEquals(cols, it.getInt("cols"))
+            assertEquals(rows, it.getInt("rows"))
+        }
+        Dispatchers.setMain(dispatcher)
+        val connection = testTerminalConnection(mutableListOf())
+        try {
+            connection.select(gateway, Pane("local", "terminal", "test", "pane"), {}, null)
+            connection.setForeground(true)
+            connection.resize(80, 24)
+            connection.setRendererReady(true)
+            scheduler.runCurrent()
+            frame("attach")
+            val socket = checkNotNull(sockets.poll(2, SECONDS))
+            socket.send("""{"type":"snapshot","data":"","offset":0}""")
+            frame("pty-ack")
+            socket.send("""{"type":"input-ready"}""")
+            assertSize(80, 24)
+
+            connection.resize(80, 19)
+            scheduler.runCurrent()
+            scheduler.advanceTimeBy(100)
+            assertTrue(frames.isEmpty())
+            connection.resize(80, 12, imeTargetReady = true)
+            scheduler.runCurrent()
+            assertSize(80, 12)
+
+            connection.resize(80, 12, imeTargetReady = true)
+            scheduler.advanceTimeBy(150)
+            scheduler.runCurrent()
+            assertNull(frames.poll(100, TimeUnit.MILLISECONDS))
+        } finally {
+            connection.destroy()
+            scheduler.runCurrent()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test fun wheelImmediatelyInvalidatesMousePositionAndRejectsOlderOffsets() = Fixture.run {
         val dispatcher = StandardTestDispatcher()
         val frames = LinkedBlockingQueue<JSONObject>()
