@@ -1,6 +1,7 @@
 #[cfg(target_os = "android")]
 mod android_bridge;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod color_font;
 mod fonts;
 mod paint;
