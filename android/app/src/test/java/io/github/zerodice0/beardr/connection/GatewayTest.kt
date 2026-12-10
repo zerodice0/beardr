@@ -706,6 +706,28 @@ class GatewayTest {
         }
     }
 
+    @Test fun takeoverDropsPendingAndQueuedInputsAndRestartsSequenceForTheReplacement() = Fixture.run {
+        withPipeline(2) { session, socket, frames, endings ->
+            session.keys("a"); session.keys("b"); session.keys("c")
+            assertEquals(1L, frames.poll(2, SECONDS)!!.getLong("id"))
+            assertEquals(2L, frames.poll(2, SECONDS)!!.getLong("id"))
+            assertTrue(socket.send("""{"type":"pty-exit","reason":"takeover"}"""))
+            assertEquals("WS_TAKEOVER", endings.poll(2, SECONDS)?.first)
+            assertTrue(session.isClosed())
+            session.keys("ignored")
+            assertNull(frames.poll(100, TimeUnit.MILLISECONDS))
+        }
+        withPipeline(2) { replacement, socket, frames, endings ->
+            replacement.keys("d")
+            val input = frames.poll(2, SECONDS)!!
+            assertEquals(1L, input.getLong("id"))
+            assertEquals("d", input.getJSONArray("keys").getString(0))
+            assertTrue(socket.send("""{"type":"input-accepted","id":1}"""))
+            assertNull(frames.poll(100, TimeUnit.MILLISECONDS))
+            assertTrue(endings.isEmpty())
+        }
+    }
+
     @Test fun pipelineValidatesInputWindow() = Fixture.run {
         for (window in listOf(null, 1, 9, 3.5, "3")) {
             withPipeline(window, expectReady = false) { session, _, frames, endings ->

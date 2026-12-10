@@ -2040,6 +2040,34 @@ async fn input_pipeline_continues_after_input_errors_but_discards_on_disconnect(
     );
     rpc_reply(conn, json!({"result":{}})).await;
     assert_eq!(input_response(&mut legacy).await, reply(90));
+    write(&mut legacy, json!({"type":"detach"})).await;
+    assert_eq!(input_response(&mut legacy).await["reason"], "normal");
+    assert!(seen.try_recv().is_err());
+
+    let mut browser = open(true).await;
+    write(&mut browser, raw(1, "pane vanishes during the active RPC")).await;
+    let (_, blocked) = timeout(Duration::from_secs(2), seen.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    write(&mut browser, raw(2, "must not run after pane removal")).await;
+    // A move lookup can still find a stale pane ID. The second explicit
+    // rejection makes the error terminal and must discard the queued tail.
+    rpc_reply(blocked, json!({"error":{"code":"pane_not_found"}})).await;
+    let (retry, conn) = timeout(Duration::from_secs(2), seen.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        retry["params"]["text"],
+        "pane vanishes during the active RPC"
+    );
+    rpc_reply(conn, json!({"error":{"code":"pane_not_found"}})).await;
+    assert_eq!(
+        input_response(&mut browser).await,
+        json!({"type":"error","id":1,"code":"pane_not_found","discardAfter":true})
+    );
+    assert_eq!(input_response(&mut browser).await["reason"], "normal");
     assert!(seen.try_recv().is_err());
     web.abort();
     fake.abort();

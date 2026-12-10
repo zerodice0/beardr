@@ -154,9 +154,11 @@ for (const code of ['machine_auth_required', 'input_failed']) test(`an ordered t
   socket.receive({ ...ready, inputWindow: 2 });
   const codeIs = (code: string) => (error: unknown) => error instanceof GatewayError && error.code === code;
   const first = assert.rejects(stream.sendKeys(['a']), codeIs(code));
-  const tail = assert.rejects(stream.sendKeys(['b']), codeIs('input_discarded'));
+  const sentTail = assert.rejects(stream.sendKeys(['b']), codeIs('input_discarded'));
+  const queuedTail = assert.rejects(stream.sendKeys(['c']), codeIs('input_discarded'));
   socket.receive({ type: 'error', id: 1, code, discardAfter: true });
-  await Promise.all([first, tail]);
+  await Promise.all([first, sentTail, queuedTail]);
+  assert.deepEqual(socket.sent.slice(2).map(frame => frame.id), [1, 2]);
   const end = await stream.ended;
   assert.equal(end.kind, 'error');
   if (end.kind === 'error') assert.ok(codeIs(code)(end.error));
@@ -314,6 +316,33 @@ test('takeover rejects outstanding input; reconnect has its own replay offset an
   assert.deepEqual(await second.stream.ended, { kind: 'flow-control', code: 4008 });
   assert.deepEqual((await reader.next()).value, { data: Uint8Array.of(100), offset: 4 });
   assert.equal((await reader.next()).done, true);
+});
+
+test('pipelined takeover keeps sent outcomes unknown and drops the unsent tail', async () => {
+  const old = attach('attach', undefined, true, true);
+  old.socket.open();
+  old.socket.receive(snapshot);
+  old.socket.receive({ ...ready, inputWindow: 2 });
+  const codeIs = (code: string) => (error: unknown) => error instanceof GatewayError && error.code === code;
+  const first = old.stream.sendKeys(['a']);
+  const second = assert.rejects(old.stream.sendKeys(['b']), codeIs('input_result_unknown'));
+  const unsent = assert.rejects(old.stream.sendKeys(['c']), codeIs('input_discarded'));
+  // Only acknowledge after the takeover terminal event has made the queue unusable.
+  old.socket.receive({ type: 'pty-exit', reason: 'takeover' });
+  old.socket.receive({ type: 'input-accepted', id: 1 });
+  await Promise.all([assert.rejects(first, codeIs('input_result_unknown')), second, unsent]);
+  assert.deepEqual(await old.stream.ended, { kind: 'takeover' });
+  assert.deepEqual(old.socket.sent.slice(2).map(frame => frame.id), [1, 2]);
+
+  const fresh = attach('take-over', undefined, true, true);
+  fresh.socket.open();
+  fresh.socket.receive(snapshot);
+  fresh.socket.receive({ ...ready, inputWindow: 2 });
+  const write = fresh.stream.sendKeys(['d']);
+  assert.deepEqual(fresh.socket.sent.slice(2), [{ type: 'send-keys', id: 1, keys: ['d'] }]);
+  fresh.socket.receive({ type: 'input-accepted', id: 1 });
+  await write;
+  fresh.stream.close();
 });
 
 test('PTY exit code, attach busy and invalid offsets are distinguished', async () => {
