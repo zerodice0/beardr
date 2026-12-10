@@ -1,9 +1,18 @@
-const VIEWPORT_SETTLE_MS = 150;
-
 export function bindTerminalViewport(workbench: HTMLElement, fit: () => void) {
   const viewport = window.visualViewport;
   let height: number | undefined;
-  let timer: number | undefined;
+  let frame: number | undefined;
+
+  function scheduleFit() {
+    if (frame !== undefined) window.cancelAnimationFrame(frame);
+    // Wait for one complete frame without another viewport height change.
+    frame = window.requestAnimationFrame(() => {
+      frame = window.requestAnimationFrame(() => {
+        frame = undefined;
+        fit();
+      });
+    });
+  }
 
   function sync() {
     // The body keeps its CSS viewport height even while the workbench is inset.
@@ -19,11 +28,7 @@ export function bindTerminalViewport(workbench: HTMLElement, fit: () => void) {
 
     const nextHeight = inset ? visibleHeight : layoutHeight;
     if (height !== undefined && height !== nextHeight) {
-      window.clearTimeout(timer);
-      timer = window.setTimeout(() => {
-        timer = undefined;
-        fit();
-      }, VIEWPORT_SETTLE_MS);
+      scheduleFit();
     }
     height = nextHeight;
   }
@@ -35,6 +40,6 @@ export function bindTerminalViewport(workbench: HTMLElement, fit: () => void) {
   return () => {
     // ResizeObserver can run before a browser delivers the viewport event.
     sync();
-    return timer !== undefined;
+    return frame !== undefined;
   };
 }

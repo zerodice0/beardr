@@ -27,6 +27,7 @@ internal class TerminalScreen(private val activity: Activity, private val record
         private set
     private var open = false
     private var paused = true
+    var imeResizeTargetReady = false
     // A new token for each attach attempt, even when the pane has not changed.
     class AttachAttempt(val pane: Pane)
     var attachAttempt by mutableStateOf<AttachAttempt?>(null)
@@ -102,7 +103,7 @@ internal class TerminalScreen(private val activity: Activity, private val record
                 val density = activity.resources.displayMetrics.density
                 connection.graphicsResize(GraphicsGeometry(result[0], result[1],
                     (result[2] / density).roundToInt().coerceIn(1, 256), (result[3] / density).roundToInt().coerceIn(1, 256)))
-                connection.resize(result[0], result[1])
+                connection.resize(result[0], result[1], imeResizeTargetReady)
             }, { input.cursorChanged() }, { event ->
                 record(event)
                 if (event == "NATIVE_RENDER_ERROR") {
