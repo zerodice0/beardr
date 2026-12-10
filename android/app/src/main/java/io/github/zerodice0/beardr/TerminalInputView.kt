@@ -28,8 +28,6 @@ import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
-internal data class TerminalImeViewport(val visibleInset: Int = 0, val targetInset: Int = 0, val early: Boolean = false)
-
 /** Mirrors only the editable input suffix. Preedit stays on the phone until committed. */
 internal class TerminalInputView(context: Context, private val surface: TerminalSurface, private val onText: (String) -> Unit,
     private val onKeys: (String) -> Unit, private val onScroll: (Int, Int, Int) -> Unit,
@@ -104,12 +102,10 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
         }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val visibleHeight = MeasureSpec.getSize(heightMeasureSpec)
+        val viewport = imeViewport.measure(MeasureSpec.getSize(widthMeasureSpec), MeasureSpec.getSize(heightMeasureSpec))
         // The parent clips the extra backing pixels; the key bar stays in the normal layout.
-        val fullHeight = visibleHeight + imeViewport.visibleInset
-        val gridHeight = (fullHeight - imeViewport.targetInset).coerceAtLeast(1)
-        surface.layoutParams.height = fullHeight
-        surface.setViewport(MeasureSpec.getSize(widthMeasureSpec), fullHeight, gridHeight, imeViewport.early)
+        surface.layoutParams.height = viewport.height
+        surface.setViewport(viewport)
         super.onMeasure(widthMeasureSpec, heightMeasureSpec)
     }
 
