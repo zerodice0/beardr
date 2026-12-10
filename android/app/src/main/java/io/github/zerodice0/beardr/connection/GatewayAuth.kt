@@ -27,7 +27,62 @@ internal interface GatewayAuth {
     fun pair(input: PairingInput, send: (Request) -> Response): Boolean
     fun checkSession(body: JSONObject)
     fun execute(request: Request, send: (Request) -> Response, proceed: (Request) -> Response): Response
+    fun beginPaneChallenge(): PaneChallenge? = null
+    fun fetchPaneChallenge(ticket: PaneChallenge, send: (Request) -> Response) = Unit
+    fun selectPaneChallenge(): PaneChallenge? = null
+    fun discardPaneChallenge(ticket: PaneChallenge? = null) = Unit
 }
+
+// Opaque permission for a single pane selection. The nonce never leaves GatewayAuth in this ticket.
+internal class PaneChallenge {
+    val marker = Any()
+    private var cancelled = false
+    private var cancelCall: (() -> Unit)? = null
+
+    @Synchronized fun bind(cancel: () -> Unit): Boolean {
+        if (cancelled) return false
+        cancelCall = cancel
+        return true
+    }
+
+    @Synchronized fun unbind() { cancelCall = null }
+
+    @Synchronized fun cancel() {
+        cancelled = true
+        cancelCall?.invoke()
+        cancelCall = null
+    }
+
+    companion object { const val MAX_AGE_MS = 45_000L }
+}
+
+// A discarded challenge may still occupy a server slot. Hold only an opaque marker and a
+// deadline across Gateway replacements, never the nonce, the credential or the HTTP call.
+internal class PaneChallengeBudget {
+    private class Hold(val marker: Any, var until: Long?)
+    private val hosts = mutableMapOf<HostIdentity, Hold>()
+
+    @Synchronized fun available(host: HostIdentity, now: Long): Boolean {
+        hosts.values.removeAll { it.until?.let { deadline -> now >= deadline } == true }
+        return host !in hosts
+    }
+
+    @Synchronized fun sending(host: HostIdentity, marker: Any, now: Long): Boolean {
+        if (!available(host, now) && hosts[host]?.marker !== marker) return false
+        hosts[host] = Hold(marker, null)
+        return true
+    }
+
+    @Synchronized fun sent(host: HostIdentity, marker: Any, now: Long) {
+        hosts[host]?.takeIf { it.marker === marker }?.until = now + 70_000L
+    }
+
+    @Synchronized fun used(host: HostIdentity, marker: Any) {
+        if (hosts[host]?.marker === marker) hosts.remove(host)
+    }
+}
+
+private val paneChallengeBudget = PaneChallengeBudget()
 
 internal class SignedRequestBody(private val bytes: ByteString, private val type: String?) : RequestBody() {
     override fun contentType() = type?.toMediaType()
@@ -59,18 +114,86 @@ internal class SignedGatewayAuth(
     private val wallSeconds: () -> Long = { System.currentTimeMillis() / 1000 },
     private val random: SecureRandom = SecureRandom(),
     private val previousHost: HostIdentity? = null,
+    private val challengeBudget: PaneChallengeBudget = paneChallengeBudget,
 ) : GatewayAuth {
     init { require(previousHost == null || (host.fingerprint != null && host.fingerprint == previousHost.fingerprint)) }
     private class Identity(val hostId: String, val signer: DeviceSigner, val spki: String, val keyId: String)
     private class Registration(val identity: Identity, val credential: StoredCredential.App)
     private data class Nonce(val value: String, val start: Long)
     private data class Time(val seconds: Long, val received: Long, val sent: Long)
+    private class Prefetch(val ticket: PaneChallenge, val registration: Registration, val start: Long) {
+        var fetching = false
+        var nonce: String? = null
+        var selected = false
+    }
 
     private val base = host.origin.toHttpUrl()
     private val lock = Any()
     private val nonces = ArrayDeque<Nonce>()
     private var correction: Time? = null
     private var registration: Registration? = null
+    private var prefetch: Prefetch? = null
+
+    override fun beginPaneChallenge(): PaneChallenge? = synchronized(lock) {
+        val current = registration ?: return@synchronized null
+        val now = elapsed()
+        if (prefetch != null || !challengeBudget.available(host, now)) return@synchronized null
+        PaneChallenge().also { prefetch = Prefetch(it, current, now) }
+    }
+
+    override fun fetchPaneChallenge(ticket: PaneChallenge, send: (Request) -> Response) {
+        val pending = synchronized(lock) {
+            activePrefetch(ticket)?.takeUnless { it.fetching }?.also { it.fetching = true }
+        } ?: return
+        val value = try {
+            challenge(pending.registration.identity, pending.registration.credential.token, { request ->
+                synchronized(lock) {
+                    if (activePrefetch(ticket) !== pending || !challengeBudget.sending(host, ticket.marker, elapsed())) {
+                        throw IOException("Pane challenge was discarded")
+                    }
+                }
+                val response = try { send(request) } finally { challengeBudget.sent(host, ticket.marker, elapsed()) }
+                if (!verifiedTls(response)) {
+                    response.close()
+                    throw IOException("Unverified pane challenge")
+                }
+                response
+            }, pushRequest = false)
+        } catch (_: Exception) {
+            discardPaneChallenge(ticket)
+            return
+        }
+        synchronized(lock) {
+            if (activePrefetch(ticket) === pending) pending.nonce = value
+        }
+    }
+
+    override fun selectPaneChallenge(): PaneChallenge? = synchronized(lock) {
+        val pending = prefetch ?: return@synchronized null
+        if (activePrefetch(pending.ticket) == null || pending.selected || pending.nonce == null) {
+            discardPaneChallenge(pending.ticket)
+            return@synchronized null
+        }
+        pending.selected = true
+        pending.ticket
+    }
+
+    override fun discardPaneChallenge(ticket: PaneChallenge?) = synchronized(lock) {
+        if (ticket == null || prefetch?.ticket === ticket) {
+            prefetch?.ticket?.cancel()
+            prefetch = null
+        }
+    }
+
+    private fun activePrefetch(ticket: PaneChallenge): Prefetch? = prefetch?.takeIf {
+        it.ticket === ticket && it.registration === registration && elapsed() - it.start in 0 until PaneChallenge.MAX_AGE_MS
+    }
+
+    private fun takePaneChallenge(ticket: PaneChallenge, current: Registration): String? = synchronized(lock) {
+        activePrefetch(ticket)?.takeIf { it.selected && it.registration === current }?.run {
+            nonce.also { nonce = null }
+        }
+    }
 
     override fun restore() = synchronized(lock) {
         if (registration != null) return@synchronized
@@ -96,6 +219,7 @@ internal class SignedGatewayAuth(
 
     override fun pair(input: PairingInput, send: (Request) -> Response): Boolean {
         check(input.host == host && previousHost == null)
+        discardPaneChallenge()
         val field = when (input.kind) {
             PairingKind.CODE -> "code"
             PairingKind.WEB_QR -> { check(host.fingerprint == null); "secret" }
@@ -128,7 +252,11 @@ internal class SignedGatewayAuth(
                 val credential = StoredCredential.App(identity.hostId, deviceId, identity.keyId, token)
                 storage(afterPair = true) { store.save(host, credential) }
                 saved = true
-                synchronized(lock) { registration = Registration(identity, credential); nonces.clear() }
+                synchronized(lock) {
+                    discardPaneChallenge()
+                    registration = Registration(identity, credential)
+                    nonces.clear()
+                }
             }
         } finally {
             if (!saved) runCatching { identity.signer.delete() }
@@ -159,21 +287,33 @@ internal class SignedGatewayAuth(
     override fun execute(request: Request, send: (Request) -> Response, proceed: (Request) -> Response): Response {
         checkOrigin(request)
         val current = synchronized(lock) { registration } ?: throw GatewayFailure("unauthenticated", REPAIR_GUIDANCE)
-        val socket = request.url.encodedPath in setOf("/api/ws", "/api/graphics")
-        return withNonce(current.identity, current.credential.token, request, send, fresh = socket, proceed = proceed)
+        val path = request.url.encodedPath
+        val ticket = request.tag(PaneChallenge::class.java)?.takeIf { request.method == "GET" && path == "/api/ws" }
+        val socket = path in setOf("/api/ws", "/api/graphics")
+        return try {
+            withNonce(current.identity, current.credential.token, request, send, fresh = socket, proceed = proceed,
+                prefetched = ticket?.let { takePaneChallenge(it, current) }, ticket = ticket)
+        } finally {
+            if (ticket != null) discardPaneChallenge(ticket)
+        }
     }
 
     private fun withNonce(
         identity: Identity, token: String?, request: Request, send: (Request) -> Response, fresh: Boolean,
-        proceed: (Request) -> Response,
+        prefetched: String? = null, ticket: PaneChallenge? = null, proceed: (Request) -> Response,
     ): Response {
         for (attempt in 0..1) {
-            val nonce = (if (!fresh && attempt == 0) takeNonce() else null)
+            val prepared = if (attempt == 0 && prefetched != null && ticket != null &&
+                synchronized(lock) { activePrefetch(ticket) != null }) {
+                // Keep the WebSocket signature at request time, and recheck the lease after Keystore returns.
+                sign(request, identity, token, prefetched).takeIf { synchronized(lock) { activePrefetch(ticket) != null } }
+            } else null
+            val nonce = if (prepared != null) null else (if (!fresh && attempt == 0) takeNonce() else null)
                 ?: challenge(identity, token, send, pushRequest = request.url.encodedPath == AppSignature.PUSH)
             val start = elapsed()
-            val signed = sign(request, identity, token, nonce)
-            val response = proceed(signed)
+            val response = proceed(prepared ?: sign(request, identity, token, checkNotNull(nonce)))
             try {
+                if (prepared != null && response.code == 101 && ticket != null) challengeBudget.used(host, ticket.marker)
                 if (attempt == 0 && recover(response, start, allowNonce = true)) {
                     response.close()
                     continue

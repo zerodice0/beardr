@@ -3,8 +3,10 @@ package io.github.zerodice0.beardr.connection
 import java.util.Base64
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import io.github.zerodice0.beardr.diagnostics.Diagnostic
@@ -123,11 +125,15 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                     }) { signed ->
                         if (closed.get()) throw IOException("Gateway closed")
                         chain.proceed(signed)
-                    }
+                    }.also { if (it.code >= 400) discardPaneChallenge() }
                 }
             } catch (error: IOException) {
+                if (request.tag(PaneChallenge::class.java) == null || request.url.encodedPath != AppSignature.CHALLENGE) {
+                    discardPaneChallenge()
+                }
                 throw error
             } catch (_: Exception) {
+                discardPaneChallenge()
                 // OkHttp rethrows non-I/O interceptor failures on its dispatcher. Do not include request data in the error.
                 throw GatewayFailure("invalid_app_request", "앱 인증 요청을 준비하지 못했습니다. 앱과 게이트웨이 버전을 확인하세요.")
             }
@@ -358,14 +364,42 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
         }
     }
 
+    internal fun prefetchPaneChallenge() {
+        if (closed.get()) return
+        val ticket = auth.beginPaneChallenge() ?: return
+        cleanup.schedule({ auth.discardPaneChallenge(ticket) }, PaneChallenge.MAX_AGE_MS, TimeUnit.MILLISECONDS)
+        prefetchWorkers.launch {
+            try {
+                auth.fetchPaneChallenge(ticket) { signed ->
+                    val call = http.newCall(signed.newBuilder().tag(PaneChallenge::class.java, ticket).build())
+                    if (closed.get() || !ticket.bind { cleanup.execute { call.cancel() } }) {
+                        throw IOException("Pane challenge was discarded")
+                    }
+                    call.execute()
+                }
+            } finally {
+                ticket.unbind()
+            }
+        }
+    }
+
+    internal fun selectPaneChallenge(): PaneChallenge? = auth.selectPaneChallenge()
+
+    internal fun discardPaneChallenge(ticket: PaneChallenge? = null) = auth.discardPaneChallenge(ticket)
+
     // OkHttp 4.12 WebSockets bypass SignedWrite's event hook and the HTTP network interceptor.
     // The gateway does not send Retry-After: 0 on 503. If a proxy adds it, OkHttp may resend the
     // upgrade once, but the gateway accepts its nonce at most once. Recheck this on OkHttp upgrades.
     suspend fun attach(pane: Pane, cols: Int, rows: Int, callbacks: Session.Callbacks,
-        takeOver: Boolean = false, focus: Boolean = true): Session {
+        takeOver: Boolean = false, focus: Boolean = true): Session = attach(pane, cols, rows, callbacks, takeOver, focus, null)
+
+    internal fun attach(pane: Pane, cols: Int, rows: Int, callbacks: Session.Callbacks,
+        takeOver: Boolean, focus: Boolean, ticket: PaneChallenge?): Session {
         check(!closed.get())
         return Session(pane, cols, rows, callbacks, takeOver, host.fingerprint != null, focus, supports("attach-focus"))
-            .also { it.start(http, builder("/api/ws").authenticated()) }
+            .also {
+                it.start(http, builder("/api/ws").tag(PaneChallenge::class.java, ticket).authenticated())
+            }
     }
 
     internal fun graphicsHandshakeFailure(error: Throwable, response: Response?): GatewayFailure =
@@ -475,6 +509,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
+        discardPaneChallenge()
         // TLS socket shutdown can send a close notification; never do it on the UI thread.
         cleanup.execute { http.dispatcher.cancelAll(); http.connectionPool.evictAll() }
     }
@@ -482,6 +517,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
     companion object {
         internal const val VIDEO_CAPABILITY = "video-attach"
         private val cleanup = Executors.newSingleThreadScheduledExecutor()
+        private val prefetchWorkers = CoroutineScope(Dispatchers.IO)
     }
 
     class Session(private val pane: Pane, private var cols: Int, private var rows: Int,

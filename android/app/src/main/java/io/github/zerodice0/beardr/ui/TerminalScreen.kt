@@ -13,6 +13,7 @@ import io.github.zerodice0.beardr.connection.Gateway
 import io.github.zerodice0.beardr.connection.GraphicsFrame
 import io.github.zerodice0.beardr.connection.GraphicsGeometry
 import kotlin.math.roundToInt
+import io.github.zerodice0.beardr.connection.PaneChallenge
 import io.github.zerodice0.beardr.connection.Pane
 import io.github.zerodice0.beardr.connection.TerminalConnection
 
@@ -91,7 +92,8 @@ internal class TerminalScreen(private val activity: Activity, private val record
         }
     })
 
-    fun open(gateway: Gateway, pane: Pane, viewed: () -> Unit, initialFailure: ((String, String) -> Unit)?, focus: Boolean) {
+    fun open(gateway: Gateway, pane: Pane, viewed: () -> Unit, initialFailure: ((String, String) -> Unit)?,
+        focus: Boolean, ticket: PaneChallenge? = null) {
         if (!::input.isInitialized) {
             surface = TerminalSurface(activity, { result, font ->
                 input.cellSize = result.copyOfRange(2, 4)
@@ -121,7 +123,7 @@ internal class TerminalScreen(private val activity: Activity, private val record
         input.cancelMouseDrag()
         open = true
         status = TerminalStatus("ws_connecting", "연결 중", false)
-        connection.select(gateway, pane, viewed, initialFailure, focus)
+        connection.select(gateway, pane, viewed, initialFailure, focus, ticket)
         // The next AndroidView layout reports the grid before any first attach.
         if (input.isAttachedToWindow) connection.start()
     }
