@@ -25,7 +25,7 @@ class TerminalInputViewTest {
             scenario.onActivity { activity ->
                 val context = activity.createConfigurationContext(Configuration().apply { densityDpi = 320 })
                 val snapshot = "\u001b[?25h\u001b[2 q\u001b[2;3H".encodeToByteArray()
-                surface = TerminalSurface(context, onSize = { grid, _ ->
+                surface = TerminalSurface(context, onSize = { grid, _, _ ->
                     input.cellSize = grid.copyOfRange(2, 4)
                     cols = grid[0]
                     rows = grid[1]

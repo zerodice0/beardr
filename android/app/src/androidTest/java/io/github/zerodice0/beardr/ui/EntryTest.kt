@@ -1,10 +1,14 @@
 package io.github.zerodice0.beardr.ui
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertWidthIsAtLeast
@@ -139,6 +143,45 @@ class EntryTest {
         target.assertIsDisplayed().performClick()
         target.assertDoesNotExist()
         ui.runOnIdle { assertEquals(listOf(other), selected) }
+    }
+
+    @Test fun drawerShowsTheCurrentTreeRowEachTimeItOpens() {
+        val panes = List(16) { Pane("local", "t$it", "Pane $it", "p$it", workspace = "Main") }
+        val merged = Pane("remote", "t0", "Remote shell", "p0", workspace = "Remote workspace")
+        val selected = mutableStateOf(panes[14])
+        val open = mutableStateOf(true)
+        ui.setContent {
+            BeardrTheme {
+                Box(Modifier.height(320.dp)) {
+                    if (open.value) Panel(280.dp, selected.value, panes.take(8), panes + merged, {}, {}, null,
+                        close = { open.value = false })
+                }
+            }
+        }
+        ui.onNodeWithText("Pane 14").assertIsDisplayed()
+        ui.onNodeWithText("최근 pane").assertIsNotDisplayed()
+        ui.onNodeWithContentDescription("pane 목록 닫기").performClick()
+        ui.onNodeWithText("Pane 14").assertDoesNotExist()
+        ui.runOnIdle { selected.value = merged; open.value = true }
+        ui.onNodeWithText("Remote workspace").assertIsDisplayed()
+        ui.onNodeWithText("최근 pane").assertIsNotDisplayed()
+        ui.onNodeWithContentDescription("pane 목록 닫기").performClick()
+        ui.onNodeWithText("Remote workspace").assertDoesNotExist()
+        ui.runOnIdle { selected.value = merged.copy(terminal = "missing"); open.value = true }
+        ui.onNodeWithText("최근 pane").assertIsDisplayed()
+    }
+
+    @Test fun railDoesNotScrollToTheCurrentPaneOnEntry() {
+        val panes = List(16) { Pane("local", "t$it", "Pane $it", "p$it", workspace = "Main") }
+        ui.setContent {
+            BeardrTheme {
+                Box(Modifier.height(320.dp)) {
+                    Panel(280.dp, panes.last(), panes.take(8), panes, {}, {}, null)
+                }
+            }
+        }
+        ui.onNodeWithText("최근 pane").assertIsDisplayed()
+        ui.onNodeWithText("Pane 15").assertIsNotDisplayed()
     }
 
     @Test fun settingsShowsTheCurrentHostAndOffersManagementActions() {
