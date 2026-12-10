@@ -1774,7 +1774,7 @@ async fn fake_herdr_input(
 }
 
 #[tokio::test]
-async fn input_pipeline_orders_commands_and_discards_the_tail_on_failure_or_detach() {
+async fn input_pipeline_continues_after_input_errors_but_discards_on_disconnect() {
     use std::os::unix::fs::PermissionsExt;
     use tokio::io::{AsyncBufReadExt, BufReader};
     let dir = tempfile::tempdir().unwrap();
@@ -1859,7 +1859,18 @@ async fn input_pipeline_orders_commands_and_discards_the_tail_on_failure_or_deta
         json!({"type":"send-keys","id":2,"keys":["ctrl+c","alt+x"]}),
     )
     .await;
-    write(&mut browser, raw(3, "폐기")).await;
+    write(&mut browser, raw(3, "뒤 입력")).await;
+    let paste = format!("\x1b[200~{}\x1b[201~", "x".repeat(32 * 1024 + 1));
+    write(&mut browser, raw(4, paste.as_str())).await;
+    write(&mut browser, json!({"type":"send-keys","id":5,"keys":[]})).await;
+    write(
+        &mut browser,
+        json!({"type":"scroll","id":6,"scroll":{
+            "action":"wheel","steps":0,"column":0,"row":0,"modifiers":0
+        }}),
+    )
+    .await;
+    write(&mut browser, raw(7, "마지막 입력")).await;
     let (first, conn) = timeout(Duration::from_secs(2), seen.recv())
         .await
         .unwrap()
@@ -1878,8 +1889,63 @@ async fn input_pipeline_orders_commands_and_discards_the_tail_on_failure_or_deta
     rpc_reply(conn, json!({"error":{"code":"pane_send_failed"}})).await;
     assert_eq!(
         input_response(&mut browser).await,
-        json!({"type":"error","id":2,"code":"pane_send_failed","discardAfter":true})
+        json!({"type":"error","id":2,"code":"pane_send_failed"})
     );
+    let (third, conn) = timeout(Duration::from_secs(2), seen.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(third["params"]["text"], "뒤 입력");
+    rpc_reply(conn, json!({"result":{}})).await;
+    assert_eq!(input_response(&mut browser).await, reply(3));
+    for (id, code) in [
+        (4, "input_failed"),
+        (5, "input_not_ready"),
+        (6, "input_not_ready"),
+    ] {
+        assert_eq!(
+            input_response(&mut browser).await,
+            json!({"type":"error","id":id,"code":code})
+        );
+    }
+    let (last, conn) = timeout(Duration::from_secs(2), seen.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(last["params"]["text"], "마지막 입력");
+    rpc_reply(conn, json!({"result":{}})).await;
+    assert_eq!(input_response(&mut browser).await, reply(7));
+    // The same socket can continue even after all queued commands have drained.
+    write(&mut browser, raw(8, "still open")).await;
+    let (next, conn) = timeout(Duration::from_secs(2), seen.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next["params"]["text"], "still open");
+    rpc_reply(conn, json!({"result":{}})).await;
+    assert_eq!(input_response(&mut browser).await, reply(8));
+
+    write(&mut browser, raw(9, "held until timeout")).await;
+    write(&mut browser, raw(10, "after timeout")).await;
+    let (held, conn) = timeout(Duration::from_secs(2), seen.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(held["params"]["text"], "held until timeout");
+    // Hold the RPC connection open without replying until the gateway times it out.
+    assert_eq!(
+        input_response(&mut browser).await,
+        json!({"type":"error","id":9,"code":"input_failed"})
+    );
+    drop(conn);
+    let (next, conn) = timeout(Duration::from_secs(2), seen.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next["params"]["text"], "after timeout");
+    rpc_reply(conn, json!({"result":{}})).await;
+    assert_eq!(input_response(&mut browser).await, reply(10));
+    write(&mut browser, json!({"type":"detach"})).await;
     assert_eq!(input_response(&mut browser).await["reason"], "normal");
     assert!(seen.try_recv().is_err());
 
@@ -1999,7 +2065,8 @@ async fn pipeline_machine_failure_reports_the_sequence_and_machine_close() {
                 let end =
                     complete_pipeline_input_error(&mut ws, 3, MachineError::Authentication.into())
                         .await
-                        .unwrap_or_else(|end| end);
+                        .unwrap()
+                        .expect("machine errors close the connection");
                 close(&mut ws, end).await;
             })
         }),

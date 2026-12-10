@@ -322,10 +322,13 @@ export function webSocketStream(socket: WebSocket, { focus, ...attach }: Attach,
           if (msg.type === 'input-accepted') input.resolve(input.expectOffset ? offset as number : undefined);
           else {
             input.reject(error);
-            if (supportsInputPipeline || error.code === 'pane_not_found') {
-              fail(error, supportsInputPipeline && msg.discardAfter === true);
+            const fatal = error.code === 'pane_not_found' || supportsInputPipeline && msg.discardAfter === true;
+            if (fatal) {
+              fail(error, supportsInputPipeline);
               break;
             }
+            // A failed PTY write or paste need not have consumed the prefix.
+            if (input.barrier) prefixMayBePending = true;
           }
           drain();
           break;

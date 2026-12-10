@@ -612,7 +612,7 @@ class GatewayTest {
         }
     }
 
-    @Test fun sessionPipelinesAnOrderedWindowAndDiscardsRemainingInputOnFailure() = Fixture.run {
+    @Test fun sessionRejectsOnlyTheFailedInputAndKeepsThePipelineOpen() = Fixture.run {
         withPipeline(3) { session, socket, frames, endings ->
             fun frame() = frames.poll(2, SECONDS) ?: error("No input frame")
             fun reply(frame: JSONObject) {
@@ -622,7 +622,7 @@ class GatewayTest {
             reply(frame())
             session.text("한"); session.text("글")
             session.keys("ctrl+c", "alt+x")
-            session.text("discarded")
+            session.text("later")
             session.text("\u001b[200~붙여넣기\nabc\u001b[201~")
             val first = frame()
             val second = frame()
@@ -635,30 +635,47 @@ class GatewayTest {
             assertEquals("alt+x", keys.getJSONArray("keys").getString(1))
             assertNull(frames.poll(100, TimeUnit.MILLISECONDS))
             reply(first)
-            assertEquals(5L, frame().getLong("id"))
+            val later = frame()
+            assertEquals(5L, later.getLong("id"))
+            assertEquals("later", later.getString("data"))
             reply(second)
             assertNull(frames.poll(100, TimeUnit.MILLISECONDS))
-            socket.send("""{"type":"error","id":4,"code":"input_failed","discardAfter":true}""")
-            assertEquals("WS_INPUT_REJECTED", endings.poll(2, SECONDS)?.first)
-            assertTrue(session.isClosed())
+            assertTrue(socket.send("""{"type":"error","id":4,"code":"input_failed"}"""))
             assertNull(frames.poll(100, TimeUnit.MILLISECONDS))
+            reply(later)
+            val paste = frame()
+            assertEquals(6L, paste.getLong("id"))
+            assertEquals("\u001b[200~붙여넣기\nabc\u001b[201~", paste.getString("data"))
+            reply(paste)
+            session.text("still open")
+            val next = frame()
+            assertEquals(7L, next.getLong("id"))
+            assertEquals("still open", next.getString("data"))
+            reply(next)
+            assertFalse(session.isClosed())
+            assertTrue(endings.isEmpty())
         }
     }
 
-    @Test fun pipelineWaitsForAckOnBothSidesOfPossibleAttachPtyInput() = Fixture.run {
+    @Test fun pipelineWaitsForInputResultsOnBothSidesOfPossibleAttachPtyInputEvenOnFailure() = Fixture.run {
         withPipeline() { session, socket, frames, _ ->
             session.text("first")
             session.text("\u0002"); session.text("f"); session.text("after prefix")
-            session.scroll(1, 0, 0); session.text("after wheel")
+            session.scroll(1, 0, 0); session.text("after wheel"); session.text("plain")
             session.text("\u001b[5~"); session.text("after PgUp")
-            listOf("first", "\u0002", "f", "after prefix", null, "after wheel", "\u001b[5~", "after PgUp")
+            listOf("first", "\u0002", "f", "after prefix", null, "after wheel", "plain", "\u001b[5~", "after PgUp")
                 .forEachIndexed { index, data ->
                     val frame = frames.poll(2, SECONDS) ?: error("Missing input $index")
                     assertEquals(index + 1L, frame.getLong("id"))
                     if (data == null) assertEquals("wheel", frame.getJSONObject("scroll").getString("action"))
                     else assertEquals(data, frame.getString("data"))
                     assertNull(frames.poll(75, TimeUnit.MILLISECONDS))
-                    assertTrue(socket.send("""{"type":"input-accepted","id":${index + 1}}"""))
+                    val result = if (index == 0 || data == null) {
+                        """{"type":"error","id":${index + 1},"code":"input_failed"}"""
+                    } else {
+                        """{"type":"input-accepted","id":${index + 1}}"""
+                    }
+                    assertTrue(socket.send(result))
                 }
         }
     }
@@ -667,6 +684,7 @@ class GatewayTest {
         for ((message, expected) in listOf(
             """{"type":"error","id":3,"code":"input_window_full","discardAfter":false}""" to "WS_INPUT_REJECTED",
             """{"type":"error","id":1,"code":"machine_auth_required","discardAfter":true}""" to "machine_auth_required",
+            """{"type":"error","id":1,"code":"input_failed","discardAfter":true}""" to "WS_INPUT_REJECTED",
         )) {
             withPipeline(2) { session, socket, frames, endings ->
                 session.keys("a"); session.keys("b"); session.keys("c")
@@ -676,7 +694,7 @@ class GatewayTest {
                 val (code, guidance) = endings.poll(2, SECONDS)!!
                 assertEquals(expected, code)
                 if (expected == "machine_auth_required") assertEquals(streamErrorHelp[code], guidance)
-                else assertTrue(guidance.contains("3번"))
+                else assertTrue(guidance.contains(if (message.contains("input_window_full")) "3번" else "1번"))
                 assertTrue(session.isClosed())
                 assertNull(frames.poll(100, TimeUnit.MILLISECONDS))
             }

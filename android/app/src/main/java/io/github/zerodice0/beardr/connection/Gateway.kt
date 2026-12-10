@@ -509,8 +509,10 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
         // A resumed attachment can inherit a prefix from a previous writer.
         private var prefixMayBePending = true
         private data class ScrollRead(val action: String, val revision: Long)
-        private data class Pending(val id: Long, val scroll: ScrollRead?, val sinceNanos: Long, val barrier: Boolean)
+        private data class Pending(val id: Long, val scroll: ScrollRead?, val barrier: Boolean)
         private val pending = ArrayDeque<Pending>()
+        // Time the current head, not the time it already spent waiting behind other inputs.
+        private var inputProgressNanos = 0L
         private sealed interface Input {
             data class Frame(val value: JSONObject, val scroll: ScrollRead?, val raw: String?, val wheel: Boolean) : Input
             data class Image(val call: Call, val result: CompletableDeferred<Boolean>) : Input
@@ -586,7 +588,9 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                             return
                         }
                         require(first != null && id == first.id)
-                        val scroll = pending.removeFirst().scroll
+                        pending.removeFirst()
+                        inputProgressNanos = System.nanoTime()
+                        val scroll = first.scroll
                         if (type == "input-accepted" && scroll != null) {
                             val raw = msg.opt("offsetFromBottom")
                             val offset = when (raw) {
@@ -603,12 +607,16 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                                 finishStreamError(code)
                                 return
                             }
-                            if (supportsInputPipeline) {
-                                require(msg.opt("discardAfter") == true)
+                            if (supportsInputPipeline && msg.opt("discardAfter") == true) {
                                 finish("WS_INPUT_REJECTED", "입력 ${id}번의 처리에 실패했습니다. 이후 입력은 폐기됐으며 자동으로 다시 보내지 않았습니다.")
                                 return
                             }
-                            if (scroll?.action != "position") callbacks.status("WS_INPUT_REJECTED", "입력이 거부되었습니다. 다시 보내지 않았습니다.")
+                            // A failed PTY write or paste need not have consumed the prefix.
+                            if (first.barrier) prefixMayBePending = true
+                            if (scroll?.action != "position") {
+                                val input = if (supportsInputPipeline) "입력 ${id}번이" else "입력이"
+                                callbacks.status("WS_INPUT_REJECTED", "$input 거부되었습니다. 다시 보내지 않았습니다.")
+                            }
                         }
                         drain()
                     }
@@ -641,7 +649,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             // coalesce adjacent requests so a later query still observes that input.
             val queued = queue.lastOrNull() as? Input.Frame
             if (scroll != null && (queue.isEmpty() && pending.lastOrNull()?.scroll == scroll || queued?.scroll == scroll)) return
-            if (pending.firstOrNull()?.let { System.nanoTime() - it.sinceNanos > TimeUnit.SECONDS.toNanos(10) } == true) {
+            if (pending.isNotEmpty() && System.nanoTime() - inputProgressNanos > TimeUnit.SECONDS.toNanos(10)) {
                 finish("WS_INPUT_TIMEOUT", "입력 응답이 없어 연결을 종료했습니다. 입력을 다시 보내지 않았습니다.")
                 return
             }
@@ -664,7 +672,8 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                         if (next.raw != null || next.wheel) prefixMayBePending = maySetPrefix
                         queue.removeFirst()
                         nextId = (nextId + 1) and 0xffffffffL
-                        pending.addLast(Pending(nextId, next.scroll, System.nanoTime(), barrier))
+                        if (pending.isEmpty()) inputProgressNanos = System.nanoTime()
+                        pending.addLast(Pending(nextId, next.scroll, barrier))
                         send(next.value.put("id", nextId))
                     }
                     // Uploads run on a separate HTTP request, between two drained windows.
