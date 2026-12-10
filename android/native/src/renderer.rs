@@ -1,13 +1,13 @@
-use crate::{fonts::{Fonts, D2CODING_BASELINE_FACTOR, SYMBOLS_FACE}, paint::{cell_metrics, cell_span, color, symbol_rect, Atlas}, procedural};
+use crate::{fonts::{Fonts, D2CODING_BASELINE_FACTOR, SYMBOLS_FACE}, paint::{cell_metrics, cell_span, color, symbol_rect, Atlas, Deferred}, procedural};
 #[cfg(target_os = "android")]
 use glow::HasContext;
 use crate::terminal::{CellData, Cursor, Frame};
 use std::ops::Range;
 
 #[cfg(target_os = "android")]
-const VERTEX: &str = "#version 300 es\nprecision highp float;\nlayout(location=0) in vec2 position;\nlayout(location=1) in vec2 uv;\nlayout(location=2) in vec4 color;\nuniform vec2 viewport;\nuniform vec3 zoom;\nout vec2 v_uv;\nout vec4 v_color;\nvoid main(){vec2 p=position*zoom.x+zoom.yz;gl_Position=vec4(p.x/viewport.x*2.0-1.0,1.0-p.y/viewport.y*2.0,0.0,1.0);v_uv=uv;v_color=color;}";
+const VERTEX: &str = "#version 300 es\nprecision highp float;\nlayout(location=0) in vec2 position;\nlayout(location=1) in vec2 uv;\nlayout(location=2) in vec4 color;\nuniform vec2 viewport;\nuniform vec3 zoom;\nuniform float uv_scale;\nout highp vec2 v_uv;\nout vec4 v_color;\nvoid main(){vec2 p=position*zoom.x+zoom.yz;gl_Position=vec4(p.x/viewport.x*2.0-1.0,1.0-p.y/viewport.y*2.0,0.0,1.0);v_uv=uv*uv_scale;v_color=color;}";
 #[cfg(target_os = "android")]
-const FRAGMENT: &str = "#version 300 es\nprecision mediump float;\nuniform sampler2D atlas;\nin vec2 v_uv;\nin vec4 v_color;\nout vec4 result;\nvoid main(){result=texture(atlas,v_uv)*v_color;}";
+const FRAGMENT: &str = "#version 300 es\nprecision mediump float;\nuniform sampler2D atlas;\nin highp vec2 v_uv;\nin vec4 v_color;\nout vec4 result;\nvoid main(){result=texture(atlas,v_uv)*v_color;}";
 
 /// Owned by the GLSurfaceView thread. Unchanged revisions only draw the retained VBO.
 #[cfg(target_os = "android")]
@@ -22,7 +22,10 @@ pub struct Renderer {
     pub graphics: Vec<[i32; 17]>,
     pub grid: [i32; 2],
     pub graphics_scroll: i32,
+    atlas_copy: glow::Framebuffer,
     texture_size: usize,
+    texture_generation: u64,
+    uv_scale_uniform: Option<glow::UniformLocation>,
     viewport_uniform: Option<glow::UniformLocation>,
     zoom_uniform: Option<glow::UniformLocation>,
     // [scale, pivot_x, pivot_y] in surface pixels, independent of the PTY grid.
@@ -35,8 +38,9 @@ pub struct Renderer {
 }
 #[cfg(target_os = "android")]
 impl Renderer {
-    pub unsafe fn new(gl: glow::Context) -> Result<Self, String> {
-        let geometry = Geometry::new()?;
+    pub unsafe fn new(gl: glow::Context, wake: crate::color_font::Wake) -> Result<Self, String> {
+        let mut geometry = Geometry::new()?;
+        geometry.atlas.set_color_wake(wake);
         let program = gl.create_program()?;
         for (kind, source) in [(glow::VERTEX_SHADER, VERTEX), (glow::FRAGMENT_SHADER, FRAGMENT)] {
             let shader = gl.create_shader(kind)?;
@@ -52,6 +56,7 @@ impl Renderer {
         let vao = gl.create_vertex_array()?;
         let buffer = gl.create_buffer()?;
         let texture = gl.create_texture()?;
+        let atlas_copy = gl.create_framebuffer()?;
         let graphics_buffer = gl.create_buffer()?;
         let graphics_vao = gl.create_vertex_array()?;
         for (vao, buffer) in [(vao, buffer), (graphics_vao, graphics_buffer)] {
@@ -61,17 +66,13 @@ impl Renderer {
                 gl.vertex_attrib_pointer_f32(index, size, glow::FLOAT, false, 32, offset);
             }
         }
-        gl.active_texture(glow::TEXTURE0); gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
         gl.use_program(Some(program)); gl.uniform_1_i32(gl.get_uniform_location(program, "atlas").as_ref(), 0);
         let viewport_uniform = gl.get_uniform_location(program, "viewport");
         let zoom_uniform = gl.get_uniform_location(program, "zoom");
+        let uv_scale_uniform = gl.get_uniform_location(program, "uv_scale");
         gl.enable(glow::BLEND); gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
-        Ok(Self { gl, program, vao, buffer, texture, graphics_buffer, graphics_vao,
-            graphics: Vec::new(), grid: [0, 0], graphics_scroll: 0, texture_size: 0, viewport_uniform, zoom_uniform,
+        Ok(Self { gl, program, vao, buffer, texture, atlas_copy, graphics_buffer, graphics_vao,
+            graphics: Vec::new(), grid: [0, 0], graphics_scroll: 0, texture_size: 0, texture_generation: 0, uv_scale_uniform, viewport_uniform, zoom_uniform,
             preview_zoom: [1.0, 0.0, 0.0], geometry, cache: RowCache::default(), vbo: VboLayout::default(),
             width: 1, height: 1 })
     }
@@ -87,11 +88,13 @@ impl Renderer {
         }
     }
     pub fn destroy(self) { unsafe {
-        self.gl.delete_texture(self.texture); self.gl.delete_buffer(self.buffer);
+        self.gl.delete_texture(self.texture); self.gl.delete_framebuffer(self.atlas_copy); self.gl.delete_buffer(self.buffer);
         self.gl.delete_vertex_array(self.vao); self.gl.delete_program(self.program);
         self.gl.delete_vertex_array(self.graphics_vao); self.gl.delete_buffer(self.graphics_buffer);
     } }
     pub fn render(&mut self, frame: &Frame) -> Result<(), String> {
+        self.geometry.atlas.begin_draw(64);
+        self.geometry.atlas.drain_colors()?;
         if self.cache.update(&mut self.geometry, frame)? {
             let repack = self.vbo.update(&self.cache).inspect_err(|_| {
                 self.cache.revision = None;
@@ -109,9 +112,58 @@ impl Renderer {
                 }
             }
         }
-        self.redraw(frame.background); Ok(())
+        self.redraw(frame.background)
     }
-    pub fn redraw(&mut self, bg: u32) { unsafe {
+    pub fn needs_glyph_budget_frame(&self) -> bool { self.cache.budget_retry }
+
+    unsafe fn upload_atlas(&mut self) -> Result<(), String> {
+        let gl = &self.gl;
+        let atlas = &mut self.geometry.atlas;
+        gl.active_texture(glow::TEXTURE0);
+        if self.texture_size != atlas.size {
+            // Attribute only errors from allocating or copying this texture.
+            while gl.get_error() != glow::NO_ERROR {}
+            let texture = gl.create_texture()?;
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+            let size = atlas.size as i32;
+            gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGBA8, size, size);
+            if self.texture_size != 0 && self.texture_generation == atlas.generation {
+                // Copy the old storage GPU-to-GPU, at identical texel offsets.
+                // No atlas pixels travel over JNI or from a CPU backing store.
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.atlas_copy));
+                gl.framebuffer_texture_2d(glow::READ_FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(self.texture), 0);
+                let old = self.texture_size as i32;
+                gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, 0, 0, old, old);
+                gl.framebuffer_texture_2d(glow::READ_FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, None, 0);
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+            }
+            let error = gl.get_error();
+            if error != glow::NO_ERROR {
+                gl.delete_texture(texture);
+                return Err(format!("cannot grow terminal atlas (GLES {error:#x})"));
+            }
+            gl.delete_texture(self.texture);
+            self.texture = texture;
+            self.texture_size = atlas.size;
+        }
+        self.texture_generation = atlas.generation;
+        gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
+        if !atlas.uploads.is_empty() {
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            for upload in atlas.uploads.drain(..) {
+                let [x, y, w, h] = upload.rect.map(|n| n as i32);
+                gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, x, y, w, h, glow::RGBA, glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(&upload.pixels)));
+            }
+        }
+        Ok(())
+    }
+    pub fn redraw(&mut self, bg: u32) -> Result<(), String> { unsafe {
+        self.upload_atlas()?;
         let gl = &self.gl;
         gl.viewport(0, 0, self.width, self.height);
         let bg = color(bg, false); gl.clear_color(bg[0], bg[1], bg[2], 1.0); gl.clear(glow::COLOR_BUFFER_BIT);
@@ -119,30 +171,18 @@ impl Renderer {
         let [scale, x, y] = self.preview_zoom;
         gl.uniform_3_f32(self.zoom_uniform.as_ref(), scale, x * (1.0 - scale), y * (1.0 - scale));
         gl.bind_vertex_array(Some(self.vao)); gl.active_texture(glow::TEXTURE0); gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
-        if let Some([left, top, right, bottom]) = self.geometry.atlas.dirty_rect.take() {
-            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-            if self.texture_size != self.geometry.atlas.size {
-                gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, self.geometry.atlas.size as i32, self.geometry.atlas.size as i32,
-                    0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&self.geometry.atlas.pixels)));
-                self.texture_size = self.geometry.atlas.size;
-            } else if right > left && bottom > top {
-                gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, self.geometry.atlas.size as i32);
-                let start = (top * self.geometry.atlas.size + left) * 4;
-                gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, left as i32, top as i32, (right-left) as i32, (bottom-top) as i32,
-                    glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&self.geometry.atlas.pixels[start..])));
-                gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
-            }
-        }
         for pass in self.vbo.draw_passes() {
             match pass {
                 DrawPass::Graphics(layer) => self.draw_graphics(layer),
                 DrawPass::Terminal { first, count } => {
                     gl.bind_vertex_array(Some(self.vao)); gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
+                    gl.uniform_1_f32(self.uv_scale_uniform.as_ref(), 1.0 / self.texture_size as f32);
                     gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
                     gl.draw_arrays(glow::TRIANGLES, first, count);
                 }
             }
         }
+        Ok(())
     } }
 
     unsafe fn draw_graphics(&self, layer: GraphicsLayer) {
@@ -150,6 +190,7 @@ impl Renderer {
         if self.graphics.is_empty() || self.graphics_scroll >= grid_rows { return; }
         let gl = &self.gl;
         let (cw, ch) = (self.geometry.cw(), self.geometry.ch());
+        gl.uniform_1_f32(self.uv_scale_uniform.as_ref(), 1.0);
         gl.bind_vertex_array(Some(self.graphics_vao));
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.graphics_buffer));
         let mut vertices = Vec::with_capacity(48);
@@ -213,7 +254,7 @@ impl Geometry {
         self.cursor(frame).filter(|c| self.focused && c.shape <= 2).map(|c| (c.x as usize, c.y as usize))
     }
     fn solid(&mut self, rect: [f32; 4], fg: [f32; 4]) {
-        quad(&mut self.vertices, rect, [0.5 / self.atlas.size as f32; 4], fg);
+        quad(&mut self.vertices, rect, [0.5; 4], fg);
     }
     fn background(&mut self, row: &[CellData], y: usize, block_col: Option<usize>) {
         let (cw, ch) = (self.cw(), self.ch());
@@ -237,25 +278,40 @@ impl Geometry {
             let fg = foreground(cell, selected);
             let first = cell.symbol.chars().next().unwrap();
             if procedural::is_procedural(first) && cell.symbol.chars().count() == 1 {
-                let uv = [0.5 / self.atlas.size as f32; 4];
-                procedural::draw(first, [x as f32 * cw, y as f32 * ch, span as f32 * cw, ch], |rect| quad(&mut self.vertices, rect, uv, fg));
-                self.decorate(cell, [x as f32 * cw, y as f32 * ch, span as f32 * cw, ch], fg);
+                let rect = [x as f32 * cw, y as f32 * ch, span as f32 * cw, ch];
+                if fg[3] < 1.0 {
+                    // Keep repeated blending at overlapping dim strokes.
+                    procedural::draw(first, rect, |r| quad(&mut self.vertices, r, [0.5; 4], fg));
+                } else if let Some(glyph) = self.atlas.mask(first, rect)? {
+                    if glyph.width > 0.0 { quad(&mut self.vertices, rect, glyph.uv, fg); }
+                }
+                self.decorate(cell, rect, fg);
                 x += span; continue;
             }
             let style = ((cell.modifier & 1) | ((cell.modifier & 4) >> 1)) as u8;
             let face = self.fonts.resolve(&cell.symbol, style);
             #[cfg(target_os = "android")]
             if self.fonts.color_source(face).is_some() {
-                // Android Skia resolves full COLRv1 paint graphs and performs
-                // emoji GSUB on the whole grapheme (including ZWJ and flags).
-                let glyph = self.atlas.color_grapheme(&self.fonts, face, &cell.symbol, self.font_size)?;
+                // Skia shapes the whole grapheme (including flags and ZWJ) and
+                // resolves COLRv1 paint graphs. Omit ink only while it is pending.
+                use crate::color_font::Lookup;
                 let target = span as f32 * cw;
-                let fit = (target / glyph.width).min(ch / glyph.height).min(1.0);
-                let rect = [x as f32 * cw + (target - glyph.width * fit) * 0.5,
-                    y as f32 * ch + (ch - glyph.height * fit) * 0.5,
-                    glyph.width * fit, glyph.height * fit];
-                quad(&mut self.vertices, rect, glyph.uv, [1.0, 1.0, 1.0, fg[3]]);
-                self.decorate(cell, [x as f32 * cw, y as f32 * ch, target, ch], fg);
+                let rect = [x as f32 * cw, y as f32 * ch, target, ch];
+                match self.atlas.color_grapheme(&self.fonts, face, &cell.symbol, self.font_size) {
+                    Lookup::Ready(glyph) => {
+                        let fit = (target / glyph.width).min(ch / glyph.height).min(1.0);
+                        let ink = [rect[0] + (target - glyph.width * fit) * 0.5,
+                            rect[1] + (ch - glyph.height * fit) * 0.5, glyph.width * fit, glyph.height * fit];
+                        quad(&mut self.vertices, ink, glyph.uv, [1.0, 1.0, 1.0, fg[3]]);
+                    }
+                    Lookup::Busy | Lookup::Pending(_) => {}
+                    Lookup::Failed => {
+                        self.run.clear(); self.run.push_str(&cell.symbol);
+                        self.clusters.clear(); self.clusters.extend([(0, x), (self.run.len() as u32, x + span)]);
+                        self.shape_run(face, y, fg)?;
+                    }
+                }
+                self.decorate(cell, rect, fg);
                 x += span; continue;
             }
             let start = x;
@@ -291,7 +347,7 @@ impl Geometry {
         }
     }
     fn shape_run(&mut self, face: usize, row: usize, fg: [f32; 4]) -> Result<(), String> {
-        let shaped = self.fonts.shape(face, &self.run, self.ligatures, self.shape_buffer.take().unwrap());
+        let shaped = self.fonts.shape(face, &self.run, self.ligatures, self.shape_buffer.take().unwrap_or_else(rustybuzz::UnicodeBuffer::new));
         let infos = shaped.glyph_infos(); let positions = shaped.glyph_positions();
         let unit = self.font_size / self.fonts.units_per_em(face);
         let (cw, ch) = (self.cw(), self.ch());
@@ -311,8 +367,7 @@ impl Geometry {
             let mut pen = start_cell as f32 * cw + (target - advance * sx).max(0.0) * 0.5;
             for n in i..end {
                 let p = positions[n];
-                let glyph = self.atlas.glyph(&self.fonts, face, infos[n].glyph_id as u16, self.font_size)?;
-                if glyph.width > 0.0 {
+                if let Some(glyph) = self.atlas.glyph(&self.fonts, face, infos[n].glyph_id as u16, self.font_size)?.filter(|g| g.width > 0.0) {
                     let rect = if face == SYMBOLS_FACE {
                         // Icons are pictures, not letters: fit the ink uniformly,
                         // ignoring the Mono font's em-wide advance and bearings.
@@ -373,6 +428,7 @@ struct RowMesh {
     revision: u64,
     layers: [Vec<f32>; 2],
     crosses_row: bool,
+    deferred: Deferred,
 }
 
 #[derive(Default)]
@@ -385,11 +441,13 @@ struct RowCache {
     cursor: Vec<f32>,
     changed: Vec<usize>,
     full: bool,
+    pending_glyphs: bool,
+    budget_retry: bool,
 }
 impl RowCache {
     fn update(&mut self, geometry: &mut Geometry, frame: &Frame) -> Result<bool, String> {
         let atlas_changed = self.atlas_generation != geometry.atlas.generation;
-        if self.revision == Some(frame.revision) && !atlas_changed { return Ok(false); }
+        if self.revision == Some(frame.revision) && !atlas_changed && !self.pending_glyphs { return Ok(false); }
         let dimensions = (frame.width, frame.height);
         let (cols, rows) = (usize::from(frame.width), usize::from(frame.height));
         if frame.cells.len() != cols * rows || frame.row_revisions.len() != rows {
@@ -397,16 +455,23 @@ impl RowCache {
         }
         let block = geometry.block(frame);
         self.changed.clear();
-        let mut full = self.revision.take().is_none() || atlas_changed || self.dimensions != dimensions;
+        let previous_revision = self.revision.take();
+        let mut rebuild_all = previous_revision.is_none() || atlas_changed || self.dimensions != dimensions;
+        let full;
         self.rows.resize_with(rows, RowMesh::default);
         let mut attempts = 0;
         loop {
             let generation = geometry.atlas.generation;
             self.changed.clear();
+            self.pending_glyphs = false;
+            self.budget_retry = false;
             let mut crossing_changed = false;
             for (y, mesh) in self.rows.iter_mut().enumerate() {
                 let block_col = |at: Option<(usize, usize)>| at.filter(|&(_, row)| row == y).map(|(x, _)| x);
-                if !full && mesh.revision == frame.row_revisions[y] && block_col(self.block) == block_col(block) {
+                if !rebuild_all && mesh.revision == frame.row_revisions[y] && block_col(self.block) == block_col(block)
+                    && !mesh.deferred.ready(&geometry.atlas) {
+                    self.pending_glyphs |= mesh.deferred.pending();
+                    self.budget_retry |= mesh.deferred.budget;
                     continue;
                 }
                 let row = &frame.cells[y * cols..(y + 1) * cols];
@@ -416,7 +481,11 @@ impl RowCache {
                 std::mem::swap(&mut geometry.vertices, &mut mesh.layers[0]);
                 std::mem::swap(&mut geometry.vertices, &mut mesh.layers[1]);
                 geometry.vertices.clear();
+                geometry.atlas.deferred.clear();
                 geometry.foreground(row, y, block_col(block))?;
+                std::mem::swap(&mut mesh.deferred, &mut geometry.atlas.deferred);
+                self.pending_glyphs |= mesh.deferred.pending();
+                self.budget_retry |= mesh.deferred.budget;
                 std::mem::swap(&mut geometry.vertices, &mut mesh.layers[1]);
                 // A wide glyph can leave a spacer at the right edge when it
                 // wraps to the next row. Ink can also overhang vertically.
@@ -432,13 +501,18 @@ impl RowCache {
                 self.changed.push(y);
             }
             if generation != geometry.atlas.generation {
-                // After growth or eviction even clean rows hold stale UVs.
+                // After eviction even clean rows hold stale UVs.
                 attempts += 1;
                 if attempts > 6 { return Err("visible glyph working set exceeds atlas capacity".into()); }
-            } else if !crossing_changed || full || self.changed.len() == rows {
+                rebuild_all = true;
+            } else {
+                full = rebuild_all || crossing_changed;
                 break;
             }
-            full = true;
+        }
+        if self.changed.is_empty() && previous_revision == Some(frame.revision) {
+            self.revision = previous_revision;
+            return Ok(false);
         }
         geometry.vertices.clear();
         geometry.draw_cursor(frame);
@@ -635,6 +709,69 @@ mod tests {
             assert_eq!(generation, geometry.atlas.generation);
             upload_all
         }
+    }
+
+    #[test]
+    fn deferred_cells_settle_without_new_terminal_output() {
+        let mut terminal = Terminal::new(0).unwrap();
+        terminal.resize(12, 4, 16, 37).unwrap();
+        terminal.consume("\x1b[?25lABC\x1b[2;1H한글漢字\x1b[3;1H╭─╮⣿".as_bytes());
+        terminal.snapshot().unwrap();
+        let mut geometry = Geometry::new().unwrap();
+        let mut cache = RowCache::default();
+        let revision = terminal.frame.revision;
+        geometry.atlas.begin_draw(1);
+        assert!(cache.update(&mut geometry, &terminal.frame).unwrap());
+        assert!(cache.pending_glyphs);
+        for _ in 0..32 {
+            geometry.atlas.begin_draw(1);
+            cache.update(&mut geometry, &terminal.frame).unwrap();
+            if !cache.pending_glyphs { break; }
+        }
+        assert_eq!(cache.revision, Some(revision));
+        assert!(!cache.pending_glyphs);
+        assert!(!cache.update(&mut geometry, &terminal.frame).unwrap());
+        let mut reference = RowCache::default();
+        geometry.atlas.begin_draw(usize::MAX);
+        reference.update(&mut geometry, &terminal.frame).unwrap();
+        for (actual, wanted) in cache.rows.iter().zip(reference.rows) {
+            assert_eq!(actual.layers, wanted.layers);
+        }
+    }
+
+    #[test]
+    fn deferred_rows_wait_for_a_bitmap_budget_slot() {
+        let mut terminal = Terminal::new(0).unwrap();
+        terminal.resize(12, 3, 16, 37).unwrap();
+        terminal.consume(b"\x1b[?25lAB\x1b[2;1HCD\x1b[3;1HEF");
+        terminal.snapshot().unwrap();
+        let mut geometry = Geometry::new().unwrap();
+        let mut cache = RowCache::default();
+        geometry.atlas.begin_draw(1);
+        assert!(cache.update(&mut geometry, &terminal.frame).unwrap());
+        assert!(cache.budget_retry);
+        geometry.atlas.begin_draw(1);
+        assert!(cache.update(&mut geometry, &terminal.frame).unwrap());
+        assert_eq!(cache.changed, [0]);
+        assert!(cache.budget_retry);
+        geometry.atlas.begin_draw(1);
+        assert!(cache.update(&mut geometry, &terminal.frame).unwrap());
+        assert_eq!(cache.changed, [1]);
+    }
+
+    #[test]
+    fn dense_procedural_cells_submit_one_quad_per_opaque_cell() {
+        let mut geometry = Geometry::new().unwrap();
+        let row: Vec<_> = "┏▓⣿⠀".chars().map(|c| CellData {
+            symbol: c.into(), ..CellData::default()
+        }).collect();
+        geometry.foreground(&row, 1, None).unwrap();
+        assert_eq!(geometry.vertices.len(), 4 * QUAD);
+        assert_eq!(geometry.atlas.uploads.len(), 5); // Four tiles and the white texel.
+        geometry.vertices.clear();
+        geometry.foreground(&row, 1, None).unwrap();
+        assert_eq!(geometry.vertices.len(), 4 * QUAD);
+        assert_eq!(geometry.atlas.uploads.len(), 5);
     }
 
     #[test]

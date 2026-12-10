@@ -11,7 +11,7 @@ import javax.microedition.khronos.opengles.GL10
 internal object NativeBridge {
     init { System.loadLibrary("beardr_android") }
     external fun install(regular: ByteArray, bold: ByteArray, symbols: ByteArray)
-    external fun create()
+    external fun create(view: GLSurfaceView)
     external fun resize(width: Int, height: Int, font: Float): IntArray
     external fun reset()
     external fun feed(bytes: ByteArray)
@@ -115,7 +115,7 @@ internal class TerminalSurface(context: Context, private val onSize: (IntArray, 
         preserveEGLContextOnPause = true
         setRenderer(object : Renderer {
             override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) = guard {
-                NativeBridge.create()
+                NativeBridge.create(this@TerminalSurface)
                 // Recreating EGL on the same thread does not reset the native terminal.
                 val terminalLost = cursorFrames.rendererCreated(Thread.currentThread())
                 if (hadContext) {
@@ -139,7 +139,12 @@ internal class TerminalSurface(context: Context, private val onSize: (IntArray, 
                 val zoom = preview
                 val frameGeneration = generation
                 val scroll = graphicsScroll
-                val rect = NativeBridge.draw(zoom.scale, zoom.x, zoom.y, scroll.coerceIn(0, Int.MAX_VALUE.toLong()).toInt())
+                val draw = NativeBridge.draw(zoom.scale, zoom.x, zoom.y, scroll.coerceIn(0, Int.MAX_VALUE.toLong()).toInt())
+                // Native worker completions wake the surface; only the raster budget retries at vsync.
+                val rect = if (draw.size > 6) {
+                    postOnAnimation { requestRender() }
+                    draw.copyOf(6)
+                } else draw
                 projectTerminalCursor(rect, zoom.scale, zoom.x, zoom.y, scroll > 0)
                 if (cursorFrames.publish(frameGeneration, rect)) notifyCursorChanged()
                 if (checkTextAfterDraw) {

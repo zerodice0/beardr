@@ -1,4 +1,4 @@
-use jni::{objects::{JByteArray, JClass, JIntArray}, sys::{jbyteArray, jfloat, jint, jintArray}, JNIEnv};
+use jni::{objects::{JByteArray, JClass, JIntArray, JObject}, sys::{jbyteArray, jfloat, jint, jintArray}, JNIEnv};
 use std::{cell::RefCell, ffi::{c_char, c_void, CString}, ptr::null_mut};
 use crate::{color_font, fonts, paint::cell_metrics, renderer::Renderer, terminal::{Terminal, BACKGROUND}};
 
@@ -21,13 +21,14 @@ extern "system" fn Java_io_github_zerodice0_beardr_NativeBridge_install(mut env:
     report(&mut env, result);
 }
 #[no_mangle]
-extern "system" fn Java_io_github_zerodice0_beardr_NativeBridge_create(mut env: JNIEnv, _: JClass) {
+extern "system" fn Java_io_github_zerodice0_beardr_NativeBridge_create(mut env: JNIEnv, _: JClass, view: JObject) {
     let result = SURFACE.with_borrow_mut(|surface| {
         let gl = unsafe { glow::Context::from_loader_function(|symbol| {
             let name = CString::new(symbol).unwrap();
             eglGetProcAddress(name.as_ptr())
         }) };
-        let renderer = unsafe { Renderer::new(gl) }?;
+        let view = env.new_weak_ref(view).map_err(|err| err.to_string())?.ok_or("missing terminal surface")?;
+        let renderer = unsafe { Renderer::new(gl, color_font::Wake::new(view)) }?;
         if let Some(existing) = surface {
             // A new EGL context invalidates the old GPU objects, not terminal state.
             existing.renderer = renderer;
@@ -109,18 +110,22 @@ extern "system" fn Java_io_github_zerodice0_beardr_NativeBridge_draw(mut env: JN
     scale: jfloat, pivot_x: jfloat, pivot_y: jfloat, scroll: jint) -> jintArray {
     // The drawn cursor and logical caret can differ when a TUI hides the cursor.
     let mut positions = [-1; 6];
+    let mut budget_retry = false;
     let result = surface(|s| {
         s.renderer.preview_zoom = [scale, pivot_x, pivot_y];
         s.renderer.graphics_scroll = scroll;
         s.terminal.snapshot()?;
-        if s.terminal.frame.width == 0 { s.renderer.redraw(BACKGROUND); return Ok(()); }
+        if s.terminal.frame.width == 0 { return s.renderer.redraw(BACKGROUND); }
         s.renderer.render(&s.terminal.frame)?;
+        budget_retry = s.renderer.needs_glyph_budget_frame();
         let [_, _, w, h] = s.size;
         positions = s.terminal.frame.cursor_positions(w, h);
         Ok(())
     });
     report(&mut env, result);
-    ints(&env, &positions)
+    // Worker completions wake the view independently; only budget exhaustion needs the next vsync.
+    if budget_retry { ints(&env, &[positions[0], positions[1], positions[2], positions[3], positions[4], positions[5], 1]) }
+    else { ints(&env, &positions) }
 }
 fn ints(env: &JNIEnv, values: &[jint]) -> jintArray {
     env.new_int_array(values.len() as i32).and_then(|a| {
