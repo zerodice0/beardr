@@ -20,7 +20,7 @@ fn main() {
         .clang_arg(format!("-I{}", include.display()))
         .allowlist_function("ghostty_(terminal|render_state|cell|grid_ref|row)_.*")
         .allowlist_var("GHOSTTY_.*")
-        .allowlist_type("Ghostty(ColorRgb|RenderStateColors|RenderStateCursor|Style|CellWide)")
+        .allowlist_type("Ghostty(ColorRgb|RenderStateColors|RenderStateCursor|Style|CellWide|TerminalModeConfig)")
         .prepend_enum_name(false)
         .derive_default(true)
         .generate_comments(false)

@@ -7,6 +7,9 @@ use ffi::*;
 pub const BACKGROUND: u32 = 0x02101a21;
 const FOREGROUND: u32 = 0x02eff5ed;
 const CURSOR: u32 = 0x0291ddcb;
+// GHOSTTY_MODE_GRAPHEME_CLUSTER is a function-like macro expression that bindgen omits.
+// DEC private modes leave the high (ANSI) bit clear.
+const GRAPHEME_CLUSTER_MODE: GhosttyMode = 2027;
 const ANSI: [u32; 16] = [0x778693,0xe28082,0x9bbe8c,0xcba96f,0x82aad5,0xb79aca,0x81bdb8,0xc7d0ca,
     0x9aa9ad,0xf7a1a1,0xb9dba2,0xe8cb8a,0xa2c7f1,0xd3b5e7,0x91ddcb,0xeff5ed];
 
@@ -64,6 +67,9 @@ impl Terminal {
             scratch: Vec::new(), invalidate_rows: true };
         unsafe {
             check(ghostty_terminal_new(null_mut(), &mut this.vt, 80, 24))?;
+            // Shape emoji from a complete grid cell, including after a VT reset.
+            let mut mode = GhosttyTerminalModeConfig { mode: GRAPHEME_CLUSTER_MODE, value: true };
+            check(ghostty_terminal_set(this.vt, GHOSTTY_TERMINAL_OPT_MODE_DEFAULT, val(&mut mode)))?;
             check(ghostty_render_state_new(null_mut(), &mut this.state))?;
             check(ghostty_render_state_row_iterator_new(null_mut(), &mut this.rows))?;
             check(ghostty_render_state_row_cells_new(null_mut(), &mut this.cells))?;
@@ -425,6 +431,61 @@ mod tests {
         let len = u32::from_le_bytes(data[7..11].try_into().unwrap()) as usize;
         assert_eq!(&data[11..11 + len], URL.as_bytes());
         String::from_utf8(data[11 + len..].to_vec()).unwrap()
+    }
+
+    #[test]
+    fn emoji_sequences_keep_one_wide_cell_and_do_not_shift_following_text() {
+        let fixture = [
+            ("👨‍👩‍👧‍👦", 2), ("👩‍❤️‍👩", 2), ("👩‍💻", 2),
+            ("🇰🇷", 2), ("🇬🇧", 2),
+            ("\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}", 2),
+            ("👍🏽", 2), ("✈️", 2), ("❤️", 2),
+            ("한", 2), ("\u{e0a0}", 1), ("┼", 1),
+        ];
+        let mut terminal = terminal(16, fixture.len() as u16 + 1);
+        let mut opt_out = GhosttyTerminalModeConfig { mode: GRAPHEME_CLUSTER_MODE, value: true };
+        // RIS must restore the configured default even after a host opts out.
+        for reset in [false, true] {
+            if reset {
+                terminal.consume(b"\x1b[?2027l");
+                unsafe {
+                    check(ghostty_terminal_get(terminal.vt, GHOSTTY_TERMINAL_DATA_MODE, val(&mut opt_out))).unwrap();
+                }
+                assert!(!opt_out.value);
+                terminal.consume(b"\x1bc");
+            }
+            for (text, _) in fixture {
+                terminal.consume(format!("L{text}R\r\n").as_bytes());
+            }
+            terminal.snapshot().unwrap();
+            for (y, (text, width)) in fixture.into_iter().enumerate() {
+                let row = &terminal.frame.cells[y * 16..][..16];
+                assert_eq!(row[0].symbol, "L");
+                assert_eq!(row[1].symbol, text, "row {y}");
+                assert_eq!(usize::from(row[1].span), width, "row {y}");
+                assert!(!row[1].skip);
+                assert!(row[2..1 + width].iter().all(|cell| cell.skip));
+                assert_eq!(row[1 + width].symbol, "R", "row {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn soft_reset_and_alternate_screen_preserve_grapheme_cluster_mode() {
+        for enabled in [true, false] {
+            let mut terminal = terminal(16, 4);
+            if !enabled {
+                terminal.consume(b"\x1b[?2027l");
+            }
+            for sequence in [b"".as_slice(), b"\x1b[!p", b"\x1b[?1049h", b"\x1b[?1049l"] {
+                terminal.consume(sequence);
+                let mut mode = GhosttyTerminalModeConfig { mode: GRAPHEME_CLUSTER_MODE, value: !enabled };
+                unsafe {
+                    check(ghostty_terminal_get(terminal.vt, GHOSTTY_TERMINAL_DATA_MODE, val(&mut mode))).unwrap();
+                }
+                assert_eq!(mode.value, enabled, "after {sequence:?}");
+            }
+        }
     }
 
     #[test]
