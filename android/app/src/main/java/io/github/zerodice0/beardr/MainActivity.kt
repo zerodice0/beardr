@@ -31,6 +31,9 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsAnimationCompat
+import androidx.core.view.WindowInsetsCompat
 import io.github.zerodice0.beardr.connection.Gateway
 import io.github.zerodice0.beardr.connection.GatewayFailure
 import io.github.zerodice0.beardr.connection.HostIdentity
@@ -90,6 +93,7 @@ class MainActivity : ComponentActivity() {
     private var resumed by mutableStateOf(false)
     private val work = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var terminal: TerminalScreen
+    private val useTerminalImeTarget = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
     private lateinit var diagnostics: Diagnostics
     private lateinit var reporting: CrashReporting
     private var savedHosts by mutableStateOf(emptyList<HostIdentity>())
@@ -151,6 +155,27 @@ class MainActivity : ComponentActivity() {
             route = Route.FIRST
         }
         setContent { BeardrTheme { Content() } }
+        ViewCompat.setWindowInsetsAnimationCallback(findViewById(android.R.id.content),
+            object : WindowInsetsAnimationCompat.Callback(DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+                private var imeAnimation: WindowInsetsAnimationCompat? = null
+                override fun onStart(animation: WindowInsetsAnimationCompat,
+                    bounds: WindowInsetsAnimationCompat.BoundsCompat): WindowInsetsAnimationCompat.BoundsCompat {
+                    if (animation.typeMask and WindowInsetsCompat.Type.ime() != 0) {
+                        imeAnimation = animation
+                        terminal.imeResizeTargetReady = useTerminalImeTarget && route == Route.TERMINAL &&
+                            !settings && setupRoute == null
+                    }
+                    return bounds
+                }
+                override fun onProgress(insets: WindowInsetsCompat,
+                    runningAnimations: MutableList<WindowInsetsAnimationCompat>) = insets
+                override fun onEnd(animation: WindowInsetsAnimationCompat) {
+                    if (animation === imeAnimation) {
+                        imeAnimation = null
+                        terminal.imeResizeTargetReady = false
+                    }
+                }
+            })
     }
 
     private fun boot(launch: Intent) {
@@ -839,6 +864,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    @OptIn(ExperimentalLayoutApi::class)
     @Composable
     private fun Content() {
         if (route == Route.DEMO) {
@@ -880,13 +906,17 @@ class MainActivity : ComponentActivity() {
             bindingPath = path
             refresh++
         }
+        val useTargetInset = useTerminalImeTarget && route == Route.TERMINAL && !settings && setupRoute == null
         val outerInsets = if (route == Route.TERMINAL) {
+            // Keep part of a keyboard animation from becoming a real terminal row count.
+            val drawing = if (useTargetInset) WindowInsets.systemBars.union(WindowInsets.displayCutout)
+                .union(WindowInsets.imeAnimationTarget) else WindowInsets.safeDrawing
             // Leave the top inset to the header of each surface, not the workbench frame.
-            WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
+            drawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
         } else WindowInsets.safeDrawing
         Box(Modifier.fillMaxSize()) {
             val covering = setupRoute != null
-            Box(Modifier.fillMaxSize().windowInsetsPadding(outerInsets).then(if (covering) Modifier.clearAndSetSemantics { } else Modifier.imePadding())) {
+            Box(Modifier.fillMaxSize().windowInsetsPadding(outerInsets).then(if (covering) Modifier.clearAndSetSemantics { } else if (useTargetInset) Modifier else Modifier.imePadding())) {
                 when (route) {
                     Route.FIRST -> FirstConsent(reporting.available, ::firstConsent)
                     Route.LOADING -> Unit

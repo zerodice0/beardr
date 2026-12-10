@@ -74,7 +74,7 @@ internal class TerminalConnection(private val listener: Listener) {
         if (value) start()
     }
 
-    fun resize(cols: Int, rows: Int) {
+    fun resize(cols: Int, rows: Int, imeTargetReady: Boolean = false) {
         if (cols <= 0 || rows <= 0) return
         val next = cols to rows
         val changed = next != size
@@ -82,10 +82,10 @@ internal class TerminalConnection(private val listener: Listener) {
         // A newly mounted surface can report the same grid as the previous connection.
         if (start() || !changed) return
         val attached = session ?: return
-        // Keep the editor viewport responsive while coalescing IME-driven PTY resizes.
+        // A grid measured from the target IME inset is final. Unknown sizes still settle.
         resizing?.cancel()
         resizing = scope.launch {
-            delay(150)
+            if (!imeTargetReady) delay(150)
             if (session === attached) attached.resize(cols, rows)
         }
     }
