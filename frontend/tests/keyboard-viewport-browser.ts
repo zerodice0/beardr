@@ -88,13 +88,15 @@ export async function checkKeyboardViewport(browser: Browser, origin: string) {
       }
 
       await page.clock.pauseAt(new Date(Date.now() + 5000));
+      // Playwright's mocked animation clock advances in 16 ms frames.
+      const advanceFrames = (frames: number) => page.clock.runFor(frames * 16);
       const initialGrid = await grid();
       await page.evaluate(() => { window.keyboardResizes.length = 0; });
       assert.ok(await cursorInLastRow(initialGrid[1]) <= phone.height);
       if (visualOnly) {
         await page.screenshot({ path: `${evidence}390x844-closed.png` });
         await setVisualViewport(page, 440, 0, 1.5);
-        await page.clock.runFor(200);
+        await advanceFrames(3);
         assert.deepEqual(await grid(), initialGrid, 'page zoom must not be mistaken for the keyboard');
         await setVisualViewport(page, phone.height);
       }
@@ -103,23 +105,29 @@ export async function checkKeyboardViewport(browser: Browser, origin: string) {
       async function resize(height: number) {
         if (visualOnly) return setVisualViewport(page, height);
         // setViewportSize updates layout before Chromium delivers the native resize event.
-        // Don't advance the mocked debounce clock until the app can observe this height.
+        // Don't advance the animation clock until the app can observe this height.
         await page.setViewportSize({ ...phone, height });
         await page.locator(`html[data-keyboard-layout-height="${height}"]`).waitFor({ state: 'attached', timeout: 5000 });
       }
-      async function transition(heights: number[], count: number) {
+      async function animateEveryFrame(heights: number[]) {
+        const before = await grid();
+        const sentBefore = await resizes();
         for (const height of heights) {
           await resize(height);
-          await page.clock.runFor(32);
+          await advanceFrames(1);
           const bottom = (await deck.boundingBox())!;
           assert.ok(Math.abs(bottom.y + bottom.height - height) <= 1, 'key bar follows the visible bottom edge');
-          assert.equal((await resizes()).length, count, `no resize during ${visualOnly ? 'visual' : 'layout'} transition to ${height}px`);
+          // A new height before the second frame cancels the fit scheduled for the old height.
+          assert.deepEqual(await grid(), before, `no fit during ${visualOnly ? 'visual' : 'layout'} animation at ${height}px`);
+          assert.deepEqual(await resizes(), sentBefore, `no PTY resize during the animation at ${height}px`);
         }
-        await page.clock.runFor(98);
-        assert.equal((await resizes()).length, count, 'no resize before the viewport settles');
-        await page.clock.runFor(110);
+        await advanceFrames(1);
+        const settled = await grid();
+        assert.deepEqual(await resizes(), [...sentBefore, settled], 'send the final grid once after a stable frame');
+        await advanceFrames(3);
+        assert.deepEqual(await resizes(), [...sentBefore, settled], 'do not send again at the same height');
       }
-      await transition([746, 640, 563, 514], 0);
+      await animateEveryFrame([746, 640, 563, 514]);
       const opened = await grid();
       assert.equal(opened[0], initialGrid[0]);
       assert.ok(opened[1] < initialGrid[1]);
@@ -129,7 +137,7 @@ export async function checkKeyboardViewport(browser: Browser, origin: string) {
       assert.equal(await page.getByRole('button', { name: '키 바 접기' }).getAttribute('aria-expanded'), 'true');
       if (visualOnly) {
         await setVisualViewport(page, 514, 16);
-        await page.clock.runFor(190);
+        await advanceFrames(3);
         assert.equal((await page.locator('#workbench').boundingBox())!.y, 16);
         assert.deepEqual(await resizes(), [opened], 'viewport pan alone must not resize the PTY');
         await setVisualViewport(page, 514);
@@ -162,14 +170,29 @@ export async function checkKeyboardViewport(browser: Browser, origin: string) {
       assert.deepEqual(await grid(), opened);
       assert.deepEqual(await resizes(), [opened, collapsed, opened]);
 
-      await transition([588, 680, 796, phone.height], 3);
+      await animateEveryFrame([588, 680, 796, phone.height]);
       assert.deepEqual(await grid(), initialGrid);
       assert.deepEqual(await resizes(), [opened, collapsed, opened, initialGrid]);
       assert.ok(await cursorInLastRow(initialGrid[1]) <= (await deck.boundingBox())!.y);
       assert.equal(await input.getAttribute('inputmode'), 'none', 'Restoring the viewport clears the soft keyboard mode');
       assert.equal(await input.evaluate(el => document.activeElement === el), true);
+
+      // Unlike the animation, these two heights arrive more than a stability window apart.
+      const sentBeforeSlowResize = await resizes();
+      await resize(680);
+      await advanceFrames(3);
+      const intermediateGrid = await grid();
+      assert.ok(intermediateGrid[1] < initialGrid[1]);
+      const intermediateSends = (await resizes()).slice(sentBeforeSlowResize.length);
+      assert.ok(intermediateSends.length <= 1, 'at most one send for an intermediate height that had time to settle');
+      if (intermediateSends.length) assert.deepEqual(intermediateSends[0], intermediateGrid);
+      await resize(phone.height);
+      await advanceFrames(3);
+      assert.deepEqual(await grid(), initialGrid);
+      assert.deepEqual(await resizes(), [...sentBeforeSlowResize, ...intermediateSends, initialGrid],
+        'the final height is the last one sent even if an intermediate height settled');
       assert.deepEqual(errors, []);
     } finally { await page.close(); }
   }
-  console.log('Keyboard viewport: layout and visual resize, visible bottom row and cursor, one PTY resize per transition');
+  console.log('Keyboard viewport: layout and visual resize, visible cursor, stable frames and spaced PTY resizes');
 }
