@@ -1,10 +1,19 @@
 package io.github.zerodice0.beardr.connection
 
+import io.github.zerodice0.beardr.GraphicsResult
 import io.github.zerodice0.beardr.HostConnection
 import io.github.zerodice0.beardr.storage.CredentialStore
 import io.github.zerodice0.beardr.storage.DeviceSigner
 import io.github.zerodice0.beardr.storage.StoredCredential
 import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit.SECONDS
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
 import okhttp3.CipherSuite
 import okhttp3.Handshake
 import okhttp3.Protocol
@@ -183,6 +192,128 @@ class PaneChallengeTest {
             reply(signed, 101)
         }.use { assertEquals(101, it.code) }
         assertNonce(fresh, upgrade(auth, ticket))
+    }
+
+    @Test fun rePairingInvalidatesTheOldTicketAndUsesTheNewRegistration() {
+        val auth = newAuth()
+        val oldTicket = warm(auth)
+        assertSame(oldTicket, auth.selectPaneChallenge())
+        val device = "12".repeat(16)
+        val token = "34".repeat(32)
+        assertTrue(auth.pair(PairingInput(host, "123456", PairingKind.CODE, external = false)) { request ->
+            when (request.url.encodedPath) {
+                AppSignature.CHALLENGE -> challenge(request, fresh)
+                AppSignature.PAIR -> reply(request, 201,
+                    """{"device_id":"$device","token":"$token","idle_timeout_seconds":7776000}""")
+                else -> error("Unexpected ${request.url.encodedPath}")
+            }
+        })
+        assertNull(auth.selectPaneChallenge())
+        val current = store.credential as StoredCredential.App
+        assertEquals(device, current.deviceId)
+        assertNotEquals(TEST_HOST_ID, current.hostId)
+        val request = Request.Builder().url(host.origin + "/api/ws").tag(PaneChallenge::class.java, oldTicket).build()
+        auth.execute(request, { challenge(it, fresh) }) { signed ->
+            val signature = signed.header("Signature-Input")!!
+            assertNonce(fresh, listOf(signature))
+            assertTrue(signature.contains("keyid=\"${current.keyId}\""))
+            reply(signed, 101)
+        }.close()
+    }
+
+    @Test fun concurrentPrefetchesOnlyReserveOneTicketAndOneSend() {
+        val auth = newAuth()
+        val workers = Executors.newFixedThreadPool(2)
+        try {
+            val start = CountDownLatch(1)
+            val candidates = List(2) { workers.submit<PaneChallenge?> {
+                assertTrue(start.await(2, SECONDS))
+                auth.beginPaneChallenge()
+            } }
+            start.countDown()
+            val ticket = candidates.mapNotNull { it.get(2, SECONDS) }.single()
+            val sending = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val fetch = workers.submit {
+                auth.fetchPaneChallenge(ticket) { request ->
+                    sending.countDown()
+                    assertTrue(release.await(2, SECONDS))
+                    challenge(request, prefetched)
+                }
+            }
+            assertTrue(sending.await(2, SECONDS))
+            try {
+                workers.submit { auth.fetchPaneChallenge(ticket) { throw AssertionError("Duplicate challenge send") } }.get(2, SECONDS)
+            } finally {
+                release.countDown()
+            }
+            fetch.get(2, SECONDS)
+            assertSame(ticket, auth.selectPaneChallenge())
+            assertEquals(1, challenges)
+        } finally {
+            workers.shutdownNow()
+        }
+    }
+
+    @Test fun lifecycleDiscardCancelsTheBoundPrefetchAndRejectsItsLateResponse() {
+        val auth = newAuth()
+        Gateway(host, auth).use { gateway ->
+            val ticket = auth.beginPaneChallenge()!!
+            var cancelled = false
+            assertTrue(ticket.bind { cancelled = true })
+            auth.fetchPaneChallenge(ticket) {
+                // MainActivity.onPause calls this same synchronous gateway entry point.
+                gateway.discardPaneChallenge()
+                challenge(it, prefetched)
+            }
+            assertTrue(cancelled)
+            assertNull(gateway.selectPaneChallenge())
+            assertNonce(fresh, upgrade(auth, ticket))
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun detachingBeforeTheSurfaceIsReadyDiscardsTheSelectedTicket() {
+        Dispatchers.setMain(StandardTestDispatcher())
+        try {
+            val auth = newAuth()
+            Gateway(host, auth).use { gateway ->
+                val ticket = warm(auth)
+                assertSame(ticket, auth.selectPaneChallenge())
+                val connection = TerminalConnection(object : TerminalConnection.Listener {
+                    override fun invalidated(generation: Int) = Unit
+                    override fun attaching(pane: Pane) = error("Surface is not ready")
+                    override fun output(generation: Int, bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) = Unit
+                    override fun status(code: String, guidance: String, retry: Boolean) = Unit
+                    override fun inputReady(canAttachImage: Boolean) = Unit
+                    override fun scrollOffset(offset: Long) = Unit
+                    override fun clearGraphics(epoch: Long) = Unit
+                    override fun renderGraphics(epoch: Long, frame: GraphicsFrame, consumed: (GraphicsResult?) -> Unit) = Unit
+                    override fun graphicsStatus(message: String) = Unit
+                })
+                try {
+                    connection.select(gateway, Pane("local", "terminal", "test", "pane"), {}, null, ticket = ticket)
+                    connection.setForeground(true)
+                    connection.setForeground(false)
+                    assertFalse(ticket.bind { error("Detached ticket cannot be bound") })
+                    assertNonce(fresh, upgrade(auth, ticket))
+                } finally {
+                    connection.destroy()
+                }
+            }
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test fun switchingProtocolsReleasesThePrefetchBudgetWithoutWaitingForExpiry() {
+        val auth = newAuth()
+        val ticket = warm(auth)
+        assertSame(ticket, auth.selectPaneChallenge())
+        assertFalse(budget.available(host, now))
+        assertNonce(prefetched, upgrade(auth, ticket))
+        assertTrue(budget.available(host, now))
+        assertNotNull(auth.beginPaneChallenge())
     }
 
     @Test fun serverNonceRejectionRetriesWithFreshChallengeAndSignature() {
