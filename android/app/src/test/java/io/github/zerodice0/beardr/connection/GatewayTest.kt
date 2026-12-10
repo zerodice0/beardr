@@ -26,9 +26,11 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeUnit.SECONDS
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -1398,15 +1400,55 @@ class GatewayTest {
         }
     }
 
+    private fun graphicsPacket(id: String): okio.ByteString {
+        val metadata = """{"cols":80,"rows":24,"cellWidth":10,"cellHeight":17,"visible":true,
+            "more":false,"placements":[],"assets":[],"omitted":[],"retained":["$id"]}""".toByteArray()
+        return ByteBuffer.allocate(4 + metadata.size).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(metadata.size).put(metadata).array().toByteString()
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun idleGraphicsParsesWithoutRunningTheConsumerDispatcher() = Fixture.run {
+        nextSession("""["graphics-window"]""")
+        gateway.refreshCapabilities()
+        val sockets = Channel<WebSocket>(1)
+        server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                if (JSONObject(text).getString("type") == "graphics-attach") sockets.trySend(webSocket)
+            }
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
+        }))
+        val dispatcher = StandardTestDispatcher()
+        val parsed = Channel<GraphicsFrame>(1)
+        val scope = CoroutineScope(dispatcher + Job())
+        val graphics = GraphicsConnection(scope, {}, { _, _, _ -> error("Dispatcher was not resumed") }, {},
+            parse = { bytes, zlib -> GraphicsFrame.parse(bytes.toByteArray(), zlib).also { parsed.trySend(it) } })
+        try {
+            graphics.select(gateway, Pane("local", "terminal", "test", "pane"))
+            graphics.resize(GraphicsGeometry(80, 24, 10, 17))
+            graphics.attached()
+            val socket = withTimeout(3000) {
+                var ready: WebSocket?
+                do {
+                    dispatcher.scheduler.runCurrent()
+                    ready = sockets.tryReceive().getOrNull()
+                    if (ready == null) delay(10)
+                } while (ready == null)
+                ready
+            }
+            assertTrue(socket.send(graphicsPacket("first")))
+            // Do not run the dispatcher: parsing must finish on the receiver.
+            assertEquals(setOf("first"), withTimeout(3000) { parsed.receive() }.retained)
+        } finally {
+            graphics.detach()
+            scope.coroutineContext[Job]?.cancel()
+            dispatcher.scheduler.runCurrent()
+        }
+    }
+
     @Test fun graphicsWaitsForRenderAndSuppressesAckWhenPaneChanges() = Fixture.run {
         nextSession("""["graphics-window"]""")
         gateway.refreshCapabilities()
-        fun packet(id: String): okio.ByteString {
-            val metadata = """{"cols":80,"rows":24,"cellWidth":10,"cellHeight":17,"visible":true,
-                "more":false,"placements":[],"assets":[],"omitted":[],"retained":["$id"]}""".toByteArray()
-            return ByteBuffer.allocate(4 + metadata.size).order(ByteOrder.LITTLE_ENDIAN)
-                .putInt(metadata.size).put(metadata).array().toByteString()
-        }
         fun endpoint(second: String? = null) = Channel<String>(Channel.UNLIMITED).also { events ->
             server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
                 override fun onMessage(webSocket: WebSocket, text: String) {
@@ -1415,8 +1457,8 @@ class GatewayTest {
                     events.trySend(type)
                     if (type == "graphics-attach") {
                         if (!message.optBoolean("packetWindow")) events.trySend("no-window")
-                        webSocket.send(packet(message.getString("terminalId")))
-                        second?.let { webSocket.send(packet(it)) }
+                        webSocket.send(graphicsPacket(message.getString("terminalId")))
+                        second?.let { webSocket.send(graphicsPacket(it)) }
                     }
                 }
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {

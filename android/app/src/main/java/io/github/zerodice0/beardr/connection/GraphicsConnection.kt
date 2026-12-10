@@ -26,7 +26,8 @@ internal const val GRAPHICS_WINDOW_CAPABILITY = "graphics-window"
 
 /** Shares the terminal's lifecycle, not its socket or flow control. State is owned by Main. */
 internal class GraphicsConnection(private val scope: CoroutineScope, private val clear: (Long) -> Unit,
-    private val render: (Long, GraphicsFrame, (GraphicsResult?) -> Unit) -> Unit, private val status: (String) -> Unit) {
+    private val render: (Long, GraphicsFrame, (GraphicsResult?) -> Unit) -> Unit, private val status: (String) -> Unit,
+    private val parse: (ByteString, Boolean) -> GraphicsFrame = { bytes, zlib -> GraphicsFrame.parse(bytes.toByteArray(), zlib) }) {
     private data class Target(val gateway: Gateway, val pane: Pane, val viewer: String = UUID.randomUUID().toString())
     private var target: Target? = null
     private var epoch = 0L
@@ -169,9 +170,18 @@ internal class GraphicsConnection(private val scope: CoroutineScope, private val
 
                     override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
                         when (incoming.offer(bytes)) {
-                            GraphicsInbox.Offer.START -> scope.launch {
-                                if (ticket != epoch || socket !== webSocket) return@launch
-                                consuming = scope.launch { consume(webSocket, ticket, incoming, zlib) }
+                            GraphicsInbox.Offer.START -> {
+                                val head = incoming.next() ?: return
+                                // Decode an idle inbox on the OkHttp reader. If an old socket
+                                // is still decoding, wait off Main instead of blocking this one.
+                                val decoded = if (decodeLock.tryLock()) {
+                                    try { runCatching { parse(head, zlib) } } finally { decodeLock.unlock() }
+                                } else null
+                                scope.launch {
+                                    if (ticket != epoch || socket !== webSocket) return@launch
+                                    consuming = coroutineContext[Job]
+                                    consume(webSocket, ticket, incoming, zlib, head, decoded)
+                                }
                             }
                             GraphicsInbox.Offer.OVERFLOW -> {
                                 incoming.close()
@@ -198,16 +208,19 @@ internal class GraphicsConnection(private val scope: CoroutineScope, private val
         }
     }
 
-    private suspend fun consume(webSocket: WebSocket, ticket: Long, incoming: GraphicsInbox, zlib: Boolean) {
+    private suspend fun consume(webSocket: WebSocket, ticket: Long, incoming: GraphicsInbox, zlib: Boolean,
+        first: ByteString, decoded: Result<GraphicsFrame>?) {
+        var head: ByteString? = first
+        var ready = decoded
         while (ticket == epoch && socket === webSocket) {
-            val bytes = incoming.next() ?: return
-            // Decode only the head. A canceled parse finishes before a replacement
-            // socket can allocate its decoded frame.
-            val frame = decodeLock.withLock {
-                withContext(Dispatchers.Default) {
-                    runCatching { GraphicsFrame.parse(bytes.toByteArray(), zlib) }.getOrNull()
-                }
-            }
+            val bytes = head ?: incoming.next() ?: return
+            head = null
+            // Only the active packet can allocate a decoded frame. Serialize this
+            // with the socket reader, even across a canceled connection.
+            val frame = (ready ?: decodeLock.withLock {
+                withContext(Dispatchers.Default) { runCatching { parse(bytes, zlib) } }
+            }).getOrNull()
+            ready = null
             if (frame == null) { reopen(); return }
             val live = frame.placements.mapTo(frame.retained.toMutableSet()) { it.id }
             retried.retainAll(live)
