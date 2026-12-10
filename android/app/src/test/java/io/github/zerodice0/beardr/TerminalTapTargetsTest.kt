@@ -12,6 +12,8 @@ class TerminalTapTargetsTest {
         caretCol = 1, caretRow = 2)
 
     private val cursorAtTap = intArrayOf(190, 60, 10, 20, 190, 60)
+    private val cursorNearTap = intArrayOf(180, 60, 10, 20, 180, 60)
+    private val cursorAboveTap = intArrayOf(40, 40, 10, 20, 40, 40)
     private val hiddenCursor = intArrayOf(-1, -1, -1, -1, 40, 40)
 
     private inner class Reader {
@@ -124,18 +126,30 @@ class TerminalTapTargetsTest {
         assertFalse(reader.tap(cursorAtTap).second)
     }
 
-    @Test fun clientMouseModeSuppressesShellKeyboardButNotLinksOrPiEditor() {
+    @Test fun clientMouseModePreservesCursorPaddingButDisablesTheLargerShellArea() {
+        val reader = Reader()
+        assertTrue(reader.tap(cursorAboveTap).second)
+        reader.mouseMode = true
+        assertTrue(reader.tap(cursorNearTap) { x, y -> x == 185f && y == 70f }.second)
+        assertFalse(reader.tap(cursorNearTap) { _, _ -> false }.second)
+        assertFalse(reader.tap(cursorAboveTap).second)
+    }
+
+    @Test fun clientMouseModeEnabledDuringLookupStillAllowsNearCursorTapsOnly() {
+        val reader = Reader()
+        reader.afterLookup = { reader.mouseMode = true }
+        assertTrue(reader.tap(cursorNearTap).second)
+        reader.mouseMode = false
+        assertFalse(reader.tap(cursorAboveTap).second)
+    }
+
+    @Test fun clientMouseModeDoesNotChangeLinkPrecedenceOrPiEditorTargets() {
         val reader = Reader()
         reader.mouseMode = true
-        assertFalse(reader.tap(hiddenCursor).second)
         reader.link = TerminalLinkHit.Blocked
-        assertEquals(TerminalLinkHit.Blocked to false, reader.tap(hiddenCursor))
+        assertEquals(TerminalLinkHit.Blocked to false, reader.tap(cursorNearTap))
         reader.link = null
         reader.targets.paneAgent = "pi"
         assertTrue(reader.tap(hiddenCursor).second)
-        reader.targets.paneAgent = null
-        reader.mouseMode = false
-        reader.afterLookup = { reader.mouseMode = true }
-        assertFalse(reader.tap(hiddenCursor).second)
     }
 }

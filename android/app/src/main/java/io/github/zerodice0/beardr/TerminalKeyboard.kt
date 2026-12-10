@@ -71,10 +71,13 @@ internal class TerminalTapTargets(private val lookup: (Int, Int, Boolean, Boolea
     fun readTapTarget(x: Float, y: Float, cellWidth: Int, cellHeight: Int, positions: IntArray?, density: Float,
         mouseMode: () -> Boolean, visibleAt: (Float, Float) -> Boolean, result: (TerminalTapTarget) -> Unit) {
         val pi = paneAgent == "pi"
-        val keyboardHit = if (pi) terminalCursorHit(x, y, positions, density, visibleAt)
-            else !mouseMode() && terminalShellKeyboardHit(x, y, positions, cellWidth, cellHeight, density, visibleAt)
+        val useShellArea = !pi && !mouseMode()
+        fun cursorHit() = terminalCursorHit(x, y, positions, density, visibleAt)
+        val keyboardHit = if (useShellArea) terminalShellKeyboardHit(x, y, positions, cellWidth, cellHeight, density, visibleAt)
+            else cursorHit()
         lookup(floor(x / cellWidth).toInt(), floor(y / cellHeight).toInt(), pi, keyboardHit) { target ->
-            val hit = target.keyboardHit && (pi || !mouseMode()) &&
+            // If mouse mode was enabled during the lookup, keep only the original cursor target.
+            val hit = target.keyboardHit && (!useShellArea || !mouseMode() || cursorHit()) &&
                 (target.caretRow?.let { visibleAt(x, (it + .5f) * cellHeight) } ?: true)
             result(target.copy(keyboardHit = hit))
         }
