@@ -2717,8 +2717,11 @@ case " $* " in
                     exit 255
                 fi
                 printf '%s' "$$" > "$control.attach"
-                stty raw -echo
-                printf 'STARTUP_DIAGNOSTIC\033[?2026hATTACHED'
+                stty raw -echo min 0 time 1
+                printf 'STARTUP_DIAGNOSTIC\033[?1016$p\033[?u\033[c'
+                reply=$(dd bs=1 count=7 2>/dev/null)
+                stty min 1 time 0
+                printf '\033[?2026h%sATTACHED' "$reply"
                 trap 'sleep 0.2; exit 0' TERM
                 while IFS= read -r line; do :; done
                 ;;
