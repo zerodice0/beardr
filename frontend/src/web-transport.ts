@@ -1,5 +1,5 @@
 import { isUnsupportedVideoAttachment, isVideoAttachment } from './attachment-media.ts';
-import { graphicsZlibCapability } from './terminal-graphics.ts';
+import { graphicsWindowCapability, graphicsZlibCapability } from './terminal-graphics.ts';
 import { orderedInput, type CloseTarget, type HostStatus, type OutputChunk, type PaneInfo, type Stream, type StreamEnd, type TerminalScroll, type Transport } from './transport.ts';
 
 export const MAX_IMAGE_BYTES = 32 * 1024 * 1024;
@@ -128,6 +128,7 @@ export function uploadAttachment(query: URLSearchParams, token: string, file: Fi
 export class WebSocketTransport implements Transport {
   private supportsFocus = false;
   supportsGraphicsZlib = false;
+  supportsGraphicsWindow = false;
   closeTarget?: (target: CloseTarget) => Promise<void>;
   closePrograms?: (target: CloseTarget) => Promise<Record<string, string>>;
 
@@ -138,6 +139,7 @@ export class WebSocketTransport implements Transport {
   updateCapabilities(capabilities?: readonly string[]) {
     this.supportsFocus = Array.isArray(capabilities) && capabilities.includes('attach-focus');
     this.supportsGraphicsZlib = Array.isArray(capabilities) && capabilities.includes(graphicsZlibCapability);
+    this.supportsGraphicsWindow = Array.isArray(capabilities) && capabilities.includes(graphicsWindowCapability);
     this.closeTarget = Array.isArray(capabilities) && capabilities.includes('pane-close') ? async target => {
       try { await this.requestClose('close', target); }
       catch (error) {

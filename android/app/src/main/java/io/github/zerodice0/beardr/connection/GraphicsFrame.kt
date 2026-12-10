@@ -1,5 +1,6 @@
 package io.github.zerodice0.beardr.connection
 
+import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
 import java.nio.ByteBuffer
@@ -128,5 +129,48 @@ internal data class GraphicsFrame(val scene: GraphicsGeometry, val visible: Bool
                 require(array.length() <= max)
                 List(array.length()) { array.read(it) }
             }
+    }
+}
+
+/** Counts the active packet as well as queued wire buffers until application finishes. */
+internal class GraphicsInbox(window: Boolean) {
+    enum class Offer { START, QUEUED, CLOSED, OVERFLOW }
+
+    private val limit = if (window) 4 else 1
+    private val packets = ArrayDeque<ByteString>()
+    private var activeSize: Int? = null
+    private var wireBytes = 0
+    private var draining = false
+    private var closed = false
+
+    @Synchronized fun offer(bytes: ByteString): Offer {
+        if (closed) return Offer.CLOSED
+        if (packets.size + (if (activeSize == null) 0 else 1) >= limit ||
+            bytes.size !in 4..(GraphicsFrame.MAX_BYTES - wireBytes)) return Offer.OVERFLOW
+        packets.addLast(bytes)
+        wireBytes += bytes.size
+        if (draining) return Offer.QUEUED
+        draining = true
+        return Offer.START
+    }
+
+    @Synchronized fun next(): ByteString? {
+        check(activeSize == null)
+        val bytes = packets.removeFirstOrNull()
+        if (bytes == null) draining = false
+        activeSize = bytes?.size
+        return bytes
+    }
+
+    @Synchronized fun consumed(): Boolean {
+        wireBytes -= checkNotNull(activeSize)
+        activeSize = null
+        return !closed
+    }
+
+    @Synchronized fun close() {
+        closed = true
+        packets.clear()
+        wireBytes = activeSize ?: 0
     }
 }
