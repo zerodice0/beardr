@@ -7,7 +7,7 @@ declare global {
   interface Window {
     keyboardFixture: {
       ready: (allowed: boolean) => void; write: (data: string, snapshotRole?: 'observer' | 'writer') => void;
-      end: () => void; historyOffset: number; holdPosition?: Promise<void>; releasePosition?: () => void;
+      end: () => void; historyOffset: number; positionReplies: number; holdPosition?: Promise<void>; releasePosition?: () => void;
       inputs: DemoInput[]; scrolls: TerminalScroll[]; closed: boolean; holdRelease?: Promise<void>;
     };
     keyboardFixtureAgent?: 'pi';
@@ -39,7 +39,7 @@ async function setupFixture(page: Page, agent?: 'pi', initialRole: 'observer' | 
           let controller, offset = 0;
           const inputs = [], scrolls = [];
           const keyboardFixture = window.keyboardFixture = {
-            inputs, scrolls, historyOffset: 0, closed: false,
+            inputs, scrolls, historyOffset: 0, positionReplies: 0, closed: false,
             write(text, snapshotRole) {
               const data = new TextEncoder().encode(text);
               controller.enqueue({ data, offset: offset += data.byteLength, snapshotRole });
@@ -64,7 +64,10 @@ async function setupFixture(page: Page, agent?: 'pi', initialRole: 'observer' | 
             async sendKeys(keys) { inputs.push({ kind: 'logical', keys }); },
             async scroll(request) {
               scrolls.push(request);
-              if (request.action === 'position' && keyboardFixture.holdPosition) await keyboardFixture.holdPosition;
+              if (request.action === 'position') {
+                await keyboardFixture.holdPosition;
+                keyboardFixture.positionReplies++;
+              }
               if (request.action === 'bottom') keyboardFixture.historyOffset = 0;
               return keyboardFixture.historyOffset;
             },
@@ -258,6 +261,8 @@ export async function checkTouchMouseMode(browser: Browser, origin: string) {
     await pad.tap();
     await on.tap();
     await off.waitFor();
+    // Input rights do not confirm the host viewport is at the live bottom.
+    await page.waitForFunction(() => window.keyboardFixture.positionReplies > 0);
     await touch('touchStart', [await cellPosition(page, 10, 5)]);
     await touch('touchMove', [await cellPosition(page, 19, 10)]);
     await page.waitForFunction(() => window.keyboardFixture.inputs.length === 2);
