@@ -16,7 +16,7 @@
     "test:machines:ssh": "node --disable-warning=ExperimentalWarning --experimental-strip-types tests/gateway-machines.ts"
   },
   "dependencies": {
-    "@zerodice0/ghostty-web": "0.4.0-beardr.3"
+    "@zerodice0/ghostty-web": "0.4.0-beardr.4"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
