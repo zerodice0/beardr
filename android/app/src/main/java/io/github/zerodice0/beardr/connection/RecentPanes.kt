@@ -11,7 +11,9 @@ internal data class RecentPanes(val entries: List<Entry> = emptyList()) {
 
     val nextExpiryAt: Long? get() = entries.minOfOrNull { it.viewedAt + RECENT_PANE_TTL_MS }
 
-    fun pruned(now: Long) = RecentPanes(entries.filter { it.viewedAt > now - RECENT_PANE_TTL_MS })
+    fun pruned(now: Long) = RecentPanes(entries.filter {
+        it.viewedAt <= now && it.viewedAt > now - RECENT_PANE_TTL_MS
+    })
 
     fun viewed(pane: RecentPaneId, now: Long): RecentPanes {
         // Retain the current view as well, so it can enter the list on the next switch.

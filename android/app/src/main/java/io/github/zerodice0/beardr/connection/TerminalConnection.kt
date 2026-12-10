@@ -15,6 +15,7 @@ import kotlinx.coroutines.launch
 internal class TerminalConnection(private val listener: Listener) {
     interface Listener {
         fun invalidated(generation: Int)
+        fun disconnected() {}
         fun attaching(pane: Pane)
         fun output(generation: Int, bytes: ByteArray, snapshot: Boolean, consume: () -> Unit)
         fun status(code: String, guidance: String, retry: Boolean)
@@ -52,6 +53,8 @@ internal class TerminalConnection(private val listener: Listener) {
     private var visible = false
     private var rendererReady = false
     private var rendererFailed = false
+    val connected get() = session?.isClosed() == false
+    val canDisplaySnapshot get() = connected && !rendererFailed
 
     fun select(gateway: Gateway, pane: Pane, viewed: () -> Unit, restoreFailed: ((String, String) -> Unit)?,
         focus: Boolean = true, ticket: PaneChallenge? = null) {
@@ -237,6 +240,7 @@ internal class TerminalConnection(private val listener: Listener) {
     }
 
     private fun failed(code: String, guidance: String) {
+        listener.disconnected()
         target?.gateway?.discardPaneChallenge()
         openingTicket = null
         graphics.detach()

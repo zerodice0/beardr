@@ -46,13 +46,27 @@ class RecentPanesTest {
     @Test fun expiresAtExactlyTwentyFourHoursAndKeepsRefreshedEntries() {
         val (one, two, three) = panes
         val history = RecentPanes().viewed(one.recentId, now).viewed(two.recentId, now + 1)
-            .viewed(three.recentId, now).viewed(three.recentId, now + 2)
+            .viewed(three.recentId, now + 1).viewed(three.recentId, now + 2)
         val expires = now + RECENT_PANE_TTL_MS
         assertEquals(86_400_000L, RECENT_PANE_TTL_MS)
         assertEquals(expires, history.nextExpiryAt)
         assertEquals(listOf(three, two, one), history.pruned(expires - 1).visible(null, panes))
         assertEquals(listOf(three, two), history.pruned(expires).visible(null, panes))
         assertNull(history.pruned(expires + 2).encode())
+    }
+
+    @Test fun discardsFutureTimestampsAfterRestoringHistory() {
+        val (past, current, future) = panes
+        val saved = RecentPanes.fromEntries(listOf(
+            RecentPanes.Entry(future.recentId, now + RECENT_PANE_TTL_MS),
+            RecentPanes.Entry(current.recentId, now),
+            RecentPanes.Entry(past.recentId, now - 1),
+        ))
+        val restored = decodeRecentPanes(saved.encode()).pruned(now)
+
+        assertEquals(listOf(current, past), restored.visible(null, panes))
+        assertEquals(now - 1 + RECENT_PANE_TTL_MS, restored.nextExpiryAt)
+        assertEquals(RecentPanes(), restored.pruned(now + RECENT_PANE_TTL_MS))
     }
 
     @Test fun serializesAndRestoresIdentifiersOrderAndTimestamps() {

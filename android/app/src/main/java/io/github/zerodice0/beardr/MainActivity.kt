@@ -45,6 +45,7 @@ import io.github.zerodice0.beardr.connection.PaneRefresh
 import io.github.zerodice0.beardr.connection.Pairing
 import io.github.zerodice0.beardr.connection.PairingInput
 import io.github.zerodice0.beardr.connection.QrResult
+import io.github.zerodice0.beardr.connection.RecentPaneId
 import io.github.zerodice0.beardr.connection.RecentPanes
 import io.github.zerodice0.beardr.connection.SignedGatewayAuth
 import io.github.zerodice0.beardr.connection.recentId
@@ -56,6 +57,8 @@ import io.github.zerodice0.beardr.diagnostics.Diagnostic
 import io.github.zerodice0.beardr.diagnostics.Diagnostics
 import io.github.zerodice0.beardr.diagnostics.Stage
 import io.github.zerodice0.beardr.push.AndroidPush
+import io.github.zerodice0.beardr.push.notificationPane
+import io.github.zerodice0.beardr.push.viewedPane
 import io.github.zerodice0.beardr.storage.DeferredPaneRestore
 import io.github.zerodice0.beardr.storage.IdentityStore
 import io.github.zerodice0.beardr.storage.LastPane
@@ -136,8 +139,8 @@ class MainActivity : ComponentActivity() {
     private var selected by mutableStateOf<Pane?>(null)
     private var closingPane = false
     private var recent by mutableStateOf(RecentPanes())
-    private var renderedPane: Pane? = null
-    private var viewing: Pair<HostIdentity, Pane>? = null
+    private var viewing: Pair<HostIdentity, RecentPaneId>? = null
+    private var notificationView: Triple<HostIdentity, String, String>? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -152,7 +155,7 @@ class MainActivity : ComponentActivity() {
         reporting = CrashReporting(applicationContext)
         runCatching { reporting.restore() }
         consent = reporting.consent
-        terminal = TerminalScreen(this, diagnostics::record, keys::size, ::terminalLink)
+        terminal = TerminalScreen(this, diagnostics::record, keys::size, ::terminalLink) { syncViewing() }
         val preferences = getSharedPreferences("local_settings", MODE_PRIVATE)
         inlineImages = preferences.getBoolean("beardr.inline-images.v1", true)
         terminal.graphicsEnabled(inlineImages)
@@ -286,7 +289,7 @@ class MainActivity : ComponentActivity() {
             if (route == Route.TERMINAL && next != Route.TERMINAL) {
                 gateway?.discardPaneChallenge()
                 clearPaneRefresh()
-                terminal.close(); renderedPane = null; selected = null; drawer = false; agentPicker = false
+                terminal.close(); selected = null; drawer = false; agentPicker = false
                 recent = RecentPanes()
             }
             route = next
@@ -669,6 +672,7 @@ class MainActivity : ComponentActivity() {
         paneRefresh = PaneRefresh(work, catalog, client::listPanes, client::listHosts) { next, freshPanes ->
             catalog = next
             selected = next.updateSelection(selected)
+            syncViewing()
             if (started) {
                 applyPendingPush()
                 deferredRestore?.take(if (freshPanes) next.panes else emptyList(), SystemClock.elapsedRealtime())
@@ -698,10 +702,7 @@ class MainActivity : ComponentActivity() {
                 if (target.kind == CloseKind.PANE) client.closePane(target.pane)
                 else client.closeTab(target.pane, target.members.map { it.terminal })
                 val removed = target.members.map { it.identity }.toSet()
-                if (current() && renderedPane?.identity in removed) {
-                    renderedPane = null
-                    syncViewing()
-                }
+                if (current() && selected?.identity in removed) terminal.close()
                 val remaining = store.forgetRecentPanes(host, target.members.map { it.recentId }.toSet())
                 if (host == currentHost && route == Route.TERMINAL) recent = remaining
                 if (current()) {
@@ -713,7 +714,6 @@ class MainActivity : ComponentActivity() {
                             showTerminal(replacement, updatePanels = false, focus = focus)
                         }
                         if (!opened) {
-                            terminal.close()
                             selected = null
                             drawer = true
                             prefetchPaneChoice()
@@ -778,14 +778,9 @@ class MainActivity : ComponentActivity() {
         try {
             if (route != Route.TERMINAL) navigate(Route.TERMINAL)
             if (switching) {
-                renderedPane = null
-                syncViewing()
                 selected = pane
-                terminal.open(client, pane, viewed = {
-                    store.remember(host, pane.host, pane.id)
-                    renderedPane = pane
-                    syncViewing()
-                }, initialFailure = if (restoring) ::failure else null, focus = focus, ticket = ticket)
+                terminal.open(client, pane, viewed = { store.remember(host, pane.host, pane.id) },
+                    initialFailure = if (restoring) ::failure else null, focus = focus, ticket = ticket)
             } else {
                 if (focus) terminal.focusPane()
                 if (updatePanels) syncViewing(revisit = true)
@@ -796,26 +791,35 @@ class MainActivity : ComponentActivity() {
             }
         } catch (_: LinkageError) {
             selected = null
+            syncViewing()
             failure("native_link", "네이티브 라이브러리를 불러오지 못했습니다.")
         } catch (_: Exception) {
             selected = null
+            syncViewing()
             failure("native_init", "터미널을 열지 못했습니다.")
         }
     }
 
     private fun syncViewing(revisit: Boolean = false) {
-        val next = if (resumed && visibleRoute == Route.TERMINAL && !settings) {
-            currentHost?.let { host -> renderedPane?.let { host to it } }
-        } else null
+        val pane = viewedPane(selected, resumed, visibleRoute == Route.TERMINAL, settings,
+            displayed = terminal.displayed, connected = terminal.connected)
+        val host = currentHost
+        val pushPane = pane?.let(catalog::notificationPane)
+        val pushTarget = if (host != null && pushPane != null) Triple(host, pushPane.host, pushPane.id) else null
+        if (pushTarget != notificationView || revisit) {
+            notificationView = pushTarget
+            push.viewing(host, pushPane, revisit)
+        }
+
+        val next = if (host != null && pane != null) host to pane.recentId else null
         val previous = viewing
         if (next == previous && !revisit) return
         viewing = next
-        push.viewing(next?.first, next?.second, revisit)
 
-        fun remember(view: Pair<HostIdentity, Pane>) {
-            val (host, pane) = view
-            val updated = store.rememberRecentPane(host, pane.recentId)
-            if (host == currentHost && route == Route.TERMINAL) recent = updated
+        fun remember(view: Pair<HostIdentity, RecentPaneId>) {
+            val (gateway, id) = view
+            val updated = store.rememberRecentPane(gateway, id)
+            if (gateway == currentHost && route == Route.TERMINAL) recent = updated
         }
         // Refresh the timestamp on exit too: the pane may have stayed on screen for hours.
         if (previous != next) previous?.let(::remember)
@@ -827,6 +831,7 @@ class MainActivity : ComponentActivity() {
     private fun showSettings() {
         gateway?.discardPaneChallenge()
         terminal.closeEditor(); settings = true
+        syncViewing()
     }
 
     private fun changeInlineImages(enabled: Boolean) {
@@ -899,7 +904,7 @@ class MainActivity : ComponentActivity() {
             licenses -> licenses = false
             setupRoute == Route.ADD -> cancelSetup()
             setupRoute != null -> showAdd()
-            settings -> { settings = false; prefetchPaneChoice() }
+            settings -> { settings = false; syncViewing(); prefetchPaneChoice() }
             agentPicker -> closePaneChoice(closeDrawer = false)
             drawer -> closePaneChoice(closeDrawer = true)
             route in setOf(Route.MANUAL, Route.CONFIRM, Route.HELP, Route.SCAN) -> showAdd()
