@@ -2,6 +2,7 @@ package io.github.zerodice0.beardr.ui
 
 import android.content.res.Configuration
 import android.view.ViewGroup
+import io.github.zerodice0.beardr.TerminalImeViewport
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -49,6 +50,7 @@ import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
@@ -63,6 +65,7 @@ import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -153,7 +156,7 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
     closeAgents: () -> Unit, choose: (Pane) -> Unit, settings: (() -> Unit)?, notice: @Composable () -> Unit,
     bindings: PiBindings, covered: Boolean, images: ImageAttachment = NoImageAttachment, exitDemo: (() -> Unit)? = null,
     closePane: ((CloseTarget) -> Unit)? = null, closePreview: ClosePreview? = null, hostPicker: HostPicker? = null,
-    manageHosts: (() -> Unit)? = null) {
+    manageHosts: (() -> Unit)? = null, imeViewport: ((Density) -> TerminalImeViewport)? = null) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val rail = maxWidth >= 840.dp
         val railWidth = 280.dp
@@ -241,7 +244,12 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
                             terminal.input.also { (it.parent as? ViewGroup)?.removeView(it) }
                         }, modifier = Modifier.fillMaxSize()
                             .padding(start = if (wide) 16.dp else 8.dp, end = if (wide) 12.dp else 4.dp,
-                                top = if (wide) 12.dp else 6.dp, bottom = if (wide) 4.dp else 2.dp),
+                                top = if (wide) 12.dp else 6.dp, bottom = if (wide) 4.dp else 2.dp)
+                            .layout { measurable, constraints ->
+                                terminal.input.imeViewport = imeViewport?.invoke(this) ?: TerminalImeViewport()
+                                val child = measurable.measure(constraints)
+                                layout(child.width, child.height) { child.placeRelative(0, 0) }
+                            },
                             onReset = null,
                             onRelease = {
                                 it.paneAgent = null

@@ -120,7 +120,7 @@ private class DemoTerminal(context: Context, keys: DemoKeys) : WorkbenchTerminal
         private set
     private var paused = false
     private var closed = false
-    private val surface = TerminalSurface(context, ::resize, ::cursor, ::diagnostic, ::contextLost)
+    private val surface = TerminalSurface(context, { result, font, _ -> resize(result, font) }, ::cursor, ::diagnostic, ::contextLost)
     private val playback = DemoPlayback(context.assets.open("demo/terminal-recording.json").bufferedReader().use { it.readText() }, catalog) { bytes, snapshot ->
         surface.receive(surface.generation, bytes, snapshot) {}
     }

@@ -30,6 +30,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsAnimationCompat
@@ -93,7 +94,10 @@ class MainActivity : ComponentActivity() {
     private var resumed by mutableStateOf(false)
     private val work = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var terminal: TerminalScreen
-    private val useTerminalImeTarget = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+    private var animatedImeBottom by mutableStateOf<Int?>(null)
+    private var terminalImeTargetReady by mutableStateOf(false)
+
+    private fun tracksTerminalIme() = route == Route.TERMINAL && !settings && setupRoute == null
     private lateinit var diagnostics: Diagnostics
     private lateinit var reporting: CrashReporting
     private var savedHosts by mutableStateOf(emptyList<HostIdentity>())
@@ -155,27 +159,42 @@ class MainActivity : ComponentActivity() {
             route = Route.FIRST
         }
         setContent { BeardrTheme { Content() } }
-        ViewCompat.setWindowInsetsAnimationCallback(findViewById(android.R.id.content),
-            object : WindowInsetsAnimationCompat.Callback(DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
-                private var imeAnimation: WindowInsetsAnimationCompat? = null
-                override fun onStart(animation: WindowInsetsAnimationCompat,
-                    bounds: WindowInsetsAnimationCompat.BoundsCompat): WindowInsetsAnimationCompat.BoundsCompat {
-                    if (animation.typeMask and WindowInsetsCompat.Type.ime() != 0) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val content = findViewById<android.view.View>(android.R.id.content)
+            ViewCompat.setWindowInsetsAnimationCallback(content,
+                object : WindowInsetsAnimationCompat.Callback(DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+                    private var imeAnimation: WindowInsetsAnimationCompat? = null
+                    private val ime = WindowInsetsCompat.Type.ime()
+
+                    override fun onPrepare(animation: WindowInsetsAnimationCompat) {
+                        if (animation.typeMask and ime == 0 || !tracksTerminalIme()) return
                         imeAnimation = animation
-                        terminal.imeResizeTargetReady = useTerminalImeTarget && route == Route.TERMINAL &&
-                            !settings && setupRoute == null
+                        terminalImeTargetReady = false
+                        if (animatedImeBottom == null) {
+                            animatedImeBottom = ViewCompat.getRootWindowInsets(content)?.getInsets(ime)?.bottom
+                        }
                     }
-                    return bounds
-                }
-                override fun onProgress(insets: WindowInsetsCompat,
-                    runningAnimations: MutableList<WindowInsetsAnimationCompat>) = insets
-                override fun onEnd(animation: WindowInsetsAnimationCompat) {
-                    if (animation === imeAnimation) {
+
+                    override fun onStart(animation: WindowInsetsAnimationCompat,
+                        bounds: WindowInsetsAnimationCompat.BoundsCompat): WindowInsetsAnimationCompat.BoundsCompat {
+                        if (animation === imeAnimation) terminalImeTargetReady = true
+                        return bounds
+                    }
+
+                    override fun onProgress(insets: WindowInsetsCompat,
+                        runningAnimations: MutableList<WindowInsetsAnimationCompat>): WindowInsetsCompat {
+                        if (runningAnimations.any { it === imeAnimation }) animatedImeBottom = insets.getInsets(ime).bottom
+                        return insets
+                    }
+
+                    override fun onEnd(animation: WindowInsetsAnimationCompat) {
+                        if (animation !== imeAnimation) return
                         imeAnimation = null
-                        terminal.imeResizeTargetReady = false
+                        terminalImeTargetReady = false
+                        animatedImeBottom = null
                     }
-                }
-            })
+                })
+        }
     }
 
     private fun boot(launch: Intent) {
@@ -906,17 +925,30 @@ class MainActivity : ComponentActivity() {
             bindingPath = path
             refresh++
         }
-        val useTargetInset = useTerminalImeTarget && route == Route.TERMINAL && !settings && setupRoute == null
+        val trackIme = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && tracksTerminalIme()
+        val ime = WindowInsets.ime
+        val imeTarget = WindowInsets.imeAnimationTarget
+        val bars = WindowInsets.systemBars.union(WindowInsets.displayCutout)
+        val visibleIme = remember(ime) {
+            object : WindowInsets by ime {
+                override fun getBottom(density: Density) = animatedImeBottom ?: ime.getBottom(density)
+            }
+        }
+        val imeViewport: (Density) -> TerminalImeViewport = { density ->
+            val barsBottom = bars.getBottom(density)
+            val visible = (visibleIme.getBottom(density) - barsBottom).coerceAtLeast(0)
+            val early = terminalImeTargetReady
+            val target = if (early) (imeTarget.getBottom(density) - barsBottom).coerceAtLeast(0) else visible
+            TerminalImeViewport(visible, target, early)
+        }
         val outerInsets = if (route == Route.TERMINAL) {
-            // Keep part of a keyboard animation from becoming a real terminal row count.
-            val drawing = if (useTargetInset) WindowInsets.systemBars.union(WindowInsets.displayCutout)
-                .union(WindowInsets.imeAnimationTarget) else WindowInsets.safeDrawing
+            val drawing = if (trackIme) bars.union(visibleIme) else WindowInsets.safeDrawing
             // Leave the top inset to the header of each surface, not the workbench frame.
             drawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
         } else WindowInsets.safeDrawing
         Box(Modifier.fillMaxSize()) {
             val covering = setupRoute != null
-            Box(Modifier.fillMaxSize().windowInsetsPadding(outerInsets).then(if (covering) Modifier.clearAndSetSemantics { } else if (useTargetInset) Modifier else Modifier.imePadding())) {
+            Box(Modifier.fillMaxSize().windowInsetsPadding(outerInsets).then(if (covering) Modifier.clearAndSetSemantics { } else if (trackIme) Modifier else Modifier.imePadding())) {
                 when (route) {
                     Route.FIRST -> FirstConsent(reporting.available, ::firstConsent)
                     Route.LOADING -> Unit
@@ -957,7 +989,7 @@ class MainActivity : ComponentActivity() {
                         closePane = if (gateway?.supportsPaneClose == true) ::closePane else null,
                         closePreview = gateway?.takeIf { it.supportsClosePreview }?.let { it::previewClose },
                         hostPicker = HostPicker.forHosts(savedHosts, currentHost) { selectHost(it, fromSettings = false) },
-                        manageHosts = { drawer = false; showSettings() })
+                        manageHosts = { drawer = false; showSettings() }, imeViewport = imeViewport.takeIf { trackIme })
                 }
                 if (settings) Box(Modifier.fillMaxSize().background(Ink.bezel)) {
                     // Shield otherwise empty areas without consuming the page's own gestures.
