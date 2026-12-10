@@ -2083,10 +2083,10 @@ async fn input_response(browser: &mut Browser) -> Value {
     }
 }
 
-// The attach CLI has no delivery ACK. Even clients that wait for input-accepted
-// on the PTY boundary can see the RPC tail reach the pane first.
+// Hold the attach CLI before it reads its PTY, independently of the input ACKs.
 #[tokio::test]
-async fn delayed_attach_cli_can_deliver_after_the_pipelined_rpc_tail() {
+#[ignore = "known issue: herdr attach has no pane-delivery ack; PTY input may arrive after the RPC tail"]
+async fn pane_input_order_survives_delayed_attach_delivery() {
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join("herdr.sock");
     let mut app = app(dir.path(), sock.clone());
@@ -2110,11 +2110,17 @@ exec cat
     let log = transcript.clone();
     let _local = fake_local(&app.local.0).await;
     let listener = UnixListener::bind(sock).unwrap();
+    let (tail_delivered, tail) = tokio::sync::oneshot::channel();
     let fake = tokio::spawn(async move {
         use tokio::io::AsyncWriteExt;
         let list = rpc_expect(&listener, "pane.list", json!({})).await;
         rpc_reply(list, pane_list("p1", "w1")).await;
-        let mut delivered = tokio::fs::File::create(log).await.unwrap();
+        let mut delivered = tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log)
+            .await
+            .unwrap();
         for text in ["first", "second"] {
             let get = rpc_expect(&listener, "pane.get", json!({"pane_id":"p1"})).await;
             rpc_reply(get, pane_get_result(0)).await;
@@ -2128,6 +2134,7 @@ exec cat
             delivered.flush().await.unwrap();
             rpc_reply(input, json!({"result":{}})).await;
         }
+        let _ = tail_delivered.send(());
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -2143,40 +2150,37 @@ exec cat
     )
     .await;
     ready(&mut browser).await;
-    for id in [1, 2] {
-        write(&mut browser, json!({"type":"input","id":id,"data":"\x02"})).await;
-        assert_eq!(
-            input_response(&mut browser).await,
-            json!({"type":"input-accepted","id":id})
-        );
-    }
-    for (id, text) in [(3, "first"), (4, "second")] {
+    for (id, text) in [(1, "\x02"), (2, "\x02"), (3, "first"), (4, "second")] {
         write(&mut browser, json!({"type":"input","id":id,"data":text})).await;
     }
-    for id in [3, 4] {
-        assert_eq!(
-            input_response(&mut browser).await,
-            json!({"type":"input-accepted","id":id})
-        );
+    // If RPC delivery overtakes the PTY, the transcript is already out of order
+    // when we release the CLI. A correctly blocked tail must not deadlock the
+    // fixture: release it after the observation window even without a signal.
+    if let Ok(done) = timeout(Duration::from_secs(1), tail).await {
+        done.unwrap();
     }
-    fake.await.unwrap();
-    assert_eq!(std::fs::read(&transcript).unwrap(), b"firstsecond");
     std::fs::write(script.with_extension("release"), []).unwrap();
     let mut output = Vec::new();
-    while !output.ends_with(b"delivered") {
+    let mut next_ack = 1;
+    while next_ack <= 4 || !output.ends_with(b"delivered") {
         let msg = read(&mut browser).await;
-        assert_eq!(msg["type"], "pty-data");
-        output.extend(STANDARD.decode(msg["data"].as_str().unwrap()).unwrap());
-        write(
-            &mut browser,
-            json!({"type":"pty-ack","offset":msg["offset"]}),
-        )
-        .await;
+        if msg["type"] == "pty-data" {
+            output.extend(STANDARD.decode(msg["data"].as_str().unwrap()).unwrap());
+            write(
+                &mut browser,
+                json!({"type":"pty-ack","offset":msg["offset"]}),
+            )
+            .await;
+        } else {
+            assert_eq!(msg, json!({"type":"input-accepted","id":next_ack}));
+            next_ack += 1;
+        }
     }
-    assert_eq!(std::fs::read(transcript).unwrap(), b"firstsecond\x02\x02");
+    fake.await.unwrap();
     write(&mut browser, json!({"type":"detach"})).await;
     assert_eq!(read(&mut browser).await["reason"], "normal");
     web.abort();
+    assert_eq!(std::fs::read(transcript).unwrap(), b"\x02\x02firstsecond");
 }
 
 #[tokio::test]
