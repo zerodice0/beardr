@@ -46,32 +46,25 @@ internal class TerminalSurface(context: Context, private val onSize: (IntArray, 
     }
     @Volatile var fontDp = 15
         private set
-    private data class Viewport(val width: Int, val height: Int, val gridHeight: Int, val early: Boolean)
-    private data class DrawSize(val width: Int, val height: Int, val gridHeight: Int, val fontPixels: Float)
-    @Volatile private var viewport: Viewport? = null
+    @Volatile private var viewport: TerminalViewport? = null
     private var bufferWidth = 0
     private var bufferHeight = 0
-    private var drawnSize: DrawSize? = null
+    private var drawnSize: TerminalDrawSize? = null
 
-    fun setViewport(width: Int, height: Int, gridHeight: Int, early: Boolean) {
-        val next = Viewport(width, height, gridHeight, early)
+    fun setViewport(next: TerminalViewport) {
         if (viewport == next) return
         viewport = next
         requestRender()
     }
 
-    private fun resizeNative(view: Viewport?) {
-        if (view != null && (view.width != bufferWidth || view.height != bufferHeight)) return
+    private fun resizeNative(view: TerminalViewport?) {
         val font = fontDp
         val pixels = (font * resources.displayMetrics.density).coerceIn(10f, 100f)
-        val next = DrawSize(bufferWidth, bufferHeight, view?.gridHeight ?: bufferHeight, pixels)
-        if (drawnSize == next) return
-        val previous = drawnSize
-        val retainLowerRows = view?.early == true && previous != null && next.gridHeight < previous.gridHeight &&
-            next.width == previous.width && next.height == previous.height && next.fontPixels == previous.fontPixels
-        val size = NativeBridge.resize(next.width, next.height, next.gridHeight, pixels, retainLowerRows)
+        val next = nextTerminalDrawSize(drawnSize, view, bufferWidth, bufferHeight, pixels) ?: return
+        val early = view?.early == true
+        val size = NativeBridge.resize(next.width, next.height, next.gridHeight, pixels, next.retainLowerRows(drawnSize, early))
         drawnSize = next
-        post { onSize(size, font, view?.early == true) }
+        post { onSize(size, font, early) }
     }
 
     fun setTerminalFontSize(size: Int) {

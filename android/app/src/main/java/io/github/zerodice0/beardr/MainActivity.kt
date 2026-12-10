@@ -94,8 +94,7 @@ class MainActivity : ComponentActivity() {
     private var resumed by mutableStateOf(false)
     private val work = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var terminal: TerminalScreen
-    private var animatedImeBottom by mutableStateOf<Int?>(null)
-    private var terminalImeTargetReady by mutableStateOf(false)
+    private var terminalImeInsets by mutableStateOf(TerminalImeInsets())
 
     private fun tracksTerminalIme() = route == Route.TERMINAL && !settings && setupRoute == null
     private lateinit var diagnostics: Diagnostics
@@ -161,39 +160,48 @@ class MainActivity : ComponentActivity() {
         setContent { BeardrTheme { Content() } }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val content = findViewById<android.view.View>(android.R.id.content)
+            val motion = TerminalImeAnimation<WindowInsetsAnimationCompat>()
+            val ime = WindowInsetsCompat.Type.ime()
             ViewCompat.setWindowInsetsAnimationCallback(content,
                 object : WindowInsetsAnimationCompat.Callback(DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
-                    private var imeAnimation: WindowInsetsAnimationCompat? = null
-                    private val ime = WindowInsetsCompat.Type.ime()
-
                     override fun onPrepare(animation: WindowInsetsAnimationCompat) {
                         if (animation.typeMask and ime == 0 || !tracksTerminalIme()) return
-                        imeAnimation = animation
-                        terminalImeTargetReady = false
-                        if (animatedImeBottom == null) {
-                            animatedImeBottom = ViewCompat.getRootWindowInsets(content)?.getInsets(ime)?.bottom
-                        }
+                        motion.prepare(animation, ViewCompat.getRootWindowInsets(content)?.getInsets(ime)?.bottom)
+                        terminalImeInsets = motion.insets
                     }
 
                     override fun onStart(animation: WindowInsetsAnimationCompat,
                         bounds: WindowInsetsAnimationCompat.BoundsCompat): WindowInsetsAnimationCompat.BoundsCompat {
-                        if (animation === imeAnimation) terminalImeTargetReady = true
+                        motion.start(animation)
+                        terminalImeInsets = motion.insets
                         return bounds
                     }
 
                     override fun onProgress(insets: WindowInsetsCompat,
                         runningAnimations: MutableList<WindowInsetsAnimationCompat>): WindowInsetsCompat {
-                        if (runningAnimations.any { it === imeAnimation }) animatedImeBottom = insets.getInsets(ime).bottom
+                        motion.progress(runningAnimations, insets.getInsets(ime).bottom)
+                        terminalImeInsets = motion.insets
                         return insets
                     }
 
                     override fun onEnd(animation: WindowInsetsAnimationCompat) {
-                        if (animation !== imeAnimation) return
-                        imeAnimation = null
-                        terminalImeTargetReady = false
-                        animatedImeBottom = null
+                        motion.end(animation)
+                        terminalImeInsets = motion.insets
                     }
                 })
+            if (Build.VERSION.SDK_INT == Build.VERSION_CODES.R) {
+                ViewCompat.setOnApplyWindowInsetsListener(content) { view, insets ->
+                    // R can skip onEnd when cancelled before onStart. Let normal pre-draw start
+                    // the animation first, then drop only the prepare that is still pending.
+                    motion.pending?.let { pending ->
+                        view.post {
+                            motion.cancelPending(pending)
+                            terminalImeInsets = motion.insets
+                        }
+                    }
+                    ViewCompat.onApplyWindowInsets(view, insets)
+                }
+            }
         }
     }
 
@@ -931,13 +939,13 @@ class MainActivity : ComponentActivity() {
         val bars = WindowInsets.systemBars.union(WindowInsets.displayCutout)
         val visibleIme = remember(ime) {
             object : WindowInsets by ime {
-                override fun getBottom(density: Density) = animatedImeBottom ?: ime.getBottom(density)
+                override fun getBottom(density: Density) = terminalImeInsets.animatedBottom ?: ime.getBottom(density)
             }
         }
         val imeViewport: (Density) -> TerminalImeViewport = { density ->
             val barsBottom = bars.getBottom(density)
             val visible = (visibleIme.getBottom(density) - barsBottom).coerceAtLeast(0)
-            val early = terminalImeTargetReady
+            val early = terminalImeInsets.targetReady
             val target = if (early) (imeTarget.getBottom(density) - barsBottom).coerceAtLeast(0) else visible
             TerminalImeViewport(visible, target, early)
         }
