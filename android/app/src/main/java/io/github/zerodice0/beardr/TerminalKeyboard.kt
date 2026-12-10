@@ -22,7 +22,7 @@ internal fun piEditorRows(cursorRow: Int, cols: Int, rows: Int, lineAt: (Int) ->
     return if (top >= 0 && bottom < rows && bottom - top <= maxLines + 1) (top + 1) until bottom else null
 }
 
-// Match the web tap allowance without making the rest of the prompt row an editor.
+// Match the web tap allowance for the cursor cell.
 internal fun terminalCursorHit(x: Float, y: Float, rect: IntArray?, density: Float,
     visibleAt: (Float, Float) -> Boolean): Boolean {
     if (rect == null || rect[2] <= 0 || rect[3] <= 0) return false
@@ -34,9 +34,24 @@ internal fun terminalCursorHit(x: Float, y: Float, rect: IntArray?, density: Flo
         abs(y - centerY) <= height / 2 + min(5 * density, height / 3) && visibleAt(centerX, centerY)
 }
 
+internal fun terminalShellKeyboardHit(x: Float, y: Float, positions: IntArray?, cellWidth: Int, cellHeight: Int,
+    density: Float, visibleAt: (Float, Float) -> Boolean): Boolean {
+    if (positions == null || !visibleAt(x, y)) return false
+    val caretX = positions[4]
+    val caretY = positions[5]
+    // A hidden drawing cursor still has a logical caret in the live viewport.
+    if (caretX >= 0 && caretY >= 0) {
+        if (y >= caretY) return true
+        if (positions[2] <= 0 || positions[3] <= 0) {
+            return terminalCursorHit(x, y, intArrayOf(caretX, caretY, cellWidth, cellHeight), density, visibleAt)
+        }
+    }
+    return terminalCursorHit(x, y, positions, density, visibleAt)
+}
+
 internal data class TerminalTapTarget(val link: TerminalLinkHit?, val keyboardHit: Boolean, val caretRow: Int? = null)
 
-internal inline fun terminalTapTarget(col: Int, row: Int, pi: Boolean, cursorHit: Boolean, atBottom: Boolean,
+internal inline fun terminalTapTarget(col: Int, row: Int, pi: Boolean, keyboardHit: Boolean, atBottom: Boolean,
     link: TerminalLinkHit?, snapshotText: () -> TerminalTextGrid?): TerminalTapTarget {
     if (link != null || !atBottom) return TerminalTapTarget(link, false)
     if (pi) {
@@ -46,17 +61,21 @@ internal inline fun terminalTapTarget(col: Int, row: Int, pi: Boolean, cursorHit
             return TerminalTapTarget(null, editorHit, grid.caretRow)
         }
     }
-    return TerminalTapTarget(null, cursorHit)
+    return TerminalTapTarget(null, keyboardHit)
 }
 
 /** Converts view coordinates before reading the terminal, then checks caret visibility back on the UI thread. */
 internal class TerminalTapTargets(private val lookup: (Int, Int, Boolean, Boolean, (TerminalTapTarget) -> Unit) -> Unit) {
     var paneAgent: String? = null
 
-    fun readTapTarget(x: Float, y: Float, cellWidth: Int, cellHeight: Int, cursorHit: Boolean,
-        caretVisible: (Float, Float) -> Boolean, result: (TerminalTapTarget) -> Unit) {
-        lookup(floor(x / cellWidth).toInt(), floor(y / cellHeight).toInt(), paneAgent == "pi", cursorHit) { target ->
-            val hit = target.keyboardHit && (target.caretRow?.let { caretVisible(x, (it + .5f) * cellHeight) } ?: true)
+    fun readTapTarget(x: Float, y: Float, cellWidth: Int, cellHeight: Int, positions: IntArray?, density: Float,
+        mouseMode: () -> Boolean, visibleAt: (Float, Float) -> Boolean, result: (TerminalTapTarget) -> Unit) {
+        val pi = paneAgent == "pi"
+        val keyboardHit = if (pi) terminalCursorHit(x, y, positions, density, visibleAt)
+            else !mouseMode() && terminalShellKeyboardHit(x, y, positions, cellWidth, cellHeight, density, visibleAt)
+        lookup(floor(x / cellWidth).toInt(), floor(y / cellHeight).toInt(), pi, keyboardHit) { target ->
+            val hit = target.keyboardHit && (pi || !mouseMode()) &&
+                (target.caretRow?.let { visibleAt(x, (it + .5f) * cellHeight) } ?: true)
             result(target.copy(keyboardHit = hit))
         }
     }
