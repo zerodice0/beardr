@@ -27,7 +27,8 @@ internal class TerminalConnection(private val listener: Listener) {
 
     private data class Target(val gateway: Gateway, val pane: Pane, val viewed: () -> Unit,
         val restoreFailed: ((String, String) -> Unit)?, var opened: Boolean = false)
-    private data class OpenRequest(val takeOver: Boolean = false, val focus: Boolean = true)
+    private data class OpenRequest(val takeOver: Boolean = false, val focus: Boolean = true,
+        val ticket: PaneChallenge? = null)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val graphics = GraphicsConnection(scope, listener::clearGraphics, listener::renderGraphics, listener::graphicsStatus)
@@ -37,6 +38,7 @@ internal class TerminalConnection(private val listener: Listener) {
     private var restorePending = false
     private var rePairRequired = false
     private var attaching: Job? = null
+    private var openingTicket: PaneChallenge? = null
     private var resizing: Job? = null
     private var readingScroll: Job? = null
     private var atBottom = false
@@ -51,10 +53,11 @@ internal class TerminalConnection(private val listener: Listener) {
     private var rendererReady = false
     private var rendererFailed = false
 
-    fun select(gateway: Gateway, pane: Pane, viewed: () -> Unit, restoreFailed: ((String, String) -> Unit)?, focus: Boolean = true) {
+    fun select(gateway: Gateway, pane: Pane, viewed: () -> Unit, restoreFailed: ((String, String) -> Unit)?,
+        focus: Boolean = true, ticket: PaneChallenge? = null) {
         if (target != null) detach()
         target = Target(gateway, pane, viewed, restoreFailed)
-        requestedOpen = OpenRequest(focus = focus)
+        requestedOpen = OpenRequest(focus = focus, ticket = ticket)
         graphics.select(gateway, pane)
         rePairRequired = false
         restorePending = restoreFailed != null
@@ -181,6 +184,7 @@ internal class TerminalConnection(private val listener: Listener) {
                 val (cols, rows) = size ?: return@launch
                 val request = requestedOpen
                 requestedOpen = null
+                openingTicket = request?.ticket
                 session = selection.gateway.attach(selection.pane, cols, rows, object : Gateway.Session.Callbacks {
                     override fun output(bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) {
                         listener.output(ticket, bytes, snapshot) {
@@ -217,7 +221,8 @@ internal class TerminalConnection(private val listener: Listener) {
                     override fun ended(code: String, guidance: String) {
                         scope.launch { if (ticket == generation) failed(code, guidance) }
                     }
-                }, takeOver = recovery?.takeOver ?: request?.takeOver ?: false, focus = request?.focus == true)
+                }, takeOver = recovery?.takeOver ?: request?.takeOver ?: false, focus = request?.focus == true,
+                    ticket = openingTicket)
                 selection.opened = true
                 size?.let { (w, h) -> session?.resize(w, h) }
             } catch (cancelled: CancellationException) {
@@ -232,6 +237,8 @@ internal class TerminalConnection(private val listener: Listener) {
     }
 
     private fun failed(code: String, guidance: String) {
+        target?.gateway?.discardPaneChallenge()
+        openingTicket = null
         graphics.detach()
         val fallback = target?.restoreFailed.takeIf { restorePending }
         restorePending = false
@@ -241,6 +248,9 @@ internal class TerminalConnection(private val listener: Listener) {
     }
 
     private fun detach() {
+        (requestedOpen?.ticket ?: openingTicket)?.let { target?.gateway?.discardPaneChallenge(it) }
+        requestedOpen = requestedOpen?.copy(ticket = null)
+        openingTicket = null
         generation++
         attaching?.cancel(); attaching = null
         snapshotRecovery = null

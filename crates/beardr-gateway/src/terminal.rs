@@ -13,7 +13,7 @@ use tokio::{
     io::AsyncReadExt,
     process::{Child, Command},
     sync::{watch, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore},
-    time::{sleep, timeout, Instant},
+    time::{sleep, timeout, timeout_at, Instant},
 };
 
 use crate::{
@@ -38,6 +38,69 @@ const REATTACH_DELAY: Duration = Duration::from_millis(80);
 const REATTACH_ATTEMPTS: usize = 4;
 const SCROLL_TTL: Duration = Duration::from_secs(1);
 const FRAME: &[u8] = b"\x1b[?2026h";
+// herdr 0.9.5's direct-attach client queries our PTY before it asks the server to attach.
+const HOST_PROBES: [&[u8]; 2] = [b"\x1b[?1016$p\x1b[c", b"\x1b[?1016$p\x1b[?u\x1b[c"];
+// Stop before herdr's 250 ms timeout so a late DA1 cannot become terminal input.
+const HOST_PROBE_WINDOW: Duration = Duration::from_millis(200);
+// DA1 ends either query. With no separate 1016 or keyboard flags reports,
+// herdr leaves pixel mouse and escape disambiguation disabled.
+const HOST_PROBE_REPLY: &[u8] = b"\x1b[?1;2c";
+
+#[derive(Default)]
+struct LocalStartupProbe {
+    suffix: Vec<u8>,
+    done: bool,
+}
+
+impl LocalStartupProbe {
+    // None means the caller can publish the original chunk directly. While matching,
+    // retain only a possible split probe/frame marker, not the startup output itself.
+    fn filter(&mut self, data: &[u8], in_window: bool) -> Option<(Vec<u8>, bool)> {
+        if self.done {
+            return None;
+        }
+        let mut bytes = std::mem::take(&mut self.suffix);
+        bytes.extend_from_slice(data);
+        if !in_window {
+            self.done = true;
+            return Some((bytes, false));
+        }
+        let frame = bytes.windows(FRAME.len()).position(|part| part == FRAME);
+        let probe = HOST_PROBES
+            .iter()
+            .filter_map(|probe| {
+                bytes
+                    .windows(probe.len())
+                    .position(|part| part == *probe)
+                    .map(|start| (start, probe.len()))
+            })
+            .min();
+        if let Some((start, len)) =
+            probe.filter(|(start, _)| frame.is_none_or(|frame| *start < frame))
+        {
+            bytes.drain(start..start + len);
+            self.done = true;
+            return Some((bytes, true));
+        }
+        if frame.is_some() {
+            self.done = true;
+        } else {
+            let markers = [HOST_PROBES[0], HOST_PROBES[1], FRAME];
+            let longest = markers.iter().map(|marker| marker.len()).max().unwrap_or(0);
+            let keep = (1..longest)
+                .rev()
+                .find(|&len| {
+                    len <= bytes.len()
+                        && markers
+                            .iter()
+                            .any(|marker| marker.starts_with(&bytes[bytes.len() - len..]))
+                })
+                .unwrap_or(0);
+            self.suffix = bytes.split_off(bytes.len() - keep);
+        }
+        Some((bytes, false))
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum End {
@@ -363,6 +426,7 @@ impl Session {
     async fn run(
         self: Arc<Self>,
         mut child: Child,
+        mut spawned: Instant,
         mut stop: watch::Receiver<bool>,
         slot: OwnedSemaphorePermit,
         retry_until: Option<Instant>,
@@ -370,7 +434,7 @@ impl Session {
         let mut pty = self.pty.lock().unwrap().pty.clone();
         let mut retries = 0;
         let reason = loop {
-            let reason = self.run_attempt(&pty, child, &mut stop).await;
+            let reason = self.run_attempt(&pty, child, spawned, &mut stop).await;
             let can_retry = || {
                 retry_until.is_some_and(|until| Instant::now() < until)
                     && !*stop.borrow()
@@ -387,6 +451,7 @@ impl Session {
             }
             let command = attach_command(&self.herdr, &self.terminal, false);
             let mut current = self.pty.lock().unwrap();
+            spawned = Instant::now();
             let Ok((next, next_child)) =
                 command.and_then(|cmd| Ok(Pty::spawn(cmd, current.cols, current.rows)?))
             else {
@@ -407,6 +472,7 @@ impl Session {
         &self,
         pty: &Pty,
         mut child: Child,
+        spawned: Instant,
         stop: &mut watch::Receiver<bool>,
     ) -> End {
         let diagnostic = child.stderr.take().map(|pipe| {
@@ -422,6 +488,8 @@ impl Session {
         let mut bytes = [0; CHUNK];
         let mut remote_startup = Vec::new();
         let remote_attach = self.herdr.remote.is_some();
+        let mut local_probe = LocalStartupProbe::default();
+        let probe_deadline = spawned + HOST_PROBE_WINDOW;
         let forced = loop {
             if *stop.borrow() {
                 break Some(End::Normal);
@@ -454,11 +522,26 @@ impl Session {
                 result = pty.read(&mut bytes[..budget]), if budget > 0 => match result {
                     Ok(0) => break None,
                     Ok(count) => {
+                        let mut data = &bytes[..count];
+                        // Only a locally spawned client owns this PTY before its first frame.
+                        // A remote login banner can contain arbitrary bytes, so never reply there.
+                        let filtered = if remote_attach { None } else { local_probe.filter(data, Instant::now() < probe_deadline) };
+                        if let Some((filtered, reply)) = &filtered {
+                            data = filtered;
+                            let now = Instant::now();
+                            if *reply && now < probe_deadline {
+                                let deadline = probe_deadline.min(now + Duration::from_millis(50));
+                                let _ = timeout_at(deadline, pty.write(HOST_PROBE_REPLY)).await;
+                            }
+                        }
+                        if data.is_empty() {
+                            continue;
+                        }
                         let mut out = self.out.lock().unwrap();
                         if remote_attach && !ready {
                             // A remote PTY merges command diagnostics with output. Do not send
                             // login banners or failed startup diagnostics to browsers.
-                            remote_startup.extend_from_slice(&bytes[..count]);
+                            remote_startup.extend_from_slice(data);
                             if let Some(start) = remote_startup.windows(FRAME.len()).position(|bytes| bytes == FRAME) {
                                 out.publish(&remote_startup[start..], Instant::now());
                                 remote_startup.clear();
@@ -467,7 +550,7 @@ impl Session {
                                 remote_startup.drain(..drop);
                             }
                         } else {
-                            out.publish(&bytes[..count], Instant::now());
+                            out.publish(data, Instant::now());
                         }
                         self.changed();
                     },
@@ -475,6 +558,12 @@ impl Session {
                 },
             }
         };
+        if !local_probe.suffix.is_empty() {
+            self.out
+                .lock()
+                .unwrap()
+                .publish(&local_probe.suffix, Instant::now());
+        }
         if forced.is_some() {
             if remote_attach && forced == Some(End::Normal) {
                 if let Some(pid) = child.id() {
@@ -712,6 +801,7 @@ impl Terminals {
                     .and_then(|session| session.out.lock().unwrap().reattach_until())
             };
             let command = attach_command(herdr, &pane.terminal_id, takeover)?;
+            let spawned = Instant::now();
             let (pty, child) = Pty::spawn(command, cols, rows)?;
             let (signal, updates) = watch::channel(0);
             let mut out = Output::new();
@@ -737,7 +827,7 @@ impl Terminals {
             tokio::spawn(
                 session
                     .clone()
-                    .run(child, self.stop.clone(), slot, retry_until),
+                    .run(child, spawned, self.stop.clone(), slot, retry_until),
             );
             return Ok(Subscription {
                 session,
@@ -1452,6 +1542,127 @@ impl Drop for Subscription {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_startup_probe_replies_once_and_keeps_other_output() {
+        fn check(input: &[u8], expected: &[u8], expected_replies: usize) {
+            for split in 0..=input.len() {
+                let mut probe = LocalStartupProbe::default();
+                let mut output = Vec::new();
+                let mut replies = 0;
+                for chunk in [&input[..split], &input[split..]] {
+                    if let Some((filtered, reply)) = probe.filter(chunk, true) {
+                        output.extend(filtered);
+                        replies += usize::from(reply);
+                    } else {
+                        output.extend(chunk);
+                    }
+                }
+                output.extend(probe.suffix);
+                assert_eq!(output, expected, "split {split}");
+                assert_eq!(replies, expected_replies, "split {split}");
+            }
+        }
+        let prefix: &[u8] = b"\x1b[?2031l";
+        let near_match: &[u8] = b"\x1b[?1016$p\x1b[0c";
+        let content: &[u8] = b"ready\x1b[?";
+        for marker in HOST_PROBES {
+            check(
+                &[prefix, marker, FRAME, content, marker].concat(),
+                &[prefix, FRAME, content, marker].concat(),
+                1,
+            );
+            let after_frame = &[prefix, FRAME, marker].concat();
+            check(after_frame, after_frame, 0);
+            for split in 0..marker.len() {
+                let mut probe = LocalStartupProbe::default();
+                assert_eq!(probe.filter(&marker[..split], true), Some((vec![], false)));
+                assert_eq!(
+                    probe.filter(&marker[split..], false),
+                    Some((marker.to_vec(), false))
+                );
+                assert_eq!(probe.filter(marker, true), None);
+            }
+        }
+        let no_probe = &[near_match, prefix, content].concat();
+        check(no_probe, no_probe, 0);
+    }
+
+    #[tokio::test]
+    async fn local_startup_probe_uses_pty_and_preserves_output_at_exit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        async fn run(script: &str, past_deadline: bool) -> (End, Vec<u8>) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("herdr-test");
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let herdr = Herdr {
+                binary: path.into_os_string(),
+                socket: dir.path().join("herdr.sock"),
+                label: "Test".into(),
+                remote: None,
+                tab_focus: Default::default(),
+            };
+            let cmd = attach_command(&herdr, "term_test", false).unwrap();
+            let spawned = Instant::now()
+                - if past_deadline {
+                    HOST_PROBE_WINDOW
+                } else {
+                    Duration::ZERO
+                };
+            let (pty, child) = Pty::spawn(cmd, 80, 24).unwrap();
+            let pty = Arc::new(pty);
+            let (signal, _) = watch::channel(0);
+            let session = Session {
+                pty: Mutex::new(TerminalPty {
+                    pty: pty.clone(),
+                    cols: 80,
+                    rows: 24,
+                }),
+                terminal: "term_test".into(),
+                herdr,
+                out: Mutex::new(Output::new()),
+                signal,
+                serial_input: AsyncMutex::new(InputState {
+                    pane: "pane_test".into(),
+                    last_writer: None,
+                    bottom_checked: None,
+                    prefix: false,
+                }),
+            };
+            let (_stop, mut stop) = watch::channel(false);
+            let result = timeout(
+                Duration::from_secs(2),
+                session.run_attempt(&pty, child, spawned, &mut stop),
+            )
+            .await
+            .unwrap();
+            let bytes = session.out.into_inner().unwrap().tail.into();
+            (result, bytes)
+        }
+
+        let script = r#"#!/bin/sh
+set -eu
+stty raw -echo min 0 time 3
+printf '\033[?1016$p\033[?u\033[c'
+reply=$(dd bs=1 count=7 2>/dev/null)
+printf '\033[?2026h[%s]' "$reply"
+"#;
+        let echoed = [FRAME, b"[", HOST_PROBE_REPLY, b"]"].concat();
+        assert_eq!(run(script, false).await, (End::Exited(Some(0)), echoed));
+        let unanswered = [HOST_PROBES[1], FRAME, b"[]"].concat();
+        assert_eq!(run(script, true).await, (End::Exited(Some(0)), unanswered));
+        let partial = r#"#!/bin/sh
+set -eu
+stty raw -echo
+printf 'truncated\033[?1016$p\033[?u\033['
+"#;
+        assert_eq!(
+            run(partial, false).await,
+            (End::Error, b"truncated\x1b[?1016$p\x1b[?u\x1b[".to_vec())
+        );
+    }
 
     #[test]
     fn only_attach_semantics_keep_the_pty_input_path() {

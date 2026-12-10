@@ -227,6 +227,7 @@ class MainActivity : ComponentActivity() {
         } else {
             endSetup()
             if (route == Route.TERMINAL && next != Route.TERMINAL) {
+                gateway?.discardPaneChallenge()
                 clearPaneRefresh()
                 terminal.close(); previous = null; selected = null; drawer = false; agentPicker = false
             }
@@ -614,6 +615,7 @@ class MainActivity : ComponentActivity() {
                     ?.let { showTerminal(it, updatePanels = false, focus = false) }
             }
         }.also { if (started) it.start(refreshNow = pendingPush != null) }
+        prefetchPaneChoice()
     }
 
     private fun closePane(target: CloseTarget) {
@@ -648,6 +650,7 @@ class MainActivity : ComponentActivity() {
                             terminal.close()
                             selected = null
                             drawer = true
+                            prefetchPaneChoice()
                         }
                         previous = null
                     }
@@ -669,34 +672,51 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun choosePane(pane: Pane) {
+    private fun prefetchPaneChoice() {
+        if (started && resumed && visibleRoute == Route.TERMINAL && !settings && (drawer || agentPicker)) {
+            gateway?.prefetchPaneChallenge()
+        }
+    }
+
+    private fun closePaneChoice(closeDrawer: Boolean) {
+        gateway?.discardPaneChallenge()
+        if (closeDrawer) drawer = false else agentPicker = false
+    }
+
+    private fun choosePane(pane: Pane) = choosePane(pane, explicitChoice = true)
+
+    private fun choosePane(pane: Pane, explicitChoice: Boolean) {
         val latest = catalog.find(pane)?.takeIf { it.selectable } ?: return
         deferredRestore = null
-        showTerminal(latest)
+        showTerminal(latest, explicitChoice = explicitChoice)
     }
 
     private fun applyPendingPush() {
         val target = pendingPush ?: return
         pendingPush = null
-        target.find(catalog.panes)?.let(::choosePane)
+        target.find(catalog.panes)?.let { choosePane(it, explicitChoice = false) }
     }
 
     private fun showTerminal(pane: Pane, restoring: Boolean = false, openPanel: Boolean = false,
-        updatePanels: Boolean = true, focus: Boolean = true) {
+        updatePanels: Boolean = true, focus: Boolean = true, explicitChoice: Boolean = false) {
         val client = gateway ?: return
         val host = currentHost ?: return
         if (!pane.selectable) return
+        val switching = selected?.terminal != pane.terminal || selected?.host != pane.host
+        val ticket = if (explicitChoice && switching && resumed && (drawer || agentPicker)) client.selectPaneChallenge() else null
+        if (ticket == null && updatePanels && !openPanel) client.discardPaneChallenge()
         fun failure(code: String, guidance: String) {
+            if (ticket != null) client.discardPaneChallenge(ticket)
             if (restoring) showHosts()
             setStatus(code, guidance)
         }
         try {
             if (route != Route.TERMINAL) navigate(Route.TERMINAL)
-            if (selected?.terminal != pane.terminal || selected?.host != pane.host) {
+            if (switching) {
                 previous = selected
                 selected = pane
                 terminal.open(client, pane, viewed = { store.remember(host, pane.host, pane.id) },
-                    initialFailure = if (restoring) ::failure else null, focus = focus)
+                    initialFailure = if (restoring) ::failure else null, focus = focus, ticket = ticket)
             } else if (focus) {
                 terminal.focusPane()
             }
@@ -715,7 +735,10 @@ class MainActivity : ComponentActivity() {
 
     private fun refreshPanes() { paneRefresh?.refresh() }
 
-    private fun showSettings() { terminal.closeEditor(); settings = true }
+    private fun showSettings() {
+        gateway?.discardPaneChallenge()
+        terminal.closeEditor(); settings = true
+    }
 
     private fun changeInlineImages(enabled: Boolean) {
         inlineImages = enabled
@@ -787,9 +810,9 @@ class MainActivity : ComponentActivity() {
             licenses -> licenses = false
             setupRoute == Route.ADD -> cancelSetup()
             setupRoute != null -> showAdd()
-            settings -> settings = false
-            agentPicker -> agentPicker = false
-            drawer -> drawer = false
+            settings -> { settings = false; prefetchPaneChoice() }
+            agentPicker -> closePaneChoice(closeDrawer = false)
+            drawer -> closePaneChoice(closeDrawer = true)
             route in setOf(Route.MANUAL, Route.CONFIRM, Route.HELP, Route.SCAN) -> showAdd()
             route == Route.FIRST -> firstConsent(CrashConsent.OFF)
             route == Route.DIAGNOSIS && hostSelection?.fromSettings == true -> returnToHostSettings()
@@ -889,10 +912,17 @@ class MainActivity : ComponentActivity() {
                         drawer && !settings && !covering, agentPicker && !settings && !covering,
                         toggleDrawer = {
                             terminal.closeEditor()
-                            drawer = !drawer
-                            if (drawer) refreshPanes()
-                        }, closeDrawer = { drawer = false }, openAgents = { terminal.closeEditor(); agentPicker = true; refreshPanes() },
-                        closeAgents = { agentPicker = false }, choose = ::choosePane, settings = ::showSettings, notice = showNotice,
+                            if (drawer) closePaneChoice(closeDrawer = true) else {
+                                drawer = true
+                                prefetchPaneChoice()
+                                refreshPanes()
+                            }
+                        }, closeDrawer = { closePaneChoice(closeDrawer = true) }, openAgents = {
+                            terminal.closeEditor(); agentPicker = true
+                            prefetchPaneChoice()
+                            refreshPanes()
+                        }, closeAgents = { closePaneChoice(closeDrawer = false) }, choose = ::choosePane,
+                        settings = ::showSettings, notice = showNotice,
                         bindings = bindings, covered = settings || covering || dialog != null, images = rememberImageAttachment(terminal, selected),
                         closePane = if (gateway?.supportsPaneClose == true) ::closePane else null,
                         closePreview = gateway?.takeIf { it.supportsClosePreview }?.let { it::previewClose },
@@ -953,11 +983,17 @@ class MainActivity : ComponentActivity() {
         if (route != Route.DEMO) terminal.background()
         super.onStop()
     }
-    override fun onPause() { resumed = false; if (route != Route.DEMO) terminal.pause(); super.onPause() }
+    override fun onPause() {
+        resumed = false
+        gateway?.discardPaneChallenge()
+        if (route != Route.DEMO) terminal.pause()
+        super.onPause()
+    }
     override fun onResume() {
         super.onResume()
         if (route != Route.DEMO) resumeLiveTerminal()
         resumed = true
+        prefetchPaneChoice()
     }
 
     private fun resumeLiveTerminal() {
