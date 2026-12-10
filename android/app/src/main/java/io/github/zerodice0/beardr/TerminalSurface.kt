@@ -12,16 +12,16 @@ internal object NativeBridge {
     init { System.loadLibrary("beardr_android") }
     external fun install(regular: ByteArray, bold: ByteArray, symbols: ByteArray)
     external fun create(view: GLSurfaceView)
-    external fun resize(width: Int, height: Int, font: Float): IntArray
+    external fun resize(width: Int, height: Int, gridHeight: Int, font: Float, retainLowerRows: Boolean): IntArray
     external fun reset()
     external fun feed(bytes: ByteArray)
     external fun graphics(values: IntArray)
     external fun textGrid(): ByteArray?
     external fun linkGrid(x: Int, y: Int): ByteArray?
-    external fun draw(scale: Float, pivotX: Float, pivotY: Float, scroll: Int): IntArray
+    external fun draw(scale: Float, pivotX: Float, pivotY: Float, scroll: Int, imeAnimating: Boolean): IntArray
 }
 
-internal class TerminalSurface(context: Context, private val onSize: (IntArray, Int) -> Unit,
+internal class TerminalSurface(context: Context, private val onSize: (IntArray, Int, Boolean) -> Unit,
     private val onCursor: () -> Unit, private val onDiagnostic: (String) -> Unit,
     private val onContextLost: (terminalLost: Boolean) -> Unit) : GLSurfaceView(context) {
     @Volatile var generation = 0
@@ -46,11 +46,32 @@ internal class TerminalSurface(context: Context, private val onSize: (IntArray, 
     }
     @Volatile var fontDp = 15
         private set
-    private fun resizeNative(width: Int, height: Int) {
+    private data class Viewport(val width: Int, val height: Int, val gridHeight: Int, val early: Boolean)
+    private data class DrawSize(val width: Int, val height: Int, val gridHeight: Int, val fontPixels: Float)
+    @Volatile private var viewport: Viewport? = null
+    private var bufferWidth = 0
+    private var bufferHeight = 0
+    private var drawnSize: DrawSize? = null
+
+    fun setViewport(width: Int, height: Int, gridHeight: Int, early: Boolean) {
+        val next = Viewport(width, height, gridHeight, early)
+        if (viewport == next) return
+        viewport = next
+        requestRender()
+    }
+
+    private fun resizeNative(view: Viewport?) {
+        if (view != null && (view.width != bufferWidth || view.height != bufferHeight)) return
         val font = fontDp
         val pixels = (font * resources.displayMetrics.density).coerceIn(10f, 100f)
-        val size = NativeBridge.resize(width, height, pixels)
-        post { onSize(size, font) }
+        val next = DrawSize(bufferWidth, bufferHeight, view?.gridHeight ?: bufferHeight, pixels)
+        if (drawnSize == next) return
+        val previous = drawnSize
+        val retainLowerRows = view?.early == true && previous != null && next.gridHeight < previous.gridHeight &&
+            next.width == previous.width && next.height == previous.height && next.fontPixels == previous.fontPixels
+        val size = NativeBridge.resize(next.width, next.height, next.gridHeight, pixels, retainLowerRows)
+        drawnSize = next
+        post { onSize(size, font, view?.early == true) }
     }
 
     fun setTerminalFontSize(size: Int) {
@@ -116,6 +137,7 @@ internal class TerminalSurface(context: Context, private val onSize: (IntArray, 
         setRenderer(object : Renderer {
             override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) = guard {
                 NativeBridge.create(this@TerminalSurface)
+                drawnSize = null
                 // Recreating EGL on the same thread does not reset the native terminal.
                 val terminalLost = cursorFrames.rendererCreated(Thread.currentThread())
                 if (hadContext) {
@@ -126,10 +148,13 @@ internal class TerminalSurface(context: Context, private val onSize: (IntArray, 
                 hadContext = true
             }
             override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) = guard {
-                resizeNative(width, height)
+                bufferWidth = width
+                bufferHeight = height
             }
             override fun onDrawFrame(gl: GL10?) = guard {
                 val start = SystemClock.elapsedRealtimeNanos()
+                val view = viewport
+                resizeNative(view)
                 val pending = pendingGraphics.getAndSet(null)
                 val epoch = graphicsEpoch
                 if (drawnEpoch != epoch) { graphics.clear(); drawnEpoch = epoch }
@@ -139,7 +164,7 @@ internal class TerminalSurface(context: Context, private val onSize: (IntArray, 
                 val zoom = preview
                 val frameGeneration = generation
                 val scroll = graphicsScroll
-                val draw = NativeBridge.draw(zoom.scale, zoom.x, zoom.y, scroll.coerceIn(0, Int.MAX_VALUE.toLong()).toInt())
+                val draw = NativeBridge.draw(zoom.scale, zoom.x, zoom.y, scroll.coerceIn(0, Int.MAX_VALUE.toLong()).toInt(), view?.early == true)
                 // Native worker completions wake the surface; only the raster budget retries at vsync.
                 val rect = if (draw.size > 6) {
                     postOnAnimation { requestRender() }
@@ -168,12 +193,7 @@ internal class TerminalSurface(context: Context, private val onSize: (IntArray, 
         })
         renderMode = RENDERMODE_WHEN_DIRTY
     }
-    fun configurationChanged() {
-        val w = width; val h = height
-        if (w <= 0 || h <= 0) return
-        queueEvent { guard { if (cursorFrames.ownsRenderer(Thread.currentThread())) resizeNative(w, h) } }
-        requestRender()
-    }
+    fun configurationChanged() = requestRender()
     fun receive(epoch: Int, bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) {
         queueEvent { guard {
             // GLSurfaceView can run queued events before creating a replacement renderer.

@@ -23,6 +23,7 @@ pub struct Renderer {
     pub grid: [i32; 2],
     pub graphics_scroll: i32,
     atlas_copy: glow::Framebuffer,
+    ime_tail: Option<(glow::Texture, i32)>,
     texture_size: usize,
     texture_generation: u64,
     uv_scale_uniform: Option<glow::UniformLocation>,
@@ -73,7 +74,7 @@ impl Renderer {
         gl.enable(glow::BLEND); gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
         Ok(Self { gl, program, vao, buffer, texture, atlas_copy, graphics_buffer, graphics_vao,
             graphics: Vec::new(), grid: [0, 0], graphics_scroll: 0, texture_size: 0, texture_generation: 0, uv_scale_uniform, viewport_uniform, zoom_uniform,
-            preview_zoom: [1.0, 0.0, 0.0], geometry, cache: RowCache::default(), vbo: VboLayout::default(),
+            preview_zoom: [1.0, 0.0, 0.0], ime_tail: None, geometry, cache: RowCache::default(), vbo: VboLayout::default(),
             width: 1, height: 1 })
     }
     pub fn resize(&mut self, width: i32, height: i32, font_size: f32) {
@@ -87,7 +88,49 @@ impl Renderer {
             self.geometry.atlas.reset_for_zoom();
         }
     }
-    pub fn destroy(self) { unsafe {
+    // When opening the keyboard the new grid is shorter than the visible area.
+    // Keep the old lower pixels until the moving clip covers them; never scale text.
+    pub fn retain_ime_tail(&mut self, grid_height: i32, background: u32) {
+        let height = self.height - grid_height;
+        if height <= 0 || self.redraw(background).is_err() { return; }
+        unsafe {
+            let gl = &self.gl;
+            let Ok(texture) = gl.create_texture() else { return; };
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            // GLSurfaceView can choose an opaque EGL config without alpha.
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
+            gl.copy_tex_image_2d(glow::TEXTURE_2D, 0, glow::RGB, 0, 0, self.width, height, 0);
+            if gl.get_error() == glow::NO_ERROR {
+                self.ime_tail = Some((texture, height));
+            } else {
+                gl.delete_texture(texture);
+            }
+        }
+    }
+
+    pub fn draw_ime_tail(&self) {
+        let Some((texture, height)) = self.ime_tail else { return; };
+        unsafe {
+            let gl = &self.gl;
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.atlas_copy));
+            gl.framebuffer_texture_2d(glow::READ_FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(texture), 0);
+            if gl.check_framebuffer_status(glow::READ_FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE {
+                gl.blit_framebuffer(0, 0, self.width, height, 0, 0, self.width, height, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+            }
+            gl.framebuffer_texture_2d(glow::READ_FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, None, 0);
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+        }
+    }
+
+    pub fn clear_ime_tail(&mut self) {
+        if let Some((texture, _)) = self.ime_tail.take() {
+            unsafe { self.gl.delete_texture(texture); }
+        }
+    }
+
+    pub fn destroy(mut self) {
+        self.clear_ime_tail();
+        unsafe {
         self.gl.delete_texture(self.texture); self.gl.delete_framebuffer(self.atlas_copy); self.gl.delete_buffer(self.buffer);
         self.gl.delete_vertex_array(self.vao); self.gl.delete_program(self.program);
         self.gl.delete_vertex_array(self.graphics_vao); self.gl.delete_buffer(self.graphics_buffer);

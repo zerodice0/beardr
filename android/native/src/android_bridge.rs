@@ -1,4 +1,4 @@
-use jni::{objects::{JByteArray, JClass, JIntArray, JObject}, sys::{jbyteArray, jfloat, jint, jintArray}, JNIEnv};
+use jni::{objects::{JByteArray, JClass, JIntArray, JObject}, sys::{jboolean, jbyteArray, jfloat, jint, jintArray}, JNIEnv};
 use std::{cell::RefCell, ffi::{c_char, c_void, CString}, ptr::null_mut};
 use crate::{color_font, fonts, paint::cell_metrics, renderer::Renderer, terminal::{Terminal, BACKGROUND}};
 
@@ -41,11 +41,15 @@ extern "system" fn Java_io_github_zerodice0_beardr_NativeBridge_create(mut env: 
 }
 #[no_mangle]
 extern "system" fn Java_io_github_zerodice0_beardr_NativeBridge_resize(mut env: JNIEnv, _: JClass,
-    width: jint, height: jint, font: jfloat) -> jintArray {
+    width: jint, height: jint, grid_height: jint, font: jfloat, retain_lower_rows: jboolean) -> jintArray {
     let [cw, ch, ..] = cell_metrics(font);
     let cols = ((width as f32 / cw) as i32).clamp(1, 500);
-    let rows = ((height as f32 / ch) as i32).clamp(1, 300);
+    let rows = ((grid_height as f32 / ch) as i32).clamp(1, 300);
     let result = surface(|s| {
+        s.renderer.clear_ime_tail();
+        if retain_lower_rows != 0 {
+            s.renderer.retain_ime_tail(grid_height, s.terminal.frame.background);
+        }
         s.renderer.resize(width, height, font);
         s.renderer.grid = [cols, rows];
         s.size = [cols, rows, cw as i32, ch as i32];
@@ -65,6 +69,7 @@ extern "system" fn Java_io_github_zerodice0_beardr_NativeBridge_feed(mut env: JN
 extern "system" fn Java_io_github_zerodice0_beardr_NativeBridge_reset(mut env: JNIEnv, _: JClass) {
     let result = surface(|s| {
         let mut terminal = Terminal::new(s.terminal.frame.revision.wrapping_add(1))?;
+        s.renderer.clear_ime_tail();
         let [cols, rows, cw, ch] = s.size;
         terminal.resize(cols as u16, rows as u16, cw as u32, ch as u32)?;
         s.terminal = terminal;
@@ -107,7 +112,7 @@ extern "system" fn Java_io_github_zerodice0_beardr_NativeBridge_textGrid(env: JN
 }
 #[no_mangle]
 extern "system" fn Java_io_github_zerodice0_beardr_NativeBridge_draw(mut env: JNIEnv, _: JClass,
-    scale: jfloat, pivot_x: jfloat, pivot_y: jfloat, scroll: jint) -> jintArray {
+    scale: jfloat, pivot_x: jfloat, pivot_y: jfloat, scroll: jint, ime_animating: jboolean) -> jintArray {
     // The drawn cursor and logical caret can differ when a TUI hides the cursor.
     let mut positions = [-1; 6];
     let mut budget_retry = false;
@@ -115,8 +120,10 @@ extern "system" fn Java_io_github_zerodice0_beardr_NativeBridge_draw(mut env: JN
         s.renderer.preview_zoom = [scale, pivot_x, pivot_y];
         s.renderer.graphics_scroll = scroll;
         s.terminal.snapshot()?;
+        if ime_animating == 0 { s.renderer.clear_ime_tail(); }
         if s.terminal.frame.width == 0 { return s.renderer.redraw(BACKGROUND); }
         s.renderer.render(&s.terminal.frame)?;
+        s.renderer.draw_ime_tail();
         budget_retry = s.renderer.needs_glyph_budget_frame();
         let [_, _, w, h] = s.size;
         positions = s.terminal.frame.cursor_positions(w, h);
