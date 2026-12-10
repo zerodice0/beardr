@@ -2,6 +2,7 @@ package io.github.zerodice0.beardr.connection
 
 import io.github.zerodice0.beardr.HostConnection
 import io.github.zerodice0.beardr.storage.CredentialStore
+import io.github.zerodice0.beardr.storage.DeviceSigner
 import io.github.zerodice0.beardr.storage.StoredCredential
 import java.io.IOException
 import okhttp3.CipherSuite
@@ -24,8 +25,9 @@ class PaneChallengeTest {
     private val fresh = AppSignature.b64url(ByteArray(24) { 2 })
     private var challenges = 0
 
-    private fun newAuth(target: HostIdentity = host, credentials: CredentialStore = store) =
-        SignedGatewayAuth(target, credentials, keys::signer, elapsed = { now }, wallSeconds = { 1_700_000_000L },
+    private fun newAuth(target: HostIdentity = host, credentials: CredentialStore = store,
+        signer: (String, Boolean) -> DeviceSigner = keys::signer) =
+        SignedGatewayAuth(target, credentials, signer, elapsed = { now }, wallSeconds = { 1_700_000_000L },
             challengeBudget = budget)
             .apply { restore() }
 
@@ -150,6 +152,37 @@ class PaneChallengeTest {
         assertNull(auth.selectPaneChallenge())
         assertNonce(fresh, upgrade(auth, failed))
         assertEquals(1, challenges)
+    }
+
+    @Test fun discardDuringKeystoreSigningForcesFreshAuthentication() {
+        var beforeSign: (() -> Unit)? = null
+        val auth = newAuth(signer = { id, create ->
+            val signer = keys.signer(id, create)
+            object : DeviceSigner by signer {
+                override fun sign(message: ByteArray): ByteArray {
+                    beforeSign?.also { beforeSign = null }?.invoke()
+                    return signer.sign(message)
+                }
+            }
+        })
+        val ticket = warm(auth)
+        assertSame(ticket, auth.selectPaneChallenge())
+        beforeSign = { auth.discardPaneChallenge() }
+        assertNonce(fresh, upgrade(auth, ticket))
+        assertEquals(2, challenges)
+    }
+
+    @Test fun discardingAfterCommitDoesNotRetractAnAlreadyRequestedUpgrade() {
+        val auth = newAuth()
+        val ticket = warm(auth)
+        assertSame(ticket, auth.selectPaneChallenge())
+        val request = Request.Builder().url(host.origin + "/api/ws").tag(PaneChallenge::class.java, ticket).build()
+        auth.execute(request, { error("Committed upgrade must not fetch another nonce") }) { signed ->
+            auth.discardPaneChallenge()
+            assertNonce(prefetched, listOf(signed.header("Signature-Input")!!))
+            reply(signed, 101)
+        }.use { assertEquals(101, it.code) }
+        assertNonce(fresh, upgrade(auth, ticket))
     }
 
     @Test fun serverNonceRejectionRetriesWithFreshChallengeAndSignature() {
