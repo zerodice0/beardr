@@ -1841,15 +1841,6 @@ async fn input_pipeline_continues_after_input_errors_but_discards_on_disconnect(
             .await;
         }
     };
-    async fn input_response(browser: &mut Browser) -> Value {
-        loop {
-            let msg = read(browser).await;
-            if msg["type"] != "pty-data" {
-                return msg;
-            }
-            write(browser, json!({"type":"pty-ack","offset":msg["offset"]})).await;
-        }
-    }
     let raw = |id, data| json!({"type":"input","id":id,"data":data});
     let reply = |id| json!({"type":"input-accepted","id":id});
     let mut browser = open(true).await;
@@ -2052,6 +2043,112 @@ async fn input_pipeline_continues_after_input_errors_but_discards_on_disconnect(
     assert!(seen.try_recv().is_err());
     web.abort();
     fake.abort();
+}
+
+async fn input_response(browser: &mut Browser) -> Value {
+    loop {
+        let msg = read(browser).await;
+        if msg["type"] != "pty-data" {
+            return msg;
+        }
+        write(browser, json!({"type":"pty-ack","offset":msg["offset"]})).await;
+    }
+}
+
+// The attach CLI has no delivery ACK. Even clients that wait for input-accepted
+// on the PTY boundary can see the RPC tail reach the pane first.
+#[tokio::test]
+async fn delayed_attach_cli_can_deliver_after_the_pipelined_rpc_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("herdr.sock");
+    let mut app = app(dir.path(), sock.clone());
+    let script = dir.path().join("attach");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+set -eu
+stty raw -echo
+printf '\033[?2026h'
+while [ ! -f "$0.release" ]; do sleep 0.01; done
+dd bs=1 count=2 2>/dev/null >> "$0.delivered"
+printf 'delivered'
+exec cat
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    Arc::get_mut(&mut app).unwrap().herdr.binary = script.clone().into();
+    let transcript = script.with_extension("delivered");
+    let log = transcript.clone();
+    let _local = fake_local(&app.local.0).await;
+    let listener = UnixListener::bind(sock).unwrap();
+    let fake = tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        let list = rpc_expect(&listener, "pane.list", json!({})).await;
+        rpc_reply(list, pane_list("p1", "w1")).await;
+        let mut delivered = tokio::fs::File::create(log).await.unwrap();
+        for text in ["first", "second"] {
+            let get = rpc_expect(&listener, "pane.get", json!({"pane_id":"p1"})).await;
+            rpc_reply(get, pane_get_result(0)).await;
+            let input = rpc_expect(
+                &listener,
+                "pane.send_text",
+                json!({"pane_id":"p1","text":text}),
+            )
+            .await;
+            delivered.write_all(text.as_bytes()).await.unwrap();
+            delivered.flush().await.unwrap();
+            rpc_reply(input, json!({"result":{}})).await;
+        }
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let web = tokio::spawn(axum::serve(listener, tailscale_test_router(app)).into_future());
+    let mut browser = tokio_tungstenite::connect_async(ws_request(addr, ORIGIN))
+        .await
+        .unwrap()
+        .0;
+    write(
+        &mut browser,
+        json!({"type":"attach","hostId":"local","terminalId":"t1",
+        "cols":80,"rows":24,"focus":false,"inputPipeline":true}),
+    )
+    .await;
+    ready(&mut browser).await;
+    for id in [1, 2] {
+        write(&mut browser, json!({"type":"input","id":id,"data":"\x02"})).await;
+        assert_eq!(
+            input_response(&mut browser).await,
+            json!({"type":"input-accepted","id":id})
+        );
+    }
+    for (id, text) in [(3, "first"), (4, "second")] {
+        write(&mut browser, json!({"type":"input","id":id,"data":text})).await;
+    }
+    for id in [3, 4] {
+        assert_eq!(
+            input_response(&mut browser).await,
+            json!({"type":"input-accepted","id":id})
+        );
+    }
+    fake.await.unwrap();
+    assert_eq!(std::fs::read(&transcript).unwrap(), b"firstsecond");
+    std::fs::write(script.with_extension("release"), []).unwrap();
+    let mut output = Vec::new();
+    while !output.ends_with(b"delivered") {
+        let msg = read(&mut browser).await;
+        assert_eq!(msg["type"], "pty-data");
+        output.extend(STANDARD.decode(msg["data"].as_str().unwrap()).unwrap());
+        write(
+            &mut browser,
+            json!({"type":"pty-ack","offset":msg["offset"]}),
+        )
+        .await;
+    }
+    assert_eq!(std::fs::read(transcript).unwrap(), b"firstsecond\x02\x02");
+    write(&mut browser, json!({"type":"detach"})).await;
+    assert_eq!(read(&mut browser).await["reason"], "normal");
+    web.abort();
 }
 
 #[tokio::test]
