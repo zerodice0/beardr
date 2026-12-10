@@ -1613,7 +1613,7 @@ class GatewayTest {
                 }
             }))
         }
-        val old = endpoint()
+        val old = endpoint("old-queued")
         val replacement = endpoint("unfinished")
         val result = GraphicsResult(emptySet(), false, emptySet())
         withTimeout(5000) {
@@ -1630,6 +1630,7 @@ class GatewayTest {
                     val (oldScene, finishOld) = renders.receive()
                     assertEquals("old", oldScene)
                     assertTrue(old.tryReceive().isFailure)
+                    assertTrue(renders.tryReceive().isFailure)
 
                     graphics.select(gateway, Pane("local", "new", "new", "new"))
                     graphics.attached()
@@ -1641,6 +1642,8 @@ class GatewayTest {
                     assertTrue(replacement.tryReceive().isFailure)
                     finishNew(result)
                     assertEquals("graphics-ack", replacement.receive())
+                    // Neither the unfinished old render nor its queued packet may
+                    // be consumed on the replacement socket.
                     assertEquals("unfinished", renders.receive().first)
                     // Never call the last render callback. Detach must cancel the consumer
                     // so the test scope can finish, and it still owes no ACK for this scene.

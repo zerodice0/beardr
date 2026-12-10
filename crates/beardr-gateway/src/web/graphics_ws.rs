@@ -823,6 +823,41 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn closing_a_full_window_allows_a_fresh_connection_without_stale_credit() {
+        let mut old = Peer::new(true, &[]);
+        old.scene(1, 1).await;
+        old.packet(1).await;
+        old.scene(2, 4).await;
+        for id in 2..=4 {
+            old.packet(id).await;
+        }
+        assert!(old.recv.try_recv().is_err());
+        // Closing without ACK cancels the blocked fifth send, rather than waiting
+        // for its credit timeout. The replacement starts with an empty window.
+        let before_close = Instant::now();
+        old.send.send(Message::Close(None)).unwrap();
+        old.task.await.unwrap().unwrap();
+        assert_eq!(Instant::now(), before_close);
+        assert!(old.recv.try_recv().is_err());
+        assert_eq!(
+            old.surface.read_u8().await.unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+
+        let mut replacement = Peer::new(true, &[]);
+        replacement.scene(6, 1).await;
+        replacement.packet(6).await;
+        replacement.scene(7, 4).await;
+        for id in 7..=9 {
+            replacement.packet(id).await;
+        }
+        assert!(replacement.recv.try_recv().is_err());
+        replacement.ack();
+        replacement.packet(10).await;
+        replacement.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn legacy_waits_between_chunks_and_both_modes_reject_a_stray_ack() {
         for window in [false, true] {
             let mut peer = Peer::new(window, &[]);
