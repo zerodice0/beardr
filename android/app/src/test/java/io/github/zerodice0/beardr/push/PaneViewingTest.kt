@@ -37,17 +37,18 @@ class PaneViewingTest {
         assertEquals(pane, view(displayed = true, connected = true))
     }
 
-    @Test fun refreshUsesTheLatestPaneAndMachineIdsForNotificationTags() {
+    @Test fun refreshUsesTheLatestPaneIdOnTheSameMachineForNotificationTags() {
         val updated = pane.copy(id = "w1:p2")
-        val moved = updated.copy(host = "remote")
-        val otherHost = moved.copy(host = "another")
+        val remote = updated.copy(host = "remote")
+        val otherHost = remote.copy(host = "another")
         fun tags(panes: List<Pane>): PaneNotificationTags {
             val target = PaneCatalog(panes).notificationPane(pane)
             return paneNotificationTags("gateway", target.host, target.id)
         }
 
-        assertEquals(paneNotificationTags("gateway", "local", "w1:p2"), tags(listOf(updated, moved)))
-        assertEquals(paneNotificationTags("gateway", "remote", "w1:p2"), tags(listOf(moved)))
-        assertEquals(paneNotificationTags("gateway", "local", "w1:p1"), tags(listOf(moved, otherHost)))
+        val original = paneNotificationTags("gateway", "local", "w1:p1")
+        assertEquals(paneNotificationTags("gateway", "local", "w1:p2"), tags(listOf(remote, updated)))
+        assertEquals(original, tags(listOf(remote)))
+        assertEquals(original, tags(listOf(remote, otherHost)))
     }
 }

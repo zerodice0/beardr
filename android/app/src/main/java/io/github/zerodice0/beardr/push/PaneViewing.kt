@@ -7,6 +7,5 @@ internal fun viewedPane(pane: Pane?, resumed: Boolean, terminalRoute: Boolean, s
     displayed: Boolean, connected: Boolean): Pane? =
     if (resumed && terminalRoute && !settingsOpen && displayed && connected) pane else null
 
-internal fun PaneCatalog.notificationPane(pane: Pane): Pane =
-    // Terminal IDs can coincide across machines. Keep the same host if it still has this terminal.
-    find(pane) ?: panes.singleOrNull { it.terminal == pane.terminal } ?: pane
+// Terminal IDs are scoped to their machine, even when only one other machine has a matching ID.
+internal fun PaneCatalog.notificationPane(pane: Pane): Pane = find(pane) ?: pane

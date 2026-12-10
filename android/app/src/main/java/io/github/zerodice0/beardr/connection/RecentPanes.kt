@@ -1,6 +1,7 @@
 package io.github.zerodice0.beardr.connection
 
 internal const val RECENT_PANE_TTL_MS = 24 * 60 * 60 * 1000L
+internal const val RECENT_PANE_CLOCK_SKEW_MS = 5 * 60 * 1000L
 private const val RECENT_PANE_LIMIT = 8
 
 internal data class RecentPaneId(val host: String, val terminal: String)
@@ -11,8 +12,13 @@ internal data class RecentPanes(val entries: List<Entry> = emptyList()) {
 
     val nextExpiryAt: Long? get() = entries.minOfOrNull { it.viewedAt + RECENT_PANE_TTL_MS }
 
-    fun pruned(now: Long) = RecentPanes(entries.filter {
-        it.viewedAt <= now && it.viewedAt > now - RECENT_PANE_TTL_MS
+    fun pruned(now: Long) = RecentPanes(entries.mapNotNull { entry ->
+        when {
+            entry.viewedAt <= now - RECENT_PANE_TTL_MS -> null
+            entry.viewedAt <= now -> entry
+            entry.viewedAt - now <= RECENT_PANE_CLOCK_SKEW_MS -> entry.copy(viewedAt = now)
+            else -> null
+        }
     })
 
     fun viewed(pane: RecentPaneId, now: Long): RecentPanes {

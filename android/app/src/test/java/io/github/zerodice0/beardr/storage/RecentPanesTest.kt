@@ -2,6 +2,7 @@ package io.github.zerodice0.beardr.storage
 
 import io.github.zerodice0.beardr.connection.HostIdentity
 import io.github.zerodice0.beardr.connection.Pane
+import io.github.zerodice0.beardr.connection.RECENT_PANE_CLOCK_SKEW_MS
 import io.github.zerodice0.beardr.connection.RECENT_PANE_TTL_MS
 import io.github.zerodice0.beardr.connection.RecentPanes
 import io.github.zerodice0.beardr.connection.recentId
@@ -55,10 +56,10 @@ class RecentPanesTest {
         assertNull(history.pruned(expires + 2).encode())
     }
 
-    @Test fun discardsFutureTimestampsAfterRestoringHistory() {
+    @Test fun discardsFutureTimestampsBeyondClockSkewToleranceAfterRestoringHistory() {
         val (past, current, future) = panes
         val saved = RecentPanes.fromEntries(listOf(
-            RecentPanes.Entry(future.recentId, now + RECENT_PANE_TTL_MS),
+            RecentPanes.Entry(future.recentId, now + RECENT_PANE_CLOCK_SKEW_MS + 1),
             RecentPanes.Entry(current.recentId, now),
             RecentPanes.Entry(past.recentId, now - 1),
         ))
@@ -67,6 +68,22 @@ class RecentPanesTest {
         assertEquals(listOf(current, past), restored.visible(null, panes))
         assertEquals(now - 1 + RECENT_PANE_TTL_MS, restored.nextExpiryAt)
         assertEquals(RecentPanes(), restored.pruned(now + RECENT_PANE_TTL_MS))
+    }
+
+    @Test fun clampsSlightlyFutureTimestampsToNowAndStillExpiresAfterTwentyFourHours() {
+        val (atLimit, secondsAhead) = panes
+        val saved = RecentPanes.fromEntries(listOf(
+            RecentPanes.Entry(atLimit.recentId, now + RECENT_PANE_CLOCK_SKEW_MS),
+            RecentPanes.Entry(secondsAhead.recentId, now + 3_000L),
+        ))
+        val restored = decodeRecentPanes(saved.encode()).pruned(now)
+        val expiry = now + RECENT_PANE_TTL_MS
+
+        assertEquals(listOf(atLimit, secondsAhead), restored.visible(null, panes))
+        assertEquals(listOf(now, now), decodeRecentPanes(restored.encode()).entries.map { it.viewedAt })
+        assertEquals(expiry, restored.nextExpiryAt)
+        assertEquals(restored, restored.pruned(expiry - 1))
+        assertEquals(RecentPanes(), restored.pruned(expiry))
     }
 
     @Test fun serializesAndRestoresIdentifiersOrderAndTimestamps() {
