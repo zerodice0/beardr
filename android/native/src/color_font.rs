@@ -1,7 +1,7 @@
 //! Runtime Android Skia bridge for COLRv1 and device-specific bitmap fonts.
 use jni::{objects::{GlobalRef, JClass, JIntArray, JValue, WeakRef}, JNIEnv, JavaVM};
 use crate::{fonts::Fonts, paint::Glyph};
-use std::{collections::HashMap, sync::{atomic::{AtomicBool, AtomicU64, Ordering}, mpsc, Arc, Mutex, OnceLock, Weak}};
+use std::{collections::HashMap, panic::{catch_unwind, AssertUnwindSafe}, sync::{atomic::{AtomicBool, AtomicU64, Ordering}, mpsc, Arc, Mutex, OnceLock, Weak}};
 
 const MAX_IN_FLIGHT: usize = 64;
 static WORKER: OnceLock<Option<Worker>> = OnceLock::new();
@@ -45,6 +45,19 @@ struct Job {
     reply: mpsc::Sender<Completed>,
 }
 
+impl Job {
+    fn complete(self, raster: impl FnOnce(&Self) -> Result<Bitmap, String>) {
+        let image = if self.active.load(Ordering::Relaxed) == self.epoch {
+            // Keep the worker alive and retire this request even if rasterization unwinds.
+            catch_unwind(AssertUnwindSafe(|| raster(&self)))
+                .unwrap_or_else(|_| Err("system color font rasterizer panicked".into()))
+        } else { Err("stale raster request".into()) };
+        if self.reply.send((self.epoch, self.id, self.key, image)).is_ok() {
+            if let Some(wake) = self.wake.upgrade() { wake.request_frame(); }
+        }
+    }
+}
+
 fn worker() -> Option<&'static Worker> {
     WORKER.get_or_init(|| {
         let (send, receive) = mpsc::sync_channel::<Job>(MAX_IN_FLIGHT);
@@ -61,12 +74,7 @@ fn worker() -> Option<&'static Worker> {
                     waiter.slot.store(true, Ordering::Release);
                     waiter.request_frame();
                 }
-                let image = if job.active.load(Ordering::Relaxed) == job.epoch {
-                    rasterize(&job.path, job.index, &job.key.1, f32::from_bits(job.key.0.1))
-                } else { Err("stale raster request".into()) };
-                if job.reply.send((job.epoch, job.id, job.key, image)).is_ok() {
-                    if let Some(wake) = job.wake.upgrade() { wake.request_frame(); }
-                }
+                job.complete(|job| rasterize(&job.path, job.index, &job.key.1, f32::from_bits(job.key.0.1)));
             }
         }).ok()?;
         Some(Worker { send, waiters })
@@ -163,22 +171,59 @@ pub struct Bitmap {
 fn rasterize(path: &str, index: u32, text: &str, size: f32) -> Result<Bitmap, String> {
     let (vm, class) = PLATFORM.get().ok_or("color font platform is not initialized")?;
     let mut env = vm.attach_current_thread_permanently().map_err(|e| e.to_string())?;
-    // Release transient Java references on the long-lived raster worker.
-    let result = env.with_local_frame(8, |env| -> jni::errors::Result<Bitmap> {
-        let path = env.new_string(path)?; let text = env.new_string(text)?;
+    // AutoLocal releases transient JNI references even if this worker unwinds.
+    let result = (|| -> jni::errors::Result<Bitmap> {
+        let path = env.auto_local(env.new_string(path)?);
+        let text = env.auto_local(env.new_string(text)?);
         let class: &JClass<'_> = class.as_obj().into();
         let value = env.call_static_method(class, "rasterize", "(Ljava/lang/String;ILjava/lang/String;F)[I",
             &[JValue::Object(path.as_ref()), JValue::Int(index as i32), JValue::Object(text.as_ref()), JValue::Float(size)])?;
-        let array = JIntArray::from(value.l()?);
-        let length = env.get_array_length(&array)? as usize;
-        let mut values = vec![0; length]; env.get_int_array_region(&array, 0, &mut values)?;
+        let array = env.auto_local(JIntArray::from(value.l()?));
+        let length = env.get_array_length(&*array)? as usize;
+        let mut values = vec![0; length]; env.get_int_array_region(&*array, 0, &mut values)?;
         if length < 4 || values[0] <= 0 || values[1] <= 0 || values[0] as usize * values[1] as usize != length - 4 {
             return Err(jni::errors::Error::NullPtr("invalid platform glyph bitmap"));
         }
         let mut pixels = Vec::with_capacity((length - 4) * 4);
         for argb in &values[4..] { let p = *argb as u32; pixels.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8, (p >> 24) as u8]); }
         Ok(Bitmap { width: values[0] as usize, height: values[1] as usize, left: values[2] as f32, top: values[3] as f32, pixels })
-    });
+    })();
     if env.exception_check().unwrap_or(false) { let _ = env.exception_clear(); }
     result.map_err(|e| format!("system color font rasterization failed: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raster_panic_releases_pending_request_and_allows_next_job() {
+        let mut cache = Cache::default();
+        let fonts = Fonts::new().unwrap();
+        let font = (0, 24f32.to_bits());
+        let mut pending = |id, text: &str| {
+            cache.in_flight += 1;
+            cache.glyphs.entry(font).or_default().insert(text.into(), Lookup::Pending(id));
+            Job { id, wake: Weak::new(), key: (font, text.into()), path: String::new(), index: 0,
+                epoch: 0, active: Arc::clone(&cache.active), reply: cache.send.clone() }
+        };
+        let first = pending(0, "😀");
+        let next = pending(1, "🎉");
+        first.complete(|_| panic!("injected raster panic"));
+        next.complete(|_| Ok(Bitmap { width: 1, height: 1, left: 0.0, top: 0.0, pixels: vec![255; 4] }));
+
+        let (epoch, id, key, result) = cache.next().expect("error completion");
+        assert!(cache.is_active(epoch));
+        assert_eq!(id, 0);
+        assert_eq!(result.err().as_deref(), Some("system color font rasterizer panicked"));
+        assert_eq!(cache.in_flight, 1);
+        cache.finish(key, None);
+        assert!(matches!(cache.lookup(&fonts, 0, "😀", 24.0), Lookup::Failed));
+
+        let (_, id, _, result) = cache.next().expect("next job completion");
+        assert_eq!(id, 1);
+        assert!(result.is_ok());
+        assert_eq!(cache.in_flight, 0);
+        assert!(cache.next().is_none());
+    }
 }
