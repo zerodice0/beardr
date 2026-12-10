@@ -579,6 +579,66 @@ class GatewayTest {
         }
     }
 
+    @Test fun sessionBatchesWaitingTextWithoutCrossingInputKindsOrAnAttachPrefix() = Fixture.run {
+        val frames = LinkedBlockingQueue<JSONObject>()
+        val sockets = LinkedBlockingQueue<WebSocket>()
+        val statuses = LinkedBlockingQueue<String>()
+        server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) { sockets.add(webSocket) }
+            override fun onMessage(webSocket: WebSocket, text: String) { frames.add(JSONObject(text)) }
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
+        }))
+        val session = gateway.attach(Pane("host", "terminal", "test", "pane"), 80, 24, object : Gateway.Session.Callbacks {
+            override fun output(bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) = Unit
+            override fun status(code: String, guidance: String) { statuses.add(code) }
+        })
+        session.use {
+            val socket = sockets.poll(2, SECONDS)!!
+            fun frame(kind: String) = (frames.poll(2, SECONDS) ?: error("No $kind frame")).also {
+                assertEquals(kind, it.getString("type"))
+            }
+            fun reply(frame: JSONObject, accepted: Boolean = true) {
+                val type = if (accepted) "input-accepted" else "error"
+                assertTrue(socket.send("""{"type":"$type","id":${frame.getLong("id")}}"""))
+            }
+            fun raw(expected: String) = frame("input").also { assertEquals(expected, it.getString("data")) }
+
+            frame("attach")
+            socket.send("""{"type":"snapshot","data":"","offset":0}""")
+            socket.send("""{"type":"input-ready"}""")
+            assertEquals("WS_READY", statuses.poll(2, SECONDS))
+            frame("resize")
+
+            session.text("a")
+            val first = raw("a")
+            session.text("한"); session.text("글")
+            session.keys("ctrl+c", "alt+x")
+            session.text("b"); session.text("c")
+            val paste = "\u001b[200~붙여넣기\nabc\u001b[201~"
+            session.text(paste)
+            session.text("d"); session.text("e")
+            session.text("\u0002")
+            session.text("f"); session.text("g"); session.text("h"); session.text("i")
+            assertNull(frames.poll(100, TimeUnit.MILLISECONDS))
+            reply(first)
+            reply(raw("한글"))
+            val keys = frame("send-keys")
+            assertEquals("ctrl+c", keys.getJSONArray("keys").getString(0))
+            assertEquals("alt+x", keys.getJSONArray("keys").getString(1))
+            reply(keys)
+            reply(raw("bc"))
+            reply(raw(paste))
+            reply(raw("d"))
+            reply(raw("e"))
+            reply(raw("\u0002"))
+            reply(raw("f"), accepted = false)
+            assertEquals("WS_INPUT_REJECTED", statuses.poll(2, SECONDS))
+            reply(raw("g"))
+            reply(raw("hi"))
+            assertNull(frames.poll(100, TimeUnit.MILLISECONDS))
+        }
+    }
+
     @Test fun scrollPositionAndBottomReportAuthoritativeOffsetsInOrder() = Fixture.run {
         val frames = LinkedBlockingQueue<JSONObject>()
         val sockets = LinkedBlockingQueue<WebSocket>()

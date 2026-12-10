@@ -508,8 +508,12 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
         private data class ScrollRead(val action: String, val revision: Long)
         private var pendingScroll: ScrollRead? = null
         private var pendingSince = 0L
+        private var pendingPlainText = false
+        // A previous writer (or a raw control sequence) may have left herdr's
+        // attach prefix armed. The next plain message must consume it on its own.
+        private var prefixMayBePending = true
         private sealed interface Input {
-            data class Frame(val value: JSONObject, val scroll: ScrollRead?) : Input
+            data class Frame(val value: JSONObject, val scroll: ScrollRead?, val plainText: String?) : Input
             data class Image(val call: Call, val result: CompletableDeferred<Boolean>) : Input
         }
         private val queue = ArrayDeque<Input>()
@@ -575,6 +579,8 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                         val scroll = pendingScroll
                         pending = null
                         pendingScroll = null
+                        if (type == "input-accepted" && pendingPlainText) prefixMayBePending = false
+                        pendingPlainText = false
                         if (type == "input-accepted" && scroll != null) {
                             val raw = msg.opt("offsetFromBottom")
                             val offset = when (raw) {
@@ -631,7 +637,10 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                 callbacks.status("WS_INPUT_LIMIT", "처리할 수 있는 입력 크기 또는 대기 한도를 넘었습니다.")
                 return
             }
-            queue.add(Input.Frame(frame, scroll))
+            val plainText = frame.optString("data").takeIf { text ->
+                text.isNotEmpty() && text.none { it.isISOControl() || Character.isSurrogate(it) }
+            }
+            queue.add(Input.Frame(frame, scroll, plainText))
             drain()
         }
 
@@ -642,8 +651,10 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                     nextId = (nextId + 1) and 0xffffffffL
                     pending = nextId
                     pendingScroll = next.scroll
+                    pendingPlainText = next.plainText != null
                     pendingSince = (System.nanoTime() / 1_000_000)
-                    send(next.value.put("id", nextId))
+                    if (!pendingPlainText && next.value.optString("type") == "input") prefixMayBePending = true
+                    send(batchPlainText(next).put("id", nextId))
                 }
                 is Input.Image -> {
                     uploading = next
@@ -677,6 +688,23 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                     })
                 }
             }
+        }
+
+        // The gateway accepts only one input at a time. Drain adjacent printable
+        // text that is already waiting, without adding any delay to a lone key.
+        // Keep other input kinds in their original frames so they are routed as before.
+        private fun batchPlainText(first: Input.Frame): JSONObject {
+            val text = first.plainText ?: return first.value
+            if (prefixMayBePending || text.length >= 1024) return first.value
+            var batch: StringBuilder? = null
+            while (true) {
+                val next = (queue.firstOrNull() as? Input.Frame)?.plainText ?: break
+                if ((batch?.length ?: text.length) + next.length > 1024) break
+                if (batch == null) batch = StringBuilder(text)
+                batch.append(next)
+                queue.removeFirst()
+            }
+            return if (batch == null) first.value else first.value.put("data", batch.toString())
         }
 
         @Synchronized private fun finishImage(task: Input.Image, result: Result<Boolean>) {
