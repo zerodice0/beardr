@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     future::{pending, Future},
     hash::Hash,
     net::{IpAddr, Ipv4Addr},
@@ -818,12 +818,16 @@ async fn headers(req: axum::extract::Request, next: Next) -> Response {
 }
 
 /// Optional gateway features that clients may rely on. Unknown entries are ignored by clients.
+const INPUT_PIPELINE: &str = "input-pipeline";
+const INPUT_WINDOW: usize = 8;
+
 const CAPABILITIES: &[&str] = &[
     "attach-focus",
     "video-attach",
     "pane-close",
     "pane-close-programs",
     crate::graphics::ZLIB_CAPABILITY,
+    INPUT_PIPELINE,
 ];
 
 async fn session(
@@ -1620,6 +1624,8 @@ enum ClientMessage {
         rows: u16,
         #[serde(default = "focus_by_default")]
         focus: bool,
+        #[serde(default)]
+        input_pipeline: bool,
     },
     TakeOver {
         host_id: String,
@@ -1628,6 +1634,8 @@ enum ClientMessage {
         rows: u16,
         #[serde(default = "focus_by_default")]
         focus: bool,
+        #[serde(default)]
+        input_pipeline: bool,
     },
     Input {
         id: u32,
@@ -1806,13 +1814,14 @@ async fn socket(ws: &mut WebSocket, app: &Shared, access: &Access) -> Result<End
         result = receive => result.map_err(|_| End::Error)??,
     };
     let takeover = matches!(attach, C::TakeOver { .. });
-    let (host_id, terminal_id, cols, rows, focus_on_attach) = match attach {
+    let (host_id, terminal_id, cols, rows, focus_on_attach, pipeline) = match attach {
         C::Attach {
             host_id,
             terminal_id,
             cols,
             rows,
             focus,
+            input_pipeline,
         }
         | C::TakeOver {
             host_id,
@@ -1820,7 +1829,8 @@ async fn socket(ws: &mut WebSocket, app: &Shared, access: &Access) -> Result<End
             cols,
             rows,
             focus,
-        } => (host_id, terminal_id, cols, rows, focus),
+            input_pipeline,
+        } => (host_id, terminal_id, cols, rows, focus, input_pipeline),
         _ => return Err(End::Error),
     };
     if terminal_id.len() > 128 || !dimensions(cols, rows) {
@@ -1862,7 +1872,7 @@ async fn socket(ws: &mut WebSocket, app: &Shared, access: &Access) -> Result<End
     let result = tokio::select! {
         biased;
         failure = app.unauthorized(access) => Err(authorization_end(failure)),
-        result = attached_socket(ws, app, access, &sub) => result,
+        result = attached_socket(ws, app, access, &sub, pipeline) => result,
     };
     if matches!(result, Err(End::Unauthenticated | End::AppAuthUnavailable)) {
         sub.detach();
@@ -1896,6 +1906,7 @@ async fn attached_socket(
     app: &Shared,
     access: &Access,
     sub: &Subscription,
+    pipeline: bool,
 ) -> Result<End, End> {
     use ClientMessage as C;
     send(ws, json!({"type":"snapshot", "offset":sub.replay.offset, "data":STANDARD.encode(&sub.replay.bytes),
@@ -1911,6 +1922,8 @@ async fn attached_socket(
         Pin<Box<dyn Future<Output = anyhow::Result<Option<u64>>> + Send + 'a>>,
     );
     let mut input: Option<Pending<'_>> = None;
+    let mut waiting: VecDeque<(u32, Input, bool)> = VecDeque::new();
+    let mut next_id = 1u32;
     loop {
         if let Some(reason) = sub.stopped() {
             return Err(reason);
@@ -1919,6 +1932,20 @@ async fn attached_socket(
         let deadline = ping.as_ref().map(|(_, deadline)| *deadline);
         if deadline.is_some_and(|deadline| time::Instant::now() >= deadline) {
             return Err(End::HeartbeatTimeout);
+        }
+        if input.is_none() {
+            if let Some((id, command, valid)) = waiting.pop_front() {
+                if !valid || !app.active(access) {
+                    return pipeline_error(ws, id, "input_not_ready", true).await;
+                }
+                input = Some((
+                    id,
+                    Box::pin(sub.input(command, || {
+                        app.touch(access)
+                            .map_err(|err| anyhow::anyhow!("app authorization: {err:?}"))
+                    })),
+                ));
+            }
         }
         tokio::select! {
             _ = heartbeat.tick(), if deadline.is_none() => {
@@ -1936,6 +1963,16 @@ async fn attached_socket(
                         let mut reply = json!({"type":"input-accepted", "id":id});
                         if let Some(offset) = offset { reply["offsetFromBottom"] = offset.into(); }
                         send(ws, reply).await?;
+                    },
+                    (id, Err(error)) if pipeline => {
+                        let code = if let Some(error) = error.downcast_ref::<MachineError>() {
+                            error.code()
+                        } else if error.is::<PaneNotFound>() {
+                            "pane_not_found"
+                        } else {
+                            input_error_code(&error)
+                        };
+                        return pipeline_error(ws, id, code, true).await;
                     },
                     (_, Err(error)) if error.is::<MachineError>() => return Err(End::Machine(error.downcast::<MachineError>().unwrap())),
                     (id, Err(error)) if error.is::<PaneNotFound>() => {
@@ -1990,7 +2027,18 @@ async fn attached_socket(
                     _ => return Err(End::Error),
                 };
                 if let Some((id, command, valid)) = request {
-                    if valid && input.is_none() && app.active(access) {
+                    if pipeline {
+                        if id != next_id {
+                            return pipeline_error(ws, id, "input_sequence", false).await;
+                        }
+                        if waiting.len() + usize::from(input.is_some()) == INPUT_WINDOW {
+                            // Stop polling the active operation before reporting overflow.
+                            // Its outcome is unknown, but no queued operation will start.
+                            return pipeline_error(ws, id, "input_window_full", false).await;
+                        }
+                        next_id = next_id.wrapping_add(1);
+                        waiting.push_back((id, command, valid));
+                    } else if valid && input.is_none() && app.active(access) {
                         input = Some((id, Box::pin(sub.input(command, || {
                             app.touch(access).map_err(|err| anyhow::anyhow!("app authorization: {err:?}"))
                         }))));
@@ -2002,6 +2050,7 @@ async fn attached_socket(
             event = next(sub, &mut updates, ready) => match event? {
                 Event::Ready => {
                     let mut message = json!({"type":"input-ready"});
+                    if pipeline { message["inputWindow"] = INPUT_WINDOW.into(); }
                     if let Some(token) = sub.image_token(access) {
                         message["imageToken"] = token.into();
                     }
@@ -2012,6 +2061,24 @@ async fn attached_socket(
             },
         }
     }
+}
+
+// An ordered failure identifies the oldest outstanding input. It may have
+// partly applied, but every following input is discarded. A protocol error
+// identifies the offending frame instead, so preceding unacknowledged input
+// has an unknown outcome. Neither case permits replay on another connection.
+async fn pipeline_error(
+    ws: &mut WebSocket,
+    id: u32,
+    code: &str,
+    ordered: bool,
+) -> Result<End, End> {
+    send(
+        ws,
+        json!({"type":"error", "id":id, "code":code, "discardAfter":ordered}),
+    )
+    .await?;
+    Ok(End::Normal)
 }
 
 #[cfg(test)]

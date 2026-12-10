@@ -1774,6 +1774,181 @@ async fn fake_herdr_input(
 }
 
 #[tokio::test]
+async fn input_pipeline_orders_commands_and_discards_the_tail_on_failure_or_detach() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("herdr.sock");
+    let mut app = app(dir.path(), sock.clone());
+    let script = dir.path().join("attach");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nstty raw -echo\nprintf '\\033[?2026h'\nexec cat\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    Arc::get_mut(&mut app).unwrap().herdr.binary = script.into();
+    let _local = fake_local(&app.local.0).await;
+    let listener = UnixListener::bind(sock).unwrap();
+    let (calls, mut seen) = tokio::sync::mpsc::channel(8);
+    let fake = tokio::spawn(async move {
+        loop {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut conn)
+                .read_line(&mut line)
+                .await
+                .unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            match req["method"].as_str().unwrap() {
+                "pane.list" => rpc_reply(conn, pane_list("p1", "w1")).await,
+                "pane.get" => rpc_reply(conn, pane_get_result(0)).await,
+                "pane.send_text" | "pane.send_keys" => calls.send((req, conn)).await.unwrap(),
+                method => panic!("unexpected request: {method}"),
+            }
+        }
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let web = tokio::spawn(axum::serve(listener, tailscale_test_router(app)).into_future());
+    let open = |pipeline: bool| async move {
+        let mut browser = tokio_tungstenite::connect_async(ws_request(addr, ORIGIN))
+            .await
+            .unwrap()
+            .0;
+        let mut attach = json!({"type":"attach","hostId":"local","terminalId":"t1","cols":80,"rows":24,"focus":false});
+        if pipeline {
+            attach["inputPipeline"] = true.into();
+        }
+        write(&mut browser, attach).await;
+        loop {
+            let msg = read(&mut browser).await;
+            if msg["type"] == "input-ready" {
+                assert_eq!(
+                    msg["inputWindow"].as_u64(),
+                    pipeline.then_some(INPUT_WINDOW as u64)
+                );
+                return browser;
+            }
+            assert!(matches!(
+                msg["type"].as_str(),
+                Some("snapshot" | "pty-data")
+            ));
+            write(
+                &mut browser,
+                json!({"type":"pty-ack","offset":msg["offset"]}),
+            )
+            .await;
+        }
+    };
+    async fn input_response(browser: &mut Browser) -> Value {
+        loop {
+            let msg = read(browser).await;
+            if msg["type"] != "pty-data" {
+                return msg;
+            }
+            write(browser, json!({"type":"pty-ack","offset":msg["offset"]})).await;
+        }
+    }
+    let raw = |id, data| json!({"type":"input","id":id,"data":data});
+    let reply = |id| json!({"type":"input-accepted","id":id});
+    let mut browser = open(true).await;
+    write(&mut browser, raw(1, "한")).await;
+    write(
+        &mut browser,
+        json!({"type":"send-keys","id":2,"keys":["ctrl+c","alt+x"]}),
+    )
+    .await;
+    write(&mut browser, raw(3, "폐기")).await;
+    let (first, conn) = timeout(Duration::from_secs(2), seen.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first["params"]["text"], "한");
+    assert!(timeout(Duration::from_millis(25), seen.recv())
+        .await
+        .is_err());
+    rpc_reply(conn, json!({"result":{}})).await;
+    assert_eq!(input_response(&mut browser).await, reply(1));
+    let (second, conn) = timeout(Duration::from_secs(2), seen.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second["params"]["keys"], json!(["ctrl+c", "alt+x"]));
+    rpc_reply(conn, json!({"error":{"code":"pane_send_failed"}})).await;
+    assert_eq!(
+        input_response(&mut browser).await,
+        json!({"type":"error","id":2,"code":"pane_send_failed","discardAfter":true})
+    );
+    assert_eq!(input_response(&mut browser).await["reason"], "normal");
+    assert!(seen.try_recv().is_err());
+
+    let mut browser = open(true).await;
+    write(&mut browser, raw(1, "blocked")).await;
+    let (_, blocked) = timeout(Duration::from_secs(2), seen.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    for id in 2..=(INPUT_WINDOW + 1) as u32 {
+        write(&mut browser, raw(id, "must not run")).await;
+    }
+    assert_eq!(
+        input_response(&mut browser).await,
+        json!({"type":"error","id":INPUT_WINDOW + 1,"code":"input_window_full","discardAfter":false})
+    );
+    drop(blocked);
+    assert_eq!(input_response(&mut browser).await["reason"], "normal");
+    assert!(seen.try_recv().is_err());
+
+    let mut browser = open(true).await;
+    write(&mut browser, raw(1, "old pane")).await;
+    let (_, blocked) = timeout(Duration::from_secs(2), seen.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    write(&mut browser, raw(2, "discard on detach")).await;
+    write(&mut browser, json!({"type":"detach"})).await;
+    assert_eq!(input_response(&mut browser).await["reason"], "normal");
+    drop(blocked);
+    assert!(seen.try_recv().is_err());
+
+    let mut browser = open(true).await;
+    write(&mut browser, raw(1, "new socket")).await;
+    let (fresh, conn) = timeout(Duration::from_secs(2), seen.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fresh["params"]["text"], "new socket");
+    rpc_reply(conn, json!({"result":{}})).await;
+    assert_eq!(input_response(&mut browser).await, reply(1));
+    write(&mut browser, raw(1, "duplicate")).await;
+    assert_eq!(
+        input_response(&mut browser).await,
+        json!({"type":"error","id":1,"code":"input_sequence","discardAfter":false})
+    );
+    assert_eq!(input_response(&mut browser).await["reason"], "normal");
+    assert!(seen.try_recv().is_err());
+
+    let mut legacy = open(false).await;
+    write(&mut legacy, raw(90, "legacy")).await;
+    let (first, conn) = timeout(Duration::from_secs(2), seen.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first["params"]["text"], "legacy");
+    write(&mut legacy, raw(23, "too early")).await;
+    assert_eq!(
+        input_response(&mut legacy).await,
+        json!({"type":"error","id":23,"code":"input_not_ready"})
+    );
+    rpc_reply(conn, json!({"result":{}})).await;
+    assert_eq!(input_response(&mut legacy).await, reply(90));
+    assert!(seen.try_recv().is_err());
+    web.abort();
+    fake.abort();
+}
+
+#[tokio::test]
 async fn input_rpc_order_pty_exceptions_and_pane_move() {
     use std::os::unix::fs::PermissionsExt;
 

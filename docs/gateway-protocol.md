@@ -182,7 +182,11 @@ Serve·Proxy·LAN의 `PUT`, `GET`, `DELETE /api/app/v1/push-registration`에는 
 
 `/api/session`이 `attach-focus`를 알릴 때만 `attach`나 `take-over`에 선택적 불리언 `focus`를 넣거나 `focus-pane`을 보낸다. 이전 게이트웨이는 알 수 없는 필드나 메시지를 거부한다. 새 게이트웨이는 `focus`를 생략하면 `true`로 처리한다. 자동으로 연결을 열거나 복구할 때 보내는 `"focus":false`는 최초 attach뿐 아니라 이후 관찰자 자동 승격 때도 탭 전환을 생략한다. 사용자가 입력권을 직접 가져올 때는 `focus`를 생략한다. Android 렌더러가 기존 인수 연결을 자동으로 복구하는 경우에는 연결 방식을 유지하고 `"focus":false`를 보낸다. 웹은 연결 오류 뒤 재연결 전에 이미 읽는 `/api/session` 응답으로 지원 여부를 갱신한다. Android는 같은 pane 연결을 다시 열기 전에 `/api/session`을 한 번 확인한다. 응답에서 `attach-focus`가 사라졌다면 이후 연결에서는 새 필드와 메시지를 보내지 않는다.
 
-브라우저는 `input`, `send-keys`, `scroll`, 이미지 첨부를 같은 FIFO에 넣는다. WebSocket 입력은 해당 `id`의 `input-accepted` 또는 `error`를, 이미지 첨부는 HTTP 응답을 기다린 뒤에만 다음 입력을 보낸다. `id`는 32비트 부호 없는 정수다. 일반 입력 오류는 해당 Promise만 거부한다. `pane_not_found`는 스트림도 종료하므로 뒤의 입력을 처리하지 않는다. 연결이 끊기면 진행 중인 입력과 대기 중인 입력을 모두 거부한다. 이미 일부를 받았는지 알 수 없는 경우가 있으므로 실패한 입력을 자동으로 다시 보내지 않는다.
+클라이언트는 `input`, `send-keys`, `scroll`, 이미지 첨부를 같은 FIFO에 넣는다. 기본 모드는 WebSocket 입력마다 해당 `id`의 `input-accepted` 또는 `error`를 기다린다. 일반 입력 오류는 해당 요청만 거부한다. `pane_not_found`는 스트림도 종료한다. 두 모드 모두 이미지 첨부 전에는 모든 앞선 입력 응답을 기다리고, 첨부 HTTP 요청이 끝날 때까지 뒤의 입력을 보내지 않는다.
+
+`/api/session`이 `input-pipeline` 기능을 알렸을 때만 클라이언트가 `attach` 또는 `take-over`에 `"inputPipeline":true`를 붙일 수 있다. 게이트웨이는 이 연결의 `input-ready`에 `"inputWindow":8`을 넣는다. 각 입력의 `id`는 연결마다 1부터 시작해 32비트 부호 없는 정수 범위에서 순환한다. 입력 응답을 받지 않은 건수는 `inputWindow`를 넘지 않아야 한다. 게이트웨이는 입력을 순서대로 받고, 한 건씩 기존 herdr 경로로 전달한 뒤 `id`별로 응답한다. 앞선 입력의 처리 결과를 기다리는 동안에도 뒤의 입력을 수신할 수 있다. 기존 attach PTY 예외는 소켓 RPC와 같은 큐가 아니며, pane 프로그램에서 관찰되는 처리 순서까지 보장하지는 않는다.
+
+파이프라인을 사용하는 연결에서 처리 실패가 나면 `error`가 실패한 `id`와 `"discardAfter":true`를 포함한다. 해당 입력은 일부 실행되었을 수 있지만 뒤의 입력은 처리하지 않고 연결을 닫는다. 순서가 맞지 않거나 전송 한도를 넘겼다면 위반한 `id`에 `input_sequence` 또는 `input_window_full`을 보내고 `"discardAfter":false`로 닫는다. 이 경우 실행 중이던 입력의 결과는 알 수 없고 대기하던 입력은 실행하지 않는다. 연결이 끝나면 진행 중인 입력과 대기 중인 입력을 거부하며, 다른 연결에 입력을 재전송하지 않는다.
 
 게이트웨이는 입력권과 준비 상태를 확인한 뒤 입력을 한 번에 하나씩 처리한다. herdr 0.9.5에서 `pane.send_text`, `pane.send_input`, `pane.send_keys`는 같은 pane 입력 큐에 기록하므로, 성공한 소켓 입력끼리는 큐 순서가 보장된다. 로컬의 일반 원시 입력, 붙여넣기, 논리 키는 전송 직전 `pane.get`으로 하단 기준 스크롤 위치를 읽고, 0이 아닐 때만 `pane.scroll(0)`을 호출한다. herdr 0.9.5의 `pane.scroll_changed` 구독도 100ms 주기로 내부에서 `pane.get`을 호출한다. 입력마다 소켓 왕복이 하나 더 들지만, 구독 알림이 늦거나 pane이 이동해 이전 ID로 구독이 남는 문제를 피한다. 조회·스크롤·입력이 하나의 원자적 연산은 아니므로, 조회 직후 다른 클라이언트가 스크롤하면 그 변화까지 반영하지는 못한다.
 

@@ -579,10 +579,13 @@ class GatewayTest {
         }
     }
 
-    @Test fun sessionBatchesWaitingTextWithoutCrossingInputKindsOrAnAttachPrefix() = Fixture.run {
+    @Test fun sessionPipelinesAnOrderedWindowAndDiscardsRemainingInputOnFailure() = Fixture.run {
+        nextSession("""["input-pipeline"]""")
+        gateway.refreshCapabilities()
         val frames = LinkedBlockingQueue<JSONObject>()
         val sockets = LinkedBlockingQueue<WebSocket>()
         val statuses = LinkedBlockingQueue<String>()
+        val endings = LinkedBlockingQueue<String>()
         server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) { sockets.add(webSocket) }
             override fun onMessage(webSocket: WebSocket, text: String) { frames.add(JSONObject(text)) }
@@ -591,50 +594,46 @@ class GatewayTest {
         val session = gateway.attach(Pane("host", "terminal", "test", "pane"), 80, 24, object : Gateway.Session.Callbacks {
             override fun output(bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) = Unit
             override fun status(code: String, guidance: String) { statuses.add(code) }
+            override fun ended(code: String, guidance: String) { endings.add(code) }
         })
         session.use {
             val socket = sockets.poll(2, SECONDS)!!
             fun frame(kind: String) = (frames.poll(2, SECONDS) ?: error("No $kind frame")).also {
                 assertEquals(kind, it.getString("type"))
             }
-            fun reply(frame: JSONObject, accepted: Boolean = true) {
-                val type = if (accepted) "input-accepted" else "error"
-                assertTrue(socket.send("""{"type":"$type","id":${frame.getLong("id")}}"""))
+            fun reply(frame: JSONObject) {
+                assertTrue(socket.send("""{"type":"input-accepted","id":${frame.getLong("id")}}"""))
             }
             fun raw(expected: String) = frame("input").also { assertEquals(expected, it.getString("data")) }
 
-            frame("attach")
+            assertTrue(frame("attach").getBoolean("inputPipeline"))
             socket.send("""{"type":"snapshot","data":"","offset":0}""")
-            socket.send("""{"type":"input-ready"}""")
+            socket.send("""{"type":"input-ready","inputWindow":3}""")
             assertEquals("WS_READY", statuses.poll(2, SECONDS))
             frame("resize")
 
-            session.text("a")
-            val first = raw("a")
+            val paste = "\u001b[200~붙여넣기\nabc\u001b[201~"
             session.text("한"); session.text("글")
             session.keys("ctrl+c", "alt+x")
-            session.text("b"); session.text("c")
-            val paste = "\u001b[200~붙여넣기\nabc\u001b[201~"
-            session.text(paste)
-            session.text("d"); session.text("e")
-            session.text("\u0002")
-            session.text("f"); session.text("g"); session.text("h"); session.text("i")
-            assertNull(frames.poll(100, TimeUnit.MILLISECONDS))
-            reply(first)
-            reply(raw("한글"))
+            session.text("\u0002"); session.text("f"); session.text(paste)
+            session.text("discarded")
+            val first = raw("한")
+            val second = raw("글")
             val keys = frame("send-keys")
+            assertEquals(listOf(1L, 2L, 3L), listOf(first, second, keys).map { it.getLong("id") })
             assertEquals("ctrl+c", keys.getJSONArray("keys").getString(0))
             assertEquals("alt+x", keys.getJSONArray("keys").getString(1))
+            assertNull(frames.poll(100, TimeUnit.MILLISECONDS))
+            reply(first)
+            val prefix = raw("\u0002")
+            assertEquals(4L, prefix.getLong("id"))
+            reply(second)
+            assertEquals(5L, raw("f").getLong("id"))
             reply(keys)
-            reply(raw("bc"))
-            reply(raw(paste))
-            reply(raw("d"))
-            reply(raw("e"))
-            reply(raw("\u0002"))
-            reply(raw("f"), accepted = false)
-            assertEquals("WS_INPUT_REJECTED", statuses.poll(2, SECONDS))
-            reply(raw("g"))
-            reply(raw("hi"))
+            assertEquals(6L, raw(paste).getLong("id"))
+            socket.send("""{"type":"error","id":4,"code":"input_failed","discardAfter":true}""")
+            assertEquals("WS_INPUT_REJECTED", endings.poll(2, SECONDS))
+            assertTrue(session.isClosed())
             assertNull(frames.poll(100, TimeUnit.MILLISECONDS))
         }
     }

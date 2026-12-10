@@ -17,10 +17,10 @@ class TestSocket extends EventTarget {
   }
   receive(data: object) { this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(data) })); }
 }
-function attach(type: 'attach' | 'take-over' = 'attach', focus?: false, supportsFocus = true) {
+function attach(type: 'attach' | 'take-over' = 'attach', focus?: false, supportsFocus = true, supportsInputPipeline = false) {
   const socket = new TestSocket();
   const stream = webSocketStream(socket as unknown as WebSocket,
-    { type, hostId: 'local', terminalId: 'term-1', cols: 80, rows: 24, focus }, supportsFocus);
+    { type, hostId: 'local', terminalId: 'term-1', cols: 80, rows: 24, focus }, supportsFocus, supportsInputPipeline);
   return { socket, stream };
 }
 
@@ -57,6 +57,45 @@ test('attachment waits for input-ready; raw and logical input share a host-confi
   await next;
   stream.close();
   assert.deepEqual(await stream.ended, { kind: 'normal' });
+});
+
+test('pipelined input preserves message boundaries, stops at the window, and discards a failed tail', async () => {
+  const { socket, stream } = attach('attach', undefined, true, true);
+  socket.open();
+  assert.equal(socket.sent[0].inputPipeline, true);
+  socket.receive(snapshot);
+  socket.receive({ ...ready, inputWindow: 3 });
+  const first = stream.write('한');
+  const second = stream.write('글');
+  const keys = stream.sendKeys(['ctrl+c', 'alt+x']);
+  const errorCode = (code: string) => (error: unknown) => error instanceof GatewayError && error.code === code;
+  const rejected = assert.rejects(keys, errorCode('pane_send_failed'));
+  const prefix = assert.rejects(stream.write('\x02'), errorCode('input_discarded'));
+  const paste = assert.rejects(stream.write('\x1b[200~내용\x1b[201~'), errorCode('input_discarded'));
+  const scroll = assert.rejects(stream.scroll!({ action: 'bottom' }), errorCode('input_discarded'));
+  const unsent = assert.rejects(stream.write('must not run'), errorCode('input_discarded'));
+  assert.deepEqual(socket.sent.slice(2), [
+    { type: 'input', id: 1, data: '한' }, { type: 'input', id: 2, data: '글' },
+    { type: 'send-keys', id: 3, keys: ['ctrl+c', 'alt+x'] },
+  ]);
+  socket.receive({ type: 'input-accepted', id: 1 });
+  assert.deepEqual(socket.sent.at(-1), { type: 'input', id: 4, data: '\x02' });
+  socket.receive({ type: 'input-accepted', id: 2 });
+  assert.deepEqual(socket.sent.at(-1), { type: 'input', id: 5, data: '\x1b[200~내용\x1b[201~' });
+  socket.receive({ type: 'error', id: 3, code: 'pane_send_failed', discardAfter: true });
+  await Promise.all([first, second, rejected, prefix, paste, scroll, unsent]);
+  assert.equal(socket.sent.at(-1)?.id, 5);
+  assert.equal((await stream.ended).kind, 'error');
+
+  const next = attach('attach', undefined, true, true);
+  next.socket.open();
+  next.socket.receive(snapshot);
+  next.socket.receive({ ...ready, inputWindow: 2 });
+  const input = next.stream.write('new connection');
+  assert.deepEqual(next.socket.sent.at(-1), { type: 'input', id: 1, data: 'new connection' });
+  next.socket.receive({ type: 'input-accepted', id: 1 });
+  await input;
+  next.stream.close();
 });
 
 test('automatic reconnect opts out of focus; explicit open and takeover omit the field', () => {

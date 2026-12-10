@@ -364,7 +364,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
     suspend fun attach(pane: Pane, cols: Int, rows: Int, callbacks: Session.Callbacks,
         takeOver: Boolean = false, focus: Boolean = true): Session {
         check(!closed.get())
-        return Session(pane, cols, rows, callbacks, takeOver, host.fingerprint != null, focus, supports("attach-focus"))
+        return Session(pane, cols, rows, callbacks, takeOver, host.fingerprint != null, focus, supports("attach-focus"), supports("input-pipeline"))
             .also { it.start(http, builder("/api/ws").authenticated()) }
     }
 
@@ -486,7 +486,8 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
 
     class Session(private val pane: Pane, private var cols: Int, private var rows: Int,
         private val callbacks: Callbacks, internal val takeOver: Boolean, private val lan: Boolean = false,
-        private val focus: Boolean = true, private val supportsFocus: Boolean = false) : WebSocketListener(), AutoCloseable {
+        private val focus: Boolean = true, private val supportsFocus: Boolean = false,
+        private val supportsInputPipeline: Boolean = false) : WebSocketListener(), AutoCloseable {
         interface Callbacks {
             fun output(bytes: ByteArray, snapshot: Boolean, consume: () -> Unit)
             fun status(code: String, guidance: String)
@@ -504,16 +505,12 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
         private var received = 0L
         private var acked = 0L
         private var nextId = 0L
-        private var pending: Long? = null
+        private var inputWindow = 1
         private data class ScrollRead(val action: String, val revision: Long)
-        private var pendingScroll: ScrollRead? = null
-        private var pendingSince = 0L
-        private var pendingPlainText = false
-        // A previous writer (or a raw control sequence) may have left herdr's
-        // attach prefix armed. The next plain message must consume it on its own.
-        private var prefixMayBePending = true
+        private data class Pending(val id: Long, val scroll: ScrollRead?, val sinceNanos: Long)
+        private val pending = ArrayDeque<Pending>()
         private sealed interface Input {
-            data class Frame(val value: JSONObject, val scroll: ScrollRead?, val plainText: String?) : Input
+            data class Frame(val value: JSONObject, val scroll: ScrollRead?) : Input
             data class Image(val call: Call, val result: CompletableDeferred<Boolean>) : Input
         }
         private val queue = ArrayDeque<Input>()
@@ -536,6 +533,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             open = true
             val attach = json("type" to if (takeOver) "take-over" else "attach", "hostId" to pane.host, "terminalId" to pane.terminal, "cols" to cols, "rows" to rows)
             if (supportsFocus && !focus) attach.put("focus", false)
+            if (supportsInputPipeline) attach.put("inputPipeline", true)
             send(attach)
             if (pendingFocus) focusPane()
         }
@@ -563,7 +561,11 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                         callbacks.output(bytes, snapshot) { ack(offset) }
                     }
                     "input-ready" -> {
-                        require(snapshotSeen)
+                        require(snapshotSeen && !ready)
+                        if (supportsInputPipeline) {
+                            inputWindow = (msg.opt("inputWindow") as? Int)?.takeIf { it in 2..8 }
+                                ?: throw IllegalArgumentException()
+                        }
                         ready = true
                         resize(cols, rows)
                         token = msg.optString("imageToken").takeIf { AppSignature.hex(it, 32) }
@@ -575,12 +577,14 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                             finishStreamError(msg.optString("code"))
                             return
                         }
-                        require(msg.getLong("id") == pending)
-                        val scroll = pendingScroll
-                        pending = null
-                        pendingScroll = null
-                        if (type == "input-accepted" && pendingPlainText) prefixMayBePending = false
-                        pendingPlainText = false
+                        val id = msg.getLong("id")
+                        val first = pending.firstOrNull()
+                        if (type == "error" && supportsInputPipeline && msg.opt("discardAfter") == false) {
+                            finish("WS_INPUT_REJECTED", "입력 ${id}번이 거부되어 연결을 종료했습니다. 입력을 다시 보내지 않았습니다.")
+                            return
+                        }
+                        require(first != null && id == first.id)
+                        val scroll = pending.removeFirst().scroll
                         if (type == "input-accepted" && scroll != null) {
                             val raw = msg.opt("offsetFromBottom")
                             val offset = when (raw) {
@@ -594,6 +598,11 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                         if (type == "error") {
                             if (msg.optString("code") == "pane_not_found") {
                                 finishStreamError("pane_not_found")
+                                return
+                            }
+                            if (supportsInputPipeline) {
+                                require(msg.opt("discardAfter") == true)
+                                finish("WS_INPUT_REJECTED", "입력 ${id}번의 처리에 실패했습니다. 이후 입력은 폐기됐으며 자동으로 다시 보내지 않았습니다.")
                                 return
                             }
                             if (scroll?.action != "position") callbacks.status("WS_INPUT_REJECTED", "입력이 거부되었습니다. 다시 보내지 않았습니다.")
@@ -628,8 +637,8 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             // A wheel or another command can make a pending position stale. Only
             // coalesce adjacent requests so a later query still observes that input.
             val queued = queue.lastOrNull() as? Input.Frame
-            if (scroll != null && (queue.isEmpty() && pendingScroll == scroll || queued?.scroll == scroll)) return
-            if (pending != null && (System.nanoTime() / 1_000_000) - pendingSince > 10_000) {
+            if (scroll != null && (queue.isEmpty() && pending.lastOrNull()?.scroll == scroll || queued?.scroll == scroll)) return
+            if (pending.firstOrNull()?.let { System.nanoTime() - it.sinceNanos > TimeUnit.SECONDS.toNanos(10) } == true) {
                 finish("WS_INPUT_TIMEOUT", "입력 응답이 없어 연결을 종료했습니다. 입력을 다시 보내지 않았습니다.")
                 return
             }
@@ -637,74 +646,59 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                 callbacks.status("WS_INPUT_LIMIT", "처리할 수 있는 입력 크기 또는 대기 한도를 넘었습니다.")
                 return
             }
-            val plainText = frame.optString("data").takeIf { text ->
-                text.isNotEmpty() && text.none { it.isISOControl() || Character.isSurrogate(it) }
-            }
-            queue.add(Input.Frame(frame, scroll, plainText))
+            queue.add(Input.Frame(frame, scroll))
             drain()
         }
 
         private fun drain() {
-            if (stopped || !ready || pending != null || uploading != null || queue.isEmpty()) return
-            when (val next = queue.removeFirst()) {
-                is Input.Frame -> {
-                    nextId = (nextId + 1) and 0xffffffffL
-                    pending = nextId
-                    pendingScroll = next.scroll
-                    pendingPlainText = next.plainText != null
-                    pendingSince = (System.nanoTime() / 1_000_000)
-                    if (!pendingPlainText && next.value.optString("type") == "input") prefixMayBePending = true
-                    send(batchPlainText(next).put("id", nextId))
-                }
-                is Input.Image -> {
-                    uploading = next
-                    next.call.enqueue(object : Callback {
-                        override fun onFailure(call: Call, e: IOException) =
-                            finishImage(next, Result.failure((if (lan) lanTransportFailure(e) else null) ?: e))
-                        override fun onResponse(call: Call, response: Response) = finishImage(next, runCatching {
-                            response.use {
-                                if (!it.isSuccessful && gatewayError(it) != null) expectResponse(it, Stage.AUTH)
-                                val source = it.body?.source() ?: throw IOException()
-                                if (source.request(8193)) throw IOException()
-                                val body = JSONObject(source.readUtf8())
-                                if (!it.isSuccessful) {
-                                    val code = when (val value = body.optString("error").ifEmpty { body.optString("code") }) {
-                                        "image_too_large", "invalid_image_format", "video_too_large", "invalid_video_format", "image_prefix_pending" -> value
-                                        else -> "image_attach_failed"
-                                    }
-                                    val guidance = when (code) {
-                                        "image_too_large" -> "이미지는 32 MiB 이하만 보낼 수 있습니다."
-                                        "invalid_image_format" -> "지원하지 않는 이미지 형식입니다."
-                                        "video_too_large" -> "영상은 200 MiB 이하만 보낼 수 있습니다."
-                                        "invalid_video_format" -> "MP4, MOV, WebM만 영상으로 첨부할 수 있습니다."
-                                        "image_prefix_pending" -> "터미널 입력을 마친 뒤 파일을 다시 첨부하세요."
-                                        else -> "파일을 첨부하지 못했습니다. 연결 상태를 확인하세요."
-                                    }
-                                    throw GatewayFailure(code, guidance, it.code)
-                                }
-                                body.optBoolean("usedFallback")
-                            }
-                        })
-                    })
+            while (!stopped && ready && uploading == null && pending.size < inputWindow) {
+                when (val next = queue.firstOrNull() ?: return) {
+                    is Input.Frame -> {
+                        queue.removeFirst()
+                        nextId = (nextId + 1) and 0xffffffffL
+                        pending.addLast(Pending(nextId, next.scroll, System.nanoTime()))
+                        send(next.value.put("id", nextId))
+                    }
+                    // Uploads run on a separate HTTP request, between two drained windows.
+                    is Input.Image -> {
+                        if (pending.isNotEmpty()) return
+                        queue.removeFirst()
+                        sendImage(next)
+                    }
                 }
             }
         }
 
-        // The gateway accepts only one input at a time. Drain adjacent printable
-        // text that is already waiting, without adding any delay to a lone key.
-        // Keep other input kinds in their original frames so they are routed as before.
-        private fun batchPlainText(first: Input.Frame): JSONObject {
-            val text = first.plainText ?: return first.value
-            if (prefixMayBePending || text.length >= 1024) return first.value
-            var batch: StringBuilder? = null
-            while (true) {
-                val next = (queue.firstOrNull() as? Input.Frame)?.plainText ?: break
-                if ((batch?.length ?: text.length) + next.length > 1024) break
-                if (batch == null) batch = StringBuilder(text)
-                batch.append(next)
-                queue.removeFirst()
-            }
-            return if (batch == null) first.value else first.value.put("data", batch.toString())
+        private fun sendImage(next: Input.Image) {
+            uploading = next
+            next.call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) =
+                    finishImage(next, Result.failure((if (lan) lanTransportFailure(e) else null) ?: e))
+                override fun onResponse(call: Call, response: Response) = finishImage(next, runCatching {
+                    response.use {
+                        if (!it.isSuccessful && gatewayError(it) != null) expectResponse(it, Stage.AUTH)
+                        val source = it.body?.source() ?: throw IOException()
+                        if (source.request(8193)) throw IOException()
+                        val body = JSONObject(source.readUtf8())
+                        if (!it.isSuccessful) {
+                            val code = when (val value = body.optString("error").ifEmpty { body.optString("code") }) {
+                                "image_too_large", "invalid_image_format", "video_too_large", "invalid_video_format", "image_prefix_pending" -> value
+                                else -> "image_attach_failed"
+                            }
+                            val guidance = when (code) {
+                                "image_too_large" -> "이미지는 32 MiB 이하만 보낼 수 있습니다."
+                                "invalid_image_format" -> "지원하지 않는 이미지 형식입니다."
+                                "video_too_large" -> "영상은 200 MiB 이하만 보낼 수 있습니다."
+                                "invalid_video_format" -> "MP4, MOV, WebM만 영상으로 첨부할 수 있습니다."
+                                "image_prefix_pending" -> "터미널 입력을 마친 뒤 파일을 다시 첨부하세요."
+                                else -> "파일을 첨부하지 못했습니다. 연결 상태를 확인하세요."
+                            }
+                            throw GatewayFailure(code, guidance, it.code)
+                        }
+                        body.optBoolean("usedFallback")
+                    }
+                })
+            })
         }
 
         @Synchronized private fun finishImage(task: Input.Image, result: Result<Boolean>) {
@@ -722,6 +716,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             uploading = null
             token = null
             queue.clear()
+            pending.clear()
         }
         private fun send(frame: JSONObject) {
             if (!stopped && socket?.send(frame.toString()) != true) finish("WS_SEND", "웹소켓에 메시지를 보내지 못했습니다.")
