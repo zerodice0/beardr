@@ -5,6 +5,8 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.AtomicFile
 import io.github.zerodice0.beardr.connection.HostIdentity
+import io.github.zerodice0.beardr.connection.RecentPaneId
+import io.github.zerodice0.beardr.connection.RecentPanes
 import org.json.JSONObject
 import java.io.File
 import java.security.KeyStore
@@ -130,6 +132,25 @@ class IdentityStore(context: Context) : CredentialStore {
 
     @Synchronized internal fun rememberedPane(host: HostIdentity? = null): LastPane? =
         if (host == null) paneHistory.latest() else paneHistory.forGateway(CredentialCipher.id(host))
+
+    @Synchronized internal fun recentPanes(host: HostIdentity, now: Long = System.currentTimeMillis()): RecentPanes =
+        updateRecent(host) { it.pruned(now) }
+
+    @Synchronized internal fun rememberRecentPane(host: HostIdentity, pane: RecentPaneId,
+        now: Long = System.currentTimeMillis()): RecentPanes = updateRecent(host) { it.viewed(pane, now) }
+
+    @Synchronized internal fun forgetRecentPanes(host: HostIdentity, panes: Set<RecentPaneId>,
+        now: Long = System.currentTimeMillis()): RecentPanes = updateRecent(host) { it.pruned(now).without(panes) }
+
+    private fun updateRecent(host: HostIdentity, update: (RecentPanes) -> RecentPanes): RecentPanes {
+        if (!file(host).baseFile.exists()) return RecentPanes()
+        val id = CredentialCipher.id(host)
+        val key = paneHistory.recentKey(id)
+        val before = paneHistory.recent(id)
+        val after = update(before)
+        if (after != before) lastPane.edit().putString(key, after.encode()).apply()
+        return after
+    }
 
     @Synchronized fun cleanSpikeCredentials() {
         AtomicFile(File(noBackup, "gateway-session.json")).delete()

@@ -2,6 +2,7 @@ package io.github.zerodice0.beardr.storage
 
 import io.github.zerodice0.beardr.connection.HostIdentity
 import io.github.zerodice0.beardr.connection.Pane
+import io.github.zerodice0.beardr.connection.RecentPanes
 
 internal data class LastPane(val gatewayId: String, val hostId: String, val paneId: String, val exact: Boolean = false) {
     fun gateway(hosts: List<HostIdentity>) = hosts.firstOrNull { CredentialCipher.id(it) == gatewayId }
@@ -32,9 +33,14 @@ internal class LastPaneHistory(private val read: (String) -> String?) {
         put("pane:${pane.gatewayId}", pane.paneId)
     }
 
+    fun recent(id: String): RecentPanes = decodeRecentPanes(read(recentKey(id)))
+
+    fun recentKey(id: String): String = "recent:$id"
+
     fun removedKeys(id: String): List<String> = buildList {
         add("host:$id")
         add("pane:$id")
+        add(recentKey(id))
         if (read("gateway") == id) addAll(listOf("gateway", "host", "pane"))
     }
 
