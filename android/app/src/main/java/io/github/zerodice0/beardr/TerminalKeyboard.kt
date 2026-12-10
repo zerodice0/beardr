@@ -1,6 +1,8 @@
 package io.github.zerodice0.beardr
 
+import kotlin.math.abs
 import kotlin.math.floor
+import kotlin.math.min
 
 private val editorRule = Regex("[─━═]+")
 private val editorAbove = Regex("─+ ↑ [0-9]+ more ─*")
@@ -18,6 +20,18 @@ internal fun piEditorRows(cursorRow: Int, cols: Int, rows: Int, lineAt: (Int) ->
     while (top >= 0 && cursorRow - top <= maxLines && !border(top, editorAbove)) top--
     while (bottom < rows && bottom - cursorRow <= maxLines && !border(bottom, editorBelow)) bottom++
     return if (top >= 0 && bottom < rows && bottom - top <= maxLines + 1) (top + 1) until bottom else null
+}
+
+// Match the web tap allowance without making the rest of the prompt row an editor.
+internal fun terminalCursorHit(x: Float, y: Float, rect: IntArray?, density: Float,
+    visibleAt: (Float, Float) -> Boolean): Boolean {
+    if (rect == null || rect[2] <= 0 || rect[3] <= 0) return false
+    val width = rect[2].toFloat()
+    val height = rect[3].toFloat()
+    val centerX = rect[0] + width / 2
+    val centerY = rect[1] + height / 2
+    return abs(x - centerX) <= width / 2 + min(8 * density, width / 2) &&
+        abs(y - centerY) <= height / 2 + min(5 * density, height / 3) && visibleAt(centerX, centerY)
 }
 
 internal data class TerminalTapTarget(val link: TerminalLinkHit?, val keyboardHit: Boolean, val caretRow: Int? = null)
