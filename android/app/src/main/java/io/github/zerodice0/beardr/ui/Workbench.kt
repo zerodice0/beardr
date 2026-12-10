@@ -15,6 +15,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -38,6 +39,7 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -72,6 +74,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import io.github.zerodice0.beardr.connection.Pane
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 private val stateNames = mapOf("blocked" to "응답 필요", "done" to "미확인 완료", "working" to "작업 중", "idle" to "대기", "unknown" to "상태 알 수 없음")
 private val stateColors = mapOf("working" to Ink.amber, "blocked" to Ink.coral, "done" to Ink.mint)
@@ -648,6 +651,37 @@ private fun PanelAgents(modifier: Modifier, openAgents: () -> Unit) {
 }
 
 @Composable
+private fun ColumnScope.PanelList(scroll: ScrollState, reveal: Boolean, onRevealed: () -> Unit,
+    content: @Composable ColumnScope.(Modifier) -> Unit) {
+    var viewport by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var row by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    LaunchedEffect(reveal, viewport, row) {
+        if (!reveal) {
+            onRevealed()
+            return@LaunchedEffect
+        }
+        val container = viewport?.takeIf { it.isAttached } ?: return@LaunchedEffect
+        val target = row?.takeIf { it.isAttached } ?: return@LaunchedEffect
+        try {
+            val top = container.localPositionOf(target, Offset.Zero).y.roundToInt()
+            val offset = paneRevealOffset(scroll.value, scroll.maxValue, container.size.height, top, target.size.height)
+            if (offset != scroll.value) scroll.scrollTo(offset)
+        } finally {
+            // User input may cancel scrollTo, but the list still needs to be drawn.
+            onRevealed()
+        }
+    }
+    // Don't draw the list at its old offset before placing the current pane.
+    val frame = if (reveal) Modifier.onGloballyPositioned { viewport = it }.drawWithContent {} else Modifier
+    val target = if (reveal) Modifier.onGloballyPositioned { row = it } else Modifier
+    Box(Modifier.weight(1f).then(frame), propagateMinConstraints = true) {
+        Column(Modifier.verticalScroll(scroll).padding(start = 8.dp, end = 8.dp, top = 3.dp, bottom = 8.dp)) {
+            content(target)
+        }
+    }
+}
+
+@Composable
 internal fun Panel(width: Dp, selected: Pane?, recent: List<Pane>, panes: List<Pane>, choose: (Pane) -> Unit,
     openAgents: () -> Unit, settings: (() -> Unit)?, close: (() -> Unit)? = null, demo: Boolean = false,
     openClose: ((Pane) -> Unit)? = null, notice: @Composable () -> Unit = {}, hostPicker: HostPicker? = null,
@@ -656,6 +690,9 @@ internal fun Panel(width: Dp, selected: Pane?, recent: List<Pane>, panes: List<P
     val expandedHosts = hostPicker?.takeIf { hostsExpanded }
     val paneScroll = rememberScrollState()
     val expandedScroll = if (expandedHosts != null) rememberScrollState() else null
+    // Only the drawer has a close control and is composed anew each time it opens.
+    var initialPane by remember { mutableStateOf(if (close != null) selected?.identity else null) }
+    val revealPane = initialPane?.takeIf { id -> expandedHosts == null && panes.any { it.identity == id } }
     Column(Modifier.width(width).fillMaxHeight().background(Ink.bezel)
         .then(if (close != null) Modifier.pointerInput(Unit) {
             // Join hit testing behind the controls so blank panel space won't hit the scrim.
@@ -674,8 +711,8 @@ internal fun Panel(width: Dp, selected: Pane?, recent: List<Pane>, panes: List<P
             PanelAgents(Modifier.padding(horizontal = 8.dp), openAgents)
             Box(Modifier.padding(horizontal = 16.dp)) { notice() }
         }
-        Column(Modifier.weight(1f).verticalScroll(expandedScroll ?: paneScroll)
-            .padding(start = 8.dp, end = 8.dp, top = 3.dp, bottom = 8.dp)) {
+        PanelList(expandedScroll ?: paneScroll, revealPane != null, { initialPane = null }) { target ->
+            fun position(pane: Pane) = if (pane.identity == revealPane) target else Modifier
             if (expandedHosts != null) {
                 val manage = manageHosts?.let { action -> { hostsExpanded = false; action() } }
                 HostPickerList(expandedHosts, manage) {
@@ -708,7 +745,7 @@ internal fun Panel(width: Dp, selected: Pane?, recent: List<Pane>, panes: List<P
                         val p = group.single()
                         TreePaneRow(p, selected, choose, openClose, depth, workspace.label,
                             listOf(p.drawerName, p.activity.ifEmpty { p.agent }).filter(String::isNotBlank)
-                                .distinct().joinToString(" · "), merged = true)
+                                .distinct().joinToString(" · "), merged = true, modifier = position(p))
                     } else if (group.isEmpty()) {
                         TreeHeading(workspace.label, "", depth)
                     } else {
@@ -718,7 +755,7 @@ internal fun Panel(width: Dp, selected: Pane?, recent: List<Pane>, panes: List<P
                             val named = tabs.size > 1
                             if (named) TreeHeading(tab.first().tabName.ifEmpty { "탭 ${index + 1}" }, "", depth + 1, caption = true)
                             for (p in tab) TreePaneRow(p, selected, choose, openClose, depth + if (named) 2 else 1,
-                                p.drawerName, p.activity.ifEmpty { display(p.agent) })
+                                p.drawerName, p.activity.ifEmpty { display(p.agent) }, modifier = position(p))
                         }
                     }
                 }
@@ -764,11 +801,11 @@ private fun Modifier.treeBranch(depth: Int, top: Dp) = drawBehind {
 
 @Composable
 private fun TreePaneRow(p: Pane, current: Pane?, choose: (Pane) -> Unit, openClose: ((Pane) -> Unit)?,
-    depth: Int, label: String, secondary: String, merged: Boolean = false) {
+    depth: Int, label: String, secondary: String, merged: Boolean = false, modifier: Modifier = Modifier) {
     val active = p.identity == current?.identity
     val shape = RoundedCornerShape(6.dp)
     val close = openClose?.takeIf { p.selectable }?.let { { it(p) } }
-    Tap(Modifier.fillMaxWidth().clip(shape).alpha(if (p.selectable) 1f else .55f).semantics { selected = active },
+    Tap(modifier.fillMaxWidth().clip(shape).alpha(if (p.selectable) 1f else .55f).semantics { selected = active },
         enabled = p.selectable, onClick = { choose(p) }, onLongClick = close, onLongClickLabel = "닫기 메뉴 열기") { pressed ->
         val shade = if (pressed) Ink.keyPressed else if (active) Ink.key else Color.Transparent
         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).background(shade, shape).treeBranch(depth, 4.dp)
