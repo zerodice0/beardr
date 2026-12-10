@@ -65,25 +65,26 @@ test('pipelined input preserves message boundaries, stops at the window, and dis
   assert.equal(socket.sent[0].inputPipeline, true);
   socket.receive(snapshot);
   socket.receive({ ...ready, inputWindow: 3 });
+  const startup = stream.write('first');
+  socket.receive({ type: 'input-accepted', id: 1 });
+  await startup;
   const first = stream.write('한');
   const second = stream.write('글');
   const keys = stream.sendKeys(['ctrl+c', 'alt+x']);
   const errorCode = (code: string) => (error: unknown) => error instanceof GatewayError && error.code === code;
   const rejected = assert.rejects(keys, errorCode('pane_send_failed'));
-  const prefix = assert.rejects(stream.write('\x02'), errorCode('input_discarded'));
+  const later = assert.rejects(stream.write('discarded'), errorCode('input_discarded'));
   const paste = assert.rejects(stream.write('\x1b[200~내용\x1b[201~'), errorCode('input_discarded'));
-  const scroll = assert.rejects(stream.scroll!({ action: 'bottom' }), errorCode('input_discarded'));
-  const unsent = assert.rejects(stream.write('must not run'), errorCode('input_discarded'));
-  assert.deepEqual(socket.sent.slice(2), [
-    { type: 'input', id: 1, data: '한' }, { type: 'input', id: 2, data: '글' },
-    { type: 'send-keys', id: 3, keys: ['ctrl+c', 'alt+x'] },
+  assert.deepEqual(socket.sent.slice(3), [
+    { type: 'input', id: 2, data: '한' }, { type: 'input', id: 3, data: '글' },
+    { type: 'send-keys', id: 4, keys: ['ctrl+c', 'alt+x'] },
   ]);
-  socket.receive({ type: 'input-accepted', id: 1 });
-  assert.deepEqual(socket.sent.at(-1), { type: 'input', id: 4, data: '\x02' });
   socket.receive({ type: 'input-accepted', id: 2 });
-  assert.deepEqual(socket.sent.at(-1), { type: 'input', id: 5, data: '\x1b[200~내용\x1b[201~' });
-  socket.receive({ type: 'error', id: 3, code: 'pane_send_failed', discardAfter: true });
-  await Promise.all([first, second, rejected, prefix, paste, scroll, unsent]);
+  assert.deepEqual(socket.sent.at(-1), { type: 'input', id: 5, data: 'discarded' });
+  socket.receive({ type: 'input-accepted', id: 3 });
+  assert.equal(socket.sent.at(-1)?.id, 5);
+  socket.receive({ type: 'error', id: 4, code: 'pane_send_failed', discardAfter: true });
+  await Promise.all([first, second, rejected, later, paste]);
   assert.equal(socket.sent.at(-1)?.id, 5);
   assert.equal((await stream.ended).kind, 'error');
 
@@ -96,6 +97,119 @@ test('pipelined input preserves message boundaries, stops at the window, and dis
   next.socket.receive({ type: 'input-accepted', id: 1 });
   await input;
   next.stream.close();
+});
+
+test('possible attach PTY input waits for the previous ACK and blocks the next input', async () => {
+  const { socket, stream } = attach('take-over', undefined, true, true);
+  socket.open();
+  socket.receive(snapshot);
+  socket.receive({ ...ready, inputWindow: 8 });
+  const wheel = { action: 'wheel', steps: 1, column: 0, row: 0, modifiers: 0 } as const;
+  const writes = [stream.write('first'), stream.write('\x02'), stream.write('f'), stream.write('after prefix'),
+    stream.scroll!(wheel), stream.write('after wheel'), stream.write('\x1b[5~'), stream.write('after PgUp')];
+  const expected = [
+    { type: 'input', data: 'first' }, { type: 'input', data: '\x02' }, { type: 'input', data: 'f' },
+    { type: 'input', data: 'after prefix' }, { type: 'scroll', scroll: wheel }, { type: 'input', data: 'after wheel' },
+    { type: 'input', data: '\x1b[5~' }, { type: 'input', data: 'after PgUp' },
+  ];
+  expected.forEach((frame, index) => {
+    const id = index + 1;
+    assert.equal(socket.sent.length, 2 + id);
+    assert.deepEqual(socket.sent.at(-1), { ...frame, id });
+    socket.receive({ type: 'input-accepted', id });
+  });
+  await Promise.all(writes);
+  stream.close();
+});
+
+test('pipeline overflow identifies a non-head frame and leaves sent outcomes unknown', async () => {
+  const { socket, stream } = attach('attach', undefined, true, true);
+  socket.open();
+  socket.receive(snapshot);
+  socket.receive({ ...ready, inputWindow: 2 });
+  const codeIs = (code: string) => (error: unknown) => error instanceof GatewayError && error.code === code;
+  const sent = [stream.sendKeys(['a']), stream.sendKeys(['b'])].map(job => assert.rejects(job, codeIs('input_result_unknown')));
+  const queued = assert.rejects(stream.sendKeys(['c']), codeIs('input_discarded'));
+  socket.receive({ type: 'error', id: 3, code: 'input_window_full', discardAfter: false });
+  await Promise.all([...sent, queued]);
+  const end = await stream.ended;
+  assert.equal(end.kind, 'error');
+  if (end.kind === 'error') assert.ok(codeIs('input_window_full')(end.error));
+  assert.deepEqual(socket.sent.slice(2).map(frame => frame.id), [1, 2]);
+});
+
+test('a pipeline machine error preserves the stream error code', async () => {
+  const { socket, stream } = attach('attach', undefined, true, true);
+  socket.open();
+  socket.receive(snapshot);
+  socket.receive({ ...ready, inputWindow: 2 });
+  const codeIs = (code: string) => (error: unknown) => error instanceof GatewayError && error.code === code;
+  const first = assert.rejects(stream.sendKeys(['a']), codeIs('machine_auth_required'));
+  const tail = assert.rejects(stream.sendKeys(['b']), codeIs('input_discarded'));
+  socket.receive({ type: 'error', id: 1, code: 'machine_auth_required', discardAfter: true });
+  await Promise.all([first, tail]);
+  const end = await stream.ended;
+  assert.equal(end.kind, 'error');
+  if (end.kind === 'error') assert.ok(codeIs('machine_auth_required')(end.error));
+});
+
+test('inputWindow must be a supported integer on opted-in sockets only', async () => {
+  for (const [optIn, window, accepted] of [
+    [true, undefined, false], [true, 1, false], [true, 2, true], [true, 8, true],
+    [true, 9, false], [true, 3.5, false], [true, '3', false], [false, 9, true],
+  ] as const) {
+    const { socket, stream } = attach('attach', undefined, true, optIn);
+    socket.open();
+    socket.receive(snapshot);
+    socket.receive({ ...ready, inputWindow: window });
+    assert.equal(await stream.inputReady, accepted);
+    stream.close();
+  }
+});
+
+test('upload drains the whole window and blocks later input until HTTP finishes', async t => {
+  const requests: TestUpload[] = [];
+  class TestUpload extends EventTarget {
+    upload = new EventTarget();
+    status = 200;
+    response = { usedFallback: false };
+    open() {}
+    setRequestHeader() {}
+    send() { requests.push(this); }
+    abort() { this.dispatchEvent(new Event('abort')); }
+    finish() {
+      this.dispatchEvent(new Event('load'));
+      this.dispatchEvent(new Event('loadend'));
+    }
+  }
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'XMLHttpRequest');
+  Object.defineProperty(globalThis, 'XMLHttpRequest', { value: TestUpload, configurable: true });
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, 'XMLHttpRequest', original);
+    else Reflect.deleteProperty(globalThis, 'XMLHttpRequest');
+  });
+  const { socket, stream } = attach('attach', undefined, true, true);
+  socket.open();
+  socket.receive(snapshot);
+  socket.receive({ ...ready, inputWindow: 2, imageToken: 'a'.repeat(32) });
+  const first = stream.sendKeys(['a']);
+  const second = stream.sendKeys(['b']);
+  const upload = stream.attachImage!(new File(['fixture'], 'file.png', { type: 'image/png' }));
+  const later = stream.write('after upload');
+  assert.equal(socket.sent.at(-1)?.id, 2);
+  assert.equal(requests.length, 0);
+  socket.receive({ type: 'input-accepted', id: 1 });
+  assert.equal(requests.length, 0);
+  socket.receive({ type: 'input-accepted', id: 2 });
+  assert.equal(requests.length, 1);
+  assert.equal(socket.sent.at(-1)?.id, 2);
+  requests[0].finish();
+  assert.deepEqual(await upload, { usedFallback: false });
+  await setImmediate();
+  assert.deepEqual(socket.sent.at(-1), { type: 'input', id: 3, data: 'after upload' });
+  socket.receive({ type: 'input-accepted', id: 3 });
+  await Promise.all([first, second, later]);
+  stream.close();
 });
 
 test('automatic reconnect opts out of focus; explicit open and takeover omit the field', () => {

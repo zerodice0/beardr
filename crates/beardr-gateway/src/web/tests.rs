@@ -1929,6 +1929,46 @@ async fn input_pipeline_orders_commands_and_discards_the_tail_on_failure_or_deta
     assert_eq!(input_response(&mut browser).await["reason"], "normal");
     assert!(seen.try_recv().is_err());
 
+    let mut browser = open(true).await;
+    write(&mut browser, raw(1, "active during takeover")).await;
+    let (_, blocked) = timeout(Duration::from_secs(2), seen.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    for id in 2..=INPUT_WINDOW as u32 {
+        write(&mut browser, raw(id, "old writer tail")).await;
+    }
+    let mut replacement = tokio_tungstenite::connect_async(ws_request(addr, ORIGIN))
+        .await
+        .unwrap()
+        .0;
+    write(
+        &mut replacement,
+        json!({"type":"take-over","hostId":"local","terminalId":"t1",
+        "cols":80,"rows":24,"focus":false,"inputPipeline":true}),
+    )
+    .await;
+    assert!(timeout(Duration::from_millis(75), replacement.next())
+        .await
+        .is_err());
+    rpc_reply(blocked, json!({"result":{}})).await;
+    ready(&mut replacement).await;
+    assert_eq!(input_response(&mut browser).await, reply(1));
+    assert_eq!(
+        input_response(&mut browser).await,
+        json!({"type":"pty-exit","reason":"takeover"})
+    );
+    write(&mut replacement, raw(1, "new writer")).await;
+    let (fresh, conn) = timeout(Duration::from_secs(2), seen.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fresh["params"]["text"], "new writer");
+    rpc_reply(conn, json!({"result":{}})).await;
+    assert_eq!(input_response(&mut replacement).await, reply(1));
+    write(&mut replacement, json!({"type":"detach"})).await;
+    assert_eq!(input_response(&mut replacement).await["reason"], "normal");
+
     let mut legacy = open(false).await;
     write(&mut legacy, raw(90, "legacy")).await;
     let (first, conn) = timeout(Duration::from_secs(2), seen.recv())
@@ -1946,6 +1986,48 @@ async fn input_pipeline_orders_commands_and_discards_the_tail_on_failure_or_deta
     assert!(seen.try_recv().is_err());
     web.abort();
     fake.abort();
+}
+
+#[tokio::test]
+async fn pipeline_machine_failure_reports_the_sequence_and_machine_close() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = Router::new().route(
+        "/api/ws",
+        get(|ws: WebSocketUpgrade| async {
+            ws.on_upgrade(|mut ws| async move {
+                let end =
+                    complete_pipeline_input_error(&mut ws, 3, MachineError::Authentication.into())
+                        .await
+                        .unwrap_or_else(|end| end);
+                close(&mut ws, end).await;
+            })
+        }),
+    );
+    let server = tokio::spawn(axum::serve(listener, router).into_future());
+    let mut browser = tokio_tungstenite::connect_async(ws_request(addr, ORIGIN))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(
+        read(&mut browser).await,
+        json!({"type":"error","id":3,"code":"machine_auth_required","discardAfter":true})
+    );
+    assert_eq!(
+        read(&mut browser).await,
+        json!({"type":"error","code":"machine_auth_required"})
+    );
+    let frame = timeout(Duration::from_secs(2), browser.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let WsMessage::Close(Some(frame)) = frame else {
+        panic!("expected a machine close, got {frame:?}");
+    };
+    assert_eq!(u16::from(frame.code), 1011);
+    assert_eq!(frame.reason, "machine_auth_required");
+    server.abort();
 }
 
 #[tokio::test]

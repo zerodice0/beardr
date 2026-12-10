@@ -506,11 +506,13 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
         private var acked = 0L
         private var nextId = 0L
         private var inputWindow = 1
+        // A resumed attachment can inherit a prefix from a previous writer.
+        private var prefixMayBePending = true
         private data class ScrollRead(val action: String, val revision: Long)
-        private data class Pending(val id: Long, val scroll: ScrollRead?, val sinceNanos: Long)
+        private data class Pending(val id: Long, val scroll: ScrollRead?, val sinceNanos: Long, val barrier: Boolean)
         private val pending = ArrayDeque<Pending>()
         private sealed interface Input {
-            data class Frame(val value: JSONObject, val scroll: ScrollRead?) : Input
+            data class Frame(val value: JSONObject, val scroll: ScrollRead?, val raw: String?, val wheel: Boolean) : Input
             data class Image(val call: Call, val result: CompletableDeferred<Boolean>) : Input
         }
         private val queue = ArrayDeque<Input>()
@@ -596,8 +598,9 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                             callbacks.scrollOffset(offset, scroll.revision)
                         }
                         if (type == "error") {
-                            if (msg.optString("code") == "pane_not_found") {
-                                finishStreamError("pane_not_found")
+                            val code = msg.optString("code")
+                            if (code == "pane_not_found" || supportsInputPipeline && code in streamErrorHelp) {
+                                finishStreamError(code)
                                 return
                             }
                             if (supportsInputPipeline) {
@@ -626,13 +629,13 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             this.cols = cols; this.rows = rows
             if (open && ready && !stopped) send(json("type" to "resize", "cols" to cols, "rows" to rows))
         }
-        fun text(text: String) { if (text.isNotEmpty()) input(json("type" to "input", "data" to text)) }
+        fun text(text: String) { if (text.isNotEmpty()) input(json("type" to "input", "data" to text), raw = text) }
         fun keys(vararg keys: String) { input(json("type" to "send-keys", "keys" to JSONArray(keys.toList()))) }
         fun scroll(steps: Int, column: Int, row: Int) = input(json("type" to "scroll", "scroll" to
-            json("action" to "wheel", "steps" to steps, "column" to column, "row" to row, "modifiers" to 0)))
+            json("action" to "wheel", "steps" to steps, "column" to column, "row" to row, "modifiers" to 0)), wheel = true)
         fun scrollBottom(revision: Long) = input(json("type" to "scroll", "scroll" to json("action" to "bottom")), ScrollRead("bottom", revision))
         fun scrollPosition(revision: Long) = input(json("type" to "scroll", "scroll" to json("action" to "position")), ScrollRead("position", revision))
-        @Synchronized private fun input(frame: JSONObject, scroll: ScrollRead? = null) {
+        @Synchronized private fun input(frame: JSONObject, scroll: ScrollRead? = null, raw: String? = null, wheel: Boolean = false) {
             if (stopped || !ready) return
             // A wheel or another command can make a pending position stale. Only
             // coalesce adjacent requests so a later query still observes that input.
@@ -646,17 +649,22 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                 callbacks.status("WS_INPUT_LIMIT", "처리할 수 있는 입력 크기 또는 대기 한도를 넘었습니다.")
                 return
             }
-            queue.add(Input.Frame(frame, scroll))
+            queue.add(Input.Frame(frame, scroll, raw, wheel))
             drain()
         }
 
         private fun drain() {
-            while (!stopped && ready && uploading == null && pending.size < inputWindow) {
+            while (!stopped && ready && uploading == null && pending.size < inputWindow && pending.lastOrNull()?.barrier != true) {
                 when (val next = queue.firstOrNull() ?: return) {
                     is Input.Frame -> {
+                        // Isolate possible attach PTY traffic; don't duplicate herdr's escape parser.
+                        val maySetPrefix = next.raw?.let { '\u0002' in it || '\u001b' in it } == true
+                        val barrier = supportsInputPipeline && (next.wheel || maySetPrefix || next.raw != null && prefixMayBePending)
+                        if (barrier && pending.isNotEmpty()) return
+                        if (next.raw != null || next.wheel) prefixMayBePending = maySetPrefix
                         queue.removeFirst()
                         nextId = (nextId + 1) and 0xffffffffL
-                        pending.addLast(Pending(nextId, next.scroll, System.nanoTime()))
+                        pending.addLast(Pending(nextId, next.scroll, System.nanoTime(), barrier))
                         send(next.value.put("id", nextId))
                     }
                     // Uploads run on a separate HTTP request, between two drained windows.

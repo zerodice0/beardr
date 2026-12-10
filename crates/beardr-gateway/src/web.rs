@@ -1936,7 +1936,7 @@ async fn attached_socket(
         if input.is_none() {
             if let Some((id, command, valid)) = waiting.pop_front() {
                 if !valid || !app.active(access) {
-                    return pipeline_error(ws, id, "input_not_ready", true).await;
+                    return reject_pipeline_input(ws, id, "input_not_ready", End::Normal).await;
                 }
                 input = Some((
                     id,
@@ -1965,14 +1965,12 @@ async fn attached_socket(
                         send(ws, reply).await?;
                     },
                     (id, Err(error)) if pipeline => {
-                        let code = if let Some(error) = error.downcast_ref::<MachineError>() {
-                            error.code()
-                        } else if error.is::<PaneNotFound>() {
-                            "pane_not_found"
-                        } else {
-                            input_error_code(&error)
-                        };
-                        return pipeline_error(ws, id, code, true).await;
+                        // Takeover can acquire the input lock while this future is waiting for it.
+                        // A retired writer must still see the takeover reason, not an input error.
+                        if sub.stopped() == Some(End::Takeover) {
+                            return Err(End::Takeover);
+                        }
+                        return complete_pipeline_input_error(ws, id, error).await;
                     },
                     (_, Err(error)) if error.is::<MachineError>() => return Err(End::Machine(error.downcast::<MachineError>().unwrap())),
                     (id, Err(error)) if error.is::<PaneNotFound>() => {
@@ -2067,18 +2065,50 @@ async fn attached_socket(
 // partly applied, but every following input is discarded. A protocol error
 // identifies the offending frame instead, so preceding unacknowledged input
 // has an unknown outcome. Neither case permits replay on another connection.
+async fn complete_pipeline_input_error(
+    ws: &mut WebSocket,
+    id: u32,
+    error: anyhow::Error,
+) -> Result<End, End> {
+    let (code, end) = match error.downcast_ref::<MachineError>() {
+        Some(machine) => (machine.code(), End::Machine(*machine)),
+        None if error.is::<PaneNotFound>() => ("pane_not_found", End::Normal),
+        None => (input_error_code(&error), End::Normal),
+    };
+    reject_pipeline_input(ws, id, code, end).await
+}
+
+async fn reject_pipeline_input(
+    ws: &mut WebSocket,
+    id: u32,
+    code: &str,
+    end: End,
+) -> Result<End, End> {
+    send_pipeline_error(ws, id, code, true).await?;
+    Ok(end)
+}
+
 async fn pipeline_error(
     ws: &mut WebSocket,
     id: u32,
     code: &str,
     ordered: bool,
 ) -> Result<End, End> {
+    send_pipeline_error(ws, id, code, ordered).await?;
+    Ok(End::Normal)
+}
+
+async fn send_pipeline_error(
+    ws: &mut WebSocket,
+    id: u32,
+    code: &str,
+    ordered: bool,
+) -> Result<(), End> {
     send(
         ws,
         json!({"type":"error", "id":id, "code":code, "discardAfter":ordered}),
     )
-    .await?;
-    Ok(End::Normal)
+    .await
 }
 
 #[cfg(test)]

@@ -180,7 +180,7 @@ export class WebSocketTransport implements Transport {
 type Attach = { type: 'attach' | 'take-over'; hostId: string; terminalId: string; cols: number; rows: number; focus?: false };
 
 type Input = { type: 'input'; data: string } | { type: 'send-keys'; keys: string[] } | { type: 'scroll'; scroll: TerminalScroll };
-type PendingInput = { id: number; expectOffset: boolean; resolve: (offset?: number) => void; reject: (error: unknown) => void };
+type PendingInput = { id: number; barrier: boolean; expectOffset: boolean; resolve: (offset?: number) => void; reject: (error: unknown) => void };
 
 function dimensions(cols: number, rows: number) {
   const clamp = (value: number, max: number) => Number.isFinite(value) ? Math.min(max, Math.max(1, Math.trunc(value))) : 1;
@@ -224,8 +224,10 @@ export function webSocketStream(socket: WebSocket, { focus, ...attach }: Attach,
   let ackOffset = 0;
   let nextId = 0;
   let inputWindow = 1;
+  // A resumed attachment can inherit a prefix from a previous writer.
+  let prefixMayBePending = true;
   const pending: PendingInput[] = [];
-  const queue: { upload: boolean; start: () => void; reject: (error: unknown) => void }[] = [];
+  const queue: { command: Input | 'upload'; start: (barrier: boolean, maySetPrefix: boolean) => void; reject: (error: unknown) => void }[] = [];
   let uploading = false;
   let imageToken: string | undefined;
   const uploads = new AbortController();
@@ -342,24 +344,30 @@ export function webSocketStream(socket: WebSocket, { focus, ...attach }: Attach,
 
   const canSend = () => ready && !closed && socket.readyState === WebSocket.OPEN;
   function drain() {
-    while (canSend() && !uploading && pending.length < inputWindow && queue.length) {
-      const job = queue[0];
-      if (job.upload && pending.length) return;
+    while (canSend() && !uploading && pending.length < inputWindow && !pending.at(-1)?.barrier && queue.length) {
+      const { command, start } = queue[0];
+      // Isolate possible attach PTY traffic; don't duplicate herdr's escape parser.
+      const raw = command !== 'upload' && command.type === 'input' ? command.data : '';
+      const maySetPrefix = raw.includes('\x02') || raw.includes('\x1b');
+      const barrier = command === 'upload' || supportsInputPipeline && (maySetPrefix ||
+        (raw !== '' && prefixMayBePending) || (command.type === 'scroll' && command.scroll.action === 'wheel'));
+      if (barrier && pending.length) return;
       queue.shift();
-      job.start();
+      start(barrier, maySetPrefix);
     }
   }
 
-  function enqueue<T>(upload: boolean, start: (resolve: (value: T) => void, reject: (error: unknown) => void) => void): Promise<T> {
+  function enqueue<T>(command: Input | 'upload', start: (resolve: (value: T) => void, reject: (error: unknown) => void,
+    barrier: boolean, maySetPrefix: boolean) => void): Promise<T> {
     if (!canSend()) return Promise.reject(new GatewayError('input_not_ready'));
     if (queue.length >= 64) return Promise.reject(new GatewayError('input_queue_full'));
     return new Promise<T>((resolve, reject) => {
-      queue.push({ upload, reject, start: () => start(resolve, reject) });
+      queue.push({ command, reject, start: (barrier, maySetPrefix) => start(resolve, reject, barrier, maySetPrefix) });
       drain();
     });
   }
   const encoder = new TextEncoder();
-  const input = (data: Input) => enqueue<number | undefined>(false, (resolve, reject) => {
+  const input = (data: Input) => enqueue<number | undefined>(data, (resolve, reject, barrier, maySetPrefix) => {
     const id = (nextId + 1) >>> 0;
     const frame = JSON.stringify({ ...data, id });
     // Count the JSON envelope, escapes and UTF-8, not UTF-16 code units.
@@ -367,8 +375,11 @@ export function webSocketStream(socket: WebSocket, { focus, ...attach }: Attach,
       reject(new GatewayError('input_too_large'));
       return;
     }
+    if ((data.type === 'input' && data.data !== '') || (data.type === 'scroll' && data.scroll.action === 'wheel')) {
+      prefixMayBePending = maySetPrefix;
+    }
     nextId = id;
-    pending.push({ id, resolve, reject, expectOffset: data.type === 'scroll' && data.scroll.action !== 'wheel' });
+    pending.push({ id, barrier, resolve, reject, expectOffset: data.type === 'scroll' && data.scroll.action !== 'wheel' });
     try { socket.send(frame); } catch (error) { fail(error); }
   });
 
@@ -389,7 +400,7 @@ export function webSocketStream(socket: WebSocket, { focus, ...attach }: Attach,
     write: data => input({ type: 'input', data }).then(() => {}),
     sendKeys: keys => input({ type: 'send-keys', keys: [...keys] }).then(() => {}),
     scroll: scroll => input({ type: 'scroll', scroll }),
-    attachImage: (file, onProgress) => enqueue(true, (resolve, reject) => {
+    attachImage: (file, onProgress) => enqueue('upload', (resolve, reject) => {
       if (!imageToken) { reject(new GatewayError('input_not_ready')); return; }
       uploading = true;
       const query = new URLSearchParams({ hostId: attach.hostId, terminalId: attach.terminalId });

@@ -579,62 +579,117 @@ class GatewayTest {
         }
     }
 
-    @Test fun sessionPipelinesAnOrderedWindowAndDiscardsRemainingInputOnFailure() = Fixture.run {
+    private suspend fun Fixture.withPipeline(
+        window: Any? = 8,
+        expectReady: Boolean = true,
+        test: (Gateway.Session, WebSocket, LinkedBlockingQueue<JSONObject>, LinkedBlockingQueue<Pair<String, String>>) -> Unit,
+    ) {
         nextSession("""["input-pipeline"]""")
         gateway.refreshCapabilities()
         val frames = LinkedBlockingQueue<JSONObject>()
         val sockets = LinkedBlockingQueue<WebSocket>()
         val statuses = LinkedBlockingQueue<String>()
-        val endings = LinkedBlockingQueue<String>()
+        val endings = LinkedBlockingQueue<Pair<String, String>>()
         server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) { sockets.add(webSocket) }
             override fun onMessage(webSocket: WebSocket, text: String) { frames.add(JSONObject(text)) }
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
         }))
-        val session = gateway.attach(Pane("host", "terminal", "test", "pane"), 80, 24, object : Gateway.Session.Callbacks {
+        gateway.attach(Pane("host", "terminal", "test", "pane"), 80, 24, object : Gateway.Session.Callbacks {
             override fun output(bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) = Unit
             override fun status(code: String, guidance: String) { statuses.add(code) }
-            override fun ended(code: String, guidance: String) { endings.add(code) }
-        })
-        session.use {
+            override fun ended(code: String, guidance: String) { endings.add(code to guidance) }
+        }).use { session ->
             val socket = sockets.poll(2, SECONDS)!!
-            fun frame(kind: String) = (frames.poll(2, SECONDS) ?: error("No $kind frame")).also {
-                assertEquals(kind, it.getString("type"))
+            assertTrue(frames.poll(2, SECONDS)!!.getBoolean("inputPipeline"))
+            socket.send("""{"type":"snapshot","data":"","offset":0}""")
+            socket.send(JSONObject().put("type", "input-ready").put("inputWindow", window).toString())
+            if (expectReady) {
+                assertEquals("WS_READY", statuses.poll(2, SECONDS))
+                assertEquals("resize", frames.poll(2, SECONDS)!!.getString("type"))
             }
+            test(session, socket, frames, endings)
+        }
+    }
+
+    @Test fun sessionPipelinesAnOrderedWindowAndDiscardsRemainingInputOnFailure() = Fixture.run {
+        withPipeline(3) { session, socket, frames, endings ->
+            fun frame() = frames.poll(2, SECONDS) ?: error("No input frame")
             fun reply(frame: JSONObject) {
                 assertTrue(socket.send("""{"type":"input-accepted","id":${frame.getLong("id")}}"""))
             }
-            fun raw(expected: String) = frame("input").also { assertEquals(expected, it.getString("data")) }
-
-            assertTrue(frame("attach").getBoolean("inputPipeline"))
-            socket.send("""{"type":"snapshot","data":"","offset":0}""")
-            socket.send("""{"type":"input-ready","inputWindow":3}""")
-            assertEquals("WS_READY", statuses.poll(2, SECONDS))
-            frame("resize")
-
-            val paste = "\u001b[200~붙여넣기\nabc\u001b[201~"
+            session.text("first")
+            reply(frame())
             session.text("한"); session.text("글")
             session.keys("ctrl+c", "alt+x")
-            session.text("\u0002"); session.text("f"); session.text(paste)
             session.text("discarded")
-            val first = raw("한")
-            val second = raw("글")
-            val keys = frame("send-keys")
-            assertEquals(listOf(1L, 2L, 3L), listOf(first, second, keys).map { it.getLong("id") })
+            session.text("\u001b[200~붙여넣기\nabc\u001b[201~")
+            val first = frame()
+            val second = frame()
+            val keys = frame()
+            assertEquals("한", first.getString("data"))
+            assertEquals("글", second.getString("data"))
+            assertEquals("send-keys", keys.getString("type"))
+            assertEquals(listOf(2L, 3L, 4L), listOf(first, second, keys).map { it.getLong("id") })
             assertEquals("ctrl+c", keys.getJSONArray("keys").getString(0))
             assertEquals("alt+x", keys.getJSONArray("keys").getString(1))
             assertNull(frames.poll(100, TimeUnit.MILLISECONDS))
             reply(first)
-            val prefix = raw("\u0002")
-            assertEquals(4L, prefix.getLong("id"))
+            assertEquals(5L, frame().getLong("id"))
             reply(second)
-            assertEquals(5L, raw("f").getLong("id"))
-            reply(keys)
-            assertEquals(6L, raw(paste).getLong("id"))
+            assertNull(frames.poll(100, TimeUnit.MILLISECONDS))
             socket.send("""{"type":"error","id":4,"code":"input_failed","discardAfter":true}""")
-            assertEquals("WS_INPUT_REJECTED", endings.poll(2, SECONDS))
+            assertEquals("WS_INPUT_REJECTED", endings.poll(2, SECONDS)?.first)
             assertTrue(session.isClosed())
             assertNull(frames.poll(100, TimeUnit.MILLISECONDS))
+        }
+    }
+
+    @Test fun pipelineWaitsForAckOnBothSidesOfPossibleAttachPtyInput() = Fixture.run {
+        withPipeline() { session, socket, frames, _ ->
+            session.text("first")
+            session.text("\u0002"); session.text("f"); session.text("after prefix")
+            session.scroll(1, 0, 0); session.text("after wheel")
+            session.text("\u001b[5~"); session.text("after PgUp")
+            listOf("first", "\u0002", "f", "after prefix", null, "after wheel", "\u001b[5~", "after PgUp")
+                .forEachIndexed { index, data ->
+                    val frame = frames.poll(2, SECONDS) ?: error("Missing input $index")
+                    assertEquals(index + 1L, frame.getLong("id"))
+                    if (data == null) assertEquals("wheel", frame.getJSONObject("scroll").getString("action"))
+                    else assertEquals(data, frame.getString("data"))
+                    assertNull(frames.poll(75, TimeUnit.MILLISECONDS))
+                    assertTrue(socket.send("""{"type":"input-accepted","id":${index + 1}}"""))
+                }
+        }
+    }
+
+    @Test fun pipelineProtocolAndMachineErrorsKeepTheirDifferentGuidance() = Fixture.run {
+        for ((message, expected) in listOf(
+            """{"type":"error","id":3,"code":"input_window_full","discardAfter":false}""" to "WS_INPUT_REJECTED",
+            """{"type":"error","id":1,"code":"machine_auth_required","discardAfter":true}""" to "machine_auth_required",
+        )) {
+            withPipeline(2) { session, socket, frames, endings ->
+                session.keys("a"); session.keys("b"); session.keys("c")
+                assertEquals(1L, frames.poll(2, SECONDS)!!.getLong("id"))
+                assertEquals(2L, frames.poll(2, SECONDS)!!.getLong("id"))
+                socket.send(message)
+                val (code, guidance) = endings.poll(2, SECONDS)!!
+                assertEquals(expected, code)
+                if (expected == "machine_auth_required") assertEquals(streamErrorHelp[code], guidance)
+                else assertTrue(guidance.contains("3번"))
+                assertTrue(session.isClosed())
+                assertNull(frames.poll(100, TimeUnit.MILLISECONDS))
+            }
+        }
+    }
+
+    @Test fun pipelineValidatesInputWindow() = Fixture.run {
+        for (window in listOf(null, 1, 9, 3.5, "3")) {
+            withPipeline(window, expectReady = false) { session, _, frames, endings ->
+                assertEquals("WS_PROTOCOL", endings.poll(2, SECONDS)?.first)
+                assertTrue(session.isClosed())
+                assertTrue(frames.isEmpty())
+            }
         }
     }
 
@@ -961,17 +1016,22 @@ class GatewayTest {
         }
     }
 
-    @Test fun uploadsAnImageForTheAttachedPaneBeforeSendingNewInput() = Fixture.run {
+    @Test fun pipelineDrainsInputBeforeUploadingAndBlocksLaterInput() = Fixture.run {
+        nextSession("""["input-pipeline"]""")
+        gateway.refreshCapabilities()
+        assertEquals("/api/session", takeProtected()?.path)
+        val sockets = LinkedBlockingQueue<WebSocket>()
         val token = "c".repeat(32)
         val ready = LinkedBlockingQueue<Boolean>()
         val frames = LinkedBlockingQueue<JSONObject>()
         server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) { sockets.add(webSocket) }
             override fun onMessage(webSocket: WebSocket, text: String) {
                 val frame = JSONObject(text)
                 frames.add(frame)
                 if (frame.getString("type") == "attach") {
                     webSocket.send("""{"type":"snapshot","data":"","offset":0}""")
-                    webSocket.send("""{"type":"input-ready","imageToken":"$token"}""")
+                    webSocket.send("""{"type":"input-ready","imageToken":"$token","inputWindow":2}""")
                 }
             }
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
@@ -989,8 +1049,18 @@ class GatewayTest {
             assertEquals("attach", frames.poll(2, SECONDS)?.getString("type"))
             assertEquals("pty-ack", frames.poll(2, SECONDS)?.getString("type"))
             assertEquals("resize", frames.poll(2, SECONDS)?.getString("type"))
+            val socket = sockets.poll(2, SECONDS)!!
+            session.keys("a"); session.keys("b")
+            assertEquals(1L, frames.poll(2, SECONDS)!!.getLong("id"))
+            assertEquals(2L, frames.poll(2, SECONDS)!!.getLong("id"))
             coroutineScope {
                 val upload = async(start = CoroutineStart.UNDISPATCHED) { gateway.attachImage(pane, session, upload(bytes)) { _, _ -> } }
+                session.text("next")
+                assertNull(server.takeRequest(100, TimeUnit.MILLISECONDS))
+                socket.send("""{"type":"input-accepted","id":1}""")
+                assertNull(server.takeRequest(100, TimeUnit.MILLISECONDS))
+                assertNull(frames.poll(100, TimeUnit.MILLISECONDS))
+                socket.send("""{"type":"input-accepted","id":2}""")
                 val request = requireNotNull(takeProtected())
                 assertEquals("POST", request.method)
                 assertEquals("/api/pane/image?hostId=local&terminalId=t1", request.path)
@@ -998,7 +1068,6 @@ class GatewayTest {
                 assertNull(request.getHeader("Cookie"))
                 assertEquals(token, request.getHeader("X-Beardr-Image-Token"))
                 assertArrayEquals(bytes, request.body.readByteArray())
-                session.text("next")
                 assertNull(frames.poll(100, TimeUnit.MILLISECONDS))
                 assertTrue(upload.await())
                 assertEquals("next", frames.poll(2, SECONDS)?.getString("data"))
