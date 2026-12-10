@@ -29,6 +29,23 @@ class TerminalTapTargetsTest {
         }
     }
 
+    @Test fun shellCursorAcceptsNearbyTapsButNotTheRestOfThePromptRow() {
+        val rect = intArrayOf(40, 60, 20, 30)
+        fun hit(x: Float, y: Float) = terminalCursorHit(x, y, rect, 2f) { cx, cy -> cx == 50f && cy == 75f }
+        assertTrue(hit(50f, 75f))
+        assertTrue(hit(69f, 99f))
+        assertFalse(hit(71f, 75f))
+        assertFalse(hit(50f, 101f))
+        assertFalse(hit(140f, 75f))
+    }
+
+    @Test fun cursorTouchPaddingDoesNotOpenAnInvisibleCursor() {
+        val rect = intArrayOf(40, 60, 20, 30)
+        assertFalse(terminalCursorHit(69f, 75f, rect, 2f) { _, _ -> false })
+        assertFalse(terminalCursorHit(50f, 75f, null, 2f) { _, _ -> true })
+        assertFalse(terminalCursorHit(50f, 75f, intArrayOf(-1, -1, -1, -1), 2f) { _, _ -> true })
+    }
+
     @Test fun sameTapFollowsPaneProfileChangesAndChecksTheCaretPoint() {
         val reader = Reader()
         assertFalse(reader.tap().second)
