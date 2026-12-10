@@ -11,6 +11,8 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketAddress
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import javax.net.SocketFactory
 import java.security.KeyFactory
 import java.security.MessageDigest
@@ -53,6 +55,7 @@ import okhttp3.mockwebserver.RecordedRequest
 import okhttp3.mockwebserver.SocketPolicy
 import okhttp3.tls.HandshakeCertificates
 import okhttp3.tls.HeldCertificate
+import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -1391,6 +1394,76 @@ class GatewayTest {
                     assertEquals(advertised, attach.has("assetCompression"))
                     if (advertised) assertEquals("zlib", attach.getString("assetCompression"))
                 } finally { graphics.detach(); messages.close() }
+            }
+        }
+    }
+
+    @Test fun graphicsWaitsForRenderAndSuppressesAckWhenPaneChanges() = Fixture.run {
+        nextSession("""["graphics-window"]""")
+        gateway.refreshCapabilities()
+        fun packet(id: String): okio.ByteString {
+            val metadata = """{"cols":80,"rows":24,"cellWidth":10,"cellHeight":17,"visible":true,
+                "more":false,"placements":[],"assets":[],"omitted":[],"retained":["$id"]}""".toByteArray()
+            return ByteBuffer.allocate(4 + metadata.size).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(metadata.size).put(metadata).array().toByteString()
+        }
+        fun endpoint(second: String? = null) = Channel<String>(Channel.UNLIMITED).also { events ->
+            server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    val message = JSONObject(text)
+                    val type = message.getString("type")
+                    events.trySend(type)
+                    if (type == "graphics-attach") {
+                        if (!message.optBoolean("packetWindow")) events.trySend("no-window")
+                        webSocket.send(packet(message.getString("terminalId")))
+                        second?.let { webSocket.send(packet(it)) }
+                    }
+                }
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    events.trySend("close")
+                    webSocket.close(code, null)
+                }
+            }))
+        }
+        val old = endpoint()
+        val replacement = endpoint("unfinished")
+        val result = GraphicsResult(emptySet(), false, emptySet())
+        withTimeout(5000) {
+            coroutineScope {
+                val renders = Channel<Pair<String, (GraphicsResult?) -> Unit>>(Channel.UNLIMITED)
+                val graphics = GraphicsConnection(this, {}, { _, frame, done ->
+                    renders.trySend(frame.retained.single() to done)
+                }, {})
+                try {
+                    graphics.select(gateway, Pane("local", "old", "old", "old"))
+                    graphics.resize(GraphicsGeometry(80, 24, 10, 17))
+                    graphics.attached()
+                    assertEquals("graphics-attach", old.receive())
+                    val (oldScene, finishOld) = renders.receive()
+                    assertEquals("old", oldScene)
+                    assertTrue(old.tryReceive().isFailure)
+
+                    graphics.select(gateway, Pane("local", "new", "new", "new"))
+                    graphics.attached()
+                    assertEquals("graphics-attach", replacement.receive())
+                    val (newScene, finishNew) = renders.receive()
+                    assertEquals("new", newScene)
+                    finishOld(result)
+                    assertEquals("close", old.receive()) // The old socket must close without ACKing.
+                    assertTrue(replacement.tryReceive().isFailure)
+                    finishNew(result)
+                    assertEquals("graphics-ack", replacement.receive())
+                    assertEquals("unfinished", renders.receive().first)
+                    // Never call the last render callback. Detach must cancel the consumer
+                    // so the test scope can finish, and it still owes no ACK for this scene.
+                    graphics.detach()
+                    assertEquals("close", replacement.receive())
+                } finally {
+                    graphics.detach()
+                    renders.close()
+                    old.close()
+                    replacement.close()
+                }
             }
         }
     }

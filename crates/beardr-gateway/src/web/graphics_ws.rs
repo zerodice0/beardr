@@ -9,10 +9,12 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
 use std::{collections::VecDeque, path::PathBuf, time::Duration};
 use tokio::{
+    io::{AsyncRead, AsyncWrite},
     sync::{watch, Mutex, Semaphore},
     time::{interval_at, timeout, timeout_at, Instant},
 };
@@ -130,8 +132,9 @@ const WINDOW_BYTES: usize = graphics::MAX_BROWSER_FRAME;
 
 struct PacketWindow {
     limit: usize,
-    pending: VecDeque<(usize, Instant)>,
+    pending: VecDeque<usize>,
     bytes: usize,
+    deadline: Option<Instant>,
 }
 
 impl PacketWindow {
@@ -140,6 +143,7 @@ impl PacketWindow {
             limit: if enabled { WINDOW_PACKETS } else { 1 },
             pending: VecDeque::new(),
             bytes: 0,
+            deadline: None,
         }
     }
 
@@ -149,21 +153,27 @@ impl PacketWindow {
 
     fn sent(&mut self, bytes: usize) {
         debug_assert!(self.fits(bytes));
-        self.pending.push_back((bytes, Instant::now() + IO_LIMIT));
+        if self.pending.is_empty() {
+            self.deadline = Some(Instant::now() + IO_LIMIT);
+        }
+        self.pending.push_back(bytes);
         self.bytes += bytes;
     }
 
     fn ack(&mut self) -> Result<()> {
-        let (bytes, _) = self
+        let bytes = self
             .pending
             .pop_front()
             .context("unexpected graphics ack")?;
         self.bytes -= bytes;
+        // Each packet gets a full interval at the head of the FIFO: the
+        // client cannot apply it while an earlier packet is still being applied.
+        self.deadline = (!self.pending.is_empty()).then(|| Instant::now() + IO_LIMIT);
         Ok(())
     }
 
     fn deadline(&self) -> Option<Instant> {
-        self.pending.front().map(|&(_, deadline)| deadline)
+        self.deadline
     }
 }
 
@@ -390,9 +400,30 @@ async fn serve(
         size,
         browser: old_browser,
     });
-    let (mut reader, mut writer) = timeout(IO_LIMIT, graphics::connect(&socket, size))
+    let io = timeout(IO_LIMIT, graphics::connect(&socket, size))
         .await??
         .into_split();
+    serve_packets(
+        ws,
+        io,
+        (viewport, previous),
+        &pane,
+        (compression, window),
+        touch,
+    )
+    .await
+}
+
+async fn serve_packets(
+    ws: &mut (impl Stream<Item = Result<Message, axum::Error>>
+              + Sink<Message, Error = axum::Error>
+              + Unpin),
+    (mut reader, mut writer): (impl AsyncRead + Unpin, impl AsyncWrite + Unpin),
+    (mut viewport, previous): (Viewport, &mut Option<PreviousSurface>),
+    pane: &str,
+    (compression, window): (Option<AssetCompression>, bool),
+    touch: impl Fn() -> Result<()>,
+) -> Result<()> {
     let mut bytes = Vec::new();
     let mut last_packet = Vec::new();
     let mut heartbeat = interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
@@ -407,17 +438,9 @@ async fn serve(
             loop {
                 let deadline = pong_deadline;
                 tokio::select! {
-                    _ = heartbeat.tick() => {
-                        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                            bail!("graphics pong timed out");
-                        }
-                        nonce = nonce.wrapping_add(1);
-                        timeout(IO_LIMIT, ws.send(Message::Ping(vec![nonce].into()))).await??;
-                        pong_deadline = Some(Instant::now() + PONG_TIMEOUT);
-                    }
-                    _ = wait_deadline(deadline) => bail!("graphics pong timed out"),
-                    _ = wait_deadline(pending.deadline()) => bail!("graphics ack timed out"),
-                    msg = ws.recv() => {
+                    // A buffered ACK can arrive while the gateway is sending or encoding.
+                    biased;
+                    msg = ws.next() => {
                         let Some(msg) = msg.transpose()? else { return Ok(()); };
                         match msg {
                             Message::Text(text) => match serde_json::from_str::<Client>(&text)? {
@@ -437,13 +460,23 @@ async fn serve(
                             _ => bail!("unexpected graphics message"),
                         }
                     }
+                    _ = wait_deadline(pending.deadline()) => bail!("graphics ack timed out"),
+                    _ = wait_deadline(deadline) => bail!("graphics pong timed out"),
+                    _ = heartbeat.tick() => {
+                        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                            bail!("graphics pong timed out");
+                        }
+                        nonce = nonce.wrapping_add(1);
+                        timeout(IO_LIMIT, ws.send(Message::Ping(vec![nonce].into()))).await??;
+                        pong_deadline = Some(Instant::now() + PONG_TIMEOUT);
+                    }
                     result = &mut frame => { result?; break; }
                 }
             }
         }
         let scene = if compression.is_some() {
             let permit = COMPRESSOR.acquire().await?;
-            let pane = pane.clone();
+            let pane = pane.to_owned();
             let (input, previous, encoded) = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let result = encode_scene(&bytes, &pane, &mut last_packet, compression);
@@ -454,7 +487,7 @@ async fn serve(
             last_packet = previous;
             encoded?
         } else {
-            encode_scene(&bytes, &pane, &mut last_packet, None)?
+            encode_scene(&bytes, pane, &mut last_packet, None)?
         };
         let Some(scene) = scene else {
             continue;
@@ -477,10 +510,7 @@ async fn serve(
                 pending.ack()?;
                 resize = next.or(resize);
             }
-            let deadline = pending
-                .deadline()
-                .unwrap_or_else(|| Instant::now() + IO_LIMIT);
-            timeout_at(deadline, ws.send(Message::Binary(payload.into()))).await??;
+            timeout(IO_LIMIT, ws.send(Message::Binary(payload.into()))).await??;
             pending.sent(size);
             if !window {
                 // Legacy clients must see exactly one packet at a time. As before,
@@ -510,7 +540,7 @@ async fn wait_deadline(deadline: Option<Instant>) {
 }
 
 async fn ack(
-    ws: &mut WebSocket,
+    ws: &mut (impl Stream<Item = Result<Message, axum::Error>> + Unpin),
     pong_deadline: &mut Option<Instant>,
     nonce: u8,
 ) -> Result<Option<Option<Geometry>>> {
@@ -518,7 +548,7 @@ async fn ack(
     loop {
         let msg = tokio::select! {
             _ = wait_deadline(*pong_deadline) => bail!("graphics pong timed out"),
-            msg = ws.recv() => msg.transpose()?,
+            msg = ws.next() => msg.transpose()?,
         };
         match msg {
             Some(Message::Text(text)) => match serde_json::from_str::<Client>(&text)? {
@@ -537,6 +567,284 @@ async fn ack(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::FutureExt;
+    use std::{
+        future::Future,
+        pin::Pin,
+        task::{Context as TaskContext, Poll},
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
+        sync::mpsc,
+        task::JoinHandle,
+        time::{advance, Sleep},
+    };
+
+    // Drive the production packet loop with framed herdr input and a socket whose
+    // flush can be held independently of its incoming messages.
+    struct TestSocket {
+        incoming: mpsc::UnboundedReceiver<Message>,
+        outgoing: mpsc::UnboundedSender<Message>,
+        binary_index: usize,
+        delays: &'static [(usize, Duration)],
+        flush: Option<Pin<Box<Sleep>>>,
+    }
+
+    impl Stream for TestSocket {
+        type Item = Result<Message, axum::Error>;
+
+        fn poll_next(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+        ) -> Poll<Option<Self::Item>> {
+            self.incoming.poll_recv(cx).map(|message| message.map(Ok))
+        }
+    }
+
+    impl Sink<Message> for TestSocket {
+        type Error = axum::Error;
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _: &mut TaskContext<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(mut self: Pin<&mut Self>, message: Message) -> Result<(), Self::Error> {
+            if matches!(&message, Message::Binary(_)) {
+                self.binary_index += 1;
+                if let Some(&(_, delay)) = self.delays.iter().find(|(n, _)| *n == self.binary_index)
+                {
+                    self.flush = Some(Box::pin(tokio::time::sleep(delay)));
+                }
+            }
+            self.outgoing.send(message).expect("test socket peer");
+            Ok(())
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            if let Some(flush) = &mut self.flush {
+                std::task::ready!(flush.as_mut().poll(cx));
+                self.flush = None;
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            self.poll_flush(cx)
+        }
+    }
+
+    struct Peer {
+        send: mpsc::UnboundedSender<Message>,
+        recv: mpsc::UnboundedReceiver<Message>,
+        surface: DuplexStream,
+        task: JoinHandle<Result<()>>,
+    }
+
+    impl Peer {
+        fn new(window: bool, delays: &'static [(usize, Duration)]) -> Self {
+            let (send, incoming) = mpsc::unbounded_channel();
+            let (outgoing, recv) = mpsc::unbounded_channel();
+            let (surface, host) = tokio::io::duplex(4096);
+            let geometry = Geometry {
+                cols: 12,
+                rows: 8,
+                cell_width: 8,
+                cell_height: 16,
+            };
+            let viewport = Viewport {
+                baseline: geometry,
+                size: geometry,
+                browser: geometry,
+                pane: None,
+                shrink: (false, false),
+            };
+            let task = tokio::spawn(async move {
+                let mut ws = TestSocket {
+                    incoming,
+                    outgoing,
+                    binary_index: 0,
+                    delays,
+                    flush: None,
+                };
+                serve_packets(
+                    &mut ws,
+                    tokio::io::split(host),
+                    (viewport, &mut None),
+                    "a",
+                    (None, window),
+                    || Ok(()),
+                )
+                .await
+            });
+            Self {
+                send,
+                recv,
+                surface,
+                task,
+            }
+        }
+
+        async fn scene(&mut self, first: u8, count: u8) {
+            let mut frame = vec![13, 0, 1, 1, 0, 12, 8, 0, 0, 0]; // Empty grid, cursor and links.
+            frame.extend_from_slice(&[
+                1, 1, b'a', 1, 0, 0, 12, 8, 0, 0, 12, 8, 0, 0, 1, 0, 0, 0, 96, 128,
+            ]);
+            frame.extend_from_slice(&[0, 0, count]); // No splits or popup.
+            for id in first..first + count {
+                // 2048×2048 PNG metadata forces one asset per packet. The gateway
+                // forwards PNG bytes unmodified, so no pixel payload is needed here.
+                frame.extend_from_slice(&[0, 0, 1, b'a', id, 251, 0, 8, 251, 0, 8, 2, 1, 0, 1, id]);
+            }
+            frame.extend_from_slice(&[0, 0]); // No placements or retained images.
+            self.surface.write_u32_le(frame.len() as u32).await.unwrap();
+            self.surface.write_all(&frame).await.unwrap();
+        }
+
+        async fn packet(&mut self, id: u8) {
+            let Some(Message::Binary(packet)) = self.recv.recv().await else {
+                panic!("expected binary packet {id}")
+            };
+            let len = u32::from_le_bytes(packet[..4].try_into().unwrap()) as usize;
+            let meta: serde_json::Value = serde_json::from_slice(&packet[4..4 + len]).unwrap();
+            assert_eq!(meta["assets"][0]["id"], format!("{id}:2048:2048:2:1:0"));
+        }
+
+        fn ack(&self) {
+            self.send
+                .send(Message::Text(r#"{"type":"graphics-ack"}"#.into()))
+                .unwrap();
+        }
+
+        async fn close(self) {
+            self.send.send(Message::Close(None)).unwrap();
+            self.task.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn window_gives_each_slow_packet_a_full_deadline_at_the_head() {
+        let mut peer = Peer::new(true, &[]);
+        peer.scene(1, 4).await;
+        for id in 1..=4 {
+            peer.packet(id).await;
+        }
+        for _ in 1..=4 {
+            advance(Duration::from_millis(2100)).await;
+            peer.ack();
+            tokio::task::yield_now().await;
+        }
+        peer.scene(5, 1).await;
+        peer.packet(5).await;
+        peer.ack();
+        peer.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn missing_ack_times_out_in_both_modes() {
+        for window in [false, true] {
+            let mut peer = Peer::new(window, &[]);
+            peer.scene(1, 2).await;
+            peer.packet(1).await;
+            if window {
+                peer.packet(2).await;
+            }
+            advance(IO_LIMIT - Duration::from_millis(1)).await;
+            assert!(!peer.task.is_finished());
+            advance(Duration::from_millis(2)).await;
+            let error = peer.task.await.unwrap().unwrap_err();
+            if window {
+                assert_eq!(error.to_string(), "graphics ack timed out");
+            } else {
+                assert!(error.is::<tokio::time::error::Elapsed>());
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sends_have_own_budget_and_buffered_acks_win_after_a_slow_flush() {
+        const DELAYS: &[(usize, Duration)] =
+            &[(2, Duration::from_secs(3)), (3, Duration::from_secs(3))];
+        let mut peer = Peer::new(true, DELAYS);
+        peer.scene(1, 3).await;
+        peer.packet(1).await;
+        peer.packet(2).await;
+        peer.ack();
+        advance(Duration::from_secs(3)).await;
+        peer.packet(3).await;
+        peer.ack();
+        advance(Duration::from_secs(3)).await;
+        peer.ack();
+        peer.scene(4, 1).await;
+        peer.packet(4).await;
+        peer.ack();
+        peer.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resize_waits_until_the_blocked_scene_finishes_sending() {
+        let mut peer = Peer::new(true, &[]);
+        peer.scene(1, 1).await;
+        peer.packet(1).await;
+        peer.scene(2, 4).await;
+        for id in 2..=4 {
+            peer.packet(id).await;
+        }
+        for cols in [16, 18] {
+            peer.send
+                .send(Message::Text(
+                    json!({"type":"graphics-resize", "geometry":{
+                        "cols":cols, "rows":8, "cellWidth":8, "cellHeight":16
+                    }})
+                    .to_string()
+                    .into(),
+                ))
+                .unwrap();
+        }
+        tokio::task::yield_now().await;
+        assert!(peer.recv.try_recv().is_err());
+        assert!(peer.surface.read_u32_le().now_or_never().is_none());
+        peer.ack();
+        peer.packet(5).await;
+        let len = peer.surface.read_u32_le().await.unwrap();
+        assert_eq!(len, 6);
+        let mut resize = [0; 6];
+        peer.surface.read_exact(&mut resize).await.unwrap();
+        assert_eq!(resize, [12, 8, 16, 18, 8, 0]);
+        peer.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn legacy_waits_between_chunks_and_both_modes_reject_a_stray_ack() {
+        for window in [false, true] {
+            let mut peer = Peer::new(window, &[]);
+            peer.scene(1, 2).await;
+            peer.packet(1).await;
+            if !window {
+                assert!(peer.recv.try_recv().is_err());
+                peer.ack();
+            }
+            peer.packet(2).await;
+            peer.ack();
+            if window {
+                peer.ack();
+            }
+            peer.ack();
+            let error = peer.task.await.unwrap().unwrap_err();
+            assert!(
+                error.to_string().starts_with("unexpected graphics"),
+                "{error}"
+            );
+        }
+    }
 
     #[test]
     fn asset_compression_requires_an_explicit_zlib_attach_option() {
