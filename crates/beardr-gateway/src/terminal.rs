@@ -38,6 +38,52 @@ const REATTACH_DELAY: Duration = Duration::from_millis(80);
 const REATTACH_ATTEMPTS: usize = 4;
 const SCROLL_TTL: Duration = Duration::from_secs(1);
 const FRAME: &[u8] = b"\x1b[?2026h";
+// herdr 0.9.5's direct-attach client queries our PTY before it asks the server to attach.
+const HOST_PROBE: &[u8] = b"\x1b[?1016$p\x1b[c";
+// DA1 ends the wait without claiming pixel mouse or an enhanced keyboard protocol.
+const HOST_PROBE_REPLY: &[u8] = b"\x1b[?1;2c";
+
+#[derive(Default)]
+struct LocalStartupProbe {
+    suffix: Vec<u8>,
+    done: bool,
+}
+
+impl LocalStartupProbe {
+    // None means the caller can publish the original chunk directly. While matching,
+    // retain only a possible split probe/frame marker, not the startup output itself.
+    fn filter(&mut self, data: &[u8]) -> Option<(Vec<u8>, bool)> {
+        if self.done {
+            return None;
+        }
+        let mut bytes = std::mem::take(&mut self.suffix);
+        bytes.extend_from_slice(data);
+        let frame = bytes.windows(FRAME.len()).position(|part| part == FRAME);
+        let probe = bytes
+            .windows(HOST_PROBE.len())
+            .position(|part| part == HOST_PROBE);
+        if let Some(start) = probe.filter(|start| frame.is_none_or(|frame| *start < frame)) {
+            bytes.drain(start..start + HOST_PROBE.len());
+            self.done = true;
+            return Some((bytes, true));
+        }
+        if frame.is_some() {
+            self.done = true;
+        } else {
+            let keep = (1..HOST_PROBE.len().max(FRAME.len()))
+                .rev()
+                .find(|&len| {
+                    len <= bytes.len()
+                        && [HOST_PROBE, FRAME]
+                            .iter()
+                            .any(|marker| marker.starts_with(&bytes[bytes.len() - len..]))
+                })
+                .unwrap_or(0);
+            self.suffix = bytes.split_off(bytes.len() - keep);
+        }
+        Some((bytes, false))
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum End {
@@ -422,6 +468,7 @@ impl Session {
         let mut bytes = [0; CHUNK];
         let mut remote_startup = Vec::new();
         let remote_attach = self.herdr.remote.is_some();
+        let mut local_probe = LocalStartupProbe::default();
         let forced = loop {
             if *stop.borrow() {
                 break Some(End::Normal);
@@ -454,11 +501,24 @@ impl Session {
                 result = pty.read(&mut bytes[..budget]), if budget > 0 => match result {
                     Ok(0) => break None,
                     Ok(count) => {
+                        let mut data = &bytes[..count];
+                        // Only a locally spawned client owns this PTY before its first frame.
+                        // A remote login banner can contain arbitrary bytes, so never reply there.
+                        let filtered = if remote_attach { None } else { local_probe.filter(data) };
+                        if let Some((filtered, reply)) = &filtered {
+                            data = filtered;
+                            if *reply {
+                                let _ = timeout(Duration::from_millis(50), pty.write(HOST_PROBE_REPLY)).await;
+                            }
+                        }
+                        if data.is_empty() {
+                            continue;
+                        }
                         let mut out = self.out.lock().unwrap();
                         if remote_attach && !ready {
                             // A remote PTY merges command diagnostics with output. Do not send
                             // login banners or failed startup diagnostics to browsers.
-                            remote_startup.extend_from_slice(&bytes[..count]);
+                            remote_startup.extend_from_slice(data);
                             if let Some(start) = remote_startup.windows(FRAME.len()).position(|bytes| bytes == FRAME) {
                                 out.publish(&remote_startup[start..], Instant::now());
                                 remote_startup.clear();
@@ -467,7 +527,7 @@ impl Session {
                                 remote_startup.drain(..drop);
                             }
                         } else {
-                            out.publish(&bytes[..count], Instant::now());
+                            out.publish(data, Instant::now());
                         }
                         self.changed();
                     },
@@ -475,6 +535,12 @@ impl Session {
                 },
             }
         };
+        if !local_probe.suffix.is_empty() {
+            self.out
+                .lock()
+                .unwrap()
+                .publish(&local_probe.suffix, Instant::now());
+        }
         if forced.is_some() {
             if remote_attach && forced == Some(End::Normal) {
                 if let Some(pid) = child.id() {
@@ -1452,6 +1518,40 @@ impl Drop for Subscription {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_startup_probe_replies_once_and_keeps_other_output() {
+        fn check(input: &[u8], expected: &[u8], expected_replies: usize) {
+            for split in 0..=input.len() {
+                let mut probe = LocalStartupProbe::default();
+                let mut output = Vec::new();
+                let mut replies = 0;
+                for chunk in [&input[..split], &input[split..]] {
+                    if let Some((filtered, reply)) = probe.filter(chunk) {
+                        output.extend(filtered);
+                        replies += usize::from(reply);
+                    } else {
+                        output.extend(chunk);
+                    }
+                }
+                output.extend(probe.suffix);
+                assert_eq!(output, expected, "split {split}");
+                assert_eq!(replies, expected_replies, "split {split}");
+            }
+        }
+        let prefix: &[u8] = b"\x1b[?2031l";
+        let near_match: &[u8] = b"\x1b[?1016$p\x1b[0c";
+        let content: &[u8] = b"ready\x1b[?";
+        check(
+            &[prefix, HOST_PROBE, FRAME, content, HOST_PROBE].concat(),
+            &[prefix, FRAME, content, HOST_PROBE].concat(),
+            1,
+        );
+        let after_frame = &[prefix, FRAME, HOST_PROBE].concat();
+        check(after_frame, after_frame, 0);
+        let no_probe = &[near_match, prefix, content].concat();
+        check(no_probe, no_probe, 0);
+    }
 
     #[test]
     fn only_attach_semantics_keep_the_pty_input_path() {
