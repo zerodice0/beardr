@@ -27,7 +27,8 @@ internal const val GRAPHICS_WINDOW_CAPABILITY = "graphics-window"
 /** Shares the terminal's lifecycle, not its socket or flow control. State is owned by Main. */
 internal class GraphicsConnection(private val scope: CoroutineScope, private val clear: (Long) -> Unit,
     private val render: (Long, GraphicsFrame, (GraphicsResult?) -> Unit) -> Unit, private val status: (String) -> Unit,
-    private val parse: (ByteString, Boolean) -> GraphicsFrame = { bytes, zlib -> GraphicsFrame.parse(bytes.toByteArray(), zlib) }) {
+    private val parse: (ByteString, Boolean) -> GraphicsFrame = { bytes, zlib -> GraphicsFrame.parse(bytes.toByteArray(), zlib) },
+    private val onPacketQueued: (() -> Unit)? = null) {
     private data class Target(val gateway: Gateway, val pane: Pane, val viewer: String = UUID.randomUUID().toString())
     private var target: Target? = null
     private var epoch = 0L
@@ -187,7 +188,8 @@ internal class GraphicsConnection(private val scope: CoroutineScope, private val
                                 incoming.close()
                                 scope.launch { if (ticket == epoch && socket === webSocket) reopen() }
                             }
-                            GraphicsInbox.Offer.QUEUED, GraphicsInbox.Offer.CLOSED -> Unit
+                            GraphicsInbox.Offer.QUEUED -> onPacketQueued?.invoke() ?: Unit
+                            GraphicsInbox.Offer.CLOSED -> Unit
                         }
                     }
 

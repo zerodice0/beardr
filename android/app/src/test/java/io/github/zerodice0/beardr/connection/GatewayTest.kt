@@ -1638,12 +1638,16 @@ class GatewayTest {
         val old = endpoint("old-queued")
         val replacement = endpoint("unfinished")
         val result = GraphicsResult(emptySet(), false, emptySet())
+        val rendered = mutableListOf<String>()
+        val queued = Channel<Unit>(Channel.UNLIMITED)
         withTimeout(5000) {
             coroutineScope {
                 val renders = Channel<Pair<String, (GraphicsResult?) -> Unit>>(Channel.UNLIMITED)
                 val graphics = GraphicsConnection(this, {}, { _, frame, done ->
-                    renders.trySend(frame.retained.single() to done)
-                }, {})
+                    val id = frame.retained.single()
+                    rendered.add(id)
+                    renders.trySend(id to done)
+                }, {}, onPacketQueued = { queued.trySend(Unit) })
                 try {
                     graphics.select(gateway, Pane("local", "old", "old", "old"))
                     graphics.resize(GraphicsGeometry(80, 24, 10, 17))
@@ -1651,6 +1655,9 @@ class GatewayTest {
                     assertEquals("graphics-attach", old.receive())
                     val (oldScene, finishOld) = renders.receive()
                     assertEquals("old", oldScene)
+                    // Confirm that the socket's second packet is in the inbox
+                    // while the first render is still waiting for its callback.
+                    queued.receive()
                     assertTrue(old.tryReceive().isFailure)
                     assertTrue(renders.tryReceive().isFailure)
 
@@ -1674,11 +1681,13 @@ class GatewayTest {
                 } finally {
                     graphics.detach()
                     renders.close()
+                    queued.close()
                     old.close()
                     replacement.close()
                 }
             }
         }
+        assertEquals(listOf("old", "new", "unfinished"), rendered)
     }
 
     @Test fun websocketDoesNotReplayAnUpgradeAfterGatewayClockHold() = Fixture.run {
