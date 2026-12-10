@@ -656,14 +656,20 @@ private fun ColumnScope.PanelList(scroll: ScrollState, reveal: Boolean, onReveal
     var viewport by remember { mutableStateOf<LayoutCoordinates?>(null) }
     var row by remember { mutableStateOf<LayoutCoordinates?>(null) }
     LaunchedEffect(reveal, viewport, row) {
-        if (reveal) {
-            val container = viewport?.takeIf { it.isAttached } ?: return@LaunchedEffect
-            val target = row?.takeIf { it.isAttached } ?: return@LaunchedEffect
+        if (!reveal) {
+            onRevealed()
+            return@LaunchedEffect
+        }
+        val container = viewport?.takeIf { it.isAttached } ?: return@LaunchedEffect
+        val target = row?.takeIf { it.isAttached } ?: return@LaunchedEffect
+        try {
             val top = container.localPositionOf(target, Offset.Zero).y.roundToInt()
             val offset = paneRevealOffset(scroll.value, scroll.maxValue, container.size.height, top, target.size.height)
             if (offset != scroll.value) scroll.scrollTo(offset)
+        } finally {
+            // User input may cancel scrollTo, but the list still needs to be drawn.
+            onRevealed()
         }
-        onRevealed()
     }
     // Don't draw the list at its old offset before placing the current pane.
     val frame = if (reveal) Modifier.onGloballyPositioned { viewport = it }.drawWithContent {} else Modifier
