@@ -38,8 +38,9 @@ pub struct Renderer {
 }
 #[cfg(target_os = "android")]
 impl Renderer {
-    pub unsafe fn new(gl: glow::Context) -> Result<Self, String> {
-        let geometry = Geometry::new()?;
+    pub unsafe fn new(gl: glow::Context, wake: crate::color_font::Wake) -> Result<Self, String> {
+        let mut geometry = Geometry::new()?;
+        geometry.atlas.set_color_wake(wake);
         let program = gl.create_program()?;
         for (kind, source) in [(glow::VERTEX_SHADER, VERTEX), (glow::FRAGMENT_SHADER, FRAGMENT)] {
             let shader = gl.create_shader(kind)?;
@@ -113,13 +114,15 @@ impl Renderer {
         }
         self.redraw(frame.background)
     }
-    pub fn has_pending_glyphs(&self) -> bool { self.cache.pending_glyphs }
+    pub fn needs_glyph_budget_frame(&self) -> bool { self.cache.budget_retry }
 
     unsafe fn upload_atlas(&mut self) -> Result<(), String> {
         let gl = &self.gl;
         let atlas = &mut self.geometry.atlas;
         gl.active_texture(glow::TEXTURE0);
         if self.texture_size != atlas.size {
+            // Attribute only errors from allocating or copying this texture.
+            while gl.get_error() != glow::NO_ERROR {}
             let texture = gl.create_texture()?;
             gl.bind_texture(glow::TEXTURE_2D, Some(texture));
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
@@ -301,7 +304,7 @@ impl Geometry {
                             rect[1] + (ch - glyph.height * fit) * 0.5, glyph.width * fit, glyph.height * fit];
                         quad(&mut self.vertices, ink, glyph.uv, [1.0, 1.0, 1.0, fg[3]]);
                     }
-                    Lookup::Busy | Lookup::Pending => {}
+                    Lookup::Busy | Lookup::Pending(_) => {}
                     Lookup::Failed => {
                         self.run.clear(); self.run.push_str(&cell.symbol);
                         self.clusters.clear(); self.clusters.extend([(0, x), (self.run.len() as u32, x + span)]);
@@ -439,6 +442,7 @@ struct RowCache {
     changed: Vec<usize>,
     full: bool,
     pending_glyphs: bool,
+    budget_retry: bool,
 }
 impl RowCache {
     fn update(&mut self, geometry: &mut Geometry, frame: &Frame) -> Result<bool, String> {
@@ -452,23 +456,22 @@ impl RowCache {
         let block = geometry.block(frame);
         self.changed.clear();
         let previous_revision = self.revision.take();
-        let mut full = previous_revision.is_none() || atlas_changed || self.dimensions != dimensions;
+        let mut rebuild_all = previous_revision.is_none() || atlas_changed || self.dimensions != dimensions;
+        let full;
         self.rows.resize_with(rows, RowMesh::default);
         let mut attempts = 0;
         loop {
             let generation = geometry.atlas.generation;
             self.changed.clear();
             self.pending_glyphs = false;
+            self.budget_retry = false;
             let mut crossing_changed = false;
             for (y, mesh) in self.rows.iter_mut().enumerate() {
                 let block_col = |at: Option<(usize, usize)>| at.filter(|&(_, row)| row == y).map(|(x, _)| x);
-                let retry = match mesh.deferred {
-                    Deferred::None => false,
-                    Deferred::Worker => geometry.atlas.color_ready,
-                    Deferred::Retry => true,
-                };
-                if !full && !retry && mesh.revision == frame.row_revisions[y] && block_col(self.block) == block_col(block) {
-                    self.pending_glyphs |= mesh.deferred != Deferred::None;
+                if !rebuild_all && mesh.revision == frame.row_revisions[y] && block_col(self.block) == block_col(block)
+                    && !mesh.deferred.ready(&geometry.atlas) {
+                    self.pending_glyphs |= mesh.deferred.pending();
+                    self.budget_retry |= mesh.deferred.budget;
                     continue;
                 }
                 let row = &frame.cells[y * cols..(y + 1) * cols];
@@ -478,10 +481,11 @@ impl RowCache {
                 std::mem::swap(&mut geometry.vertices, &mut mesh.layers[0]);
                 std::mem::swap(&mut geometry.vertices, &mut mesh.layers[1]);
                 geometry.vertices.clear();
-                geometry.atlas.deferred = Deferred::None;
+                geometry.atlas.deferred.clear();
                 geometry.foreground(row, y, block_col(block))?;
-                mesh.deferred = geometry.atlas.deferred;
-                self.pending_glyphs |= mesh.deferred != Deferred::None;
+                std::mem::swap(&mut mesh.deferred, &mut geometry.atlas.deferred);
+                self.pending_glyphs |= mesh.deferred.pending();
+                self.budget_retry |= mesh.deferred.budget;
                 std::mem::swap(&mut geometry.vertices, &mut mesh.layers[1]);
                 // A wide glyph can leave a spacer at the right edge when it
                 // wraps to the next row. Ink can also overhang vertically.
@@ -500,10 +504,11 @@ impl RowCache {
                 // After eviction even clean rows hold stale UVs.
                 attempts += 1;
                 if attempts > 6 { return Err("visible glyph working set exceeds atlas capacity".into()); }
-            } else if !crossing_changed || full || self.changed.len() == rows {
+                rebuild_all = true;
+            } else {
+                full = rebuild_all || crossing_changed;
                 break;
             }
-            full = true;
         }
         if self.changed.is_empty() && previous_revision == Some(frame.revision) {
             self.revision = previous_revision;
@@ -732,6 +737,26 @@ mod tests {
         for (actual, wanted) in cache.rows.iter().zip(reference.rows) {
             assert_eq!(actual.layers, wanted.layers);
         }
+    }
+
+    #[test]
+    fn deferred_rows_wait_for_a_bitmap_budget_slot() {
+        let mut terminal = Terminal::new(0).unwrap();
+        terminal.resize(12, 3, 16, 37).unwrap();
+        terminal.consume(b"\x1b[?25lAB\x1b[2;1HCD\x1b[3;1HEF");
+        terminal.snapshot().unwrap();
+        let mut geometry = Geometry::new().unwrap();
+        let mut cache = RowCache::default();
+        geometry.atlas.begin_draw(1);
+        assert!(cache.update(&mut geometry, &terminal.frame).unwrap());
+        assert!(cache.budget_retry);
+        geometry.atlas.begin_draw(1);
+        assert!(cache.update(&mut geometry, &terminal.frame).unwrap());
+        assert_eq!(cache.changed, [0]);
+        assert!(cache.budget_retry);
+        geometry.atlas.begin_draw(1);
+        assert!(cache.update(&mut geometry, &terminal.frame).unwrap());
+        assert_eq!(cache.changed, [1]);
     }
 
     #[test]

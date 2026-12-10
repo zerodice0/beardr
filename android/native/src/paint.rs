@@ -101,13 +101,20 @@ pub struct Upload {
     pub pixels: Vec<u8>,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub enum Deferred {
-    #[default]
-    None,
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-    Worker,
-    Retry,
+#[derive(Default)]
+pub struct Deferred {
+    pub budget: bool,
+    queue: bool,
+    jobs: Vec<u64>,
+}
+impl Deferred {
+    pub fn clear(&mut self) { self.budget = false; self.queue = false; self.jobs.clear(); }
+    pub fn pending(&self) -> bool { self.budget || self.queue || !self.jobs.is_empty() }
+    pub fn ready(&self, atlas: &Atlas) -> bool {
+        (self.budget && atlas.bitmap_available()) ||
+            (self.queue && atlas.queue_ready && !atlas.queue_full) ||
+            self.jobs.iter().any(|id| atlas.color_ready.binary_search(id).is_ok())
+    }
 }
 
 pub struct Atlas {
@@ -121,7 +128,9 @@ pub struct Atlas {
     pub generation: u64,
     shelves: Vec<Shelf>,
     pub deferred: Deferred,
-    pub color_ready: bool,
+    color_ready: Vec<u64>,
+    queue_ready: bool,
+    queue_full: bool,
     new_bitmaps: usize,
     bitmap_limit: usize,
     #[cfg(target_os = "android")]
@@ -134,7 +143,8 @@ impl Atlas {
             #[cfg(target_os = "android")]
             colors: crate::color_font::Cache::default(),
             scale: ScaleContext::new(), uploads: Vec::new(), size: INITIAL_ATLAS_SIZE, generation: 0,
-            shelves: Vec::new(), deferred: Deferred::None, color_ready: false, new_bitmaps: 0, bitmap_limit: usize::MAX,
+            shelves: Vec::new(), deferred: Deferred::default(), color_ready: Vec::new(),
+            queue_ready: false, queue_full: false, new_bitmaps: 0, bitmap_limit: usize::MAX,
             #[cfg(target_os = "android")]
             raster_time: std::time::Duration::ZERO };
         result.clear();
@@ -155,17 +165,22 @@ impl Atlas {
     pub fn begin_draw(&mut self, bitmap_limit: usize) {
         self.new_bitmaps = 0;
         self.bitmap_limit = bitmap_limit;
-        self.color_ready = false;
+        self.color_ready.clear();
+        self.queue_ready = false;
+        self.queue_full = false;
         #[cfg(target_os = "android")]
         { self.raster_time = std::time::Duration::ZERO; }
     }
-    fn admit(&mut self) -> bool {
+    fn bitmap_available(&self) -> bool {
         #[cfg(target_os = "android")]
         let slow = self.raster_time >= RASTER_BUDGET;
         #[cfg(not(target_os = "android"))]
         let slow = false;
-        if slow || self.new_bitmaps >= self.bitmap_limit {
-            self.deferred = Deferred::Retry;
+        !slow && self.new_bitmaps < self.bitmap_limit
+    }
+    fn admit(&mut self) -> bool {
+        if !self.bitmap_available() {
+            self.deferred.budget = true;
             return false;
         }
         self.new_bitmaps += 1;
@@ -191,17 +206,26 @@ impl Atlas {
         Ok(Some(glyph))
     }
     #[cfg(target_os = "android")]
+    pub fn set_color_wake(&mut self, wake: crate::color_font::Wake) { self.colors.set_wake(wake); }
+    #[cfg(target_os = "android")]
     pub fn drain_colors(&mut self) -> Result<(), String> {
+        self.queue_ready = self.colors.take_queue_wake();
+        // The per-renderer in-flight limit and bitmap limit both cap how
+        // many completed bitmaps a draw can receive.
         for _ in 0..self.bitmap_limit {
-            let Some((key, image)) = self.colors.next() else { break; };
+            let Some((epoch, id, key, image)) = self.colors.next() else { break; };
+            self.queue_ready = true;
+            if !self.colors.is_active(epoch) { continue; }
             let glyph = match image {
                 Ok(image) => Some(self.insert(image.width, image.height, image.left, image.top, true, false, &image.pixels)?),
                 Err(_) => None,
             };
-            self.colors.finish(key, glyph);
+            // Inserting at the size cap can evict the atlas and expire the job.
+            if self.colors.is_active(epoch) { self.colors.finish(key, glyph); }
             self.new_bitmaps += 1;
-            self.color_ready = true;
+            self.color_ready.push(id);
         }
+        self.color_ready.sort_unstable();
         Ok(())
     }
     #[cfg(target_os = "android")]
@@ -209,8 +233,8 @@ impl Atlas {
         let result = self.colors.lookup(fonts, face, text, size);
         use crate::color_font::Lookup;
         match result {
-            Lookup::Busy => self.deferred = Deferred::Retry,
-            Lookup::Pending if self.deferred == Deferred::None => self.deferred = Deferred::Worker,
+            Lookup::Busy => { self.deferred.queue = true; self.queue_full = true; }
+            Lookup::Pending(id) => self.deferred.jobs.push(id),
             _ => {}
         }
         result
