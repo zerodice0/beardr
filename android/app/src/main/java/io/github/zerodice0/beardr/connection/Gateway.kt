@@ -53,7 +53,11 @@ private val HEX = Regex("[a-f0-9]{64}")
 private fun json(vararg values: Pair<String, Any>) = JSONObject(mapOf(*values))
 
 internal fun panePrefetchScope(dispatcher: CoroutineDispatcher = Dispatchers.IO,
-    reportFailure: (Throwable) -> Unit = { Log.w("beardr", "Pane challenge prefetch failed") }): CoroutineScope =
+    reportFailure: (Throwable) -> Unit = { failure ->
+        val detail = failure.message?.lineSequence()?.firstOrNull()?.take(200)
+        Log.w("beardr", "Pane challenge prefetch failed: ${failure.javaClass.name}" +
+            if (detail.isNullOrBlank()) "" else ": $detail")
+    }): CoroutineScope =
     CoroutineScope(dispatcher + SupervisorJob() + CoroutineExceptionHandler { _, failure -> reportFailure(failure) })
 
 class GatewayFailure(val code: String, val guidance: String, val httpStatus: Int? = null,
