@@ -37,6 +37,22 @@ pub fn draw(c: char, rect: [f32; 4], emit: impl FnMut([f32; 4])) {
     }
 }
 
+/// Rasterize the original rectangles at terminal pixel centers. The two
+/// phase bits keep the screen-aligned shade pattern continuous between cells.
+pub fn mask(c: char, width: usize, height: usize, phase: u8) -> Vec<u8> {
+    let x = f32::from(phase & 1);
+    let y = f32::from(phase >> 1);
+    let mut pixels = vec![0; width * height];
+    let pixel = |v: f32, limit: usize| ((v - 0.5).ceil() as usize).min(limit);
+    draw(c, [x, y, width as f32, height as f32], |[left, top, w, h]| {
+        let (l, r) = (pixel(left - x, width), pixel(left - x + w, width));
+        for row in pixel(top - y, height)..pixel(top - y + h, height) {
+            pixels[row * width + l..row * width + r].fill(255);
+        }
+    });
+    pixels
+}
+
 struct Cell<F> {
     x: f32,
     y: f32,

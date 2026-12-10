@@ -139,7 +139,12 @@ internal class TerminalSurface(context: Context, private val onSize: (IntArray, 
                 val zoom = preview
                 val frameGeneration = generation
                 val scroll = graphicsScroll
-                val rect = NativeBridge.draw(zoom.scale, zoom.x, zoom.y, scroll.coerceIn(0, Int.MAX_VALUE.toLong()).toInt())
+                val draw = NativeBridge.draw(zoom.scale, zoom.x, zoom.y, scroll.coerceIn(0, Int.MAX_VALUE.toLong()).toInt())
+                // A dirty-only surface needs a display-paced retry while glyphs are missing.
+                val rect = if (draw.size > 6) {
+                    postOnAnimation { requestRender() }
+                    draw.copyOf(6)
+                } else draw
                 projectTerminalCursor(rect, zoom.scale, zoom.x, zoom.y, scroll > 0)
                 if (cursorFrames.publish(frameGeneration, rect)) notifyCursorChanged()
                 if (checkTextAfterDraw) {

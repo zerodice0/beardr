@@ -12,7 +12,7 @@ object SystemFontRasterizer {
     private val faces = HashMap<Pair<String, Int>, Typeface>()
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG)
 
-    /** Header [width, height, left, top], then straight ARGB pixels. GL thread only. */
+    /** Header [width, height, left, top], then straight ARGB pixels. Native raster worker only. */
     @JvmStatic fun rasterize(path: String, index: Int, text: String, size: Float): IntArray {
         val face = faces.getOrPut(path to index) { Typeface.Builder(File(path)).setTtcIndex(index).build() }
         paint.typeface = face
