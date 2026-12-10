@@ -1,11 +1,15 @@
 package io.github.zerodice0.beardr.connection
 
+import android.util.Log
 import java.util.Base64
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -47,6 +51,14 @@ private const val CLOSE_OUTCOME_UNKNOWN = "닫기가 완료됐는지 확인하�
 
 private val HEX = Regex("[a-f0-9]{64}")
 private fun json(vararg values: Pair<String, Any>) = JSONObject(mapOf(*values))
+
+internal fun panePrefetchScope(dispatcher: CoroutineDispatcher = Dispatchers.IO,
+    reportFailure: (Throwable) -> Unit = { failure ->
+        val detail = failure.message?.lineSequence()?.firstOrNull()?.take(200)
+        Log.w("beardr", "Pane challenge prefetch failed: ${failure.javaClass.name}" +
+            if (detail.isNullOrBlank()) "" else ": $detail")
+    }): CoroutineScope =
+    CoroutineScope(dispatcher + SupervisorJob() + CoroutineExceptionHandler { _, failure -> reportFailure(failure) })
 
 class GatewayFailure(val code: String, val guidance: String, val httpStatus: Int? = null,
     val retryAfterSeconds: Long? = null) : IOException()
@@ -517,7 +529,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
     companion object {
         internal const val VIDEO_CAPABILITY = "video-attach"
         private val cleanup = Executors.newSingleThreadScheduledExecutor()
-        private val prefetchWorkers = CoroutineScope(Dispatchers.IO)
+        private val prefetchWorkers = panePrefetchScope()
     }
 
     class Session(private val pane: Pane, private var cols: Int, private var rows: Int,

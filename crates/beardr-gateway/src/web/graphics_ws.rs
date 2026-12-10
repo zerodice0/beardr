@@ -823,6 +823,29 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn closing_a_full_window_cancels_the_blocked_send_without_a_timeout() {
+        let mut peer = Peer::new(true, &[]);
+        peer.scene(1, 1).await;
+        peer.packet(1).await;
+        peer.scene(2, 4).await;
+        for id in 2..=4 {
+            peer.packet(id).await;
+        }
+        assert!(peer.recv.try_recv().is_err());
+        // Closing without ACK cancels the blocked fifth send, rather than waiting
+        // for its credit timeout.
+        let before_close = Instant::now();
+        peer.send.send(Message::Close(None)).unwrap();
+        peer.task.await.unwrap().unwrap();
+        assert_eq!(Instant::now(), before_close);
+        assert!(peer.recv.try_recv().is_err());
+        assert_eq!(
+            peer.surface.read_u8().await.unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn legacy_waits_between_chunks_and_both_modes_reject_a_stray_ack() {
         for window in [false, true] {
             let mut peer = Peer::new(window, &[]);

@@ -1841,15 +1841,6 @@ async fn input_pipeline_continues_after_input_errors_but_discards_on_disconnect(
             .await;
         }
     };
-    async fn input_response(browser: &mut Browser) -> Value {
-        loop {
-            let msg = read(browser).await;
-            if msg["type"] != "pty-data" {
-                return msg;
-            }
-            write(browser, json!({"type":"pty-ack","offset":msg["offset"]})).await;
-        }
-    }
     let raw = |id, data| json!({"type":"input","id":id,"data":data});
     let reply = |id| json!({"type":"input-accepted","id":id});
     let mut browser = open(true).await;
@@ -2049,9 +2040,147 @@ async fn input_pipeline_continues_after_input_errors_but_discards_on_disconnect(
     );
     rpc_reply(conn, json!({"result":{}})).await;
     assert_eq!(input_response(&mut legacy).await, reply(90));
+    write(&mut legacy, json!({"type":"detach"})).await;
+    assert_eq!(input_response(&mut legacy).await["reason"], "normal");
+    assert!(seen.try_recv().is_err());
+
+    let mut browser = open(true).await;
+    write(&mut browser, raw(1, "pane vanishes during the active RPC")).await;
+    let (_, blocked) = timeout(Duration::from_secs(2), seen.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    write(&mut browser, raw(2, "must not run after pane removal")).await;
+    // A move lookup can still find a stale pane ID. The second explicit
+    // rejection makes the error terminal and must discard the queued tail.
+    rpc_reply(blocked, json!({"error":{"code":"pane_not_found"}})).await;
+    let (retry, conn) = timeout(Duration::from_secs(2), seen.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        retry["params"]["text"],
+        "pane vanishes during the active RPC"
+    );
+    rpc_reply(conn, json!({"error":{"code":"pane_not_found"}})).await;
+    assert_eq!(
+        input_response(&mut browser).await,
+        json!({"type":"error","id":1,"code":"pane_not_found","discardAfter":true})
+    );
+    assert_eq!(input_response(&mut browser).await["reason"], "normal");
     assert!(seen.try_recv().is_err());
     web.abort();
     fake.abort();
+}
+
+async fn input_response(browser: &mut Browser) -> Value {
+    loop {
+        let msg = read(browser).await;
+        if msg["type"] != "pty-data" {
+            return msg;
+        }
+        write(browser, json!({"type":"pty-ack","offset":msg["offset"]})).await;
+    }
+}
+
+// Hold the attach CLI before it reads its PTY, independently of the input ACKs.
+#[tokio::test]
+#[ignore = "known issue: herdr attach has no pane-delivery ack; PTY input may arrive after the RPC tail"]
+async fn pane_input_order_survives_delayed_attach_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("herdr.sock");
+    let mut app = app(dir.path(), sock.clone());
+    let script = dir.path().join("attach");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+set -eu
+stty raw -echo
+printf '\033[?2026h'
+while [ ! -f "$0.release" ]; do sleep 0.01; done
+dd bs=1 count=2 2>/dev/null >> "$0.delivered"
+printf 'delivered'
+exec cat
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    Arc::get_mut(&mut app).unwrap().herdr.binary = script.clone().into();
+    let transcript = script.with_extension("delivered");
+    let log = transcript.clone();
+    let _local = fake_local(&app.local.0).await;
+    let listener = UnixListener::bind(sock).unwrap();
+    let (tail_delivered, tail) = tokio::sync::oneshot::channel();
+    let fake = tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        let list = rpc_expect(&listener, "pane.list", json!({})).await;
+        rpc_reply(list, pane_list("p1", "w1")).await;
+        let mut delivered = tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log)
+            .await
+            .unwrap();
+        for text in ["first", "second"] {
+            let get = rpc_expect(&listener, "pane.get", json!({"pane_id":"p1"})).await;
+            rpc_reply(get, pane_get_result(0)).await;
+            let input = rpc_expect(
+                &listener,
+                "pane.send_text",
+                json!({"pane_id":"p1","text":text}),
+            )
+            .await;
+            delivered.write_all(text.as_bytes()).await.unwrap();
+            delivered.flush().await.unwrap();
+            rpc_reply(input, json!({"result":{}})).await;
+        }
+        let _ = tail_delivered.send(());
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let web = tokio::spawn(axum::serve(listener, tailscale_test_router(app)).into_future());
+    let mut browser = tokio_tungstenite::connect_async(ws_request(addr, ORIGIN))
+        .await
+        .unwrap()
+        .0;
+    write(
+        &mut browser,
+        json!({"type":"attach","hostId":"local","terminalId":"t1",
+        "cols":80,"rows":24,"focus":false,"inputPipeline":true}),
+    )
+    .await;
+    ready(&mut browser).await;
+    for (id, text) in [(1, "\x02"), (2, "\x02"), (3, "first"), (4, "second")] {
+        write(&mut browser, json!({"type":"input","id":id,"data":text})).await;
+    }
+    // If RPC delivery overtakes the PTY, the transcript is already out of order
+    // when we release the CLI. A correctly blocked tail must not deadlock the
+    // fixture: release it after the observation window even without a signal.
+    if let Ok(done) = timeout(Duration::from_secs(1), tail).await {
+        done.unwrap();
+    }
+    std::fs::write(script.with_extension("release"), []).unwrap();
+    let mut output = Vec::new();
+    let mut next_ack = 1;
+    while next_ack <= 4 || !output.ends_with(b"delivered") {
+        let msg = read(&mut browser).await;
+        if msg["type"] == "pty-data" {
+            output.extend(STANDARD.decode(msg["data"].as_str().unwrap()).unwrap());
+            write(
+                &mut browser,
+                json!({"type":"pty-ack","offset":msg["offset"]}),
+            )
+            .await;
+        } else {
+            assert_eq!(msg, json!({"type":"input-accepted","id":next_ack}));
+            next_ack += 1;
+        }
+    }
+    fake.await.unwrap();
+    write(&mut browser, json!({"type":"detach"})).await;
+    assert_eq!(read(&mut browser).await["reason"], "normal");
+    web.abort();
+    assert_eq!(std::fs::read(transcript).unwrap(), b"\x02\x02firstsecond");
 }
 
 #[tokio::test]

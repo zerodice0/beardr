@@ -305,7 +305,10 @@ internal class SignedGatewayAuth(
         for (attempt in 0..1) {
             val prepared = if (attempt == 0 && prefetched != null && ticket != null &&
                 synchronized(lock) { activePrefetch(ticket) != null }) {
-                // Keep the WebSocket signature at request time, and recheck the lease after Keystore returns.
+                // This check commits the prefetched credential to an already-requested upgrade.
+                // Discard before the check forces fresh auth; discard after it cannot retract the
+                // upgrade. The socket owner cancels the upgrade separately on detach. Never hold
+                // the auth lock across proceed(): it would block UI invalidation on network I/O.
                 sign(request, identity, token, prefetched).takeIf { synchronized(lock) { activePrefetch(ticket) != null } }
             } else null
             val nonce = if (prepared != null) null else (if (!fresh && attempt == 0) takeNonce() else null)

@@ -1589,22 +1589,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_startup_probe_uses_pty_and_preserves_output_at_exit() {
+    async fn startup_probe_uses_local_pty_only_and_preserves_output_at_exit() {
         use std::os::unix::fs::PermissionsExt;
 
-        async fn run(script: &str, past_deadline: bool) -> (End, Vec<u8>) {
+        async fn run(script: &str, past_deadline: bool, remote: bool) -> (End, Vec<u8>) {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("herdr-test");
             std::fs::write(&path, script).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let (remote, _retire) = if remote {
+                let (remote, retire) = crate::machines::Remote::test_attach(path.clone().into());
+                (Some(remote), Some(retire))
+            } else {
+                (None, None)
+            };
             let herdr = Herdr {
                 binary: path.into_os_string(),
                 socket: dir.path().join("herdr.sock"),
                 label: "Test".into(),
-                remote: None,
+                remote,
                 tab_focus: Default::default(),
             };
-            let cmd = attach_command(&herdr, "term_test", false).unwrap();
+            let cmd = attach_command(&herdr, "term_abc", false).unwrap();
             let spawned = Instant::now()
                 - if past_deadline {
                     HOST_PROBE_WINDOW
@@ -1620,7 +1626,7 @@ mod tests {
                     cols: 80,
                     rows: 24,
                 }),
-                terminal: "term_test".into(),
+                terminal: "term_abc".into(),
                 herdr,
                 out: Mutex::new(Output::new()),
                 signal,
@@ -1650,16 +1656,28 @@ reply=$(dd bs=1 count=7 2>/dev/null)
 printf '\033[?2026h[%s]' "$reply"
 "#;
         let echoed = [FRAME, b"[", HOST_PROBE_REPLY, b"]"].concat();
-        assert_eq!(run(script, false).await, (End::Exited(Some(0)), echoed));
+        assert_eq!(
+            run(script, false, false).await,
+            (End::Exited(Some(0)), echoed)
+        );
         let unanswered = [HOST_PROBES[1], FRAME, b"[]"].concat();
-        assert_eq!(run(script, true).await, (End::Exited(Some(0)), unanswered));
+        assert_eq!(
+            run(script, true, false).await,
+            (End::Exited(Some(0)), unanswered)
+        );
+        // The same shell emulates the SSH attach process. Its startup query is not
+        // answered and, like the rest of the pre-frame banner, is not published.
+        assert_eq!(
+            run(script, false, true).await,
+            (End::Exited(Some(0)), [FRAME, b"[]"].concat())
+        );
         let partial = r#"#!/bin/sh
 set -eu
 stty raw -echo
 printf 'truncated\033[?1016$p\033[?u\033['
 "#;
         assert_eq!(
-            run(partial, false).await,
+            run(partial, false, false).await,
             (End::Error, b"truncated\x1b[?1016$p\x1b[?u\x1b[".to_vec())
         );
     }

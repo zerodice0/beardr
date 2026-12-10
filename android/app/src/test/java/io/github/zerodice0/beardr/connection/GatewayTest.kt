@@ -706,6 +706,28 @@ class GatewayTest {
         }
     }
 
+    @Test fun takeoverDropsPendingAndQueuedInputsAndRestartsSequenceForTheReplacement() = Fixture.run {
+        withPipeline(2) { session, socket, frames, endings ->
+            session.keys("a"); session.keys("b"); session.keys("c")
+            assertEquals(1L, frames.poll(2, SECONDS)!!.getLong("id"))
+            assertEquals(2L, frames.poll(2, SECONDS)!!.getLong("id"))
+            assertTrue(socket.send("""{"type":"pty-exit","reason":"takeover"}"""))
+            assertEquals("WS_TAKEOVER", endings.poll(2, SECONDS)?.first)
+            assertTrue(session.isClosed())
+            session.keys("ignored")
+            assertNull(frames.poll(100, TimeUnit.MILLISECONDS))
+        }
+        withPipeline(2) { replacement, socket, frames, endings ->
+            replacement.keys("d")
+            val input = frames.poll(2, SECONDS)!!
+            assertEquals(1L, input.getLong("id"))
+            assertEquals("d", input.getJSONArray("keys").getString(0))
+            assertTrue(socket.send("""{"type":"input-accepted","id":1}"""))
+            assertNull(frames.poll(100, TimeUnit.MILLISECONDS))
+            assertTrue(endings.isEmpty())
+        }
+    }
+
     @Test fun pipelineValidatesInputWindow() = Fixture.run {
         for (window in listOf(null, 1, 9, 3.5, "3")) {
             withPipeline(window, expectReady = false) { session, _, frames, endings ->
@@ -1613,15 +1635,19 @@ class GatewayTest {
                 }
             }))
         }
-        val old = endpoint()
+        val old = endpoint("old-queued")
         val replacement = endpoint("unfinished")
         val result = GraphicsResult(emptySet(), false, emptySet())
+        val rendered = mutableListOf<String>()
+        val queued = Channel<Unit>(Channel.UNLIMITED)
         withTimeout(5000) {
             coroutineScope {
                 val renders = Channel<Pair<String, (GraphicsResult?) -> Unit>>(Channel.UNLIMITED)
                 val graphics = GraphicsConnection(this, {}, { _, frame, done ->
-                    renders.trySend(frame.retained.single() to done)
-                }, {})
+                    val id = frame.retained.single()
+                    rendered.add(id)
+                    renders.trySend(id to done)
+                }, {}, onPacketQueued = { queued.trySend(Unit) })
                 try {
                     graphics.select(gateway, Pane("local", "old", "old", "old"))
                     graphics.resize(GraphicsGeometry(80, 24, 10, 17))
@@ -1629,7 +1655,11 @@ class GatewayTest {
                     assertEquals("graphics-attach", old.receive())
                     val (oldScene, finishOld) = renders.receive()
                     assertEquals("old", oldScene)
+                    // Confirm that the socket's second packet is in the inbox
+                    // while the first render is still waiting for its callback.
+                    queued.receive()
                     assertTrue(old.tryReceive().isFailure)
+                    assertTrue(renders.tryReceive().isFailure)
 
                     graphics.select(gateway, Pane("local", "new", "new", "new"))
                     graphics.attached()
@@ -1641,6 +1671,8 @@ class GatewayTest {
                     assertTrue(replacement.tryReceive().isFailure)
                     finishNew(result)
                     assertEquals("graphics-ack", replacement.receive())
+                    // Neither the unfinished old render nor its queued packet may
+                    // be consumed on the replacement socket.
                     assertEquals("unfinished", renders.receive().first)
                     // Never call the last render callback. Detach must cancel the consumer
                     // so the test scope can finish, and it still owes no ACK for this scene.
@@ -1649,11 +1681,13 @@ class GatewayTest {
                 } finally {
                     graphics.detach()
                     renders.close()
+                    queued.close()
                     old.close()
                     replacement.close()
                 }
             }
         }
+        assertEquals(listOf("old", "new", "unfinished"), rendered)
     }
 
     @Test fun websocketDoesNotReplayAnUpgradeAfterGatewayClockHold() = Fixture.run {

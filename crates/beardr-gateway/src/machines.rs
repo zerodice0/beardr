@@ -489,6 +489,21 @@ pub struct Remote {
 }
 
 impl Remote {
+    #[cfg(test)]
+    pub(crate) fn test_attach(ssh: OsString) -> (Arc<Self>, watch::Sender<Option<MachineError>>) {
+        let (retire, retired) = watch::channel(None);
+        let remote = Self {
+            ssh,
+            control: PathBuf::from("unused-test-control"),
+            session: "test".into(),
+            binary: "herdr".into(),
+            graphics_socket: None,
+            platform: "linux",
+            retired,
+        };
+        (Arc::new(remote), retire)
+    }
+
     pub fn generation(&self) -> &Path {
         &self.control
     }
