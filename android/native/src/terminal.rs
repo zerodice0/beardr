@@ -97,6 +97,11 @@ impl Terminal {
     pub fn consume(&mut self, bytes: &[u8]) {
         unsafe { ghostty_terminal_vt_write(self.vt, bytes.as_ptr(), bytes.len()); }
     }
+    pub fn alternate_screen(&self) -> Result<bool, String> {
+        let mut screen: GhosttyTerminalScreen = GHOSTTY_TERMINAL_SCREEN_PRIMARY;
+        unsafe { check(ghostty_terminal_get(self.vt, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, val(&mut screen)))?; }
+        Ok(screen != GHOSTTY_TERMINAL_SCREEN_PRIMARY)
+    }
     pub fn scroll(&mut self, delta: i32) {
         self.invalidate_rows |= delta != 0;
         unsafe { ghostty_terminal_scroll_viewport(self.vt, GhosttyTerminalScrollViewport {
@@ -486,6 +491,16 @@ mod tests {
                 assert_eq!(mode.value, enabled, "after {sequence:?}");
             }
         }
+    }
+
+    #[test]
+    fn active_screen_tracks_alternate_screen_entry_and_exit_without_a_snapshot() {
+        let mut terminal = terminal(16, 4);
+        assert!(!terminal.alternate_screen().unwrap());
+        terminal.consume(b"\x1b[?1049h");
+        assert!(terminal.alternate_screen().unwrap());
+        terminal.consume(b"\x1b[?1049l");
+        assert!(!terminal.alternate_screen().unwrap());
     }
 
     #[test]

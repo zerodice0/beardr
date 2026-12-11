@@ -52,6 +52,14 @@ class TerminalTapClickTest {
         assertEquals("", tap.composing)
     }
 
+    @Test fun mouseClickDoesNotDependOnAKeyboardTarget() {
+        val mouseOnly = TerminalTapTarget(link = null, keyboardHit = false)
+        val tap = AsyncTap(mouseOnly)
+        tap.start()
+        tap.finish(mouseOnly)
+        assertEquals(listOf("한", "\u001b[<0;4;4M\u001b[<0;4;4m"), tap.actions)
+    }
+
     @Test fun staleClickStateAndCancelledLookupDoNotSendClickOrCommit() {
         for (changed in listOf(target.copy(inputReady = false), target.copy(cellWidth = 21),
             target.copy(cols = 6), target.copy(scrollRevisionAtBottom = null), target.copy(scrollRevisionAtBottom = 1))) {

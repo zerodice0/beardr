@@ -37,6 +37,8 @@ class TerminalInputViewTest {
                     onText = { clicks.add(it to input.isFocusableInTouchMode) }, onKeys = {}, onScroll = { _, _, _ -> },
                     onPinch = {}, onFont = {}, onInteract = {}, onLink = { error("Unexpected link: $it") },
                     mouseTarget = { w, h -> TerminalMouseTarget(cols, rows, w, h, true, 0) })
+                // Keep this tap on the strict cursor fallback rather than the full shell row.
+                input.paneAgent = "pi"
                 surface.setTerminalFontSize(26)
                 surface.observeCursor = true
                 input.isFocusableInTouchMode = false
@@ -83,6 +85,17 @@ class TerminalInputViewTest {
                     input.isFocusableInTouchMode)
                 assertTrue("The input view should receive focus for the keyboard request", input.isFocused)
                 assertTrue(clicks.isEmpty())
+                input.closeEditor()
+                input.isFocusableInTouchMode = false
+                input.paneAgent = null
+                covered = true
+                visibilityChecks.clear()
+                tap(input, tapX, tapY)
+            }
+            assertEquals(click to false, clicks.poll(5, TimeUnit.SECONDS))
+            scenario.onActivity {
+                assertFalse(windowCenter in visibilityChecks)
+                assertTrue("The visible shell row is a target even with a covered cursor center", input.isFocused)
             }
         }
     }

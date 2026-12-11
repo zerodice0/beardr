@@ -185,8 +185,8 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
         return TerminalConnection(surface.generation).also { connection = it }
     }
     private fun readTapTarget(x: Float, y: Float, result: (TerminalTapTarget) -> Unit) {
-        val cursorHit = terminalCursorHit(x, y, surface.cursorPositions(), resources.displayMetrics.density, ::caretVisibleAt)
-        tapTargets.readTapTarget(x, y, cellSize[0], cellSize[1], cursorHit, ::caretVisibleAt, result)
+        tapTargets.readTapTarget(x, y, cellSize[0], cellSize[1], surface.cursorPositions(),
+            resources.displayMetrics.density, mouseMode, ::caretVisibleAt, result)
     }
 
     private fun caretVisibleAt(x: Float, y: Float): Boolean {

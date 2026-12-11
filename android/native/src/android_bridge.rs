@@ -105,6 +105,13 @@ extern "system" fn Java_io_github_zerodice0_beardr_NativeBridge_linkGrid(env: JN
     env.byte_array_from_slice(&bytes).map_or(null_mut(), |array| array.into_raw())
 }
 #[no_mangle]
+extern "system" fn Java_io_github_zerodice0_beardr_NativeBridge_alternateScreen(_: JNIEnv, _: JClass) -> jboolean {
+    // Only expand the keyboard target when the renderer confirms the primary screen.
+    let mut alternate = true;
+    let _ = surface(|s| { alternate = s.terminal.alternate_screen()?; Ok(()) });
+    alternate.into()
+}
+#[no_mangle]
 extern "system" fn Java_io_github_zerodice0_beardr_NativeBridge_textGrid(env: JNIEnv, _: JClass) -> jbyteArray {
     let mut bytes = Vec::new();
     if surface(|s| { bytes = s.terminal.text_grid()?; Ok(()) }).is_err() { return null_mut(); }
