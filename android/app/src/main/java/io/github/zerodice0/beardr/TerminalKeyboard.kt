@@ -72,7 +72,7 @@ internal class TerminalTapTargets(private val lookup: (Int, Int, Boolean, Boolea
     fun readTapTarget(x: Float, y: Float, cellWidth: Int, cellHeight: Int, positions: IntArray?, density: Float,
         mouseMode: () -> Boolean, visibleAt: (Float, Float) -> Boolean, result: (TerminalTapTarget) -> Unit) {
         val pi = paneAgent == "pi"
-        // Extend from the caret row to the bottom only without pi or mouse reporting.
+        // Extend from the caret row to the bottom only outside pi and while the client mouse mode is off.
         // herdr terminal attach uses an outer alternate screen and does not report the pane's screen mode.
         val allowShellArea = !pi && !mouseMode()
         fun cursorHit() = terminalCursorHit(x, y, positions, density, visibleAt)
