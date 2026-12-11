@@ -19,8 +19,6 @@ class TerminalTapTargetsTest {
     private inner class Reader {
         var atBottom = true
         var mouseMode = false
-        var alternateScreen = false
-        var beforeLookup: () -> Unit = {}
         var afterLookup: () -> Unit = {}
         var link: TerminalLinkHit? = null
         var text: TerminalTextGrid? = grid
@@ -28,8 +26,7 @@ class TerminalTapTargetsTest {
         val targets = TerminalTapTargets { col, row, pi, cursorHit, result ->
             assertEquals(19, col)
             assertEquals(3, row)
-            beforeLookup()
-            val target = terminalTapTarget(col, row, pi, cursorHit, atBottom, link, { alternateScreen }) { textReads++; text }
+            val target = terminalTapTarget(col, row, pi, cursorHit, atBottom, link) { textReads++; text }
             afterLookup()
             result(target)
         }
@@ -129,24 +126,16 @@ class TerminalTapTargetsTest {
         assertFalse(reader.tap(cursorAtTap).second)
     }
 
-    @Test fun largerShellAreaIsOnlyAvailableOnThePrimaryScreen() {
+    @Test fun nonPiPaneWithoutMouseModeAllowsTapsAcrossAndBelowTheCaret() {
         val reader = Reader()
-        assertTrue(reader.tap(cursorAboveTap).second)
-        assertTrue(reader.tap(hiddenCursor).second)
-        reader.alternateScreen = true
-        assertFalse(reader.tap(cursorAboveTap).second)
-        assertFalse(reader.tap(hiddenCursor).second)
-        // The original cursor hit checks the cursor center, not the tap position.
-        assertTrue(reader.tap(cursorNearTap) { x, y -> x == 185f && y == 70f }.second)
-        reader.alternateScreen = false
-        assertTrue(reader.tap(cursorAboveTap).second)
-    }
-
-    @Test fun alternateScreenEnteredBeforeRendererLookupStillAllowsNearCursorTapsOnly() {
-        val reader = Reader()
-        reader.beforeLookup = { reader.alternateScreen = true }
-        assertTrue(reader.tap(cursorNearTap).second)
-        reader.alternateScreen = false
+        val cursorOnSameRow = intArrayOf(40, 60, 10, 20, 40, 60)
+        for (positions in listOf(cursorAtTap, cursorOnSameRow, cursorAboveTap, hiddenCursor)) {
+            assertTrue(reader.tap(positions).second)
+        }
+        reader.targets.paneAgent = "pi"
+        reader.text = null // Without an editor target, pi falls back to the visible cursor.
+        assertTrue(reader.tap(cursorAtTap).second)
+        assertFalse(reader.tap(cursorOnSameRow).second)
         assertFalse(reader.tap(cursorAboveTap).second)
     }
 
@@ -173,7 +162,6 @@ class TerminalTapTargetsTest {
         reader.link = TerminalLinkHit.Blocked
         assertEquals(TerminalLinkHit.Blocked to false, reader.tap(cursorNearTap))
         reader.link = null
-        reader.alternateScreen = true
         reader.targets.paneAgent = "pi"
         assertTrue(reader.tap(hiddenCursor).second)
     }

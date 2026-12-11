@@ -24,7 +24,8 @@ class TerminalInputViewTest {
         ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
             scenario.onActivity { activity ->
                 val context = activity.createConfigurationContext(Configuration().apply { densityDpi = 320 })
-                val snapshot = "\u001b[?25h\u001b[2 q\u001b[2;3H".encodeToByteArray()
+                // Start in the outer alternate screen, as herdr terminal attach does.
+                val snapshot = "\u001b[?1049h\u001b[?25h\u001b[2 q\u001b[2;3H".encodeToByteArray()
                 surface = TerminalSurface(context, onSize = { grid, _, _ ->
                     input.cellSize = grid.copyOfRange(2, 4)
                     cols = grid[0]
@@ -95,7 +96,7 @@ class TerminalInputViewTest {
             assertEquals(click to false, clicks.poll(5, TimeUnit.SECONDS))
             scenario.onActivity {
                 assertFalse(windowCenter in visibilityChecks)
-                assertTrue("The visible shell row is a target even with a covered cursor center", input.isFocused)
+                assertTrue("The visible shell row is a target in the attach alternate screen", input.isFocused)
             }
         }
     }
