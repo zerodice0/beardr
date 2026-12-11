@@ -53,7 +53,7 @@ internal data class TerminalTapTarget(val link: TerminalLinkHit?, val keyboardHi
     val caretRow: Int? = null, val shellAreaAllowed: Boolean = false)
 
 internal inline fun terminalTapTarget(col: Int, row: Int, pi: Boolean, cursorHit: Boolean, atBottom: Boolean,
-    link: TerminalLinkHit?, alternateScreen: () -> Boolean, snapshotText: () -> TerminalTextGrid?): TerminalTapTarget {
+    link: TerminalLinkHit?, snapshotText: () -> TerminalTextGrid?): TerminalTapTarget {
     if (link != null || !atBottom) return TerminalTapTarget(link, false)
     if (pi) {
         val grid = snapshotText()
@@ -62,7 +62,7 @@ internal inline fun terminalTapTarget(col: Int, row: Int, pi: Boolean, cursorHit
             return TerminalTapTarget(null, editorHit, grid.caretRow)
         }
     }
-    return TerminalTapTarget(null, cursorHit, shellAreaAllowed = !pi && !alternateScreen())
+    return TerminalTapTarget(null, cursorHit, shellAreaAllowed = !pi)
 }
 
 /** Converts view coordinates before reading the terminal, then checks caret visibility back on the UI thread. */
@@ -72,6 +72,8 @@ internal class TerminalTapTargets(private val lookup: (Int, Int, Boolean, Boolea
     fun readTapTarget(x: Float, y: Float, cellWidth: Int, cellHeight: Int, positions: IntArray?, density: Float,
         mouseMode: () -> Boolean, visibleAt: (Float, Float) -> Boolean, result: (TerminalTapTarget) -> Unit) {
         val pi = paneAgent == "pi"
+        // Extend from the caret row to the bottom only without pi or mouse reporting.
+        // herdr terminal attach uses an outer alternate screen and does not report the pane's screen mode.
         val allowShellArea = !pi && !mouseMode()
         fun cursorHit() = terminalCursorHit(x, y, positions, density, visibleAt)
         val shellHit = allowShellArea && terminalShellKeyboardHit(x, y, positions, cellWidth, cellHeight, density, visibleAt)
