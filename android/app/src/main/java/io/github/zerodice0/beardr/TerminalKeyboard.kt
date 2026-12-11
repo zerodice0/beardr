@@ -49,10 +49,11 @@ internal fun terminalShellKeyboardHit(x: Float, y: Float, positions: IntArray?, 
     return terminalCursorHit(x, y, positions, density, visibleAt)
 }
 
-internal data class TerminalTapTarget(val link: TerminalLinkHit?, val keyboardHit: Boolean, val caretRow: Int? = null)
+internal data class TerminalTapTarget(val link: TerminalLinkHit?, val keyboardHit: Boolean,
+    val caretRow: Int? = null, val shellAreaAllowed: Boolean = false)
 
-internal inline fun terminalTapTarget(col: Int, row: Int, pi: Boolean, keyboardHit: Boolean, atBottom: Boolean,
-    link: TerminalLinkHit?, snapshotText: () -> TerminalTextGrid?): TerminalTapTarget {
+internal inline fun terminalTapTarget(col: Int, row: Int, pi: Boolean, cursorHit: Boolean, atBottom: Boolean,
+    link: TerminalLinkHit?, alternateScreen: () -> Boolean, snapshotText: () -> TerminalTextGrid?): TerminalTapTarget {
     if (link != null || !atBottom) return TerminalTapTarget(link, false)
     if (pi) {
         val grid = snapshotText()
@@ -61,7 +62,7 @@ internal inline fun terminalTapTarget(col: Int, row: Int, pi: Boolean, keyboardH
             return TerminalTapTarget(null, editorHit, grid.caretRow)
         }
     }
-    return TerminalTapTarget(null, keyboardHit)
+    return TerminalTapTarget(null, cursorHit, shellAreaAllowed = !pi && !alternateScreen())
 }
 
 /** Converts view coordinates before reading the terminal, then checks caret visibility back on the UI thread. */
@@ -71,14 +72,15 @@ internal class TerminalTapTargets(private val lookup: (Int, Int, Boolean, Boolea
     fun readTapTarget(x: Float, y: Float, cellWidth: Int, cellHeight: Int, positions: IntArray?, density: Float,
         mouseMode: () -> Boolean, visibleAt: (Float, Float) -> Boolean, result: (TerminalTapTarget) -> Unit) {
         val pi = paneAgent == "pi"
-        val useShellArea = !pi && !mouseMode()
+        val allowShellArea = !pi && !mouseMode()
         fun cursorHit() = terminalCursorHit(x, y, positions, density, visibleAt)
-        val keyboardHit = if (useShellArea) terminalShellKeyboardHit(x, y, positions, cellWidth, cellHeight, density, visibleAt)
-            else cursorHit()
-        lookup(floor(x / cellWidth).toInt(), floor(y / cellHeight).toInt(), pi, keyboardHit) { target ->
-            // If mouse mode was enabled during the lookup, keep only the original cursor target.
-            val hit = target.keyboardHit && (!useShellArea || !mouseMode() || cursorHit()) &&
-                (target.caretRow?.let { visibleAt(x, (it + .5f) * cellHeight) } ?: true)
+        val shellHit = allowShellArea && terminalShellKeyboardHit(x, y, positions, cellWidth, cellHeight, density, visibleAt)
+        lookup(floor(x / cellWidth).toInt(), floor(y / cellHeight).toInt(), pi, cursorHit()) { target ->
+            val mouseModeEnabledDuringLookup = allowShellArea && mouseMode()
+            val useShellArea = allowShellArea && target.shellAreaAllowed && !mouseModeEnabledDuringLookup
+            val keyboardHit = if (useShellArea) shellHit else target.keyboardHit &&
+                (!mouseModeEnabledDuringLookup || cursorHit())
+            val hit = keyboardHit && (target.caretRow?.let { visibleAt(x, (it + .5f) * cellHeight) } ?: true)
             result(target.copy(keyboardHit = hit))
         }
     }

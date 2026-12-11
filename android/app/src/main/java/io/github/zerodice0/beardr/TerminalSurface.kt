@@ -18,6 +18,7 @@ internal object NativeBridge {
     external fun graphics(values: IntArray)
     external fun textGrid(): ByteArray?
     external fun linkGrid(x: Int, y: Int): ByteArray?
+    external fun alternateScreen(): Boolean
     external fun draw(scale: Float, pivotX: Float, pivotY: Float, scroll: Int, imeAnimating: Boolean): IntArray
 }
 
@@ -111,13 +112,14 @@ internal class TerminalSurface(context: Context, private val onSize: (IntArray, 
 
     private fun snapshotText() = runCatching { TerminalTextGrid.parse(NativeBridge.textGrid()) }.getOrNull()
 
-    fun readTapTarget(col: Int, row: Int, pi: Boolean, keyboardHit: Boolean, result: (TerminalTapTarget) -> Unit) {
+    fun readTapTarget(col: Int, row: Int, pi: Boolean, cursorHit: Boolean, result: (TerminalTapTarget) -> Unit) {
         val epoch = generation
         queueEvent {
             if (epoch != generation || failed || !cursorFrames.ownsRenderer(Thread.currentThread()) ||
                 !cursorFrames.hasSnapshot(epoch)) return@queueEvent
             val link = TerminalLinks.decode(NativeBridge.linkGrid(col, row), col)
-            val target = terminalTapTarget(col, row, pi, keyboardHit, graphicsScroll == 0L, link, ::snapshotText)
+            val target = terminalTapTarget(col, row, pi, cursorHit, graphicsScroll == 0L, link,
+                NativeBridge::alternateScreen, ::snapshotText)
             post { if (epoch == generation) result(target) }
         }
     }
