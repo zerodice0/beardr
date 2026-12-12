@@ -104,7 +104,7 @@ private val Pane.drawerName get() = shellTitle.matchEntire(fullLabel.ifEmpty { l
 } ?: if (name == id && cwdName.isNotBlank()) display(cwdName) else name
 internal val Pane.place get() = display(workspace).ifEmpty { workspaceId.ifEmpty { "터미널" } }
 internal val Pane.tabName get() = display(tab).takeUnless { it.isBlank() || it == tabId || it.all(Char::isDigit) }.orEmpty()
-private val Pane.state get() = agentStatus.takeIf(stateNames::containsKey) ?: if (agent.isNotEmpty()) "unknown" else "terminal"
+private val Pane.state get() = agentStatus.takeIf(stateNames::containsKey) ?: if (agent.isNotBlank()) "unknown" else "terminal"
 private val Pane.activity get() = display(summary, 160)
 internal val Pane.group get() = host to workspaceId.ifEmpty { workspace }
 internal val Pane.identity get() = host to terminal
@@ -813,13 +813,16 @@ private fun TreePaneRow(p: Pane, current: Pane?, choose: (Pane) -> Unit, openClo
             .padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             val kind = AgentKind.of(p.agent)
             // Fixed-size leading slot: the title column below keeps the remaining width and ellipsizes.
-            Icon(kind.icon, contentDescription = kind.title, Modifier.padding(start = 6.dp, end = 8.dp).size(16.dp),
-                tint = if (p.agent.isEmpty()) Ink.faint else Ink.dim)
+            Icon(kind.icon, contentDescription = kind.title, Modifier.padding(horizontal = 4.dp).size(16.dp),
+                tint = if (kind == AgentKind.SHELL) Ink.faint else Ink.dim)
             Column(Modifier.weight(1f).padding(vertical = 5.dp)) {
                 Copy(label, size = if (merged) 14 else 13, lines = 1)
                 if (secondary.isNotBlank()) Copy(secondary, size = 12, color = Ink.dim, lines = 1)
             }
-            Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) { StateGlyph(p.state) }
+            // The leading icon already identifies a plain terminal, including for TalkBack.
+            if (p.state != "terminal" || kind != AgentKind.SHELL) {
+                Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) { StateGlyph(p.state) }
+            }
         }
     }
 }
