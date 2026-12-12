@@ -1,3 +1,4 @@
+import { actions } from './herdr-commands.ts';
 import { displayText, tabName, workspaceName } from './pane-display.ts';
 import { hostAllowsPane, type CloseTarget, type HostStatus, type PaneInfo } from './transport.ts';
 
@@ -32,7 +33,10 @@ function button(text: string, cls = '') {
   return node;
 }
 
-export function createPaneClose({ getPanes, close, getPrograms, beforeOpen, restoreFocus }: {
+export function createPaneClose({ getPanes, close, getPrograms, beforeOpen, restoreFocus, canClose, canAdd, add }: {
+  canClose: () => boolean;
+  canAdd: () => boolean;
+  add: (pane: PaneInfo, action: 'new-tab' | 'split-right' | 'split-down') => void;
   getPanes: () => PaneInfo[];
   close: (target: CloseTarget) => Promise<void>;
   getPrograms: (target: CloseTarget) => Promise<Record<string, string>> | undefined;
@@ -144,6 +148,7 @@ export function createPaneClose({ getPanes, close, getPrograms, beforeOpen, rest
     cancel.focus();
   }
   return {
+    notice,
     open(pane: PaneInfo, source: HTMLElement, sheetFirst: boolean) {
       if (sheet.open || confirm.open || sending) return false;
       const current = fresh(pane);
@@ -159,7 +164,7 @@ export function createPaneClose({ getPanes, close, getPrograms, beforeOpen, rest
         const paneProgram = element('span', '', 'close-meta');
         const showProgram = (programName: string) => { paneProgram.textContent = programName ? `${programName} 종료` : ''; };
         showProgram(program(current));
-        if (!program(current)) readPrograms(confirmedTarget(current, 'pane', getPanes()), programs => {
+        if (canClose() && !program(current)) readPrograms(confirmedTarget(current, 'pane', getPanes()), programs => {
           if (sheet.open && paneProgram.isConnected) showProgram(displayedProgram(current, programs));
         });
         const action = (kind: CloseTarget['kind'], icon: string, label: string, detail: HTMLElement) => {
@@ -179,8 +184,22 @@ export function createPaneClose({ getPanes, close, getPrograms, beforeOpen, rest
         cancel.onclick = () => dismiss(sheet);
         const grab = element('div', '', 'close-grab');
         grab.setAttribute('aria-hidden', 'true');
-        sheet.replaceChildren(grab, who, action('pane', '×', 'pane 닫기', paneProgram),
-          action('tab', '▣', '탭 닫기', element('span', `${tabLabel(current)} · pane ${count}개`, 'close-meta')), cancel);
+        sheet.replaceChildren(grab, who);
+        if (canAdd()) {
+          const group = element('div', '', 'pane-add');
+          for (const command of ['new-tab', 'split-right', 'split-down'] as const) {
+            const control = button(actions[command], 'close-action');
+            control.onclick = () => {
+              dismiss(sheet);
+              add(current, command);
+            };
+            group.append(control);
+          }
+          sheet.append(group);
+        }
+        if (canClose()) sheet.append(action('pane', '×', 'pane 닫기', paneProgram),
+          action('tab', '▣', '탭 닫기', element('span', `${tabLabel(current)} · pane ${count}개`, 'close-meta')));
+        sheet.append(cancel);
         sheet.showModal();
         cancel.focus();
       } else openConfirm(current, 'pane');

@@ -67,7 +67,7 @@
             <ul role="list"></ul>
           </section>
           <div id="pane-host-notice" class="empty-workspace" role="status" hidden></div>
-          <p id="pane-close-help" hidden>길게 누르거나 오른쪽 클릭 또는 Shift+F10으로 닫기 메뉴를 엽니다.</p>
+          <p id="pane-close-help" hidden>길게 누르거나 오른쪽 클릭 또는 Shift+F10으로 패널 메뉴를 엽니다.</p>
           <div id="pane-tree"></div>
         </div>
         <footer class="panel-foot">
@@ -98,6 +98,15 @@
             </select>
             <button id="settings-edit-keybar" type="button" aria-haspopup="dialog">키 바 편집</button>
           </div>
+        </section>
+        <section id="herdr-settings" aria-labelledby="herdr-title" hidden>
+          <h2 id="herdr-title">herdr 단축키</h2>
+          <label><input id="herdr-shortcuts" type="checkbox" aria-describedby="herdr-help"> 물리 키보드에서 herdr 단축키 사용</label>
+          <p id="herdr-help">켜면 단축키를 터미널 대신 herdr에서 처리합니다. 키 바의 herdr 버튼은 이 설정과 관계없이 쓸 수 있습니다.</p>
+          <p id="herdr-source" role="status"></p>
+          <p id="herdr-conflict" hidden></p>
+          <dl id="herdr-bindings"></dl>
+          <button id="herdr-reload" type="button">단축키 다시 읽기</button>
         </section>
         <section aria-labelledby="terminal-settings-title">
           <h2 id="terminal-settings-title">터미널</h2>
@@ -156,6 +165,7 @@
         <p id="key-notice" class="key-notice" role="status" hidden></p>
         <p id="image-status" role="status"></p>
         <div class="key-controls">
+          <div id="herdr-guide" role="group" aria-label="herdr 명령" tabindex="-1" hidden></div>
           <div id="key-strip" class="key-strip">
             <button id="prev-keys" class="scroll-keys" type="button" aria-label="이전 키 보기" aria-controls="keybar" hidden>‹</button>
             <ul id="keybar" aria-label="터미널 키"></ul>
@@ -191,7 +201,7 @@
     <form id="add-key" class="editor-form" aria-labelledby="add-key-title">
       <div class="editor-form-heading">
         <h3 id="add-key-title">새 키</h3>
-        <select id="key-kind" aria-label="버튼 종류"><option value="key">키 또는 조합</option><option value="latch">수식키 고정</option><option value="action">pi 동작</option></select>
+        <select id="key-kind" aria-label="버튼 종류"><option value="key">키 또는 조합</option><option value="latch">수식키 고정</option><option value="action">pi 동작</option><option value="herdr">herdr 명령</option></select>
       </div>
       <fieldset id="chord-fields">
         <legend class="visually-hidden">키 조합</legend>

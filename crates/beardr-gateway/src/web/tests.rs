@@ -50,6 +50,8 @@ fn fake_local_with_status(
                 Some("100.64.0.8:0") => json!({"Node":{"StableID":"second-guest","User":2}, "UserProfile":{"ID":2}}),
                 Some("100.64.0.9:0") => json!({"Node":{"StableID":"guest","User":3}, "UserProfile":{"ID":3}}),
                 Some("100.64.0.10:0") => json!({"Node":{"StableID":"guest","User":2}, "UserProfile":{"ID":2}}),
+                // Extra addresses of the owner for tests that exceed one address's request budget.
+                Some(addr) if addr.starts_with("100.64.1.") => json!({"Node":{"StableID":"owner","User":1}, "UserProfile":{"ID":1}}),
                 _ => return StatusCode::NOT_FOUND.into_response(),
             };
             Json(response).into_response()
@@ -65,6 +67,14 @@ pub(crate) fn app(dir: &Path, socket: PathBuf) -> Arc<App> {
 }
 
 pub(crate) fn default_app(dir: &Path, socket: PathBuf) -> Arc<App> {
+    app_with_herdr_config(dir, socket, crate::herdr_keys::Location::Absent)
+}
+
+pub(crate) fn app_with_herdr_config(
+    dir: &Path,
+    socket: PathBuf,
+    herdr_config: crate::herdr_keys::Location,
+) -> Arc<App> {
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     let (stop, rx) = watch::channel(false);
     Arc::new(App {
@@ -99,6 +109,7 @@ pub(crate) fn default_app(dir: &Path, socket: PathBuf) -> Arc<App> {
         local_list_failed: Default::default(),
         home: dir.into(),
         pi_dir: dir.into(),
+        herdr_config,
         dist: dir.into(),
         state_dir: dir.into(),
         image_uploads: Default::default(),
@@ -1697,6 +1708,735 @@ async fn close_checks_origin_permissions_remote_route_and_snapshot() {
         vec![&json!("t2")]
     );
     rpc.await.unwrap();
+    local.abort();
+}
+
+/// A different address of the owner for each call, so many requests stay under the per-address limit.
+fn another_owner_address() -> String {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static NEXT: AtomicU8 = AtomicU8::new(1);
+    format!("100.64.1.{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+fn command_snapshot() -> Value {
+    let pane = |pane: &str, terminal: &str, tab: &str, workspace: &str| json!({"pane_id":pane,"terminal_id":terminal,"tab_id":tab,"workspace_id":workspace});
+    json!({"result":{"snapshot":{
+        "workspaces":[{"workspace_id":"w1"},{"workspace_id":"w2"}],
+        "tabs":[],
+        "panes":[
+            pane("w1:p1","t1","w1:t1","w1"),
+            pane("w1:p2","t2","w1:t1","w1"),
+            pane("w1:p3","t3","w1:t2","w1"),
+            pane("w1:p4","t4","w1:t3","w1"),
+            pane("w2:p5","t5","w2:t1","w2"),
+        ]
+    }}})
+}
+
+/// A command request relative to `w1:p1` unless `base` overrides it.
+fn command_body(command: &str, base: Value, extra: Value) -> Value {
+    let mut body = json!({
+        "command": command, "hostId": "local",
+        "paneId": "w1:p1", "terminalId": "t1", "workspaceId": "w1",
+    });
+    for part in [base, extra] {
+        for (key, value) in part.as_object().into_iter().flatten() {
+            body[key] = value.clone();
+        }
+    }
+    body
+}
+
+fn reached(pane: &str, terminal: &str, tab: &str, workspace: &str) -> Value {
+    json!({"pane":{"paneId":pane,"terminalId":terminal,"tabId":tab,"workspaceId":workspace}})
+}
+
+fn tab_list(tabs: &[(&str, &str)]) -> Value {
+    json!({"result":{"tabs": tabs.iter().enumerate().map(|(number, (tab, workspace))| {
+        // `number` deliberately disagrees with the order.
+        json!({"tab_id":tab,"workspace_id":workspace,"number":10 - number})
+    }).collect::<Vec<_>>()}})
+}
+
+#[derive(Clone)]
+struct CommandCase {
+    body: Value,
+    /// `None`: the request is refused before herdr is contacted.
+    snapshot: Option<Value>,
+    rpcs: Vec<(&'static str, Value, Value)>,
+    status: u16,
+    expect: Value,
+}
+
+fn case(
+    body: Value,
+    rpcs: Vec<(&'static str, Value, Value)>,
+    status: u16,
+    expect: Value,
+) -> CommandCase {
+    CommandCase {
+        body,
+        snapshot: Some(command_snapshot()),
+        rpcs,
+        status,
+        expect,
+    }
+}
+
+const TEST_MACHINE_ID: &str = concat!("0123456789abcdef", "0123456789abcdef");
+
+#[tokio::test]
+async fn herdr_commands_act_on_the_verified_pane_through_the_control_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("herdr.sock");
+    let app = app(dir.path(), socket.clone());
+    let local = fake_local(&app.local.0).await;
+    let router = tailscale_test_router(app.clone());
+    let listener = UnixListener::bind(&socket).unwrap();
+    let ok = |value: Value| json!({"result": value});
+    let error_code = |code: &str| json!({"error":{"code":code}});
+    let new_tab = ok(
+        json!({"tab":{"tab_id":"w1:t4","workspace_id":"w1"},"root_pane":{"pane_id":"w1:p6","terminal_id":"t6"}}),
+    );
+    let error_of = |code: &str| json!({"error":{"code":code}});
+    let split_reply = ok(
+        json!({"pane":{"pane_id":"w1:p7","terminal_id":"t7","tab_id":"w1:t1","workspace_id":"w1"}}),
+    );
+    let layout = |focused: &str| ok(json!({"layout":{"focused_pane_id":focused}}));
+    let t1_t2_t3 = tab_list(&[
+        ("w2:t1", "w2"),
+        ("w1:t3", "w1"),
+        ("w1:t1", "w1"),
+        ("w1:t2", "w1"),
+    ]);
+    let neighbor = |id: Option<&str>| {
+        let mut found = json!({"pane_id":"w1:p1","direction":"right"});
+        if let Some(id) = id {
+            found["neighbor_pane_id"] = json!(id);
+        }
+        ok(json!({"type":"pane_neighbor","neighbor":found}))
+    };
+    let mut cases = vec![
+        // New tab: always created in the verified pane's own workspace, without moving focus.
+        case(
+            command_body("new-tab", json!({}), json!({})),
+            vec![(
+                "tab.create",
+                json!({"workspace_id":"w1","focus":false}),
+                new_tab.clone(),
+            )],
+            200,
+            reached("w1:p6", "t6", "w1:t4", "w1"),
+        ),
+        case(
+            command_body(
+                "new-tab",
+                json!({"paneId":"w2:p5","terminalId":"t5","workspaceId":"w2"}),
+                json!({}),
+            ),
+            vec![(
+                "tab.create",
+                json!({"workspace_id":"w2","focus":false}),
+                new_tab.clone(),
+            )],
+            200,
+            reached("w1:p6", "t6", "w1:t4", "w1"),
+        ),
+        // Split: `target_pane_id` selects the pane; nothing else (cwd, pane_id) is sent.
+        case(
+            command_body(
+                "split",
+                json!({"paneId":"w1:p2","terminalId":"t2"}),
+                json!({"direction":"right"}),
+            ),
+            vec![(
+                "pane.split",
+                json!({"target_pane_id":"w1:p2","direction":"right","focus":false}),
+                split_reply.clone(),
+            )],
+            200,
+            reached("w1:p7", "t7", "w1:t1", "w1"),
+        ),
+        case(
+            command_body("split", json!({}), json!({"direction":"down"})),
+            vec![(
+                "pane.split",
+                json!({"target_pane_id":"w1:p1","direction":"down","focus":false}),
+                split_reply.clone(),
+            )],
+            200,
+            reached("w1:p7", "t7", "w1:t1", "w1"),
+        ),
+        // A target herdr no longer knows is a definite refusal; any other failure is unknown.
+        case(
+            command_body("split", json!({}), json!({"direction":"down"})),
+            vec![(
+                "pane.split",
+                json!({"target_pane_id":"w1:p1","direction":"down","focus":false}),
+                error_of("pane_not_found"),
+            )],
+            404,
+            json!({"error":{"code":"command_target_not_found"}}),
+        ),
+        case(
+            command_body("new-tab", json!({}), json!({})),
+            vec![(
+                "tab.create",
+                json!({"workspace_id":"w1","focus":false}),
+                error_of("unexpected"),
+            )],
+            502,
+            json!({"error":{"code":"herdr_command_failed"}}),
+        ),
+        // A reply that cannot be read after sending is still an unknown outcome.
+        case(
+            command_body("new-tab", json!({}), json!({})),
+            vec![(
+                "tab.create",
+                json!({"workspace_id":"w1","focus":false}),
+                ok(json!({"tab":{}})),
+            )],
+            502,
+            json!({"error":{"code":"herdr_command_failed"}}),
+        ),
+        // Tab stepping follows the array order, not `number`, and ignores other workspaces.
+        case(
+            command_body("tab-step", json!({}), json!({"delta":1})),
+            vec![
+                ("tab.list", json!({"workspace_id":"w1"}), t1_t2_t3.clone()),
+                ("pane.layout", json!({"pane_id":"w1:p3"}), layout("w1:p3")),
+            ],
+            200,
+            reached("w1:p3", "t3", "w1:t2", "w1"),
+        ),
+        case(
+            command_body("tab-step", json!({}), json!({"delta":-1})),
+            vec![
+                ("tab.list", json!({"workspace_id":"w1"}), t1_t2_t3.clone()),
+                ("pane.layout", json!({"pane_id":"w1:p4"}), layout("w1:p4")),
+            ],
+            200,
+            reached("w1:p4", "t4", "w1:t3", "w1"),
+        ),
+        // Past either end the order wraps around.
+        case(
+            command_body(
+                "tab-step",
+                json!({"paneId":"w1:p3","terminalId":"t3"}),
+                json!({"delta":1}),
+            ),
+            vec![
+                ("tab.list", json!({"workspace_id":"w1"}), t1_t2_t3.clone()),
+                ("pane.layout", json!({"pane_id":"w1:p4"}), layout("w1:p4")),
+            ],
+            200,
+            reached("w1:p4", "t4", "w1:t3", "w1"),
+        ),
+        // The pane to show is the destination tab's own focused pane, not its first one.
+        case(
+            command_body(
+                "tab-step",
+                json!({"paneId":"w1:p4","terminalId":"t4"}),
+                json!({"delta":1}),
+            ),
+            vec![
+                ("tab.list", json!({"workspace_id":"w1"}), t1_t2_t3.clone()),
+                ("pane.layout", json!({"pane_id":"w1:p1"}), layout("w1:p2")),
+            ],
+            200,
+            reached("w1:p2", "t2", "w1:t1", "w1"),
+        ),
+        case(
+            command_body("tab-step", json!({}), json!({"delta":1})),
+            vec![(
+                "tab.list",
+                json!({"workspace_id":"w1"}),
+                tab_list(&[("w1:t1", "w1"), ("w2:t1", "w2")]),
+            )],
+            200,
+            json!({"pane":null,"reason":"single_tab"}),
+        ),
+        // The tab changed under the client between its list and the command.
+        case(
+            command_body("tab-step", json!({}), json!({"delta":1})),
+            vec![(
+                "tab.list",
+                json!({"workspace_id":"w1"}),
+                tab_list(&[("w1:t2", "w1"), ("w1:t3", "w1")]),
+            )],
+            409,
+            json!({"error":{"code":"command_target_changed"}}),
+        ),
+        case(
+            command_body("tab-step", json!({}), json!({"delta":1})),
+            vec![
+                ("tab.list", json!({"workspace_id":"w1"}), t1_t2_t3.clone()),
+                (
+                    "pane.layout",
+                    json!({"pane_id":"w1:p3"}),
+                    error_of("pane_not_found"),
+                ),
+            ],
+            409,
+            json!({"error":{"code":"command_target_changed"}}),
+        ),
+        // Neighbors are asked for with `pane_id` and never move the global focus.
+        case(
+            command_body("pane-neighbor", json!({}), json!({"direction":"right"})),
+            vec![(
+                "pane.neighbor",
+                json!({"pane_id":"w1:p1","direction":"right"}),
+                neighbor(Some("w1:p2")),
+            )],
+            200,
+            reached("w1:p2", "t2", "w1:t1", "w1"),
+        ),
+        case(
+            command_body(
+                "pane-neighbor",
+                json!({"paneId":"w1:p3","terminalId":"t3"}),
+                json!({"direction":"up"}),
+            ),
+            vec![(
+                "pane.neighbor",
+                json!({"pane_id":"w1:p3","direction":"up"}),
+                neighbor(None),
+            )],
+            200,
+            json!({"pane":null,"reason":"no_neighbor"}),
+        ),
+        case(
+            command_body("pane-neighbor", json!({}), json!({"direction":"left"})),
+            vec![(
+                "pane.neighbor",
+                json!({"pane_id":"w1:p1","direction":"left"}),
+                neighbor(Some("w1:p9")),
+            )],
+            409,
+            json!({"error":{"code":"command_target_changed"}}),
+        ),
+        // The pane the client looks at must still be the same terminal in the same workspace.
+        case(
+            command_body("new-tab", json!({"workspaceId":"w2"}), json!({})),
+            vec![],
+            409,
+            json!({"error":{"code":"command_target_changed"}}),
+        ),
+        case(
+            command_body("new-tab", json!({"terminalId":"reused"}), json!({})),
+            vec![],
+            409,
+            json!({"error":{"code":"command_target_changed"}}),
+        ),
+        case(
+            command_body("new-tab", json!({"paneId":"w1:p99"}), json!({})),
+            vec![],
+            404,
+            json!({"error":{"code":"command_target_not_found"}}),
+        ),
+    ];
+    let mut unreadable = case(
+        command_body("new-tab", json!({}), json!({})),
+        vec![],
+        502,
+        json!({"error":{"code":"command_snapshot_failed"}}),
+    );
+    unreadable.snapshot = Some(error_code("unavailable"));
+    cases.push(unreadable);
+    let mut garbled = case(
+        command_body("new-tab", json!({}), json!({})),
+        vec![],
+        502,
+        json!({"error":{"code":"command_snapshot_failed"}}),
+    );
+    garbled.snapshot = Some(ok(json!({"snapshot":{"panes":"no"}})));
+    cases.push(garbled);
+
+    let served = cases.clone();
+    let rpc = tokio::spawn(async move {
+        for case in served {
+            let Some(snapshot) = case.snapshot else {
+                continue;
+            };
+            rpc_reply(
+                rpc_expect(&listener, "session.snapshot", json!({})).await,
+                snapshot,
+            )
+            .await;
+            for (method, params, reply) in case.rpcs {
+                rpc_reply(rpc_expect(&listener, method, params).await, reply).await;
+            }
+        }
+    });
+    for (index, case) in cases.iter().enumerate() {
+        let response = router
+            .clone()
+            .oneshot(
+                req("POST", "/api/herdr/command", &another_owner_address())
+                    .header("origin", ORIGIN)
+                    .header("content-type", "application/json")
+                    .body(Body::from(case.body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status().as_u16(),
+            case.status,
+            "case {index}: {}",
+            case.body
+        );
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body, case.expect, "case {index}: {}", case.body);
+    }
+    rpc.await.unwrap();
+    local.abort();
+}
+
+#[tokio::test]
+async fn herdr_commands_require_authentication_and_a_well_formed_request() {
+    let dir = tempfile::tempdir().unwrap();
+    // No herdr socket exists: a request that reached herdr would answer 502, not 400/401/403.
+    let app = app(dir.path(), dir.path().join("not-listening.sock"));
+    let local = fake_local(&app.local.0).await;
+    let router = tailscale_test_router(app.clone());
+    let post = |ip: &str, origin: &str, path: &str, body: String| {
+        router.clone().oneshot(
+            req("POST", path, ip)
+                .header("origin", origin)
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+    };
+    let valid = command_body("new-tab", json!({}), json!({}));
+    let status = |response: Response| response.status().as_u16();
+    assert_eq!(
+        status(
+            post(GUEST, ORIGIN, "/api/herdr/command", valid.to_string())
+                .await
+                .unwrap()
+        ),
+        401
+    );
+    assert_eq!(
+        status(
+            post(
+                &another_owner_address(),
+                "https://other.invalid",
+                "/api/herdr/command",
+                valid.to_string()
+            )
+            .await
+            .unwrap()
+        ),
+        403
+    );
+    assert_eq!(
+        status(
+            post(
+                &another_owner_address(),
+                ORIGIN,
+                "/api/herdr/command?paneId=x",
+                valid.to_string()
+            )
+            .await
+            .unwrap()
+        ),
+        400
+    );
+    let long = "x".repeat(129);
+    let mut bodies: Vec<String> = vec![
+        "{".into(),
+        "[]".into(),
+        "{}".into(),
+        command_body("nope", json!({}), json!({})).to_string(),
+        command_body("new-tab", json!({}), json!({"tabId":"w1:t1"})).to_string(),
+        command_body("new-tab", json!({}), json!({"cwd":"/"})).to_string(),
+        command_body("new-tab", json!({}), json!({"direction":"right"})).to_string(),
+        command_body("new-tab", json!({}), json!({"delta":1})).to_string(),
+        command_body("split", json!({}), json!({})).to_string(),
+        command_body("split", json!({}), json!({"direction":"left"})).to_string(),
+        command_body("split", json!({}), json!({"direction":"up"})).to_string(),
+        command_body("split", json!({}), json!({"direction":"right","delta":1})).to_string(),
+        command_body("tab-step", json!({}), json!({})).to_string(),
+        command_body("tab-step", json!({}), json!({"delta":0})).to_string(),
+        command_body("tab-step", json!({}), json!({"delta":2})).to_string(),
+        command_body("tab-step", json!({}), json!({"delta":"1"})).to_string(),
+        command_body("tab-step", json!({}), json!({"delta":1.5})).to_string(),
+        command_body("tab-step", json!({}), json!({"delta":1,"direction":"left"})).to_string(),
+        command_body("pane-neighbor", json!({}), json!({})).to_string(),
+        command_body("pane-neighbor", json!({}), json!({"direction":"sideways"})).to_string(),
+        command_body("pane-neighbor", json!({}), json!({"direction":"Left"})).to_string(),
+        command_body("Split", json!({}), json!({"direction":"right"})).to_string(),
+    ];
+    for field in ["hostId", "paneId", "terminalId", "workspaceId"] {
+        let mut missing = valid.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        bodies.push(missing.to_string());
+        for bad in ["", "has space", "line\nbreak", long.as_str()] {
+            bodies.push(command_body("new-tab", json!({field: bad}), json!({})).to_string());
+        }
+        bodies.push(command_body("new-tab", json!({field: 7}), json!({})).to_string());
+        bodies.push(command_body("new-tab", json!({field: null}), json!({})).to_string());
+    }
+    for body in bodies {
+        let response = post(
+            &another_owner_address(),
+            ORIGIN,
+            "/api/herdr/command",
+            body.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), 400, "{body}");
+        let answer: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(answer["error"]["code"], "invalid_command", "{body}");
+    }
+    // Unknown and unshared machines are refused before any request is built.
+    let remote = command_body(
+        "new-tab",
+        json!({"hostId":format!("ssh:{TEST_MACHINE_ID}")}),
+        json!({}),
+    );
+    assert_eq!(
+        status(
+            post(
+                &another_owner_address(),
+                ORIGIN,
+                "/api/herdr/command",
+                remote.to_string()
+            )
+            .await
+            .unwrap()
+        ),
+        404
+    );
+    // With the local herdr unreachable, nothing is sent and the caller learns why.
+    let response = post(
+        &another_owner_address(),
+        ORIGIN,
+        "/api/herdr/command",
+        valid.to_string(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), 502);
+    let answer: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(answer["error"]["code"], "command_snapshot_failed");
+    local.abort();
+}
+
+fn remote_snapshot(panes: &[(&str, &str)]) -> Value {
+    json!({"result":{"snapshot":{
+        "version":"0.9.5","protocol":22,
+        "workspaces":[{"workspace_id":"w1","label":"work","number":1}],
+        "tabs":[{"tab_id":"w1:t1","workspace_id":"w1","number":1,"label":"1"}],
+        "agents":[],
+        "panes": panes.iter().map(|(pane, terminal)| json!({
+            "pane_id":pane,"terminal_id":terminal,"workspace_id":"w1","tab_id":"w1:t1",
+            "focused":false,"agent_status":"idle","revision":1
+        })).collect::<Vec<_>>(),
+    }}})
+}
+
+#[tokio::test]
+async fn remote_commands_refresh_the_pane_list_and_notice_a_replaced_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(dir.path(), dir.path().join("not-local.sock"));
+    let local = fake_local(&app.local.0).await;
+    let router = tailscale_test_router(app.clone());
+    let host = format!("ssh:{TEST_MACHINE_ID}");
+    let route = |socket: &Path| {
+        let (remote, retire) = crate::machines::Remote::test_attach("unused".into());
+        let mut herdr = app.herdr.clone();
+        herdr.socket = socket.to_owned();
+        herdr.remote = Some(remote);
+        herdr.tab_focus = Default::default();
+        (herdr, retire)
+    };
+    let first = dir.path().join("first.sock");
+    let (herdr, _keep_first) = route(&first);
+    let listener = UnixListener::bind(&first).unwrap();
+    app.machines.add_test_route(TEST_MACHINE_ID, herdr, vec![]);
+    let body = |command: &str| {
+        command_body(
+            command,
+            json!({"hostId":host,"paneId":"w1:p1","terminalId":"t1"}),
+            json!({}),
+        )
+    };
+    let send = |payload: Value| {
+        router.clone().oneshot(
+            req("POST", "/api/herdr/command", OWNER)
+                .header("origin", ORIGIN)
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+    };
+    let machines = app.machines.clone();
+    let swapped_route = route(&dir.path().join("second.sock"));
+    let rpc = tokio::spawn(async move {
+        let base = remote_snapshot(&[("w1:p1", "t1")]);
+        // 1. Creating a tab: verify, create, then re-read the list for the cache.
+        rpc_reply(
+            rpc_expect(&listener, "session.snapshot", json!({})).await,
+            base.clone(),
+        )
+        .await;
+        let create = rpc_expect(
+            &listener,
+            "tab.create",
+            json!({"workspace_id":"w1","focus":false}),
+        )
+        .await;
+        rpc_reply(create, json!({"result":{"tab":{"tab_id":"w1:t2","workspace_id":"w1"},"root_pane":{"pane_id":"w1:p2","terminal_id":"t2"}}})).await;
+        rpc_reply(
+            rpc_expect(&listener, "session.snapshot", json!({})).await,
+            remote_snapshot(&[("w1:p1", "t1"), ("w1:p2", "t2")]),
+        )
+        .await;
+        // 2. The route is replaced after the check: nothing may be sent to either socket.
+        rpc_reply(
+            rpc_expect(&listener, "session.snapshot", json!({})).await,
+            base,
+        )
+        .await;
+        machines.add_test_route(TEST_MACHINE_ID, swapped_route.0, vec![]);
+        assert!(timeout(Duration::from_millis(200), listener.accept())
+            .await
+            .is_err());
+        swapped_route.1
+    });
+    let created = send(body("new-tab")).await.unwrap();
+    assert_eq!(created.status(), 200);
+    let answer: Value =
+        serde_json::from_slice(&to_bytes(created.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(answer, reached("w1:p2", "t2", "w1:t2", "w1"));
+    let mut cached: Vec<_> = app
+        .machines
+        .panes()
+        .iter()
+        .map(|pane| pane["terminalId"].as_str().unwrap().to_owned())
+        .collect();
+    cached.sort();
+    assert_eq!(cached, ["t1", "t2"]);
+    let raced = send(body("new-tab")).await.unwrap();
+    assert_eq!(raced.status(), 409);
+    let _second = rpc.await.unwrap();
+    local.abort();
+}
+
+#[tokio::test]
+async fn herdr_keys_reports_the_hosts_bindings_and_never_guesses() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    std::fs::write(
+        &config,
+        "[keys]\nprefix = \"ctrl+p\"\nnew_tab = [\"prefix+shift+t\", \"prefix+ㅆ\"]\n\
+         [[keys.command]]\nkey = \"prefix+d\"\ncommand = \"SECRET\"\n",
+    )
+    .unwrap();
+    let app = app_with_herdr_config(
+        dir.path(),
+        dir.path().join("herdr.sock"),
+        crate::herdr_keys::Location::File(config),
+    );
+    app.owner_auth.persist(true).unwrap();
+    app.owner_auth.publish(true);
+    let local = fake_local(&app.local.0).await;
+    let router = tailscale_test_router(app.clone());
+    app.machines
+        .add_test_route(TEST_MACHINE_ID, app.herdr.clone(), vec![]);
+    let get = |ip, origin: Option<&str>, path: &str| {
+        let mut request = req("GET", path, ip);
+        if let Some(origin) = origin {
+            request = request.header("origin", origin);
+        }
+        router.clone().oneshot(request.body(Body::empty()).unwrap())
+    };
+    let read = |response: Response| async move {
+        let status = response.status().as_u16();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 16 * 1024).await.unwrap())
+                .unwrap();
+        (status, body)
+    };
+    let (status, keys) = read(
+        get(OWNER, None, "/api/herdr/keys?hostId=local")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(keys["source"], "config");
+    assert_eq!(keys["prefix"], json!({"mods":["ctrl"],"key":"p"}));
+    assert_eq!(keys["unsupported"], json!([]));
+    assert_eq!(
+        keys["commands"].as_array().unwrap()[..2],
+        [
+            json!({"command":"new-tab","prefix":true,"mods":["shift"],"key":"t"}),
+            json!({"command":"new-tab","prefix":true,"mods":[],"key":"ㅆ"}),
+        ][..]
+    );
+    assert!(!keys.to_string().contains("SECRET"));
+    // A remote machine is never read from here: unavailable, not a copy of the local file.
+    let unavailable = json!({"source":"unavailable","prefix":null,"commands":[],"unsupported":[]});
+    let (status, remote) = read(
+        get(
+            OWNER,
+            None,
+            &format!("/api/herdr/keys?hostId=ssh:{TEST_MACHINE_ID}"),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!((status, remote), (200, unavailable.clone()));
+    for (path, expected) in [
+        (
+            "/api/herdr/keys?hostId=ssh:ffffffffffffffffffffffffffffffff",
+            404,
+        ),
+        ("/api/herdr/keys", 400),
+        ("/api/herdr/keys?hostId=local&path=/etc/passwd", 400),
+        ("/api/herdr/keys?hostId=local&hostId=local", 400),
+    ] {
+        assert_eq!(
+            get(OWNER, None, path).await.unwrap().status(),
+            expected,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        get(GUEST, None, "/api/herdr/keys?hostId=local")
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    // The capabilities are announced so older clients and newer gateways can tell each other apart.
+    let (_, session) = read(get(OWNER, None, "/api/session").await.unwrap()).await;
+    for capability in ["herdr-commands", "herdr-keys"] {
+        assert!(session["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(capability)));
+    }
+    // Missing and unreadable files do not turn into guesses.
+    let missing = app_with_herdr_config(
+        dir.path(),
+        dir.path().join("herdr.sock"),
+        crate::herdr_keys::Location::File(dir.path().join("none.toml")),
+    );
+    assert_eq!(
+        crate::herdr_keys::load(&missing.herdr_config)["source"],
+        "defaults"
+    );
     local.abort();
 }
 
@@ -5404,6 +6144,109 @@ mod signed_app {
             204
         );
         rpc.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn signed_herdr_command_and_keys_are_bound_to_their_route_and_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("herdr.sock");
+        let app = app(dir.path(), socket.clone());
+        let router = proxy_test_router(app.clone());
+        let (client, _) = pair_proxy(&app, &router, 60).await;
+        let listener = UnixListener::bind(&socket).unwrap();
+        let rpc = tokio::spawn(async move {
+            rpc_reply(
+                rpc_expect(&listener, "session.snapshot", json!({})).await,
+                command_snapshot(),
+            )
+            .await;
+            let split = rpc_expect(
+                &listener,
+                "pane.split",
+                json!({"target_pane_id":"w1:p2","direction":"down","focus":false}),
+            )
+            .await;
+            rpc_reply(
+                split,
+                json!({"result":{"pane":{"pane_id":"w1:p7","terminal_id":"t7","tab_id":"w1:t1","workspace_id":"w1"}}}),
+            )
+            .await;
+        });
+        let payload = serde_json::to_vec(&command_body(
+            "split",
+            json!({"paneId":"w1:p2","terminalId":"t2"}),
+            json!({"direction":"down"}),
+        ))
+        .unwrap();
+        let command =
+            |nonce: &str| client.request("POST", "/api/herdr/command", &payload, nonce, "http");
+        // A body changed after signing is refused before any herdr call.
+        let mut tampered = command(&nonce(&router, &client, 61).await);
+        *tampered.body_mut() =
+            Body::from(serde_json::to_vec(&command_body("new-tab", json!({}), json!({}))).unwrap());
+        assert!(router
+            .clone()
+            .oneshot(tampered)
+            .await
+            .unwrap()
+            .status()
+            .is_client_error());
+        // A query on the signed command path is not part of the profile.
+        let query = client.request(
+            "POST",
+            "/api/herdr/command?hostId=local",
+            &payload,
+            &nonce(&router, &client, 62).await,
+            "http",
+        );
+        assert!(router
+            .clone()
+            .oneshot(query)
+            .await
+            .unwrap()
+            .status()
+            .is_client_error());
+        let response = router
+            .clone()
+            .oneshot(command(&nonce(&router, &client, 63).await))
+            .await
+            .unwrap();
+        assert_eq!(
+            json(response, StatusCode::OK).await,
+            reached("w1:p7", "t7", "w1:t1", "w1")
+        );
+        rpc.await.unwrap();
+
+        let keys = |target: &str, index: u8| {
+            let router = router.clone();
+            let client = &client;
+            let target = target.to_owned();
+            async move {
+                let nonce = nonce(&router, client, index).await;
+                router
+                    .oneshot(client.request("GET", &target, b"", &nonce, "http"))
+                    .await
+                    .unwrap()
+            }
+        };
+        let answer = json(
+            keys("/api/herdr/keys?hostId=local", 64).await,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(answer["source"], "defaults");
+        assert_eq!(answer["prefix"], json!({"mods":["ctrl"],"key":"b"}));
+        for (target, index) in [
+            ("/api/herdr/keys", 65),
+            ("/api/herdr/keys?hostId=local&path=x", 66),
+            ("/api/herdr/keys?hostId=local&hostId=local", 67),
+            ("/api/herdr/keys?path=x", 68),
+        ] {
+            assert!(
+                keys(target, index).await.status().is_client_error(),
+                "{target}"
+            );
+        }
     }
 
     #[tokio::test]

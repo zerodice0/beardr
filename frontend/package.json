@@ -13,6 +13,7 @@
     "test:browser": "node --disable-warning=ExperimentalWarning --experimental-strip-types tests/browser.ts",
     "test:gateway": "node --disable-warning=ExperimentalWarning --experimental-strip-types tests/gateway-browser.ts",
     "test:gateway:close": "node --disable-warning=ExperimentalWarning --experimental-strip-types tests/gateway-pane-close.ts",
+    "test:gateway:commands": "node --disable-warning=ExperimentalWarning --experimental-strip-types tests/gateway-herdr-commands.ts",
     "test:machines:ssh": "node --disable-warning=ExperimentalWarning --experimental-strip-types tests/gateway-machines.ts"
   },
   "dependencies": {

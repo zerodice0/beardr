@@ -2,6 +2,7 @@ mod app_auth;
 mod auth;
 mod diagnostic;
 mod graphics;
+mod herdr_keys;
 mod host;
 mod image;
 mod lan;
@@ -56,6 +57,7 @@ struct Config {
     executable: Option<PathBuf>,
     pi_dir: PathBuf,
     home: PathBuf,
+    herdr_config: herdr_keys::Location,
     herdr: Herdr,
     machines: machines::Policy,
 }
@@ -168,6 +170,7 @@ impl Config {
             .unwrap_or_else(|| root.join("frontend/dist"));
         let dist = path("BEARDR_DIST_DIR", default_dist)?;
         let pi_dir = path("PI_CODING_AGENT_DIR", home.join(".pi/agent"))?;
+        let herdr_config = herdr_keys::locate(|name| env::var_os(name), &home);
         Ok(Self {
             state,
             plugin_state_dir: plugin_dir.map(PathBuf::from),
@@ -178,6 +181,7 @@ impl Config {
             executable,
             pi_dir,
             home,
+            herdr_config,
             herdr,
             machines,
         })
@@ -600,6 +604,7 @@ async fn run(config: Config) -> Result<()> {
         sharing,
         home: config.home,
         pi_dir: config.pi_dir,
+        herdr_config: config.herdr_config,
         dist: config.dist,
         app_push: push::relay::PushRelay::load(&config.state),
         state_dir: config.state,

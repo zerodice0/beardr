@@ -4,6 +4,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -76,6 +77,23 @@ internal class PaneRefresh(
 
     // A pre-close read may have captured a pane that was just closed. Discard it before reloading.
     fun refreshAfterClose() = refresh(force = true)
+
+    suspend fun reloadAfterCommand(): PaneCatalog? {
+        if (closed) return null
+        reading?.cancel()
+        // Keep the poller out until both lists have been read, and cancel with this host.
+        val fresh = scope.async(start = CoroutineStart.LAZY) {
+            val panes = read(listPanes) ?: return@async null
+            val hosts = read(listHosts)
+            if (closed) return@async null
+            catalog = PaneCatalog(panes, hosts)
+            schedule()
+            update(catalog, true)
+            catalog
+        }
+        reading = fresh
+        return fresh.await()
+    }
 
     fun forgetClosed(closed: Set<Pair<String, String>>): PaneCatalog {
         catalog = PaneCatalog(catalog.entries.filterNot { (it.host to it.terminal) in closed }, catalog.hosts)

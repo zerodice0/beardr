@@ -34,6 +34,7 @@ fn phone_fixture(root: &Path) -> Config {
         executable: None,
         pi_dir: root.into(),
         home: root.into(),
+        herdr_config: crate::herdr_keys::Location::Absent,
         herdr: crate::host::Herdr {
             binary: "unused".into(),
             socket: root.join("herdr.sock"),

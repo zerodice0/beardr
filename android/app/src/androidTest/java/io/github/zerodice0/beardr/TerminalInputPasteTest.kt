@@ -1,5 +1,6 @@
 package io.github.zerodice0.beardr
 
+import android.view.KeyEvent
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import androidx.activity.ComponentActivity
@@ -29,6 +30,39 @@ class TerminalInputPasteTest {
                 body(harness)
             }
         }
+    }
+
+    @Test fun herdrConsumesOnlyHardwareAndNeverStealsCompositionLatchesOrPaste() = withInput { h ->
+        fun event(action: Int = KeyEvent.ACTION_DOWN, repeat: Int = 0, flags: Int = 0) =
+            KeyEvent(1, 1, action, KeyEvent.KEYCODE_P, repeat, KeyEvent.META_CTRL_ON, 7, 0, flags)
+        val ime = h.connect()
+        var commands = 0
+        var cancellations = 0
+        h.input.cancelHerdr = { cancellations++ }
+        h.input.herdrKey = { candidates ->
+            assertEquals("ctrl+p", candidates.first().chord)
+            commands++
+            true
+        }
+        assertTrue(h.input.dispatchKeyEventPreIme(event()))
+        assertTrue(h.input.dispatchKeyEventPreIme(event(repeat = 1)))
+        assertTrue(h.input.dispatchKeyEventPreIme(event(KeyEvent.ACTION_UP)))
+        assertEquals(1, commands)
+        assertTrue(h.texts.isEmpty() && h.keys.isEmpty())
+        h.input.sendHerdrPrefix("ctrl+p")
+        assertEquals(listOf("ctrl+p"), h.keys)
+        assertFalse(h.input.interceptHerdr(event(flags = KeyEvent.FLAG_SOFT_KEYBOARD)))
+        h.input.keyLatches = { setOf("ctrl") }
+        assertFalse(h.input.interceptHerdr(event()))
+        h.input.keyLatches = { emptySet() }
+        ime.sendKeyEvent(event())
+        ime.setComposingText("ㅎ", 1)
+        assertFalse(h.input.interceptHerdr(event()))
+        ime.commitText("한", 1)
+        ime.commitText("a\nb", 1)
+        assertFalse(h.input.interceptHerdr(event()))
+        assertTrue(cancellations > 0)
+        assertEquals(1, commands)
     }
 
     @Test fun multilineCommitWaitsForConfirmationAndIsSentOnce() = withInput { h ->

@@ -112,12 +112,14 @@ Serve·Proxy·LAN의 `PUT`, `GET`, `DELETE /api/app/v1/push-registration`에는 
 
 | 메서드·경로 | 요청과 성공 응답 |
 | --- | --- |
-| `GET /api/session` | `role`은 `owner`(자동 인증), `device`(페어링한 브라우저), `app_device`(서명 인증을 사용한 앱) 중 하나다. `device`와 `app_device`에는 `deviceId`가 포함된다. 웹 응답의 `ownerAutoAuth`와 `canManageDevices`는 각각 현재 설정과 기기 관리 권한을 나타내는 불리언 값이다. `canManageDevices`는 유효한 관리자 기기 쿠키가 있을 때만 `true`이며, `role`이 `owner`인 경우에도 같은 규칙을 적용한다. 인증에 성공한 모든 응답에는 지원 기능을 나타내는 최상위 문자열 배열 `capabilities`가 포함된다(예: `["attach-focus", "video-attach", "pane-close", "pane-close-programs"]`). 배열이나 항목이 없으면 미지원으로 처리하고, 모르는 항목은 무시한다. 미인증은 401. |
+| `GET /api/session` | `role`은 `owner`(자동 인증), `device`(페어링한 브라우저), `app_device`(서명 인증을 사용한 앱) 중 하나다. `device`와 `app_device`에는 `deviceId`가 포함된다. 웹 응답의 `ownerAutoAuth`와 `canManageDevices`는 각각 현재 설정과 기기 관리 권한을 나타내는 불리언 값이다. `canManageDevices`는 유효한 관리자 기기 쿠키가 있을 때만 `true`이며, `role`이 `owner`인 경우에도 같은 규칙을 적용한다. 인증에 성공한 모든 응답에는 지원 기능을 나타내는 최상위 문자열 배열 `capabilities`가 포함된다(예: `["attach-focus", "video-attach", "pane-close", "pane-close-programs", "herdr-commands", "herdr-keys"]`). 배열이나 항목이 없으면 미지원으로 처리하고, 모르는 항목은 무시한다. 미인증은 401. |
 | `POST /api/devices/pair` | `{"secret":"<secret>","label":"Phone"}`(QR) 또는 `{"code":"012345","label":"Phone"}`(직접 입력). `label`은 선택이다. `secret`과 `code`를 모두 보내거나 둘 다 보내지 않으면 400 `invalid_pairing_credential`이다. 성공하면 204와 `Set-Cookie`를 반환한다. 무효인 QR 비밀은 401 `invalid_qr_secret`, 틀렸거나 만료된 직접 입력 코드는 401 `invalid_code`와 `error.attemptsRemaining`(0이면 새 코드 필요), 직접 입력 제한은 429 `rate_limited`와 `Retry-After`(초)로 응답한다. |
 | `GET /api/devices` | 관리자 표시가 있는 웹 기기만 사용한다. 소유자 자동 인증만으로는 목록이나 해지 API를 쓸 수 없다. `{"devices":[{"id":"…","label":"Phone","createdAt":1750000000,"admin":false,"kind":"app","path":"tailscale","lastUsedAt":1750000000}]}`. `kind`는 `web` 또는 `app`이며, 현재 `path`는 `tailscale`이다. 앱에는 관리자 표시를 붙일 수 없다. `createdAt`과 앱에만 있는 `lastUsedAt`은 Unix 초다. |
 | `DELETE /api/devices/{id}` | 목록과 같은 권한이 필요하다. 성공 204, 없는 기기 404. 호스트 CLI의 `devices list`와 `devices revoke <기기 ID>`로도 관리할 수 있다. |
 | `GET /api/hosts` | 로컬과 허용된 저장 머신의 `[{"id":"…","label":"…","platform":"linux","status":"connected","updatedAt":1750000000,"stale":false}]`. `status`는 로컬의 `local`(로컬 herdr 목록 조회가 실패하면 `local_unavailable`) 또는 원격의 `connecting`, `connected`, `unavailable`, `auth_required`, `host_key_error`, `ssh_unsupported`, `herdr_missing`, `target_changed`, `incompatible`이다. `platform`은 확인 전, `updatedAt`은 원격 목록을 읽기 전 `null`이다. `updatedAt`은 마지막 조회 성공 시각(Unix 초)이다. |
 | `GET /api/panes` | `PaneInfo[]`. 예: `[{"paneId":"w1:p1","terminalId":"term-1","label":"🟧 [main] orange-beaver","host":{"id":"local","label":"devbox","platform":"linux"},"workspace":{"id":"w1","label":"beardr","number":1,"agentStatus":"working"},"tab":{"id":"w1:t1","label":"1","number":1},"agent":"pi","agentStatus":"working","summary":"Running tests","color":"orange"}]`. herdr 사이드바와 같은 이름을 쓴다. `label`은 pane 이름(rename), `display_agent`, 터미널 제목, `agent`, pane ID 순으로 처음 있는 값이다. `workspace`·`tab`의 `number`(1–9999)와 `agentStatus`(`working`, `blocked`, `done`, `idle`, 탭에는 없음), pane의 `agent`, `agentStatus`, `summary`, `color`는 값이 있을 때만 포함한다. herdr의 `unknown` 상태는 생략한다. `summary`는 현재 상태의 `state_labels` 값, 없으면 `tokens.summary`다. `color`는 `tokens.color` 중 `red`, `orange`, `yellow`, `green`, `blue`, `purple`, `cyan`, `magenta`만 넘긴다. 이름과 요약은 pane 출력에서 올 수 있으므로 게이트웨이가 제어 문자와 방향 재정의 문자를 지우고 공백을 하나로 줄인 뒤 이름은 80자, 요약은 160자로 자른다. 브라우저도 같은 정리를 한 번 더 하고 텍스트로만 표시한다. 상태와 요약은 목록을 다시 읽을 때 갱신된다(저장 머신이 있으면 5초마다, 없으면 탭이 다시 보일 때). 원격 ID는 `ssh:<profile-id>`이며 원격 pane은 마지막 성공 목록을 사용한다. `stale: true`인 머신의 pane은 새로 attach할 수 없다. |
+| `GET /api/herdr/keys?hostId=…` | herdr 단축키 설정을 읽어 지원하는 명령만 정규화해서 돌려준다. 자세한 형식은 아래 「herdr 명령」을 참고한다. `capabilities`에 `herdr-keys`가 있을 때만 호출한다. |
+| `POST /api/herdr/command` | pane 기준으로 새 탭, 분할, 탭 이동, 이웃 pane 조회를 실행한다. 자세한 형식은 아래 「herdr 명령」을 참고한다. `capabilities`에 `herdr-commands`가 있을 때만 호출한다. |
 | `GET /api/keybindings?hostId=local[&path=…]` | `{"text":"{}"}` 또는 파일이 없으면 `{"text":null}`. 기본값은 pi 에이전트 디렉터리의 `keybindings.json`. 절대 경로 및 `~/` 경로도 이 디렉터리 아래에서만 허용한다. 상대 경로는 디렉터리를 기준으로 해석한다. 원격은 경로를 지정하지 않으면 `{"text":null}`을 반환하고 경로를 지정하면 403 `remote_keybindings_unsupported`를 반환한다. 로컬은 `keybindings.json` 이름만 허용한다. pi 에이전트 디렉터리 자체는 현재 사용자 소유의 심볼릭 링크여도 되지만, 상위 경로 이동과 그 아래의 심볼릭 링크는 거부한다. |
 | `POST /api/pane/image?hostId=…&terminalId=…` | `Content-Type: application/octet-stream`으로 원본 이미지(최대 32 MiB)를 보낸다. 영상(최대 200 MiB)을 보낼 때만 쿼리에 `&kind=video`를 붙인다. `X-Beardr-Image-Token`은 현재 입력권의 토큰이다. 성공하면 `{"path":"/…/.beardr/paste-20260101-000000-….png","usedFallback":false}`를 반환한다. |
 | `GET /api/ws` | 인증 및 Origin 검사를 통과하면 WebSocket으로 업그레이드한다. 한 연결은 한 번의 attach를 맡는다. |
@@ -145,6 +147,73 @@ Serve·Proxy·LAN의 `PUT`, `GET`, `DELETE /api/app/v1/push-registration`에는 
 - 대상 ID와 탭의 pane 구성을 스냅샷과 대조한 뒤 herdr의 `pane.process_info`를 호출한다. 응답은 200 `{"programs":{"term-1":"bash","term-2":"vim"}}`이며 키는 요청에서 확인한 `terminalId`다.
 - 최대 16개 pane을 조회하며 프로그램 조회 시간은 총 1.5초로 제한한다. 이름이 하나로 확인되지 않거나 읽을 수 없으면 그 pane을 생략한다. 인자, 명령줄, 경로, PID는 반환하지 않는다. 이름은 조회 시점의 참고 정보이며 닫기 직전에 바뀔 수 있다.
 - 클라이언트는 `PaneInfo.agent`를 우선 표시하고 이름을 알 수 없으면 프로그램 이름 없이 안내한다. capability가 없는 기존 게이트웨이에는 조회하지 않는다. 닫기 API의 성공 응답과 요청 형식은 그대로다.
+
+### herdr 명령
+
+터치와 키보드가 같은 herdr 명령을 쓰도록 하는 API다. 명령은 키 입력을 흉내 내지 않고 herdr 제어 API(`tab.create`, `pane.split`, `tab.list`, `pane.layout`, `pane.neighbor`)로 실행한다. 셸 명령이나 임의 RPC는 받지 않는다. 단축키 설정을 읽는 쪽(`keys`)과 명령을 실행하는 쪽(`command`)은 서로 독립적이며, 한쪽이 실패해도 다른 쪽은 쓸 수 있다.
+
+#### 명령 실행: `POST /api/herdr/command`
+
+`/api/session`의 `capabilities`에 `herdr-commands`가 있을 때만 요청을 보낸다. `Content-Type: application/json`, 본문은 최대 4 KiB다. 인증과 Origin 규칙은 `POST /api/close`와 같고, 앱은 `beardr-app-http-v1` 프로필로 경로와 JSON 본문을 서명한다(쿼리 없음). 입력이 허용되는 소유자, 페어링한 브라우저, 앱 기기가 요청할 수 있으며 관리자 권한이나 attach 입력 토큰은 요구하지 않는다. 원격 호스트(`ssh:<profile-id>`)도 같은 공유 정책과 현재 연결 경로를 쓴다.
+
+모든 요청에 `command`, `hostId`, `paneId`, `terminalId`, `workspaceId`가 필요하다. 모르는 필드는 400이다. `tabId`는 받지 않는다. 각 ID는 비어 있지 않고 128바이트 이하이며 공백이나 제어 문자가 없어야 한다.
+
+| `command` | 추가 필드 | herdr 호출 | 성공 응답 |
+| --- | --- | --- | --- |
+| `new-tab` | 없음 | `tab.create {workspace_id, focus:false}` | 새 탭의 루트 pane |
+| `split` | `direction`: `right` 또는 `down` | `pane.split {target_pane_id, direction, focus:false}` | 새로 생긴 pane |
+| `tab-step` | `delta`: `-1` 또는 `1` | `tab.list {workspace_id}`와 `pane.layout {pane_id}` | 이동한 탭에서 포커스된 pane |
+| `pane-neighbor` | `direction`: `left`, `right`, `up`, `down` | `pane.neighbor {pane_id, direction}` | 이웃 pane |
+
+- 성공하면 200과 `{"pane":{"paneId":"w1:p2","terminalId":"term-2","tabId":"w1:t2","workspaceId":"w1"}}`를 반환한다. 이동할 곳이 없으면 오류가 아니라 200과 `{"pane":null,"reason":"single_tab"}`(탭이 하나뿐일 때) 또는 `{"pane":null,"reason":"no_neighbor"}`를 반환한다.
+- `split`의 대상 필드는 `target_pane_id`다. `pane_id`를 넣으면 herdr가 다른 pane을 나눈다. `pane-neighbor`는 반대로 `pane_id`를 쓴다. 게이트웨이는 `cwd`를 보내지 않으므로 새 pane의 작업 디렉터리는 herdr의 분할 기본 동작을 따른다.
+- 모든 명령은 `focus:false`이거나 포커스를 바꾸지 않는 호출이다. herdr 서버의 전역 포커스는 바뀌지 않으므로, 새 pane으로 화면을 옮기는 일은 클라이언트가 응답의 `paneId`와 `terminalId`로 attach해서 처리한다.
+- `tab-step`은 `tab.list` 배열 순서(`number` 값이 아니다)에서 요청한 pane의 탭 앞뒤로 이동하고, 양 끝에서는 반대쪽 끝으로 순환한다. 같은 워크스페이스의 탭만 대상이며 탭이 하나뿐이면 `single_tab`이다. 도착한 탭에서는 그 탭 자신의 `focused_pane_id`를 쓴다.
+- 게이트웨이는 실행 전에 대상 호스트의 최신 `session.snapshot`에서 `paneId`가 존재하고, 그 `terminalId`와 `workspaceId`가 요청과 같은지 대조한다. 워크스페이스는 클라이언트의 값이 아니라 스냅샷의 실제 값으로 `tab.create`에 전달한다. herdr 0.9.5는 조건부 RPC를 제공하지 않으므로, 대조와 실행 사이에 생긴 변화는 원자적으로 막을 수 없다.
+- `new-tab`과 `split`처럼 상태를 바꾸는 명령은 자동으로 재시도하지 않는다. 응답을 받지 못했거나 502이면 결과를 알 수 없으므로, 클라이언트는 `/api/panes`를 다시 읽고 확인한 뒤에 사용자가 다시 요청하게 해야 한다. 같은 호스트에서는 모든 명령을 한 번에 하나씩 실행한다. 원격은 명령 뒤에 pane 목록을 한 번 더 읽어 `/api/panes`가 바로 새 pane을 보여 주게 한다.
+- 원격 호스트는 대조 뒤 연결 경로가 바뀌었는지 다시 확인한다. 바뀌었으면 명령을 보내지 않고 409 `command_target_changed`를 반환한다.
+
+오류는 `{"error":{"code":"…"}}`이다.
+
+| 상태 | `code` | 의미 |
+| --- | --- | --- |
+| 400 | `invalid_command` | 본문, 필드 조합, ID, 방향이나 `delta`가 잘못됐다. 쿼리가 붙은 경우도 같다. |
+| 404 | `command_target_not_found` | pane이 스냅샷에 없거나 herdr가 `pane_not_found`로 답했다. |
+| 409 | `command_target_changed` | `terminalId`나 `workspaceId`가 달라졌다. 탭이나 이웃 pane이 실행 중에 바뀐 경우, 원격 경로가 교체된 경우도 포함한다. |
+| 502 | `command_snapshot_failed` | 스냅샷을 읽거나 해석하지 못해 아무것도 보내지 않았다. |
+| 502 | `herdr_command_failed` | herdr가 거부했거나 응답을 해석할 수 없다. 명령이 실행됐는지 알 수 없다. |
+
+그 밖의 인증, Origin, 머신 연결 오류는 기존 `POST /api/close`와 같은 코드를 쓴다. 알 수 없는 호스트는 404, 속도 제한은 429이다.
+
+#### 단축키 설정: `GET /api/herdr/keys?hostId=…`
+
+`/api/session`의 `capabilities`에 `herdr-keys`가 있을 때만 호출한다. 앱은 `beardr-app-http-v1` 프로필로 `hostId` 쿼리를 포함해 서명하며, 허용하는 쿼리 필드는 `hostId`뿐이다(`GET /api/keybindings`와 비슷하지만 `path`는 없다). 소유자와 페어링한 브라우저는 쿠키로 인증한다. `hostId`는 하나만 허용하며, 다른 쿼리 필드나 `hostId`의 중복은 400 `invalid_herdr_keys_request`다.
+
+```json
+{
+  "source": "config",
+  "prefix": {"mods": ["ctrl"], "key": "p"},
+  "commands": [
+    {"command": "new-tab", "prefix": true, "mods": ["shift"], "key": "t"},
+    {"command": "new-tab", "prefix": true, "mods": [], "key": "ㅆ"},
+    {"command": "split-right", "prefix": false, "mods": ["ctrl", "shift"], "key": "l"}
+  ],
+  "unsupported": []
+}
+```
+
+- `source`는 `config`(설정 파일을 읽음), `defaults`(설정 파일이 없어 기본값), `unavailable` 중 하나다. `unavailable`이면 `prefix`는 `null`이고 `commands`는 빈 배열이다. 앱은 이 경우 단축키 안내를 하지 않고, 입력은 기존대로 터미널에 보낸다.
+- `command`는 `new-tab`, `split-right`, `split-down`, `tab-prev`, `tab-next`, `pane-left`, `pane-down`, `pane-up`, `pane-right`, `goto`다. 이 가운데 `goto`는 에이전트 선택기로 연결하는 명령이며 `/api/herdr/command`로 실행하지 않는다. 같은 명령에 설정이 여러 개이면 항목이 여러 개 나온다. 호스트 설정에 한글 대체 키가 있으면 별도 항목으로 반환한다. 지원하지 않는 herdr 동작은 목록에 넣지 않으며, `unsupported`는 항상 빈 배열이다. 클라이언트는 모르는 `command`를 무시해야 한다.
+- `prefix`가 `true`이면 접두 키를 누른 뒤 `mods`와 `key`를 입력한다. `false`이면 접두 키 없이 누르는 직접 단축키다. `mods`는 `ctrl`, `alt`, `shift`, `super` 중에서 이 순서로 중복 없이 나오고, `key`는 소문자 한 글자나 herdr 표기(`left`, `right`, `up`, `down`, `minus`, `tab`, `enter` 등)다.
+- 비활성(빈 문자열이나 빈 배열)인 동작은 나오지 않는다. 충돌하거나 중복되어 herdr가 실행하지 않는 키도 나오지 않는다. 설정 파일에 키가 하나도 없으면 herdr 기본값을 쓴다.
+- 읽는 위치는 herdr와 같다. `HERDR_CONFIG_PATH`(빈 값이면 기본값), `$XDG_CONFIG_HOME/herdr/config.toml`, `$HOME/.config/herdr/config.toml` 순이다. 읽는 파일은 현재 사용자 소유의 일반 파일이며 256 KiB 이하의 UTF-8이어야 한다. 읽을 수 없거나, TOML이 틀렸거나, 접두 키가 하나로 정해지지 않으면 추측하지 않고 `unavailable`을 반환한다. 경로, 설정 전문, 사용자 지정 명령(`[[keys.command]]`)의 내용은 응답에 포함하지 않는다.
+- 이 값은 게이트웨이가 실행 중인 호스트의 설정이다. `ssh:<profile-id>`처럼 원격에서 설정을 읽을 수 없는 호스트는 추측하지 않고 `unavailable`을 반환한다. 명령 API는 원격 호스트에서도 정상적으로 동작한다. 알 수 없는 호스트는 404 `unknown_host`다. 설정이 바뀐 뒤에는 클라이언트가 다시 요청해야 반영된다. 게이트웨이는 응답을 캐시하지 않는다.
+
+#### 호환성
+
+- `herdr-commands`가 없으면 명령 API를 호출하지 않고 탭·분할 메뉴를 숨긴다. `herdr-keys`가 없으면 키 설정을 조회하지 않고 물리 키 입력을 터미널에 그대로 보낸다. `herdr-commands`만 지원하거나 키 설정을 읽지 못해도 터치 명령은 사용할 수 있다.
+- 새 게이트웨이에 이전 클라이언트가 연결해도 기존 API는 바뀌지 않는다. 앱 서명 프로필에서 `/api/close` 등은 그대로이며 새 경로 두 개만 추가됐다.
+- 클라이언트의 `capabilities` 사본이 낡아서 롤백된 게이트웨이에 요청하면 404가 돌아온다. 이 경우 클라이언트는 `/api/session`을 다시 읽어 기능을 끈다.
 
 ### 이미지·영상 첨부
 

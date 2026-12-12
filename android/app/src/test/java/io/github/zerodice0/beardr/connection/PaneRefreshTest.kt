@@ -15,6 +15,27 @@ class PaneRefreshTest {
     private val remote = PaneHost("ssh:box", "connecting", stale = true, platform = "")
     private val pane = Pane("local", "term", "First", "wk:p1", agent = "pi", agentStatus = "working")
 
+    @Test fun commandDiscardsPreCommandReadAndNeverReturnsCachedPanesOnFailure() = runTest {
+        val prior = CompletableDeferred<List<Pane>>()
+        var calls = 0
+        val results = mutableListOf<List<Pane>>()
+        PaneRefresh(backgroundScope, PaneCatalog(), {
+            when (++calls) {
+                1 -> prior.await()
+                2 -> listOf(pane)
+                else -> throw IOException()
+            }
+        }, { listOf(local) }, { catalog, _ -> results.add(catalog.entries) }).use {
+            it.start()
+            runCurrent()
+            assertEquals(listOf(pane), it.reloadAfterCommand()?.entries)
+            prior.complete(emptyList())
+            runCurrent()
+            assertNull(it.reloadAfterCommand())
+            assertEquals(listOf(listOf(pane)), results)
+        }
+    }
+
     @Test fun localOnlyRefreshesEveryTenSeconds() = runTest {
         var requests = 0
         PaneRefresh(backgroundScope, PaneCatalog(hosts = listOf(local)), { requests++; emptyList() }, { listOf(local) }, { _, _ -> }).use {

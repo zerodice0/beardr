@@ -6,7 +6,7 @@ export const profileNames = { pi: 'pi', claude: 'Claude Code', codex: 'Codex', s
 export type Profile = keyof typeof profileNames;
 export type KeyEntry = { id: string; label: string } & (
   { type: 'key'; value: string } | { type: 'action'; value: string } | { type: 'latch'; value: Latch } |
-  { type: 'dpad'; value: 'dpad' });
+  { type: 'dpad'; value: 'dpad' } | { type: 'herdr'; value: 'menu' });
 export type SendableEntry = Extract<KeyEntry, { type: 'key' | 'action' }>;
 export type Keybindings = ReadonlyMap<string, string | readonly string[]>;
 
@@ -38,6 +38,7 @@ export function isCornerValue(value: unknown): value is string {
 const arrows = (['left', 'down', 'up', 'right'] as const).map(directionKey);
 const latches = (['ctrl', 'alt', 'shift'] as const).map((value): KeyEntry =>
   ({ id: `latch-${value}`, label: value[0].toUpperCase() + value.slice(1), type: 'latch', value }));
+export const herdrEntry = { id: 'herdr', type: 'herdr', value: 'menu', label: 'herdr' } as const;
 export const dpadEntry = { id: 'dpad', type: 'dpad', value: 'dpad', label: '✥' } as const;
 const shellStart = [key('esc', 'Esc'), key('tab', 'Tab'), key('ctrl+c', '^C')];
 const shell = [...shellStart, ...latches, dpadEntry, key('enter', 'Enter')];
@@ -88,7 +89,7 @@ export const piDefaults = new Map(Object.entries({
   'app.models.reorderUp': 'alt+up', 'app.models.reorderDown': 'alt+down',
 }));
 
-const wslDefaults = new Map(Object.entries({
+export const wslDefaults = new Map(Object.entries({
   'tui.editor.undo': 'alt+z',
   'tui.altScreen.previousPrompt': 'ctrl+up', 'tui.altScreen.nextPrompt': 'ctrl+down',
   'tui.altScreen.search': 'ctrl+f', 'app.clipboard.pasteImage': 'alt+v',
@@ -103,7 +104,7 @@ export function paneProfile(agent?: string): Profile {
 }
 
 export function defaultEntries(profile: Profile): KeyEntry[] {
-  return defaults[profile].map(item => ({ ...item }));
+  return [...defaults[profile], herdrEntry].map(item => ({ ...item }));
 }
 
 export function parseKeybindings(contents: string | null): Keybindings {
@@ -196,6 +197,7 @@ function validEntry(value: unknown, profile: Profile): value is KeyEntry {
     typeof obj.value === 'string' && (obj.type === 'key' && parseChord(obj.value) !== null ||
       obj.type === 'latch' && ['ctrl', 'alt', 'shift'].includes(obj.value) ||
       obj.type === 'action' && profile === 'pi' && /^[\w.-]+$/.test(obj.value) ||
+      obj.type === 'herdr' && obj.value === 'menu' ||
       obj.type === 'dpad' && obj.value === 'dpad');
 }
 

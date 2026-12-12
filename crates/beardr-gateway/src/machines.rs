@@ -1048,6 +1048,34 @@ impl Machines {
         }
     }
 
+    /// Replaces the cached pane list with a fresh read after a change made through `route`.
+    /// A failed read keeps the cache; the regular poll corrects it within seconds.
+    pub async fn refresh_panes(&self, host: &str, route: &Herdr) {
+        let Some(id) = host
+            .strip_prefix(HOST_PREFIX)
+            .filter(|_| route.remote.is_some())
+        else {
+            return;
+        };
+        let Ok((_, display)) = route.remote_list(host).await else {
+            return;
+        };
+        let registry = self.0.lock().unwrap();
+        if let Some(entry) = registry.entries.get(id) {
+            let mut cache = entry.cache.lock().unwrap();
+            if !cache.stale
+                && cache
+                    .herdr
+                    .as_ref()
+                    .is_some_and(|herdr| herdr.socket == route.socket)
+            {
+                // An in-flight poll may hold a list from before the change; make it read again.
+                cache.close_revision = cache.close_revision.wrapping_add(1);
+                cache.panes = display;
+            }
+        }
+    }
+
     pub fn status(&self) -> String {
         use std::fmt::Write;
 

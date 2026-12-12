@@ -73,6 +73,10 @@ internal data class PiBindings(
         return input?.let(::normalizeBinding)
     }
 
+    fun conflicts(chord: String, platform: String): Boolean = (piDefaults.keys + actions.keys).any { action ->
+        actions[action]?.any { normalizeBinding(it) == chord } ?: (this.chord(action, platform) == chord)
+    }
+
     fun unavailable(action: String): String = when {
         loading -> "호스트의 pi 키 설정을 읽는 중입니다."
         error != null -> error

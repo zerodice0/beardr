@@ -1,6 +1,8 @@
 package io.github.zerodice0.beardr.connection
 
 import io.github.zerodice0.beardr.GraphicsResult
+import io.github.zerodice0.beardr.HerdrAction
+import io.github.zerodice0.beardr.HerdrTarget
 import io.github.zerodice0.beardr.HostConnection
 import io.github.zerodice0.beardr.savedHostFor
 import io.github.zerodice0.beardr.diagnostics.Diagnostic
@@ -133,7 +135,7 @@ class GatewayTest {
             }
         }
 
-        fun assertSignedCloseRequest(request: RecordedRequest, path: String) {
+        fun assertSignedJsonRequest(request: RecordedRequest, path: String) {
             assertEquals("POST", request.method)
             assertEquals(path, request.path)
             assertEquals("application/json", request.getHeader("Content-Type"))
@@ -1426,6 +1428,70 @@ class GatewayTest {
         assertEquals("invalid_video_format", (runCatching { AttachmentKind.recognize("video/x-matroska", "a.mkv") }.exceptionOrNull() as GatewayFailure).code)
     }
 
+    @Test fun herdrCapabilitiesAreIndependentAndRequestsAreSigned() = Fixture.run {
+        val pane = Pane("ssh:office", "t1", "shell", "w1:p1", workspaceId = "w1")
+        val before = server.requestCount
+        assertNull(gateway.readHerdrKeys(pane.host))
+        assertTrue(runCatching { gateway.herdrCommand(pane, HerdrAction.NEW_TAB) }.isFailure)
+        assertEquals(before, server.requestCount)
+        nextSession("""["herdr-commands"]""")
+        gateway.refreshCapabilities()
+        assertNotNull(takeProtected())
+        assertTrue(gateway.supportsHerdrCommands)
+        assertNull(gateway.readHerdrKeys(pane.host))
+        next("""{"pane":{"workspaceId":"w1","paneId":"w1:p2","tabId":"tab2","terminalId":"t2"}}""")
+        assertEquals(HerdrTarget("w1:p2", "t2", "w1", "tab2"), gateway.herdrCommand(pane, HerdrAction.NEW_TAB))
+        val request = requireNotNull(takeProtected())
+        assertSignedJsonRequest(request, "/api/herdr/command")
+        val payload = JSONObject(request.body.readUtf8())
+        assertEquals("new-tab", payload.getString("command"))
+        assertEquals("w1", payload.getString("workspaceId"))
+        nextSession("""["herdr-commands","herdr-keys"]""")
+        gateway.refreshCapabilities()
+        assertNotNull(takeProtected())
+        next("""{"source":"unavailable","prefix":null,"commands":[],"unsupported":[]}""")
+        assertNull(gateway.readHerdrKeys(pane.host))
+        val read = requireNotNull(takeProtected())
+        assertEquals("GET", read.method)
+        assertEquals("/api/herdr/keys", read.requestUrl!!.encodedPath)
+        assertEquals(pane.host, read.requestUrl!!.queryParameter("hostId"))
+        assertNotNull(read.getHeader("Signature"))
+        assertTrue(gateway.supportsHerdrCommands)
+        for (target in listOf("/api/herdr/keys", "/api/herdr/keys?hostId=a&path=b", "/api/herdr/keys?hostId=a&hostId=b")) {
+            assertTrue(runCatching { AppSignature.route("GET", target) }.isFailure)
+        }
+    }
+
+    @Test fun rolledBackHerdrRouteRefreshesCapabilitiesWithoutReplayingCommand() = Fixture.run {
+        nextSession("""["herdr-commands","herdr-keys"]""")
+        gateway.refreshCapabilities()
+        assertNotNull(takeProtected())
+        next("", 404)
+        nextSession()
+        val pane = Pane("local", "t1", "shell", "w1:p1", workspaceId = "w1")
+        assertTrue(runCatching { gateway.herdrCommand(pane, HerdrAction.NEW_TAB) }.isFailure)
+        assertFalse(gateway.supportsHerdrCommands)
+        assertFalse(gateway.supportsHerdrKeys)
+        assertEquals("/api/herdr/command", takeProtected()?.path)
+        assertEquals("/api/session", takeProtected()?.path)
+    }
+
+    @Test fun herdrStopsAtEdgesAndNeverRetriesAnUncertainWrite() = Fixture.run {
+        nextSession("""["herdr-commands"]""")
+        gateway.refreshCapabilities()
+        assertNotNull(takeProtected())
+        val pane = Pane("local", "t1", "shell", "w1:p1", workspaceId = "w1")
+        for ((status, code) in listOf(200 to "no_neighbor", 200 to "single_tab", 200 to "tab_edge",
+            409 to "command_target_changed", 502 to "command_snapshot_failed", 502 to "herdr_command_failed")) {
+            next(if (status == 200) """{"pane":null,"reason":"$code"}""" else """{"error":{"code":"$code"}}""", status)
+            val before = server.requestCount
+            val failure = runCatching { gateway.herdrCommand(pane, HerdrAction.SPLIT_DOWN) }.exceptionOrNull() as GatewayFailure
+            assertEquals(code, failure.code)
+            assertEquals("/api/herdr/command", takeProtected()?.path)
+            assertEquals(2, server.requestCount - before) // One challenge and one write.
+        }
+    }
+
     @Test fun olderGatewayDoesNotReceiveACloseRequest() = Fixture.run {
         checkCapabilities(supportsFocus = false)
         assertFalse(gateway.supportsPaneClose)
@@ -1453,7 +1519,7 @@ class GatewayTest {
         next("""{"programs":{"t1":"fish","t2":null,"t3":42,"unrequested":"bash"}}""")
         assertEquals(mapOf("t1" to "fish"), gateway.previewClose(pane, listOf("t1", "t2", "t3", "t1")))
         val tab = requireNotNull(takeProtected())
-        assertSignedCloseRequest(tab, "/api/close/preview")
+        assertSignedJsonRequest(tab, "/api/close/preview")
         val review = JSONObject(tab.body.readUtf8())
         assertEquals("tab", review.getString("kind"))
         assertEquals("local", review.getString("hostId"))
@@ -1462,7 +1528,7 @@ class GatewayTest {
         next("""{"programs":{"t1":"fish"}}""")
         assertEquals(mapOf("t1" to "fish"), gateway.previewClose(pane, null))
         val single = requireNotNull(takeProtected())
-        assertSignedCloseRequest(single, "/api/close/preview")
+        assertSignedJsonRequest(single, "/api/close/preview")
         val reviewPane = JSONObject(single.body.readUtf8())
         assertEquals("pane", reviewPane.getString("kind"))
         assertEquals("w1:p1", reviewPane.getString("paneId"))
@@ -1509,7 +1575,7 @@ class GatewayTest {
         next("", 204)
         gateway.closePane(pane)
         val request = requireNotNull(takeProtected())
-        assertSignedCloseRequest(request, "/api/close")
+        assertSignedJsonRequest(request, "/api/close")
         val payload = JSONObject(request.body.readUtf8())
         assertEquals(4, payload.length())
         assertEquals("pane", payload.getString("kind"))

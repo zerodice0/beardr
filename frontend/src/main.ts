@@ -3,13 +3,15 @@ import wasmUrl from '@zerodice0/ghostty-web/ghostty-vt.wasm?url';
 import { createAgentPicker } from './agent-picker.ts';
 import { bindDpad } from './dpad.ts';
 import { byId, createEditor } from './editor.ts';
+import { createHerdrRunner, findExactPane, requests, targetOf } from './herdr-commands.ts';
+import { bindHerdrControls } from './herdr-controls.ts';
 import { bindImageAttachment } from './image-attachment.ts';
 import { bindKeyGesture } from './key-gesture.ts';
 import { findSelectablePane, initialPane, rememberPane } from './last-pane.ts';
 import { bindMachineSettings } from './machine-settings.ts';
 import { dpadEntry, keyFace, loadDpadCorners, loadEntries, paneProfile, parseKeybindings, profileNames, resolveEntry,
   saveDpadCorners, saveEntries, type DpadCorners, type Keybindings, type KeyEntry, type Profile, type SendableEntry } from './keybar-model.ts';
-import { chordFromData, physicalChord, physicalOptionText, resolveChord, type Latch, type ResolvedKey } from './keys.ts';
+import { chordFromData, chordName, physicalChord, physicalOptionText, resolveChord, type Latch, type ResolvedKey } from './keys.ts';
 import { connectTerminalGraphics, graphicsPreference, graphicsReplaced, type GraphicsViewer } from './terminal-graphics.ts';
 import { bindPaneCloseGesture, createPaneClose, replacementPane } from './pane-close.ts';
 import { agentStatus, displayText, headingStateNames, paneHeading, statusNames, tabName, terminalRowName, workspaceName } from './pane-display.ts';
@@ -310,6 +312,7 @@ export async function start(transport: Transport, options: {
     connectionAction.hidden = true;
   }
   function hideTab(immediate = false) {
+    invalidateCommand();
     hidden = true;
     dpad.close();
     cancelGestures.forEach(cancel => cancel());
@@ -462,8 +465,8 @@ export async function start(transport: Transport, options: {
     paneStatus.classList.toggle('is-summary', Boolean(heading.alias));
   }
 
-  function showKeybar() {
-    const collapsed = preferences.keybarCollapsed;
+  function showKeybar(pending = false) {
+    const collapsed = preferences.keybarCollapsed && !pending;
     const label = collapsed ? '키 바 펼치기' : '키 바 접기';
     strip.hidden = collapsed;
     keybarToggle.setAttribute('aria-expanded', String(!collapsed));
@@ -540,6 +543,83 @@ export async function start(transport: Transport, options: {
     return resolveEntry(item, bindings, held, session?.pane.host.platform ?? 'linux');
   }
 
+  let commandGeneration = 0;
+  function invalidateCommand() {
+    commandGeneration++;
+    herdr.cancel();
+  }
+  const herdr = bindHerdrControls(transport, {
+    enabled: preferences.herdrShortcuts,
+    save(enabled) {
+      preferences.herdrShortcuts = enabled;
+      saveTerminalPreferences(storage, preferences);
+    },
+    pane: () => session?.pane,
+    bindings: () => bindings,
+    ready: () => ready && !session?.terminal.isComposing && !hidden,
+    prepare() {
+      dpad.close();
+      cancelGestures.forEach(cancel => cancel());
+      showNotice();
+    },
+    focus: () => session?.terminal.focus(),
+    showBar: showKeybar,
+    notice: showNotice,
+    literal: prefix => { void send({ kind: 'logical', value: chordName(prefix), repeats: false, caption: '' }); },
+    run: (pane, command) => { void runHerdr(pane, command); },
+  });
+  herdr.describe();
+
+  transport.onHerdrNotFound = async () => {
+    if (!await options.checkAccess?.()) return;
+    if (!transport.herdrCommand || !transport.readHerdrKeys) {
+      herdr.cancel(true);
+      void herdr.load();
+    }
+    renderBar();
+    renderPanes();
+  };
+
+  const runHerdr = createHerdrRunner(async (pane, command) => {
+    if (hidden || !transport.herdrCommand) return;
+    if (command === 'goto') { agentPicker.open(); return; }
+    const target = targetOf(pane);
+    if (!findExactPane(panes, hosts, target.hostId, { ...target, tabId: pane.tab.id })) {
+      paneClose?.notice('대상 패널이 바뀌었습니다. 목록을 확인하세요.');
+      return;
+    }
+    const token = commandGeneration;
+    paneClose?.notice('herdr 명령을 실행하는 중입니다.');
+    try {
+      const result = await transport.herdrCommand({ ...target, ...requests[command] });
+      if (token !== commandGeneration) return;
+      if (!result?.pane) {
+        const reason = result?.reason;
+        paneClose?.notice(reason === 'no_neighbor' ? '그 방향에 패널이 없습니다.' : reason === 'single_tab' ? '탭이 하나뿐입니다.' :
+          reason === 'tab_edge' ? '더 이동할 탭이 없습니다.' : '명령 결과를 확인하지 못했습니다. 패널 목록을 확인하세요.');
+        return;
+      }
+      // A remote snapshot may lag creation. Only the read is safe to repeat.
+      for (let pass = 0; pass < 2; pass++) {
+        const fresh = await refreshPanes(true);
+        if (token !== commandGeneration) return;
+        const next = fresh && result.pane.workspaceId === target.workspaceId &&
+          findExactPane(fresh, hosts, target.hostId, result.pane);
+        if (next) {
+          paneClose?.notice('');
+          choosePane(next);
+          return;
+        }
+      }
+      paneClose?.notice('이동할 패널을 확인하지 못했습니다. 패널 목록을 확인하세요.');
+    } catch (error) {
+      if (token === commandGeneration) paneClose?.notice(message(error));
+      void refreshPanes(true);
+    } finally {
+      if (token !== commandGeneration) paneClose?.notice('');
+    }
+  }, text => paneClose?.notice(text));
+
   function renderBar() {
     openKeyboard.disabled = !ready;
     const previousScroll = bar.scrollLeft;
@@ -554,12 +634,13 @@ export async function start(transport: Transport, options: {
     bar.replaceChildren();
     dpadAction.replaceChildren();
     dpadAction.hidden = true;
-    if (!entries.length) {
+    const visible = entries.filter(item => item.type !== 'herdr' || !!transport.herdrCommand);
+    if (!visible.length) {
       const empty = document.createElement('li');
       empty.textContent = '표시할 키가 없습니다.';
       bar.append(empty);
     }
-    for (const [index, item] of entries.entries()) {
+    for (const [index, item] of visible.entries()) {
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'keycap';
@@ -582,7 +663,12 @@ export async function start(transport: Transport, options: {
         if (text && text !== name && text !== item.label) button.setAttribute('aria-describedby', description.id);
         else button.removeAttribute('aria-describedby');
       };
-      if (item.type === 'latch') {
+      if (item.type === 'herdr') {
+        button.title = 'herdr 명령';
+        button.setAttribute('aria-controls', 'herdr-guide');
+        refreshButtons.push(() => button.setAttribute('aria-disabled', String(!ready)));
+        cancelGestures.push(bindKeyGesture(button, herdr.open));
+      } else if (item.type === 'latch') {
         refreshButtons.push(() => {
           button.setAttribute('aria-pressed', String(held.has(item.value)));
           button.setAttribute('aria-disabled', String(!ready));
@@ -634,6 +720,7 @@ export async function start(transport: Transport, options: {
   }
 
   function detach() {
+    invalidateCommand();
     cancelReconnect();
     const current = session;
     const release = current?.takeDragRelease?.();
@@ -677,6 +764,7 @@ export async function start(transport: Transport, options: {
       result = bindingError = `호스트의 pi 키 설정을 읽지 못했습니다. ${message(error)}`;
     }
     bindingPending = false;
+    herdr.describe();
     refreshButtons.forEach(refresh => refresh());
     if (bindingError) showNotice(bindingError);
     return result;
@@ -696,6 +784,7 @@ export async function start(transport: Transport, options: {
       suspendAttach();
       return;
     }
+    invalidateCommand();
     current.finished = true;
     syncGraphics();
     ready = false;
@@ -795,6 +884,7 @@ export async function start(transport: Transport, options: {
     const fit = new FitAddon();
     const current: NonNullable<typeof session> = { pane, terminal, events: new AbortController(), attempt, graphicsViewer };
     session = current;
+    void herdr.load();
     agentPicker.update(panes, hosts, pane);
     shortcuts.selected(pane);
     shortcuts.update(panes, hosts, pane);
@@ -981,6 +1071,7 @@ export async function start(transport: Transport, options: {
       });
       terminal.attachCustomKeyEventHandler(event => {
         if (session !== current || !ready || terminal.isComposing || event.isComposing || event.keyCode === 229) return false;
+        if (herdr.keydown(event)) return true;
         const text = physicalOptionText(event, held, isMacOS);
         if (text !== null) {
           // Ghostty would encode the Alt modifier instead of sending the typed text.
@@ -1093,7 +1184,7 @@ export async function start(transport: Transport, options: {
     button.disabled = disabledReasonId !== undefined;
     button.setAttribute('aria-current', String(selected === key));
     button.addEventListener('pointerdown', keepCompositionFocused);
-    if (paneClose && transport.closeTarget && !button.disabled) {
+    if (paneClose && (transport.closeTarget || transport.herdrCommand) && !button.disabled) {
       button.classList.add('pane-choice-closable');
       descriptionIds.push('pane-close-help');
       button.setAttribute('aria-keyshortcuts', 'Shift+F10');
@@ -1113,7 +1204,7 @@ export async function start(transport: Transport, options: {
   let paneIds = 0;
   function renderPanes() {
     // Ignore refresh timestamps so an unchanged tree retains focus and scroll.
-    const version = JSON.stringify([Boolean(transport.closeTarget), panes, hosts?.map(({ id, label, status, stale }) => [id, label, status, stale])]);
+    const version = JSON.stringify([Boolean(transport.closeTarget), Boolean(transport.herdrCommand), panes, hosts?.map(({ id, label, status, stale }) => [id, label, status, stale])]);
     if (version === treeVersion) return;
     treeVersion = version;
     const focused = [...paneButtons].find(([, button]) => button === document.activeElement)?.[0];
@@ -1167,6 +1258,19 @@ export async function start(transport: Transport, options: {
         const depth = Number(workspace.indented);
         const isWorktree = workspace.name.worktree?.isLinkedWorktree === true;
         const label = workspaceName(workspace.name);
+        const base = workspace.items[0];
+        if (base && transport.herdrCommand && paneClose) {
+          const add = document.createElement('button');
+          add.type = 'button';
+          add.className = 'new-tab';
+          add.textContent = '＋';
+          add.title = `${label} 새 탭`;
+          add.setAttribute('aria-label', add.title);
+          add.disabled = disabledReasonId !== undefined;
+          add.addEventListener('pointerdown', keepCompositionFocused);
+          add.onclick = () => { void runHerdr(base, 'new-tab'); };
+          space.append(add);
+        }
         const lone = workspace.items.length === 1 ? workspace.items[0] : undefined;
         if (lone) {
           space.append(...paneChoice(lone, disabledReasonId, selected, depth, label, isWorktree).childNodes);
@@ -1242,6 +1346,7 @@ export async function start(transport: Transport, options: {
         const restored = deferred?.take(nextPanes ?? [], hosts, performance.now());
         if (restored) selectPane(restored, { focus: false });
       }
+      return nextPanes;
     } finally { if (generation === refreshGeneration) refreshing = false; }
   }
   scheduleRefresh();
@@ -1253,7 +1358,7 @@ export async function start(transport: Transport, options: {
     const hostId = session?.pane.host.id;
     dpad.close();
     cancelGestures.forEach(cancel => cancel());
-    openEditor({ profile, trigger: settingsEdit, items: profileEntries(profile), corners: profileCorners(profile),
+    openEditor({ profile, supportsHerdr: !!transport.herdrCommand, trigger: settingsEdit, items: profileEntries(profile), corners: profileCorners(profile),
       bindingPath: hostId ? readPath(hostId) : '', save(items, corners) {
         let stored = true;
         let recovered = false;
@@ -1300,6 +1405,7 @@ export async function start(transport: Transport, options: {
   }
   settingsEdit.addEventListener('click', () => editProfile(settingsProfile.value as Profile));
   window.addEventListener('blur', () => {
+    herdr.cancel();
     dpad.cancel();
     cancelGestures.forEach(cancel => cancel());
   });
@@ -1307,6 +1413,7 @@ export async function start(transport: Transport, options: {
     if (!hostAllowsPane(pane.host.id, hosts)) return;
     const selected = panes.find(candidate => paneKey(candidate) === paneKey(pane));
     if (!selected) return;
+    invalidateCommand();
     deferred?.cancel();
     rememberPane(lastPaneStorage, selected);
     if (session && paneKey(session.pane) === paneKey(selected) && !session.finished) session.stream?.focusPane?.();
@@ -1327,8 +1434,11 @@ export async function start(transport: Transport, options: {
     return matchMedia('(min-width: 1024px)').matches ? openAgentPicker : byId('pane-menu');
   }
   const paneClose = !options.demo ? createPaneClose({
-    getPanes: () => transport.closeTarget ? panes.filter(pane => hostAllowsPane(pane.host.id, hosts)) : [],
-    beforeOpen: discardComposition,
+    getPanes: () => panes.filter(pane => hostAllowsPane(pane.host.id, hosts)),
+    canClose: () => !!transport.closeTarget,
+    canAdd: () => !!transport.herdrCommand,
+    add: (pane, command) => { void runHerdr(pane, command); },
+    beforeOpen: () => { invalidateCommand(); discardComposition(); },
     getPrograms: target => transport.closePrograms?.(target),
     restoreFocus(trigger) {
       (trigger.isConnected ? trigger : sidebarFallback()).focus({ preventScroll: true });
@@ -1377,7 +1487,7 @@ export async function start(transport: Transport, options: {
   bindPaneHeadingGesture(heading, shortcuts);
   const agentPicker = createAgentPicker(openAgentPicker, {
     choose: choosePane,
-    beforeOpen: discardComposition,
+    beforeOpen: () => { invalidateCommand(); discardComposition(); },
     refresh: () => { void refreshPanes(); },
   });
   renderPanes();
@@ -1403,12 +1513,14 @@ export async function start(transport: Transport, options: {
   const sidebar = bindSidebar({
     onTriggerPointerDown: keepCompositionFocused,
     beforeViewOpen: () => {
+      invalidateCommand();
       dpad.close();
       cancelGestures.forEach(cancel => cancel());
       discardComposition();
     },
     onDrawerOpen: () => { void refreshPanes(); },
     onSettingsOpen: () => {
+      herdr.describe();
       settingsProfile.value = paneProfile(session?.pane.agent);
       openMachines?.();
       options.onSettingsOpen?.();

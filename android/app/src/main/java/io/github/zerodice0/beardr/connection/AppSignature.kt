@@ -12,6 +12,8 @@ internal object AppSignature {
     const val DEVICE = "/api/app/v1/device"
     const val PUSH = "/api/app/v1/push-registration"
     const val IMAGE = "/api/pane/image"
+    const val HERDR_COMMAND = "/api/herdr/command"
+    const val HERDR_KEYS = "/api/herdr/keys"
     const val CLOSE = "/api/close"
     const val CLOSE_PREVIEW = "/api/close/preview"
     const val IMAGE_TOKEN = "x-beardr-image-token"
@@ -44,7 +46,7 @@ internal object AppSignature {
         val path = target.substringBefore('?')
         val query = target.drop(path.length).takeIf { it.isNotEmpty() }?.drop(1)
         val required = when {
-            path == "/api/keybindings" -> setOf("hostId")
+            path == "/api/keybindings" || path == HERDR_KEYS -> setOf("hostId")
             path == IMAGE -> setOf("hostId", "terminalId")
             else -> emptySet()
         }
@@ -66,10 +68,10 @@ internal object AppSignature {
             "PUT" to PUSH -> "http" to JSON
             "GET" to PUSH, "DELETE" to PUSH -> "http" to null
             "POST" to IMAGE -> "http" to OCTETS
-            "POST" to CLOSE, "POST" to CLOSE_PREVIEW -> "http" to JSON
+            "POST" to HERDR_COMMAND, "POST" to CLOSE, "POST" to CLOSE_PREVIEW -> "http" to JSON
             "GET" to "/api/ws", "GET" to "/api/graphics" -> "ws" to null
             "GET" to "/api/session", "GET" to "/api/build", "GET" to "/api/panes", "GET" to "/api/hosts",
-            "GET" to "/api/keybindings", "DELETE" to DEVICE -> "http" to null
+            "GET" to HERDR_KEYS, "GET" to "/api/keybindings", "DELETE" to DEVICE -> "http" to null
             else -> throw IllegalArgumentException("Unsupported signature target")
         }
         return Route(path, query, "beardr-app-$tag-v1", type)

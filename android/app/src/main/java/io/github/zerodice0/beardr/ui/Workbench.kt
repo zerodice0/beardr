@@ -2,6 +2,12 @@ package io.github.zerodice0.beardr.ui
 
 import android.content.res.Configuration
 import android.view.ViewGroup
+import io.github.zerodice0.beardr.HerdrAction
+import io.github.zerodice0.beardr.HerdrEffect
+import io.github.zerodice0.beardr.HerdrKeys
+import io.github.zerodice0.beardr.canCommand
+import io.github.zerodice0.beardr.commandTarget
+import io.github.zerodice0.beardr.match
 import io.github.zerodice0.beardr.TerminalImeViewport
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -159,7 +165,8 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
     closeAgents: () -> Unit, choose: (Pane) -> Unit, settings: (() -> Unit)?, notice: @Composable () -> Unit,
     bindings: PiBindings, covered: Boolean, images: ImageAttachment = NoImageAttachment, exitDemo: (() -> Unit)? = null,
     closePane: ((CloseTarget) -> Unit)? = null, closePreview: ClosePreview? = null, hostPicker: HostPicker? = null,
-    manageHosts: (() -> Unit)? = null, imeViewport: ((Density) -> TerminalImeViewport)? = null) {
+    manageHosts: (() -> Unit)? = null, imeViewport: ((Density) -> TerminalImeViewport)? = null,
+    command: ((Pane, HerdrAction) -> Unit)? = null, herdrKeys: HerdrKeys? = null, interceptHerdr: Boolean = false) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val rail = maxWidth >= 840.dp
         val railWidth = 280.dp
@@ -169,8 +176,11 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
         val drawerWidth = (maxWidth - 48.dp).coerceIn(0.dp, 320.dp)
         var sheet by remember { mutableStateOf<Pane?>(null) }
         var confirm by remember { mutableStateOf<CloseTarget?>(null) }
-        val openClose: ((Pane) -> Unit)? = closePane?.let {
-            { target -> terminal.input.closeEditor(); sheet = target }
+        val openClose: ((Pane) -> Unit)? = if (closePane == null && command == null) null else {
+            { target ->
+                if (pane != null) terminal.input.closeEditor()
+                sheet = target
+            }
         }
         val current = pane?.let { p -> panes.firstOrNull { it.identity == p.identity } ?: p }
         val reachable = panes.filter { it.selectable }
@@ -178,7 +188,7 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
             reachable.filter { it.group == current.group }
         } else emptyList()
         val profile = KeyProfile.forPane(current)
-        val caps = keys.bars[profile].orEmpty()
+        val caps = keys.bars[profile].orEmpty().filterNot { it.isHerdr && command == null }
         val configuration = LocalConfiguration.current
         val hardware = configuration.keyboard == Configuration.KEYBOARD_QWERTY &&
             configuration.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO
@@ -202,16 +212,38 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
                 terminal.input.clearSelection()
             }
         }
-        val sendChord: (String, Boolean) -> Unit = { chord, action ->
-            val actual = keyBarChord(chord, action, held)
-            val raw = if (action) null else when (actual) {
-                "space" -> " "
-                "plus" -> "+"
-                else -> actual.takeIf { it.length == 1 }
+        val canCommand = enabled && command != null && !covered && !picking && (rail || !drawer) &&
+            sheet == null && confirm == null && terminal.input.pasteRequest == null &&
+            current?.canCommand() == true && current in reachable
+        var menu by remember(current?.host, current?.commandTarget(), canCommand, interceptHerdr, herdrKeys) {
+            mutableStateOf(false)
+        }
+        val run: (HerdrAction) -> Unit = { action ->
+            menu = false
+            if (canCommand && terminal.input.canStartHerdr) {
+                if (action == HerdrAction.GOTO) openAgents() else command?.invoke(current, action)
             }
-            terminal.input.sendKey(actual, raw)
+        }
+        val sendChord: (String, Boolean) -> Unit = { chord, action ->
+            if (chord == HERDR_KEY && !action) {
+                if (canCommand && terminal.input.canStartHerdr) {
+                    held = emptySet()
+                    keyNotice = null
+                    menu = !menu
+                    changeDpad(DpadMode::close)
+                }
+            } else {
+                val actual = keyBarChord(chord, action, held)
+                val raw = if (action) null else when (actual) {
+                    "space" -> " "
+                    "plus" -> "+"
+                    else -> actual.takeIf { it.length == 1 }
+                }
+                terminal.input.sendKey(actual, raw)
+            }
         }
         val sendDpad: (String) -> Unit = { sendChord(it, false) }
+        androidx.activity.compose.BackHandler(menu) { menu = false }
         DpadBackHandler(dpadOpen) { changeDpad(DpadMode::close) }
         var readout by remember { mutableStateOf(false) }
         var lastFont by remember { mutableIntStateOf(keys.font) }
@@ -227,7 +259,7 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
         Row(Modifier.fillMaxSize()) {
             if (rail) {
                 Panel(railWidth, current, recent, panes, choose, openAgents, settings, demo = exitDemo != null,
-                    openClose = openClose, hostPicker = hostPicker, manageHosts = manageHosts)
+                    openClose = openClose, command = command, hostPicker = hostPicker, manageHosts = manageHosts)
                 Box(Modifier.fillMaxHeight().width(railSeam).background(Ink.seam))
             }
             Column(Modifier.weight(1f).fillMaxHeight()) {
@@ -258,6 +290,8 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
                                 it.caretCoveredInWindow = null
                                 it.dismissDpadOnTap = null
                                 it.keyLatches = { emptySet() }
+                                it.herdrKey = { false }
+                                it.cancelHerdr = {}
                                 it.keyNotice = {}
                             },
                             update = { input ->
@@ -266,6 +300,24 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
                                 // D-pad dismissal already consumes the first tap outside its buttons.
                                 input.caretCoveredInWindow = { x, y ->
                                     covered || picking || sheet != null || confirm != null || (!rail && drawer) || overlays.covers(x, y)
+                                }
+                                input.cancelHerdr = { menu = false }
+                                input.herdrKey = handler@{ candidates ->
+                                    if (!canCommand || !terminal.inputReady || !menu && (!interceptHerdr || herdrKeys == null)) {
+                                        menu = false
+                                        return@handler false
+                                    }
+                                    val effect = herdrKeys.match(menu, candidates)
+                                    menu = effect == HerdrEffect.Wait
+                                    when (effect) {
+                                        HerdrEffect.Pass -> return@handler false
+                                        HerdrEffect.Wait -> { keyNotice = null; changeDpad(DpadMode::close) }
+                                        HerdrEffect.Cancel -> Unit
+                                        HerdrEffect.Unsupported -> keyNotice = "beardr에서 지원하지 않는 herdr 명령입니다."
+                                        is HerdrEffect.Send -> input.sendHerdrPrefix(effect.chord)
+                                        is HerdrEffect.Run -> run(effect.action)
+                                    }
+                                    true
                                 }
                                 input.keyLatches = { held }
                                 input.keyNotice = { keyNotice = it }
@@ -320,10 +372,11 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
                     Copy(it, Modifier.fillMaxWidth().background(Ink.bezel).padding(horizontal = 8.dp, vertical = 6.dp)
                         .semantics { liveRegion = LiveRegionMode.Polite }, color = Ink.amber, size = 12)
                 }
+                if (menu) HerdrMenu(herdrKeys, { menu = false }, run)
                 if (!keys.collapsed) TerminalBar(terminal, keys, current, wide, images, actions, bindings, caps,
-                    held, toggleLatch = { held = if (it in held) held - it else held + it }, sendChord = sendChord,
+                    held, toggleLatch = { menu = false; held = if (it in held) held - it else held + it }, sendChord = sendChord,
                     dpadOpen = dpadOpen, dpadAvailable = dpadAvailable,
-                    toggleDpad = { changeDpad(DpadMode::tapKeyBar) }, sendDpad = sendDpad)
+                    toggleDpad = { menu = false; changeDpad(DpadMode::tapKeyBar) }, sendDpad = sendDpad)
             }
         }
         if (!rail && drawer) {
@@ -331,14 +384,18 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
                 onClickLabel = "pane 목록 닫기", onClick = closeDrawer))
             Row {
                 Panel(drawerWidth, current, recent, panes, choose, openAgents, settings, closeDrawer, demo = exitDemo != null,
-                    openClose = openClose, notice = notice, hostPicker = hostPicker, manageHosts = manageHosts)
+                    openClose = openClose, command = command, notice = notice, hostPicker = hostPicker, manageHosts = manageHosts)
                 Box(Modifier.fillMaxHeight().width(1.dp).background(Ink.edge))
             }
         }
         if (picking) AgentPicker(panes, current, choose, closeAgents)
         val sheetTarget = sheet?.let { closeTarget(CloseKind.PANE, it, panes) }
-        if (!covered && closePane != null && sheetTarget != null) {
-            PaneCloseSheet(sheetTarget, closeTarget(CloseKind.TAB, sheetTarget.pane, panes), closePreview, { sheet = null }) {
+        if (!covered && openClose != null && sheetTarget != null) {
+            PaneCloseSheet(sheetTarget, closeTarget(CloseKind.TAB, sheetTarget.pane, panes), closePreview, { sheet = null },
+                closingAllowed = closePane != null,
+                command = command?.takeIf { sheetTarget.pane.canCommand() }?.let { execute ->
+                    { action -> sheet = null; execute(sheetTarget.pane, action) }
+                }) {
                 sheet = null
                 confirm = it
             }
@@ -350,8 +407,8 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
             }
         }
         if (pane != null) PasteConfirm(terminal.input)
-        LaunchedEffect(covered, closePane != null, sheetTarget != null) {
-            if (covered || closePane == null || sheetTarget == null) sheet = null
+        LaunchedEffect(covered, closePane != null, openClose != null, sheetTarget != null) {
+            if (covered || openClose == null || sheetTarget == null) sheet = null
             if (covered || closePane == null) confirm = null
         }
     }
@@ -501,6 +558,25 @@ private fun ConnectionBand(status: TerminalStatus, retry: () -> Unit, takeOver: 
             else if (status.retry && status.code !in setOf("auth_ws", "unauthenticated", "unknown_host")) Action("다시 연결", outline = true, takeFocus = false, onClick = retry)
         }
         Seam()
+    }
+}
+
+@Composable
+private fun HerdrMenu(keys: HerdrKeys?, cancel: () -> Unit, run: (HerdrAction) -> Unit) {
+    Column(Modifier.fillMaxWidth().background(Ink.bezel).padding(horizontal = 8.dp, vertical = 4.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            val prefix = keys?.prefix?.let { chordCaption(it.chord) }
+            Copy(if (prefix == null) "herdr 명령" else "herdr 명령 · $prefix 한 번 더 눌러 보내기",
+                Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite }, color = Ink.mint, size = 12)
+            Action("취소 · Esc", takeFocus = false, onClick = cancel)
+        }
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            HerdrAction.entries.forEach { action ->
+                val binding = keys?.commands?.firstOrNull { it.action == action && it.prefixed }
+                val shortcut = binding?.let { " · ${chordCaption(it.chord.chord)}" }.orEmpty()
+                Action(action.label + shortcut, takeFocus = false) { run(action) }
+            }
+        }
     }
 }
 
@@ -686,7 +762,7 @@ private fun ColumnScope.PanelList(scroll: ScrollState, reveal: Boolean, onReveal
 internal fun Panel(width: Dp, selected: Pane?, recent: List<Pane>, panes: List<Pane>, choose: (Pane) -> Unit,
     openAgents: () -> Unit, settings: (() -> Unit)?, close: (() -> Unit)? = null, demo: Boolean = false,
     openClose: ((Pane) -> Unit)? = null, notice: @Composable () -> Unit = {}, hostPicker: HostPicker? = null,
-    manageHosts: (() -> Unit)? = null) {
+    manageHosts: (() -> Unit)? = null, command: ((Pane, HerdrAction) -> Unit)? = null) {
     var hostsExpanded by remember(hostPicker?.current) { mutableStateOf(false) }
     val expandedHosts = hostPicker?.takeIf { hostsExpanded }
     val paneScroll = rememberScrollState()
@@ -742,16 +818,28 @@ internal fun Panel(width: Dp, selected: Pane?, recent: List<Pane>, panes: List<P
                 for (workspace in sidebarWorkspaces(machine)) {
                     val group = workspace.panes
                     val depth = if (workspace.indented) 1 else 0
+                    val anchor = group.firstOrNull { it.canCommand() }
+                    val add: (@Composable () -> Unit)? = if (anchor == null || command == null) null else {
+                        { Tap(Modifier.size(48.dp), label = "${workspace.label} 새 탭", onClick = {
+                            command(anchor, HerdrAction.NEW_TAB)
+                        }) { pressed -> Copy("＋", color = if (pressed) Ink.glyph else Ink.mint, size = 20) } }
+                    }
                     if (group.size == 1) {
                         val p = group.single()
-                        TreePaneRow(p, selected, choose, openClose, depth, workspace.label,
-                            listOf(p.drawerName, p.activity.ifEmpty { p.agent }).filter(String::isNotBlank)
-                                .distinct().joinToString(" · "), merged = true, modifier = position(p))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            TreePaneRow(p, selected, choose, openClose, depth, workspace.label,
+                                listOf(p.drawerName, p.activity.ifEmpty { p.agent }).filter(String::isNotBlank)
+                                    .distinct().joinToString(" · "), merged = true, modifier = Modifier.weight(1f).then(position(p)))
+                            add?.invoke()
+                        }
                     } else if (group.isEmpty()) {
                         TreeHeading(workspace.label, "", depth)
                     } else {
                         val tabs = group.groupBy { it.tabId }.values
-                        TreeHeading(workspace.label, "탭 ${tabs.size}개 · pane ${group.size}개", depth)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(Modifier.weight(1f)) { TreeHeading(workspace.label, "탭 ${tabs.size}개 · pane ${group.size}개", depth) }
+                            add?.invoke()
+                        }
                         for ((index, tab) in tabs.withIndex()) {
                             val named = tabs.size > 1
                             if (named) TreeHeading(tab.first().tabName.ifEmpty { "탭 ${index + 1}" }, "", depth + 1, caption = true)
@@ -807,7 +895,7 @@ private fun TreePaneRow(p: Pane, current: Pane?, choose: (Pane) -> Unit, openClo
     val shape = RoundedCornerShape(6.dp)
     val close = openClose?.takeIf { p.selectable }?.let { { it(p) } }
     Tap(modifier.fillMaxWidth().clip(shape).alpha(if (p.selectable) 1f else .55f).semantics { selected = active },
-        enabled = p.selectable, onClick = { choose(p) }, onLongClick = close, onLongClickLabel = "닫기 메뉴 열기") { pressed ->
+        enabled = p.selectable, onClick = { choose(p) }, onLongClick = close, onLongClickLabel = "pane 메뉴 열기") { pressed ->
         val shade = if (pressed) Ink.keyPressed else if (active) Ink.key else Color.Transparent
         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).background(shade, shape).treeBranch(depth, 4.dp)
             .padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically) {

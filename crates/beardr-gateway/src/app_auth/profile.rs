@@ -29,7 +29,8 @@ pub enum Route {
     Read,
     Socket,
     Image,
-    Close,
+    /// Signed JSON body that acts on a pane or tab (close, herdr commands).
+    Action,
 }
 
 impl Route {
@@ -46,7 +47,10 @@ impl Route {
                 (Self::Read, &[], &[])
             }
             ("GET", "/api/keybindings") => (Self::Read, &["hostId", "path"], &["hostId"]),
-            ("POST", "/api/close" | "/api/close/preview") => (Self::Close, &[], &[]),
+            ("GET", "/api/herdr/keys") => (Self::Read, &["hostId"], &["hostId"]),
+            ("POST", "/api/close" | "/api/close/preview" | "/api/herdr/command") => {
+                (Self::Action, &[], &[])
+            }
             ("POST", "/api/pane/image") => (
                 Self::Image,
                 &["hostId", "terminalId", "kind"],
@@ -78,7 +82,7 @@ impl Route {
 
     fn content_type(self) -> Option<&'static str> {
         match self {
-            Self::Pair | Self::Challenge | Self::PushPut | Self::Close => Some("application/json"),
+            Self::Pair | Self::Challenge | Self::PushPut | Self::Action => Some("application/json"),
             Self::Image => Some("application/octet-stream"),
             _ => None,
         }

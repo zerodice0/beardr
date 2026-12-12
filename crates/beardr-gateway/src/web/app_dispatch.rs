@@ -39,10 +39,11 @@ pub(super) async fn dispatch(State(app): State<Shared>, mut req: Request, next: 
         };
     }
     let (access_required, origin_required) = match req.uri().path() {
-        "/api/session" | "/api/panes" | "/api/hosts" | "/api/keybindings" => (true, false),
-        "/api/ws" | "/api/graphics" | "/api/pane/image" | "/api/close" | "/api/close/preview" => {
-            (true, true)
+        "/api/session" | "/api/panes" | "/api/hosts" | "/api/keybindings" | "/api/herdr/keys" => {
+            (true, false)
         }
+        "/api/ws" | "/api/graphics" | "/api/pane/image" | "/api/close" | "/api/close/preview"
+        | "/api/herdr/command" => (true, true),
         _ => (false, false),
     };
     // Session also checks an explicitly marked web cookie when the owner
@@ -236,7 +237,7 @@ async fn signed(app: &App, req: Request, next: Next) -> Result<Response, Failure
     } else {
         let limit = if matches!(
             signed.route,
-            Route::Challenge | Route::Pair | Route::PushPut | Route::Close
+            Route::Challenge | Route::Pair | Route::PushPut | Route::Action
         ) {
             profile::BODY_LIMIT
         } else {
@@ -377,7 +378,7 @@ async fn signed(app: &App, req: Request, next: Next) -> Result<Response, Failure
             }
             Ok(response)
         }
-        Route::Read | Route::Socket | Route::Image | Route::Close => {
+        Route::Read | Route::Socket | Route::Image | Route::Action => {
             let id = scope.device.as_deref().ok_or(Failure::Unauthorized)?;
             let gateway = GatewayAccess {
                 access: Access::AppDevice(id.to_owned()),
@@ -393,7 +394,7 @@ async fn signed(app: &App, req: Request, next: Next) -> Result<Response, Failure
                         "connection" | "upgrade" | "sec-websocket-key" | "sec-websocket-version"
                     )
             });
-            let body = if signed.route == Route::Close {
+            let body = if signed.route == Route::Action {
                 parts.headers.insert(
                     header::CONTENT_TYPE,
                     HeaderValue::from_static("application/json"),

@@ -111,12 +111,14 @@ export function createAgentPicker(trigger: HTMLButtonElement, options: {
     }
   }
 
-  trigger.onclick = () => {
+  function open() {
+    if (dialog.open) return;
     options.beforeOpen();
     dialog.showModal();
     render();
     options.refresh();
-  };
+  }
+  trigger.onclick = open;
   dialog.addEventListener('close', () => {
     if (trigger.getClientRects().length && document.activeElement === document.body) trigger.focus();
   });
@@ -129,6 +131,7 @@ export function createAgentPicker(trigger: HTMLButtonElement, options: {
     render();
   };
   return {
+    open,
     update(panes: readonly PaneInfo[], hosts: readonly HostStatus[] | undefined, selected?: PaneInfo) {
       rows = agentPickerRows(panes, hosts);
       active = selected ? agentPickerKey(selected) : '';

@@ -1,4 +1,4 @@
-import { cornerLabels, defaultDpadCorners, defaultEntries, dpadEntry, isCornerValue, piDefaults, profileNames,
+import { cornerLabels, defaultDpadCorners, defaultEntries, dpadEntry, herdrEntry, isCornerValue, piDefaults, profileNames,
   specialKeyLabel, specialKeys, type DpadCorner, type DpadCorners, type KeyEntry, type Profile } from './keybar-model.ts';
 import { chordCaption, chordName, parseChord, resolveChord, type Latch } from './keys.ts';
 
@@ -20,6 +20,7 @@ export function byId<T extends HTMLElement>(id: string): T {
 }
 
 interface EditorOptions {
+  supportsHerdr: boolean;
   profile: Profile;
   trigger: HTMLButtonElement;
   items: KeyEntry[];
@@ -96,17 +97,19 @@ export function createEditor() {
 
   function render(focusRow = -1, focusAction = 'name') {
     list.replaceChildren();
-    byId('editor-empty').hidden = items.length > 0;
-    const movable = items.flatMap((item, index) => item.type === 'dpad' ? [] : [index]);
+    // Keep the stored order intact when editing against an older gateway.
+    const movable = items.flatMap((item, index) =>
+      item.type === 'dpad' || (item.type === 'herdr' && !options.supportsHerdr) ? [] : [index]);
     const fixed = items.findIndex(item => item.type === 'dpad');
     const order = fixed < 0 ? movable : [...movable, fixed];
+    byId('editor-empty').hidden = order.length > 0;
     for (const [position, index] of order.entries()) {
       const item = items[index];
       const cell = document.createElement('li');
       const row = document.createElement('div');
       row.className = 'editor-row';
       const detail = document.createElement('code');
-      detail.textContent = item.type === 'dpad' ? '십자키 · 첨부 버튼 왼쪽에 고정' : item.value;
+      detail.textContent = item.type === 'dpad' ? '십자키 · 첨부 버튼 왼쪽에 고정' : item.type === 'herdr' ? 'herdr 명령' : item.value;
       const itemSummary = document.createElement('div');
       itemSummary.className = 'editor-item';
       const name = document.createElement('input');
@@ -144,8 +147,8 @@ export function createEditor() {
           if (delta === 0) items.splice(index, 1);
           else [items[index], items[to]] = [items[to], items[index]];
           save();
-          render(Math.min(position + delta, items.length - 1), delta === 0 ? 'name' : action);
-          if (!items.length) kind.focus();
+          render(Math.min(position + delta, order.length - (delta === 0 ? 2 : 1)), delta === 0 ? 'name' : action);
+          if (!list.children.length) kind.focus();
         });
         buttons.append(button);
       }
@@ -222,6 +225,8 @@ export function createEditor() {
         return;
       }
       item = { id, type: 'action', value: action, label: name || action };
+    } else if (kind.value === 'herdr') {
+      item = { ...herdrEntry, id, label: name || herdrEntry.label };
     } else if (special.value === 'dpad') {
       if (items.some(existing => existing.type === 'dpad')) {
         badValue(special, '십자키는 키 바에 하나만 추가할 수 있습니다.');
@@ -242,7 +247,7 @@ export function createEditor() {
     render();
     value.value = label.value = '';
     resetChord();
-    (kind.value === 'key' ? special : kind.value === 'action' ? value : latch).focus();
+    (kind.value === 'key' ? special : kind.value === 'action' ? value : kind.value === 'latch' ? latch : kind).focus();
   });
   reset.addEventListener('click', () => {
     items = defaultEntries(options.profile);
@@ -282,6 +287,8 @@ export function createEditor() {
     items = next.items.map(item => ({ ...item }));
     title.textContent = `${profileNames[options.profile]} 키 바 편집`;
     saving.textContent = '변경 사항은 이 브라우저에 저장됩니다.';
+    const menu = kind.querySelector<HTMLOptionElement>('option[value=herdr]')!;
+    menu.hidden = menu.disabled = !options.supportsHerdr;
     kind.options[2].hidden = kind.options[2].disabled = options.profile !== 'pi';
     byId('binding-settings').hidden = options.profile !== 'pi' || !options.refresh;
     path.value = options.bindingPath;

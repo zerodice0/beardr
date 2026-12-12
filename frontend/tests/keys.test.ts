@@ -75,7 +75,7 @@ test('modifier aliases are case-insensitive and use canonical names and captions
 test('ordinary buttons use held modifiers; saved chords and pi actions do not alter the held set', () => {
   const latch = new Set<Latch>(['alt', 'shift']);
   function logical(chord: KeyEntry) {
-    if (chord.type === 'latch' || chord.type === 'dpad') throw new Error('expected a key');
+    if (chord.type === 'latch' || chord.type === 'dpad' || chord.type === 'herdr') throw new Error('expected a key');
     const key = resolveEntry(chord, new Map(), latch, 'linux');
     return key.kind === 'logical' && key.value;
   }
@@ -220,17 +220,17 @@ test('the pi and shell presets use a single directional pad instead of arrows', 
   assert.deepEqual(defaults.map(({ type, value, label }) => [type, value, label]), [
     ['key', 'esc', 'Esc'], ['action', 'app.clear', '^C'], ['action', 'tui.input.newLine', '줄바꿈'],
     ['latch', 'ctrl', 'Ctrl'], ['latch', 'alt', 'Alt'], ['latch', 'shift', 'Shift'],
-    ['dpad', 'dpad', '✥'],
+    ['dpad', 'dpad', '✥'], ['herdr', 'menu', 'herdr'],
   ]);
   assert.deepEqual(defaults.flatMap(item => {
-    if (item.type === 'latch' || item.type === 'dpad') return [];
+    if (item.type === 'latch' || item.type === 'dpad' || item.type === 'herdr') return [];
     const key = resolveEntry(item, new Map([['app.interrupt', 'ctrl+g']]), held, 'linux');
     return [key.kind === 'logical' && key.value];
   }), ['esc', 'ctrl+c', 'shift+enter']);
-  assert.deepEqual(defaultEntries('shell').map(({ value }) => value), ['esc', 'tab', 'ctrl+c', 'ctrl', 'alt', 'shift', 'dpad', 'enter']);
+  assert.deepEqual(defaultEntries('shell').map(({ value }) => value), ['esc', 'tab', 'ctrl+c', 'ctrl', 'alt', 'shift', 'dpad', 'enter', 'menu']);
   for (const profile of ['claude', 'codex'] as const) {
     assert.deepEqual(defaultEntries(profile).map(({ value }) => value),
-      ['esc', 'tab', 'ctrl+c', 'shift+tab', 'ctrl', 'alt', 'shift', 'left', 'down', 'up', 'right', 'enter']);
+      ['esc', 'tab', 'ctrl+c', 'shift+tab', 'ctrl', 'alt', 'shift', 'left', 'down', 'up', 'right', 'enter', 'menu']);
   }
 });
 

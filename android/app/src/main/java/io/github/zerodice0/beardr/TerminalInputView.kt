@@ -113,6 +113,10 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
     }
 
     var dismissDpadOnTap: (() -> Boolean)? = null
+    var herdrKey: (List<HerdrChord>) -> Boolean = { false }
+    var cancelHerdr: () -> Unit = {}
+    val canStartHerdr get() = imeReady && pasteGate.pending == null && connection?.isComposing() != true
+    private val consumedHerdrKeys = mutableSetOf<Pair<Int, Int>>()
     var keyLatches: () -> Set<String> = { emptySet() }
     var keyNotice: (String?) -> Unit = {}
     fun clearSelection() { removeCallbacks(hold); selection.clear(); tap = null }
@@ -141,6 +145,8 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
         if (surface.observeCursor) cursorChanged()
     }
     override fun onDetachedFromWindow() {
+        cancelHerdr()
+        consumedHerdrKeys.clear()
         cancelPaste()
         cancelMouseDrag()
         cancelImeCheck()
@@ -148,6 +154,10 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
         super.onDetachedFromWindow()
     }
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        if (!hasWindowFocus) {
+            cancelHerdr()
+            consumedHerdrKeys.clear()
+        }
         super.onWindowFocusChanged(hasWindowFocus)
         if (hasWindowFocus && isFocused && imeReady) scheduleImeCheck(showKeyboard = false)
     }
@@ -166,6 +176,7 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
         editor?.publish()
     }
     fun setImeReady(ready: Boolean) {
+        if (!ready) cancelHerdr()
         if (imeReady == ready) return
         imeReady = ready
         if (ready) {
@@ -190,6 +201,7 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
         if (requestFocus()) scheduleImeCheck(showKeyboard = true)
     }
     fun closeEditor() {
+        cancelHerdr()
         cancelPaste()
         cancelMouseDrag()
         cancelImeCheck()
@@ -360,7 +372,10 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
         connection?.externalInput(action) ?: action()
     }
 
+    fun sendHerdrPrefix(key: String) = sendExternalInput { emitKey(key) }
+
     fun sendKey(key: String, raw: String? = null) {
+        cancelHerdr()
         when (val input = resolveTerminalKey(key, raw)) {
             is TerminalKeyInput.Text -> sendExternalInput { emitText(input.value) }
             is TerminalKeyInput.Chord -> sendExternalInput { emitKey(input.value) }
@@ -426,7 +441,75 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
         editor?.commitHardwareText(text) ?: emitText(text)
         return true
     }
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean = handleKey(event) || super.dispatchKeyEvent(event)
+    // The IME may convert the command key to Hangul before dispatchKeyEvent is called.
+    // InputConnection.sendKeyEvent intentionally bypasses this physical-only path.
+    override fun dispatchKeyEventPreIme(event: KeyEvent): Boolean =
+        interceptHerdr(event) || super.dispatchKeyEventPreIme(event)
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean =
+        interceptHerdr(event) || handleKey(event) || super.dispatchKeyEvent(event)
+
+    fun interceptHerdr(event: KeyEvent): Boolean {
+        if (event.flags and KeyEvent.FLAG_SOFT_KEYBOARD != 0 || event.deviceId == android.view.KeyCharacterMap.VIRTUAL_KEYBOARD) return false
+        val code = event.keyCode
+        val identity = event.deviceId to code
+        if (event.action == KeyEvent.ACTION_UP) return consumedHerdrKeys.remove(identity)
+        if (event.action != KeyEvent.ACTION_DOWN || KeyEvent.isModifierKey(code) || event.isSystem ||
+            code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_UNKNOWN) return false
+        if (event.repeatCount > 0) return identity in consumedHerdrKeys
+        consumedHerdrKeys.remove(identity)
+        if (!canStartHerdr || keyLatches().isNotEmpty()) {
+            cancelHerdr()
+            return false
+        }
+        val physical = when (code) {
+            in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z -> ('a' + (code - KeyEvent.KEYCODE_A)).toString()
+            in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> (code - KeyEvent.KEYCODE_0).toString()
+            in KeyEvent.KEYCODE_F1..KeyEvent.KEYCODE_F12 -> "f${code - KeyEvent.KEYCODE_F1 + 1}"
+            KeyEvent.KEYCODE_DPAD_UP -> "up"
+            KeyEvent.KEYCODE_DPAD_DOWN -> "down"
+            KeyEvent.KEYCODE_DPAD_LEFT -> "left"
+            KeyEvent.KEYCODE_DPAD_RIGHT -> "right"
+            KeyEvent.KEYCODE_ESCAPE -> "esc"
+            KeyEvent.KEYCODE_ENTER -> "enter"
+            KeyEvent.KEYCODE_DEL -> "backspace"
+            KeyEvent.KEYCODE_TAB -> "tab"
+            KeyEvent.KEYCODE_FORWARD_DEL -> "delete"
+            KeyEvent.KEYCODE_MOVE_HOME -> "home"
+            KeyEvent.KEYCODE_MOVE_END -> "end"
+            KeyEvent.KEYCODE_PAGE_UP -> "pageup"
+            KeyEvent.KEYCODE_PAGE_DOWN -> "pagedown"
+            KeyEvent.KEYCODE_INSERT -> "insert"
+            KeyEvent.KEYCODE_MINUS -> "minus"
+            KeyEvent.KEYCODE_SPACE -> "space"
+            else -> null
+        }
+        val mods = buildSet {
+            if (event.isCtrlPressed) add("ctrl")
+            if (event.isAltPressed) add("alt")
+            if (event.isShiftPressed) add("shift")
+            if (event.isMetaPressed) add("super")
+        }
+        val cp = event.getUnicodeChar(event.metaState and KeyEvent.META_SHIFT_MASK)
+        val generated = if (Character.isValidCodePoint(cp) && !Character.isISOControl(cp)) String(Character.toChars(cp)) else null
+        if (physicalClipboardKey(physical, emptySet(), mods) || physicalClipboardKey(generated, emptySet(), mods) ||
+            code == KeyEvent.KEYCODE_PASTE ||
+            code == KeyEvent.KEYCODE_INSERT && event.isShiftPressed || cp and android.view.KeyCharacterMap.COMBINING_ACCENT != 0 ||
+            event.metaState and KeyEvent.META_ALT_RIGHT_ON != 0 && event.unicodeChar != cp) {
+            cancelHerdr()
+            return false
+        }
+        val candidates = buildList {
+            physical?.let { add(HerdrChord(it, mods)) }
+            generated?.let {
+                add(HerdrChord(it.lowercase(), mods))
+                if (it.first().code > 127 && "shift" in mods) add(HerdrChord(it, mods - "shift"))
+            }
+        }
+        if (!herdrKey(candidates)) return false
+        consumedHerdrKeys.add(identity)
+        return true
+    }
 
     private inner class TerminalConnection(val generation: Int) : BaseInputConnection(this@TerminalInputView, true) {
         private val buffer = SpannableStringBuilder()
@@ -462,6 +545,7 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
         private inline fun edit(body: () -> Boolean): Boolean {
             // Edits made while a paste awaits its decision are refused, so cancelling leaves nothing sent.
             if (!adopt() || pasteGate.pending != null) return false
+            cancelHerdr()
             operationDepth++
             try {
                 return body()
@@ -794,7 +878,11 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
             true
         }
 
-        override fun sendKeyEvent(event: KeyEvent): Boolean = live() && handleKey(event)
+        override fun sendKeyEvent(event: KeyEvent): Boolean {
+            if (!live()) return false
+            cancelHerdr()
+            return handleKey(event)
+        }
         override fun performEditorAction(editorAction: Int): Boolean = edit {
             if (!duplicate("action", "\n")) {
                 val chord = softKeyChord("enter", keyLatches(), isComposing())

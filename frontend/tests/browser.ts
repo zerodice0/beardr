@@ -7,6 +7,7 @@ import type { DemoInput } from '../src/fake-transport.ts';
 import { defaultEntries } from '../src/keybar-model.ts';
 import { checkAgentPicker } from './agent-picker-browser.ts';
 import { checkDpad } from './dpad-browser.ts';
+import { checkHerdrControls } from './herdr-browser.ts';
 import { checkKeyboardViewport } from './keyboard-viewport-browser.ts';
 import { checkPaneShortcuts } from './pane-shortcuts-browser.ts';
 import { checkSidebar, checkTerminalRows, closeSettings, openSettings } from './sidebar-browser.ts';
@@ -715,6 +716,7 @@ try {
     await checkTerminalRows(browser, origin);
     await checkSidebar(browser, origin);
     await checkAgentPicker(browser, origin);
+    await checkHerdrControls(browser, origin);
     await checkPaneShortcuts(browser, origin);
     const imePhone = await browser.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 1, isMobile: true, hasTouch: true });
     try {
@@ -726,7 +728,7 @@ try {
     const dpadPhone = await browser.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 1, isMobile: true, hasTouch: true });
     try {
       await recordDemoInput(dpadPhone, true, true);
-      const preset = defaultEntries('pi');
+      const preset = defaultEntries('pi').filter(item => item.type !== 'herdr');
       const legacy = JSON.stringify([preset[0], preset.at(-1), ...preset.slice(1, -1)]);
       await dpadPhone.addInitScript(([name, value]) => {
         if (!localStorage.getItem(name)) localStorage.setItem(name, value);

@@ -6,6 +6,11 @@ export const MAX_IMAGE_BYTES = 32 * 1024 * 1024;
 export const MAX_VIDEO_BYTES = 200 * 1024 * 1024;
 
 const errorText: Record<string, string> = {
+  invalid_command: '잘못된 herdr 명령입니다.',
+  command_target_not_found: '대상 패널을 찾을 수 없습니다.',
+  command_target_changed: '대상 패널이 바뀌었습니다. 목록을 확인하세요.',
+  command_snapshot_failed: '패널 상태를 확인하지 못해 명령을 보내지 않았습니다.',
+  herdr_command_failed: '명령 결과를 확인하지 못했습니다. 다시 실행하기 전에 패널 목록을 확인하세요.',
   image_too_large: '이미지는 32 MiB까지 첨부할 수 있습니다.',
   invalid_image_format: 'PNG, JPEG, GIF, WebP만 이미지로 첨부할 수 있습니다.',
   video_too_large: '영상은 200 MiB까지 첨부할 수 있습니다.',
@@ -136,11 +141,23 @@ export class WebSocketTransport implements Transport {
   private supportsBinaryOutput = false;
   supportsGraphicsZlib = false;
   supportsGraphicsWindow = false;
+  onHerdrNotFound?: Transport['onHerdrNotFound'];
+  herdrCommand?: Transport['herdrCommand'];
+  readHerdrKeys?: Transport['readHerdrKeys'];
   closeTarget?: (target: CloseTarget) => Promise<void>;
   closePrograms?: (target: CloseTarget) => Promise<Record<string, string>>;
 
   constructor(capabilities?: readonly string[]) {
     this.updateCapabilities(capabilities);
+  }
+
+  private async herdrRequest(path: string, init: RequestInit) {
+    try { return await apiRequest(path, init); }
+    catch (error) {
+      // A 404 may also mean a missing target. Preserve the original failure and never replay a write.
+      if (error instanceof GatewayError && error.status === 404) await this.onHerdrNotFound?.().catch(() => {});
+      throw error;
+    }
   }
 
   updateCapabilities(capabilities?: readonly string[]) {
@@ -149,6 +166,18 @@ export class WebSocketTransport implements Transport {
     this.supportsBinaryOutput = Array.isArray(capabilities) && capabilities.includes('pty-binary');
     this.supportsGraphicsZlib = Array.isArray(capabilities) && capabilities.includes(graphicsZlibCapability);
     this.supportsGraphicsWindow = Array.isArray(capabilities) && capabilities.includes(graphicsWindowCapability);
+    this.herdrCommand = Array.isArray(capabilities) && capabilities.includes('herdr-commands') ? async request => {
+      try {
+        const response = await this.herdrRequest('herdr/command', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(request), signal: AbortSignal.timeout(15000), redirect: 'error' });
+        return await response.json();
+      } catch (error) {
+        if (error instanceof GatewayError) throw error;
+        throw new GatewayError('herdr_command_failed');
+      }
+    } : undefined;
+    this.readHerdrKeys = Array.isArray(capabilities) && capabilities.includes('herdr-keys') ? async hostId =>
+      (await this.herdrRequest(`herdr/keys?${new URLSearchParams({ hostId })}`, { signal: AbortSignal.timeout(10000) })).json() : undefined;
     this.closeTarget = Array.isArray(capabilities) && capabilities.includes('pane-close') ? async target => {
       try { await this.requestClose('close', target); }
       catch (error) {

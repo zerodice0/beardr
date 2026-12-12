@@ -22,7 +22,7 @@ pub(super) enum Target {
     },
 }
 
-fn valid_id(id: &str) -> bool {
+pub(super) fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 128 && !id.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
@@ -212,7 +212,7 @@ impl Snapshot<'_> {
     }
 }
 
-fn machine_error(err: MachineError) -> Response {
+pub(super) fn machine_error(err: MachineError) -> Response {
     let status = if err == MachineError::Unknown {
         StatusCode::NOT_FOUND
     } else {

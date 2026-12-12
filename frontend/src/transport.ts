@@ -1,3 +1,5 @@
+import type { Chord } from './keys.ts';
+
 export interface NamedId {
   id: string;
   label: string;
@@ -107,7 +109,26 @@ export interface Stream {
 export type CloseTarget = { kind: 'pane'; hostId: string; paneId: string; terminalId: string }
   | { kind: 'tab'; hostId: string; tabId: string; terminalIds: string[] };
 
+export type HerdrCommand = { command: 'new-tab' }
+  | { command: 'split'; direction: 'right' | 'down' }
+  | { command: 'tab-step'; delta: -1 | 1 }
+  | { command: 'pane-neighbor'; direction: 'left' | 'right' | 'up' | 'down' };
+export type HerdrTarget = { hostId: string; workspaceId: string; paneId: string; terminalId: string };
+export type HerdrResult = { pane: Omit<HerdrTarget, 'hostId'> & { tabId: string } }
+  | { pane: null; reason: 'no_neighbor' | 'single_tab' | 'tab_edge' };
+export type HerdrAction = 'new-tab' | 'split-right' | 'split-down' | 'tab-prev' | 'tab-next'
+  | 'pane-left' | 'pane-right' | 'pane-up' | 'pane-down' | 'goto';
+export type HerdrKeys = {
+  source: 'config' | 'defaults' | 'unavailable';
+  prefix: Chord | null;
+  commands: (Chord & { command: HerdrAction; prefix: boolean })[];
+  unsupported: (Chord & { prefix: boolean })[];
+};
+
 export interface Transport {
+  onHerdrNotFound?: () => Promise<void>;
+  herdrCommand?(request: HerdrTarget & HerdrCommand): Promise<HerdrResult>;
+  readHerdrKeys?(hostId: string): Promise<HerdrKeys>;
   readonly supportsGraphicsZlib?: boolean;
   readonly supportsGraphicsWindow?: boolean;
   /** Defined only when the gateway advertises pane-close. No attachment is needed. */

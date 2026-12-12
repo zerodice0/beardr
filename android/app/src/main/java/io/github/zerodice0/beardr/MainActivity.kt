@@ -138,6 +138,8 @@ class MainActivity : ComponentActivity() {
     private var agentPicker by mutableStateOf(false)
     private var selected by mutableStateOf<Pane?>(null)
     private var closingPane = false
+    private var commandOwner: PaneRefresh? = null
+    private var choiceRevision = 0L
     private var recent by mutableStateOf(RecentPanes())
     private var viewing: Pair<HostIdentity, RecentPaneId>? = null
     private var notificationView: Triple<HostIdentity, String, String>? = null
@@ -327,6 +329,7 @@ class MainActivity : ComponentActivity() {
         paneRefresh?.close()
         paneRefresh = null
         closingPane = false
+        commandOwner = null
         pendingPush = null
         deferredRestore = null
     }
@@ -682,12 +685,58 @@ class MainActivity : ComponentActivity() {
         prefetchPaneChoice()
     }
 
+    private fun runHerdrCommand(pane: Pane, action: HerdrAction) {
+        val client = gateway?.takeIf { it.supportsHerdrCommands } ?: return
+        val refresh = paneRefresh ?: return
+        if (commandOwner != null || closingPane) {
+            setStatus("command_in_progress", "앞서 요청한 작업이 끝날 때까지 기다려 주세요.")
+            return
+        }
+        val origin = pane.commandTarget()
+        if (!pane.canCommand() || origin.find(pane.host, catalog.visiblePanes) == null) {
+            setStatus("command_target_changed", "대상이 바뀌었습니다. 목록에서 pane을 다시 확인하세요.")
+            refresh.refresh()
+            return
+        }
+        commandOwner = refresh
+        val revision = choiceRevision
+        work.launch {
+            fun current() = route == Route.TERMINAL && gateway === client && paneRefresh === refresh &&
+                revision == choiceRevision && resumed && !settings && !agentPicker && dialog == null
+            try {
+                val target = client.herdrCommand(pane, action)
+                val next = refresh.reloadAfterCommand()
+                if (!current()) return@launch
+                val destination = next?.let { target.find(pane.host, it.visiblePanes) }
+                if (destination == null || target.workspace != origin.workspace || origin.find(pane.host, next.visiblePanes) == null) {
+                    setStatus("command_target_changed", "명령 결과를 목록에서 확인할 수 없습니다. pane을 다시 선택하세요.")
+                } else {
+                    notice = null
+                    choosePane(destination)
+                }
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (current()) {
+                    if (error is GatewayFailure) setStatus(error.code, error.guidance)
+                    else setStatus("herdr_command_failed", "명령 결과를 확인하지 못했습니다. 목록을 먼저 확인하세요.")
+                    // A write may have succeeded even if we lost its response. Do not reuse a pre-write poll.
+                    if (action in setOf(HerdrAction.NEW_TAB, HerdrAction.SPLIT_RIGHT, HerdrAction.SPLIT_DOWN)) {
+                        refresh.reloadAfterCommand()
+                    } else refresh.refresh()
+                }
+            } finally {
+                if (commandOwner === refresh) commandOwner = null
+            }
+        }
+    }
+
     private fun closePane(target: CloseTarget) {
         val client = gateway?.takeIf { it.supportsPaneClose } ?: return
         val host = currentHost ?: return
         val refresh = paneRefresh ?: return
-        if (closingPane) {
-            setStatus("close_in_progress", "앞서 요청한 닫기가 끝날 때까지 기다려 주세요.")
+        if (closingPane || commandOwner != null) {
+            setStatus("close_in_progress", "앞서 요청한 작업이 끝날 때까지 기다려 주세요.")
             return
         }
         if (!target.stillMatches(catalog.visiblePanes)) {
@@ -767,6 +816,7 @@ class MainActivity : ComponentActivity() {
         val client = gateway ?: return
         val host = currentHost ?: return
         if (!pane.selectable) return
+        choiceRevision++
         val switching = selected?.terminal != pane.terminal || selected?.host != pane.host
         val ticket = if (explicitChoice && switching && resumed && (drawer || agentPicker)) client.selectPaneChallenge() else null
         if (ticket == null && updatePanels && !openPanel) client.discardPaneChallenge()
@@ -829,6 +879,7 @@ class MainActivity : ComponentActivity() {
     private fun refreshPanes() { paneRefresh?.refresh() }
 
     private fun showSettings() {
+        choiceRevision++
         gateway?.discardPaneChallenge()
         terminal.closeEditor(); settings = true
         syncViewing()
@@ -958,6 +1009,22 @@ class MainActivity : ComponentActivity() {
         val client = gateway
         val bindingHost = selected?.host
         val bindingScope = currentHost?.let { host -> bindingHost?.let { "${host.origin}:$it" } }
+        val herdrAvailable = client?.supportsHerdrCommands == true
+        var herdrRefresh by remember(bindingScope) { mutableIntStateOf(0) }
+        var readingHerdr by remember(client, bindingScope) { mutableStateOf(false) }
+        var herdrKeys by remember(client, bindingScope, terminal.attachAttempt, herdrRefresh) { mutableStateOf<HerdrKeys?>(null) }
+        LaunchedEffect(client, bindingScope, terminal.attachAttempt, herdrRefresh) {
+            if (client?.supportsHerdrKeys == true && bindingHost != null) {
+                readingHerdr = true
+                herdrKeys = try {
+                    client.readHerdrKeys(bindingHost)
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) { null } finally {
+                    readingHerdr = false
+                }
+            }
+        }
         val pi = KeyProfile.forPane(selected) == KeyProfile.PI
         var bindingPath by remember(bindingScope) { mutableStateOf(bindingScope?.let(keys::bindingPath).orEmpty()) }
         var refresh by remember(bindingScope) { mutableIntStateOf(0) }
@@ -1037,17 +1104,20 @@ class MainActivity : ComponentActivity() {
                         toggleDrawer = {
                             terminal.closeEditor()
                             if (drawer) closePaneChoice(closeDrawer = true) else {
+                                choiceRevision++
                                 drawer = true
                                 prefetchPaneChoice()
                                 refreshPanes()
                             }
                         }, closeDrawer = { closePaneChoice(closeDrawer = true) }, openAgents = {
-                            terminal.closeEditor(); agentPicker = true
+                            choiceRevision++; terminal.closeEditor(); agentPicker = true
                             prefetchPaneChoice()
                             refreshPanes()
                         }, closeAgents = { closePaneChoice(closeDrawer = false) }, choose = ::choosePane,
                         settings = ::showSettings, notice = showNotice,
                         bindings = bindings, covered = settings || covering || dialog != null, images = rememberImageAttachment(terminal, selected),
+                        command = if (herdrAvailable) ::runHerdrCommand else null,
+                        herdrKeys = herdrKeys, interceptHerdr = keys.interceptHerdr && resumed,
                         closePane = if (gateway?.supportsPaneClose == true) ::closePane else null,
                         closePreview = gateway?.takeIf { it.supportsClosePreview }?.let { it::previewClose },
                         hostPicker = HostPicker.forHosts(savedHosts, currentHost) { selectHost(it, fromSettings = false) },
@@ -1067,6 +1137,11 @@ class MainActivity : ComponentActivity() {
                             bindings, bindingPath, reloadBindings, push.available, pushPermitted,
                             push.status.collectAsState().value, savedHosts, pushBusy, ::changePush,
                             privacyPolicy = privacyPolicy,
+                            herdrKeys = herdrKeys, herdrAvailable = herdrAvailable,
+                            readingHerdr = readingHerdr,
+                            reloadHerdr = if (bindingHost != null && client?.supportsHerdrKeys == true) {
+                                { herdrRefresh++ }
+                            } else null,
                             hostActions = SettingsHostActions(savedHosts, currentHost, { selectHost(it, fromSettings = true) },
                                 ::manageHost, ::addHostFromSettings))
                     }
@@ -1084,6 +1159,13 @@ class MainActivity : ComponentActivity() {
             }
             dialog?.invoke()
         }
+    }
+
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        // A connected keyboard does not necessarily focus the IME view until the first tap.
+        if (route == Route.TERMINAL && selected != null && terminal.inputReady && resumed && !drawer && !agentPicker && !settings && dialog == null &&
+            !terminal.input.isFocused && terminal.input.interceptHerdr(event)) return true
+        return super.dispatchKeyEvent(event)
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
@@ -1108,6 +1190,7 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
     override fun onPause() {
+        choiceRevision++
         resumed = false
         syncViewing()
         gateway?.discardPaneChallenge()

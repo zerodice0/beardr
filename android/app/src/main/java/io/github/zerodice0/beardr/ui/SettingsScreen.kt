@@ -18,6 +18,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import io.github.zerodice0.beardr.HerdrKeys
 import io.github.zerodice0.beardr.connection.HostIdentity
 import io.github.zerodice0.beardr.connection.Pane
 import io.github.zerodice0.beardr.push.PushBlock
@@ -35,8 +36,10 @@ internal enum class KeyProfile(val title: String) {
     companion object { fun forPane(pane: Pane?) = entries.firstOrNull { it.name.equals(pane?.agent, true) } ?: SHELL }
 }
 
+internal const val HERDR_KEY = "herdr"
 internal const val DPAD_KEY = "dpad"
 internal data class KeyCap(val name: String, val value: String, val latch: Boolean = false, val action: Boolean = false) {
+    val isHerdr get() = value == HERDR_KEY && !latch && !action
     val isDpad get() = value == DPAD_KEY && !latch && !action
 }
 
@@ -67,7 +70,7 @@ private val arrows = listOf(KeyCap("←", "left"), KeyCap("↓", "down"), KeyCap
 private val common = modifiers.take(3).map { KeyCap(it, it.lowercase(), latch = true) }
 internal fun defaultKeys(profile: KeyProfile): List<KeyCap> {
     val start = listOf(KeyCap("Esc", "esc"), KeyCap("Tab", "tab"), KeyCap("^C", "ctrl+c"))
-    return when (profile) {
+    return listOf(KeyCap("herdr", HERDR_KEY)) + when (profile) {
         KeyProfile.PI -> listOf(start.first(), KeyCap("^C", "app.clear", action = true),
             KeyCap("줄바꿈", "tui.input.newLine", action = true)) + common + dpad
         KeyProfile.SHELL -> start + common + dpad + KeyCap("Enter", "enter")
@@ -77,6 +80,12 @@ internal fun defaultKeys(profile: KeyProfile): List<KeyCap> {
 
 internal class KeyPreferences(context: Context) : WorkbenchKeys {
     private val settings = context.getSharedPreferences("workbench", Context.MODE_PRIVATE)
+    var interceptHerdr by mutableStateOf(settings.getBoolean("interceptHerdr", false))
+        private set
+    fun intercept(enabled: Boolean) {
+        settings.edit().putBoolean("interceptHerdr", enabled).apply()
+        interceptHerdr = enabled
+    }
     override val bars = mutableStateMapOf<KeyProfile, List<KeyCap>>()
     override val corners = mutableStateMapOf<KeyProfile, Map<DpadCorner, String?>>()
     override var font by mutableIntStateOf(settings.getInt("font", 15).coerceIn(10, 26))
@@ -126,9 +135,9 @@ internal fun decodeKeyBar(raw: String, profile: KeyProfile): List<KeyCap> {
     return List(source.length()) { index -> source.getJSONObject(index).let { item ->
         KeyCap(item.getString("name"), item.getString("value"), item.optBoolean("latch"), item.optBoolean("action"))
     } }.also { entries ->
-        require(entries.count { it.isDpad } <= 1)
+        require(entries.count { it.isDpad } <= 1 && entries.count { it.isHerdr } <= 1)
         require(entries.all { key -> key.name.isNotBlank() && when {
-            key.isDpad -> true
+            key.isDpad || key.isHerdr -> true
             key.action -> profile == KeyProfile.PI && !key.latch && piActionName.matches(key.value)
             key.latch -> key.value in setOf("ctrl", "alt", "shift")
             else -> validChord(key.value)
@@ -145,6 +154,7 @@ private const val clearLabel = "Clear (전송 불가)"
 private val specialGroups = linkedMapOf(
     "기본 및 편집" to linkedMapOf("Esc" to "esc", "Tab" to "tab", "Enter" to "enter", "Backspace" to "backspace",
         "Delete" to "delete", "Insert" to "insert", "Space" to "space", "+" to "plus", clearLabel to "clear"),
+    "herdr" to linkedMapOf("herdr" to HERDR_KEY),
     "이동" to linkedMapOf(dpadLabel to DPAD_KEY, "↑ 위" to "up", "↓ 아래" to "down", "← 왼쪽" to "left", "→ 오른쪽" to "right",
         "Home" to "home", "End" to "end", "PgUp" to "pageup", "PgDn" to "pagedown"),
     "기능 키" to (1..12).associate { "F$it" to "f$it" },
@@ -152,8 +162,9 @@ private val specialGroups = linkedMapOf(
 private val specials = specialGroups.values.flatMap { it.entries }.associate { it.key to it.value }
 private val specialLabels = specials.entries.associate { it.value to it.key }
 private const val emptyCorner = "비움"
-private val dpadCornerKeys = specialLabels.keys - DPAD_KEY
+private val dpadCornerKeys = specialLabels.keys - DPAD_KEY - HERDR_KEY
 private val dpadCornerGroups = specialGroups.mapValues { (_, group) -> group.filterValues { it in dpadCornerKeys }.keys.toList() }
+    .filterValues { it.isNotEmpty() }
 internal fun loadDpadCorner(corner: DpadCorner, raw: String?): String? = when (raw) {
     "" -> null
     in dpadCornerKeys -> raw
@@ -167,7 +178,7 @@ internal fun validChord(value: String): Boolean {
     val base = parts.last()
     val prefixes = parts.dropLast(1)
     return prefixes.all { it in modifierTokens } && prefixes.distinct().size == prefixes.size &&
-        (base in specialLabels && base != "clear" && base != DPAD_KEY || base.matches(asciiKey) && base == base.lowercase())
+        (base in specialLabels && base != "clear" && base != DPAD_KEY && base != HERDR_KEY || base.matches(asciiKey) && base == base.lowercase())
 }
 
 internal fun chordFromEditor(special: String, letter: String, mods: Set<String>): String {
@@ -176,7 +187,7 @@ internal fun chordFromEditor(special: String, letter: String, mods: Set<String>)
         "+" -> "plus"
         else -> letter.lowercase()
     }
-    if (base == DPAD_KEY) return base
+    if (base == DPAD_KEY || base == HERDR_KEY) return base
     val effective = if (special.isEmpty() && letter.singleOrNull() in 'A'..'Z') mods + "Shift" else mods
     return (modifiers.filter { it in effective }.map(String::lowercase) + base).joinToString("+")
 }
@@ -210,7 +221,9 @@ internal fun SettingsScreen(keys: KeyPreferences, pane: Pane?, available: Boolea
     notice: @Composable () -> Unit, inlineImages: Boolean, graphicsMessage: String, changeImages: (Boolean) -> Unit,
     bindings: PiBindings, bindingPath: String, reloadBindings: ((String) -> Unit)?, pushAvailable: Boolean,
     pushPermitted: Boolean, pushStatus: Map<String, PushStatus>, pushHosts: List<HostIdentity>, pushBusy: Boolean,
-    changePush: (HostIdentity, Boolean) -> Unit, privacyPolicy: (() -> Unit)?, hostActions: SettingsHostActions? = null) {
+    changePush: (HostIdentity, Boolean) -> Unit, privacyPolicy: (() -> Unit)?, hostActions: SettingsHostActions? = null,
+    herdrKeys: HerdrKeys? = null, herdrAvailable: Boolean = false, readingHerdr: Boolean = false,
+    reloadHerdr: (() -> Unit)? = null) {
     var imageDetails by remember { mutableStateOf(false) }
     var profile by remember(pane?.host, pane?.terminal) { mutableStateOf(KeyProfile.forPane(pane)) }
     var editingProfile by remember { mutableStateOf<KeyProfile?>(null) }
@@ -220,6 +233,34 @@ internal fun SettingsScreen(keys: KeyPreferences, pane: Pane?, available: Boolea
             Section("호스트") { SettingsHostRows(hostActions) }
             Seam()
         }
+        Section("herdr 단축키") {
+            CheckLine("물리 키보드에서 herdr 단축키 사용", keys.interceptHerdr, keys::intercept)
+            val prefix = herdrKeys?.prefix?.chord
+            val caption = prefix?.let(::chordCaption)
+            Copy(when {
+                !herdrAvailable -> "이 연결에서는 herdr 명령을 사용할 수 없습니다. 게이트웨이 버전을 확인하세요."
+                readingHerdr -> "호스트의 키 설정을 읽고 있습니다."
+                herdrKeys == null -> "호스트의 키 설정을 확인할 수 없습니다. 키 바에서 herdr 버튼을 눌러 명령을 선택하세요."
+                caption == null -> "호스트에서 지정한 단축키를 터미널보다 먼저 처리합니다."
+                else -> "접두키 $caption 다음에 명령을 누르세요. $caption 자체를 보내려면 두 번 누르세요."
+            }, color = Ink.dim, size = 12)
+            if (herdrKeys != null) {
+                val source = if (herdrKeys.source == "config") "호스트 설정 파일" else "herdr 기본값"
+                val shortcuts = herdrKeys.commands.groupBy { it.action }.map { (action, group) ->
+                    action.label + ": " + group.joinToString(" / ") {
+                        (if (it.prefixed) "접두키 → " else "") + chordCaption(it.chord.chord)
+                    }
+                }
+                Copy((listOf(source) + shortcuts).joinToString("\n"), color = Ink.dim, size = 12)
+            }
+            if (reloadHerdr != null && !readingHerdr) Action("herdr 키 설정 다시 읽기", onClick = reloadHerdr)
+            if (prefix != null && KeyProfile.forPane(pane) == KeyProfile.PI &&
+                bindings.conflicts(prefix, pane?.hostPlatform.orEmpty())) {
+                Copy("이 설정을 켜면 $caption 키가 pi 단축키와 겹칩니다. pi로 보내려면 두 번 누르세요.",
+                    color = Ink.amber, size = 12)
+            }
+        }
+        Seam()
         Section("키 바 단축키") {
             Copy("프로필", color = Ink.dim)
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -331,11 +372,11 @@ internal fun EditKeys(keys: KeyPreferences, profile: KeyProfile, bindingPath: St
     var mods by remember { mutableStateOf(emptySet<String>()) }
     val entries = keys.bars[profile].orEmpty()
     val chord = chordFromEditor(selected, letter, mods)
-    val addingDpad = chord == DPAD_KEY
-    val duplicateDpad = addingDpad && entries.any { it.isDpad }
-    val valid = if (addingDpad) !duplicateDpad else validChord(chord)
+    val specialButton = chord == DPAD_KEY || chord == HERDR_KEY
+    val duplicateButton = specialButton && entries.any { it.value == chord && (it.isHerdr || it.isDpad) }
+    val valid = if (specialButton) !duplicateButton else validChord(chord)
     val hasKey = selected.isNotEmpty() || letter.isNotEmpty()
-    val caption = if (addingDpad) DPAD_SYMBOL else if (hasKey) chordCaption(chord) else "키를 선택하세요"
+    val caption = if (chord == HERDR_KEY) "herdr" else if (specialButton) DPAD_SYMBOL else if (hasKey) chordCaption(chord) else "키를 선택하세요"
     Modal(close, width = 560, gutter = 8, padding = 12) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Copy("${profile.title} 키 바 편집", Modifier.weight(1f), size = 14, weight = Strong)
@@ -373,7 +414,7 @@ internal fun EditKeys(keys: KeyPreferences, profile: KeyProfile, bindingPath: St
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                         modifiers.forEach { mod ->
                             val on = mod in mods
-                            Tap(Modifier.weight(if (mod == "Super") 4f else 3f), enabled = !addingDpad,
+                            Tap(Modifier.weight(if (mod == "Super") 4f else 3f), enabled = !specialButton,
                                 onClick = { mods = if (on) mods - mod else mods + mod }) {
                                 Box(Modifier.matchParentSize().background(if (on) Ink.keyPressed else Ink.key, RoundedCornerShape(6.dp))
                                     .border(1.dp, if (on) Ink.mint else Ink.edge, RoundedCornerShape(6.dp)))
@@ -386,17 +427,18 @@ internal fun EditKeys(keys: KeyPreferences, profile: KeyProfile, bindingPath: St
                             groups = specialGroups.mapValues { it.value.keys.toList() }) {
                             attempted = false
                             selected = it.takeIf(specials::containsKey).orEmpty(); if (selected.isNotEmpty()) letter = ""
-                            if (selected == dpadLabel) mods = emptySet()
+                            if (selected == dpadLabel || selected == HERDR_KEY) mods = emptySet()
                         }
                         Field("글자 한 개", letter, { letter = it.take(2); attempted = false; if (letter.isNotEmpty()) selected = "" },
                             Modifier.weight(1f), error = attempted && !valid && letter.isNotEmpty(), fill = Ink.bezel,
                             keyboard = KeyboardOptions(autoCorrectEnabled = false), placeholder = "예: t, 1, +")
                     }
                     Copy(when {
-                        duplicateDpad -> "십자키는 하나만 추가할 수 있습니다."
+                        duplicateButton && chord == HERDR_KEY -> "herdr 버튼은 하나만 추가할 수 있습니다."
+                        duplicateButton -> "십자키는 하나만 추가할 수 있습니다."
                         attempted && !valid -> "특수키를 고르거나 영문 글자·숫자·기호 한 개를 입력하세요."
                         else -> "특수키를 고르거나 글자·숫자·기호 한 개를 입력하세요."
-                    }, size = 12, color = if (duplicateDpad || attempted && !valid) Ink.amber else Ink.dim)
+                    }, size = 12, color = if (duplicateButton || attempted && !valid) Ink.amber else Ink.dim)
                 } else if (kind == latchKind) {
                     Select("수식키", latch, modifiers.take(3)) { latch = it }
                 } else {
@@ -424,7 +466,7 @@ internal fun EditKeys(keys: KeyPreferences, profile: KeyProfile, bindingPath: St
                             }
                         }
                     }
-                    Action("키 추가", primary = true, enabled = kind != chordKind || !duplicateDpad) {
+                    Action("키 추가", primary = true, enabled = kind != chordKind || !duplicateButton) {
                         val custom = name.trim()
                         val entry = when (kind) {
                             latchKind -> KeyCap(custom.ifEmpty { latch }, latch.lowercase(), latch = true)

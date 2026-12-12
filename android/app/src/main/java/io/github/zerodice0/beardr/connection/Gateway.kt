@@ -1,5 +1,8 @@
 package io.github.zerodice0.beardr.connection
 
+import io.github.zerodice0.beardr.HerdrAction
+import io.github.zerodice0.beardr.HerdrKeys
+import io.github.zerodice0.beardr.HerdrTarget
 import android.util.Log
 import java.util.Base64
 import kotlinx.coroutines.CancellationException
@@ -95,6 +98,8 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
     @Volatile private var capabilities: Set<String> = emptySet()
 
     internal fun supports(capability: String): Boolean = capability in capabilities
+    internal val supportsHerdrCommands get() = supports("herdr-commands")
+    internal val supportsHerdrKeys get() = supportsHerdrCommands && supports("herdr-keys")
     internal val supportsPaneClose get() = supports(PANE_CLOSE_CAPABILITY)
     internal val supportsClosePreview get() = supportsPaneClose && supports(PANE_CLOSE_PROGRAMS_CAPABILITY)
     private val http = client()
@@ -272,6 +277,48 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
     internal suspend fun closePane(pane: Pane) = closeTarget(pane, null)
 
     internal suspend fun closeTab(pane: Pane, terminalIds: List<String>) = closeTarget(pane, terminalIds)
+
+    private suspend fun expectHerdrResponse(response: Response) {
+        try {
+            expectResponse(response, Stage.HERDR)
+        } catch (failure: GatewayFailure) {
+            if (response.code == 404 && failure.code == "gateway_http_error") {
+                // The gateway may have been rolled back. Only re-read capabilities, never repeat a command.
+                refreshCapabilities()
+                if (!supportsHerdrCommands) throw versionFailure()
+            }
+            throw failure
+        }
+    }
+
+    internal suspend fun readHerdrKeys(hostId: String): HerdrKeys? = withContext(Dispatchers.IO) {
+        if (!supportsHerdrKeys) return@withContext null
+        val url = base.resolve(AppSignature.HERDR_KEYS)!!.newBuilder().addQueryParameter("hostId", hostId).build()
+        send(http, Request.Builder().url(url).authenticated()).use { response ->
+            expectHerdrResponse(response)
+            HerdrKeys.parse(JSONObject(body(response, 256 * 1024)))
+        }
+    }
+
+    internal suspend fun herdrCommand(pane: Pane, action: HerdrAction): HerdrTarget = withContext(Dispatchers.IO) {
+        if (!supportsHerdrCommands) throw versionFailure()
+        val bytes = action.request(pane).toString().encodeUtf8()
+        if (bytes.size > 4096) throw GatewayFailure("invalid_command", "명령의 대상 정보가 너무 깁니다.")
+        val request = builder(AppSignature.HERDR_COMMAND).post(SignedRequestBody(bytes, AppSignature.JSON))
+            .tag(AppPayload::class.java, AppPayload(bytes, AppSignature.JSON)).authenticated()
+        send(http, request).use { response ->
+            expectHerdrResponse(response)
+            val result = JSONObject(body(response, 64 * 1024))
+            val target = result.optJSONObject("pane") ?: throw when (val reason = result.optString("reason")) {
+                "single_tab" -> GatewayFailure(reason, "이 워크스페이스에는 탭이 하나뿐입니다.")
+                "tab_edge" -> GatewayFailure(reason, "더 이동할 탭이 없습니다.")
+                "no_neighbor" -> GatewayFailure(reason, "그 방향에 pane이 없습니다.")
+                else -> versionFailure()
+            }
+            HerdrTarget(target.getString("paneId"), target.getString("terminalId"),
+                target.getString("workspaceId"), target.getString("tabId"))
+        }
+    }
 
     private fun closeRequest(path: String, pane: Pane, terminalIds: List<String>?): Request {
         val target = if (terminalIds == null) json("kind" to "pane", "hostId" to pane.host,
@@ -976,6 +1023,10 @@ private fun responseFailure(response: Response, stage: Stage): GatewayFailure {
         "app_auth_unavailable" -> failure(code, AUTH_UNAVAILABLE)
         "push_relay_unavailable" -> failure(code, "게이트웨이에 푸시 중계가 설정되지 않았습니다.")
         "push_registration_unavailable" -> failure(code, "게이트웨이가 알림 등록을 처리할 수 없습니다.")
+        "command_target_not_found", "command_target_changed" -> failure(code, "대상이 바뀌었습니다. 목록에서 pane을 다시 확인하세요.")
+        "command_snapshot_failed" -> failure(code, "목록을 읽지 못해 herdr 명령을 보내지 않았습니다.")
+        "invalid_command" -> failure(code, "명령이 올바르지 않습니다. 앱과 게이트웨이 버전을 확인하세요.")
+        "herdr_command_failed" -> failure(code, "명령 결과를 확인하지 못했습니다. 목록을 먼저 확인하세요.")
         "close_target_not_found", "close_target_changed" -> failure(code, "닫을 대상이 바뀌었습니다. 목록에서 대상을 다시 확인하세요.")
         "close_requires_herdr" -> failure(code, "이 대상은 다른 워크트리에도 영향을 줄 수 있습니다. PC의 herdr에서 직접 확인하세요.")
         "close_confirmation_required" -> failure(code, "herdr에서 별도로 확인해야 합니다. PC의 herdr에서 대상을 직접 확인하세요.")

@@ -1,5 +1,6 @@
 package io.github.zerodice0.beardr.ui
 
+import io.github.zerodice0.beardr.HerdrAction
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
@@ -103,10 +104,10 @@ private fun closePrograms(target: CloseTarget, preview: ClosePreview?): Map<Stri
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun PaneCloseSheet(pane: CloseTarget, tab: CloseTarget?, preview: ClosePreview?, dismiss: () -> Unit,
-    confirm: (CloseTarget) -> Unit) {
+    closingAllowed: Boolean = true, command: ((HerdrAction) -> Unit)? = null, confirm: (CloseTarget) -> Unit) {
     val program = pane.pane.programName(closePrograms(pane, preview))
     val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val title = "pane 닫기 메뉴"
+    val title = if (command == null) "pane 닫기 메뉴" else "pane 메뉴"
     ModalBottomSheet(onDismissRequest = dismiss, sheetState = state, containerColor = Ink.lift, scrimColor = Ink.curtain,
         tonalElevation = 0.dp, shape = RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp),
         dragHandle = {
@@ -131,8 +132,16 @@ internal fun PaneCloseSheet(pane: CloseTarget, tab: CloseTarget?, preview: Close
             }
             Seam()
             Spacer(Modifier.height(6.dp))
-            CloseSheetAction("×", pane.kind.action, "$program 종료") { confirm(pane) }
-            if (tab != null) CloseSheetAction("▤", tab.kind.action, "${tab.name} · pane ${tab.members.size}개") { confirm(tab) }
+            if (command != null) {
+                CloseSheetAction("＋", "새 탭", "같은 워크스페이스") { command(HerdrAction.NEW_TAB) }
+                CloseSheetAction("→", "오른쪽 분할", "현재 탭") { command(HerdrAction.SPLIT_RIGHT) }
+                CloseSheetAction("↓", "아래로 분할", "현재 탭") { command(HerdrAction.SPLIT_DOWN) }
+                Seam()
+            }
+            if (closingAllowed) {
+                CloseSheetAction("×", pane.kind.action, "$program 종료") { confirm(pane) }
+                if (tab != null) CloseSheetAction("▤", tab.kind.action, "${tab.name} · pane ${tab.members.size}개") { confirm(tab) }
+            }
             Spacer(Modifier.height(6.dp))
             Action("취소", Modifier.fillMaxWidth(), onClick = dismiss)
         }

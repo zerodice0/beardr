@@ -46,6 +46,7 @@ use crate::{
 
 mod app_dispatch;
 mod close;
+mod command;
 mod graphics_ws;
 mod static_encoding;
 use app_dispatch::GatewayAccess;
@@ -71,6 +72,7 @@ pub struct App {
     pub sharing: Arc<Sharing>,
     pub home: PathBuf,
     pub pi_dir: PathBuf,
+    pub herdr_config: crate::herdr_keys::Location,
     pub dist: PathBuf,
     pub state_dir: PathBuf,
     pub image_uploads: image::Uploads,
@@ -641,6 +643,8 @@ pub fn router(app: Shared) -> Router {
         .route("/api/panes", get(panes))
         .route("/api/close", post(close::handle))
         .route("/api/close/preview", post(close::handle))
+        .route("/api/herdr/command", post(command::handle))
+        .route("/api/herdr/keys", get(command::keys))
         .route("/api/hosts", get(hosts))
         .route("/api/machines", get(machine_list))
         .route("/api/machines/refresh", post(machine_refresh))
@@ -834,6 +838,8 @@ const CAPABILITIES: &[&str] = &[
     "video-attach",
     "pane-close",
     "pane-close-programs",
+    "herdr-commands",
+    "herdr-keys",
     crate::graphics::ZLIB_CAPABILITY,
     graphics_ws::WINDOW_CAPABILITY,
     INPUT_PIPELINE,
