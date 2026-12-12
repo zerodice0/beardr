@@ -40,6 +40,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import okhttp3.Dns
 import okhttp3.OkHttpClient
@@ -1803,6 +1804,119 @@ class GatewayTest {
             graphics.detach()
             scope.coroutineContext[Job]?.cancel()
             dispatcher.scheduler.runCurrent()
+        }
+    }
+
+    private fun pngGraphicsPacket(): okio.ByteString {
+        val png = ByteBuffer.allocate(33).putLong(0x89504e470d0a1a0auL.toLong()).putInt(13).putInt(0x49484452)
+            .putInt(4).putInt(3).array()
+        val metadata = """{"cols":2,"rows":3,"cellWidth":12,"cellHeight":20,"visible":true,"more":false,
+            "placements":[{"id":"a","col":0,"row":0,"cols":1,"rows":1,"sourceX":0,"sourceY":0,"sourceWidth":4,
+            "sourceHeight":3,"offsetX":0,"offsetY":0,"z":0}],
+            "assets":[{"id":"a","format":2,"width":4,"height":3,"byteLength":33}],"retained":[],"omitted":[]}""".toByteArray()
+        return ByteBuffer.allocate(4 + metadata.size + png.size).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(metadata.size).put(metadata).put(png).array().toByteString()
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun aDecodedFrameIsReleasedWhenTheScopeIsCancelledBeforeItsConsumerStarts() = Fixture.run {
+        nextSession("""["graphics-window"]""")
+        gateway.refreshCapabilities()
+        val sockets = Channel<WebSocket>(1)
+        server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                if (JSONObject(text).getString("type") == "graphics-attach") sockets.trySend(webSocket)
+            }
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
+        }))
+        val recycled = java.util.concurrent.atomic.AtomicInteger()
+        val decoded = java.util.concurrent.CountDownLatch(1)
+        val decoder = object : PngDecoder {
+            override fun decode(bytes: ByteArray, asset: GraphicsAsset) = object : DecodedImage {
+                override fun upload() = Unit
+                override fun recycle() { recycled.incrementAndGet() }
+            }.also { decoded.countDown() }
+        }
+        val dispatcher = StandardTestDispatcher()
+        val scope = CoroutineScope(dispatcher + Job())
+        val graphics = GraphicsConnection(scope, {}, { _, _, _ -> error("Dispatcher was not resumed") }, {},
+            decoder = { decoder })
+        try {
+            graphics.select(gateway, Pane("local", "terminal", "test", "pane"))
+            graphics.resize(GraphicsGeometry(80, 24, 10, 17))
+            graphics.attached()
+            val socket = withTimeout(3000) {
+                var ready: WebSocket?
+                do {
+                    dispatcher.scheduler.runCurrent()
+                    ready = sockets.tryReceive().getOrNull()
+                    if (ready == null) delay(10)
+                } while (ready == null)
+                ready
+            }
+            assertTrue(socket.send(pngGraphicsPacket()))
+            assertTrue(decoded.await(3, SECONDS))
+            // The consumer is queued on the dispatcher but has not started: cancel the scope first.
+            scope.coroutineContext[Job]?.cancel()
+            dispatcher.scheduler.runCurrent()
+            assertEquals(1, recycled.get())
+        } finally {
+            graphics.detach()
+            dispatcher.scheduler.runCurrent()
+        }
+    }
+
+    @Test fun aFrameParsedWhileTheConsumerIsCancelledIsReleased() = Fixture.run {
+        nextSession("""["graphics-window"]""")
+        gateway.refreshCapabilities()
+        server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                if (JSONObject(text).getString("type") == "graphics-attach") {
+                    webSocket.send(pngGraphicsPacket())
+                    webSocket.send(pngGraphicsPacket())
+                }
+            }
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
+        }))
+        val recycled = java.util.concurrent.atomic.AtomicInteger()
+        val decoder = object : PngDecoder {
+            override fun decode(bytes: ByteArray, asset: GraphicsAsset) = object : DecodedImage {
+                override fun upload() = Unit
+                override fun recycle() { recycled.incrementAndGet() }
+            }
+        }
+        val parsing = java.util.concurrent.CountDownLatch(1)
+        val proceed = java.util.concurrent.CountDownLatch(1)
+        val calls = java.util.concurrent.atomic.AtomicInteger()
+        val renders = Channel<(GraphicsResult?) -> Unit>(Channel.UNLIMITED)
+        withTimeout(10000) {
+            coroutineScope {
+                val graphics = GraphicsConnection(this, {}, { _, _, done -> renders.trySend(done) }, {},
+                    parse = { bytes, zlib ->
+                        // The second parse runs on the consumer's worker and is held until the consumer is cancelled.
+                        if (calls.incrementAndGet() == 2) { parsing.countDown(); proceed.await(5, SECONDS) }
+                        GraphicsFrame.parse(bytes.toByteArray(), zlib, decoder)
+                    })
+                try {
+                    graphics.select(gateway, Pane("local", "terminal", "test", "pane"))
+                    graphics.resize(GraphicsGeometry(80, 24, 10, 17))
+                    graphics.attached()
+                    val finishFirst = renders.receive()
+                    finishFirst(GraphicsResult(emptySet(), false, setOf("a")))
+                    withContext(Dispatchers.IO) { assertTrue(parsing.await(5, SECONDS)) }
+                    graphics.detach()
+                    proceed.countDown()
+                    withContext(Dispatchers.IO) {
+                        val end = System.nanoTime() + 5_000_000_000L
+                        // The first frame went to the renderer (never applied here); only the second is ours to free.
+                        while (recycled.get() < 1 && System.nanoTime() < end) Thread.sleep(10)
+                    }
+                    assertEquals(1, recycled.get())
+                } finally {
+                    proceed.countDown()
+                    graphics.detach()
+                }
+            }
         }
     }
 

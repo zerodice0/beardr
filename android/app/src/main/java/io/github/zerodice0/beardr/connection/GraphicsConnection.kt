@@ -1,6 +1,5 @@
 package io.github.zerodice0.beardr.connection
 
-import io.github.zerodice0.beardr.AndroidPngDecoder
 import io.github.zerodice0.beardr.GraphicsResult
 import kotlinx.coroutines.CancellationException
 import kotlin.coroutines.resume
@@ -28,8 +27,17 @@ internal const val GRAPHICS_WINDOW_CAPABILITY = "graphics-window"
 /** Shares the terminal's lifecycle, not its socket or flow control. State is owned by Main. */
 internal class GraphicsConnection(private val scope: CoroutineScope, private val clear: (Long) -> Unit,
     private val render: (Long, GraphicsFrame, (GraphicsResult?) -> Unit) -> Unit, private val status: (String) -> Unit,
-    private val parse: (ByteString, Boolean) -> GraphicsFrame = { bytes, zlib -> GraphicsFrame.parse(bytes.toByteArray(), zlib, AndroidPngDecoder) },
-    private val onPacketQueued: (() -> Unit)? = null) {
+    private val parse: ((ByteString, Boolean) -> GraphicsFrame)? = null,
+    private val onPacketQueued: (() -> Unit)? = null,
+    private val decoder: () -> PngDecoder? = { null }) {
+    private fun parseFrame(bytes: ByteString, zlib: Boolean): GraphicsFrame =
+        parse?.invoke(bytes, zlib) ?: GraphicsFrame.parse(bytes.toByteArray(), zlib, decoder())
+    /** Owns a parsed frame until exactly one party takes it, so no path can drop it unreleased. */
+    private class Handoff(frame: Result<GraphicsFrame>?) {
+        private val slot = java.util.concurrent.atomic.AtomicReference(frame)
+        fun take(): Result<GraphicsFrame>? = slot.getAndSet(null)
+        fun discard() { take()?.getOrNull()?.release() }
+    }
     private data class Target(val gateway: Gateway, val pane: Pane, val viewer: String = UUID.randomUUID().toString())
     private var target: Target? = null
     private var epoch = 0L
@@ -177,16 +185,16 @@ internal class GraphicsConnection(private val scope: CoroutineScope, private val
                                 // Decode an idle inbox on the OkHttp reader. If an old socket
                                 // is still decoding, wait off Main instead of blocking this one.
                                 val decoded = if (decodeLock.tryLock()) {
-                                    try { runCatching { parse(head, zlib) } } finally { decodeLock.unlock() }
+                                    try { runCatching { parseFrame(head, zlib) } } finally { decodeLock.unlock() }
                                 } else null
+                                val handoff = Handoff(decoded)
+                                // A scope cancelled before the coroutine starts never runs its body, so the
+                                // completion handler is the one place that always sees the frame left over.
                                 scope.launch {
-                                    if (ticket != epoch || socket !== webSocket) {
-                                        decoded?.getOrNull()?.release()
-                                        return@launch
-                                    }
+                                    if (ticket != epoch || socket !== webSocket) return@launch
                                     consuming = coroutineContext[Job]
-                                    consume(webSocket, ticket, incoming, zlib, head, decoded)
-                                }
+                                    consume(webSocket, ticket, incoming, zlib, head, handoff.take())
+                                }.invokeOnCompletion { handoff.discard() }
                             }
                             GraphicsInbox.Offer.OVERFLOW -> {
                                 incoming.close()
@@ -218,40 +226,55 @@ internal class GraphicsConnection(private val scope: CoroutineScope, private val
         first: ByteString, decoded: Result<GraphicsFrame>?) {
         var head: ByteString? = first
         var ready = decoded
-        while (ticket == epoch && socket === webSocket) {
-            val bytes = head ?: incoming.next() ?: return
-            head = null
-            // Only the active packet can allocate a decoded frame. Serialize this
-            // with the socket reader, even across a canceled connection.
-            val frame = (ready ?: decodeLock.withLock {
-                withContext(Dispatchers.Default) { runCatching { parse(bytes, zlib) } }
-            }).getOrNull()
-            ready = null
-            if (frame == null) { reopen(); return }
-            if (ticket != epoch || socket !== webSocket) { frame.release(); return }
-            val live = frame.placements.mapTo(frame.retained.toMutableSet()) { it.id }
-            retried.retainAll(live)
-            // TerminalSurface has a single pending slot. Don't submit another
-            // scene until the GL thread has applied this one.
-            val result = suspendCancellableCoroutine<GraphicsResult?> { done ->
-                render(ticket, frame) { done.resume(it) }
+        try {
+            while (ticket == epoch && socket === webSocket) {
+                val bytes = head ?: incoming.next() ?: return
+                head = null
+                // Only the active packet can allocate a decoded frame. Serialize this
+                // with the socket reader, even across a canceled connection.
+                var produced: GraphicsFrame? = null
+                val frame = try {
+                    (ready ?: decodeLock.withLock {
+                        withContext(Dispatchers.Default) {
+                            // withContext drops its value when the caller is cancelled meanwhile, so
+                            // remember the frame to release it in that case.
+                            runCatching { parseFrame(bytes, zlib) }.also { produced = it.getOrNull() }
+                        }
+                    }).getOrNull()
+                } catch (cancelled: Throwable) {
+                    produced?.release()
+                    throw cancelled
+                }
+                ready = null
+                if (frame == null) { reopen(); return }
+                if (ticket != epoch || socket !== webSocket) { frame.release(); return }
+                val live = frame.placements.mapTo(frame.retained.toMutableSet()) { it.id }
+                retried.retainAll(live)
+                // TerminalSurface has a single pending slot. Don't submit another
+                // scene until the GL thread has applied this one.
+                val result = suspendCancellableCoroutine<GraphicsResult?> { done ->
+                    render(ticket, frame) { done.resume(it) }
+                }
+                if (ticket != epoch || socket !== webSocket) return
+                if (result == null) { reopen(); return }
+                retried.removeAll(result.loaded)
+                if (retried.addAll(result.retry)) { reopen(); return }
+                backoff = 250L
+                val requested = sent
+                status(when {
+                    !frame.visible -> "선택한 pane이 herdr에서 표시 중인 탭에 없어 이미지가 보이지 않습니다. 필요하면 herdr에서 해당 탭을 열어 주세요."
+                    result.missing -> "메모리 한도 또는 이미지 형식 때문에 일부 이미지를 표시할 수 없습니다."
+                    requested != null && (frame.scene.cols < requested.cols || frame.scene.rows < requested.rows) ->
+                        "herdr의 pane 표시 영역을 벗어난 이미지는 잘릴 수 있습니다."
+                    else -> ""
+                })
+                // Give the inbox credit before exposing it to the sender.
+                if (!incoming.consumed()) return
+                if (!webSocket.send("""{"type":"graphics-ack"}""")) { reopen(); return }
             }
-            if (ticket != epoch || socket !== webSocket) return
-            if (result == null) { reopen(); return }
-            retried.removeAll(result.loaded)
-            if (retried.addAll(result.retry)) { reopen(); return }
-            backoff = 250L
-            val requested = sent
-            status(when {
-                !frame.visible -> "선택한 pane이 herdr에서 표시 중인 탭에 없어 이미지가 보이지 않습니다. 필요하면 herdr에서 해당 탭을 열어 주세요."
-                result.missing -> "메모리 한도 또는 이미지 형식 때문에 일부 이미지를 표시할 수 없습니다."
-                requested != null && (frame.scene.cols < requested.cols || frame.scene.rows < requested.rows) ->
-                    "herdr의 pane 표시 영역을 벗어난 이미지는 잘릴 수 있습니다."
-                else -> ""
-            })
-            // Give the inbox credit before exposing it to the sender.
-            if (!incoming.consumed()) return
-            if (!webSocket.send("""{"type":"graphics-ack"}""")) { reopen(); return }
+        } finally {
+            // A pre-parsed frame never reached the loop (cancelled or superseded first).
+            ready?.getOrNull()?.release()
         }
     }
 }

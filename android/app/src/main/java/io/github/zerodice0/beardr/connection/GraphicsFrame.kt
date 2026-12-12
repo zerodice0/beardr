@@ -36,8 +36,26 @@ internal interface DecodedImage {
     fun recycle()
 }
 
-/** Decodes a PNG asset to pixels, or returns null when the image cannot be shown. */
-internal fun interface PngDecoder {
+/** What the GL thread holds: asset id to RGBA cost, plus ids it refused. A snapshot, never mutated. */
+internal class GraphicsCacheView(val costs: Map<String, Int>, val rejected: Set<String>) {
+    companion object { val EMPTY = GraphicsCacheView(emptyMap(), emptySet()) }
+}
+
+/** Upper bound for bitmaps a frame may hold before the GL thread asks for them. */
+internal const val PREDECODE_BYTES = 8 * 1024 * 1024
+
+internal interface PngDecoder {
+    /** False while nothing will draw (backgrounded): the GL thread then decodes lazily on upload. */
+    fun enabled(): Boolean = true
+
+    /** The GL thread's cache as last applied, used to skip images it will not upload. */
+    fun cache(): GraphicsCacheView = GraphicsCacheView.EMPTY
+
+    /**
+     * Decodes a PNG asset, or returns null when the image can never be shown. Running out of
+     * memory is not a verdict on the image: it propagates so the caller can leave the asset for
+     * the GL thread's one-at-a-time decode.
+     */
     fun decode(bytes: ByteArray, asset: GraphicsAsset): DecodedImage?
 }
 
@@ -48,7 +66,11 @@ internal data class GraphicsPlacement(val id: String, val col: Int, val row: Int
 internal data class GraphicsFrame(val scene: GraphicsGeometry, val visible: Boolean, val more: Boolean,
     val assets: List<GraphicsAsset>, val placements: List<GraphicsPlacement>, val retained: Set<String>,
     val omitted: Set<String>, private val bytes: ByteArray, private val inflated: Map<String, ByteArray>,
-    private val decoded: MutableMap<String, DecodedImage> = hashMapOf()) {
+    private val decoded: MutableMap<String, DecodedImage> = hashMapOf(),
+    private val rejectedPng: Set<String> = emptySet()) {
+    /** True when the parse-time decode found the image unusable, so the GL thread must not retry. */
+    fun pngRejected(asset: GraphicsAsset): Boolean = asset.id in rejectedPng
+
     fun assetBytes(asset: GraphicsAsset): ByteArray = inflated[asset.id] ?: bytes
 
     /** Hands over the image decoded while parsing; the caller must recycle it. */
@@ -119,22 +141,40 @@ internal data class GraphicsFrame(val scene: GraphicsGeometry, val visible: Bool
                     put(asset.id, inflate(bytes, start, length, asset.length))
                 }
             }
-            // Decode here, off the GL thread, so the render thread only uploads. Assets with no
-            // placement are never uploaded, and their bitmaps would only wait for memory.
+            // Decode here, off the GL thread, only what the GL thread is about to upload and
+            // only up to PREDECODE_BYTES. Anything else is decoded at upload, one bitmap at a time.
             val images = hashMapOf<String, DecodedImage>()
+            val rejected = hashSetOf<String>()
             try {
-                if (png != null) {
-                    val shown = placements.mapTo(hashSetOf()) { it.id }
-                    for (asset in assets) {
-                        if (asset.format != 2 || asset.id !in shown || !asset.hasPngHeader(bytes)) continue
-                        png.decode(bytes, asset)?.let { images[asset.id] = it }
-                    }
-                }
+                if (png != null && png.enabled()) predecode(png, bytes, assets, placements, images, rejected)
             } catch (failure: Throwable) {
                 images.values.forEach { it.recycle() }
                 throw failure
             }
-            return GraphicsFrame(grid, visible, more, assets, placements, retained, omitted, bytes, inflated, images)
+            return GraphicsFrame(grid, visible, more, assets, placements, retained, omitted, bytes, inflated, images,
+                rejected)
+        }
+
+        /** Mirrors the GL thread's admission order so unused or over-budget PNGs are never decoded. */
+        private fun predecode(png: PngDecoder, bytes: ByteArray, assets: List<GraphicsAsset>,
+            placements: List<GraphicsPlacement>, images: MutableMap<String, DecodedImage>, rejected: MutableSet<String>) {
+            val view = png.cache()
+            val shown = placements.mapTo(hashSetOf()) { it.id }
+            // Visible textures stay; everything else can be evicted to make room.
+            var held = 0L
+            var count = 0
+            for ((id, cost) in view.costs) if (id in shown) { held += cost; count++ }
+            var spent = 0L
+            for (asset in assets) {
+                if (asset.id !in shown || asset.id in view.costs || asset.id in view.rejected) continue
+                if (held + asset.cost > GRAPHICS_CACHE_BYTES || count >= GRAPHICS_CACHE_ASSETS) continue
+                held += asset.cost
+                count++
+                if (asset.format != 2 || asset.id in images || !asset.hasPngHeader(bytes)) continue
+                if (spent > 0 && spent + asset.cost > PREDECODE_BYTES) continue
+                val image = try { png.decode(bytes, asset) } catch (_: OutOfMemoryError) { return }
+                if (image == null) rejected.add(asset.id) else { images[asset.id] = image; spent += asset.cost }
+            }
         }
 
         private fun inflate(bytes: ByteArray, offset: Int, size: Int, length: Int): ByteArray {

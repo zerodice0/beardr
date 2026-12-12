@@ -24,6 +24,8 @@ internal class TerminalConnection(private val listener: Listener) {
         fun clearGraphics(epoch: Long)
         fun renderGraphics(epoch: Long, frame: GraphicsFrame, consumed: (GraphicsResult?) -> Unit)
         fun graphicsStatus(message: String)
+        /** Decoder that runs ahead of the renderer, or null when there is none (no surface yet). */
+        fun pngDecoder(): PngDecoder? = null
     }
 
     private data class Target(val gateway: Gateway, val pane: Pane, val viewed: () -> Unit,
@@ -32,7 +34,8 @@ internal class TerminalConnection(private val listener: Listener) {
         val ticket: PaneChallenge? = null)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val graphics = GraphicsConnection(scope, listener::clearGraphics, listener::renderGraphics, listener::graphicsStatus)
+    private val graphics = GraphicsConnection(scope, listener::clearGraphics, listener::renderGraphics, listener::graphicsStatus,
+        decoder = listener::pngDecoder)
     private var target: Target? = null
     // Keep the open intent pending while the surface is not ready.
     private var requestedOpen: OpenRequest? = null

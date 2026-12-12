@@ -6,6 +6,8 @@ import org.junit.Assert.*
 import org.junit.Test
 
 /** PNG pixels are decoded while the packet is parsed, so the GL thread only uploads. */
+private const val MIB = 1024 * 1024
+
 class GraphicsDecodeTest {
     private class FakeImage : DecodedImage {
         var uploads = 0
@@ -14,7 +16,10 @@ class GraphicsDecodeTest {
         override fun recycle() { recycles++ }
     }
 
-    private class FakeDecoder(private val produce: (GraphicsAsset) -> FakeImage? = { FakeImage() }) : PngDecoder {
+    private class FakeDecoder(private val view: GraphicsCacheView = GraphicsCacheView.EMPTY,
+        private val on: Boolean = true, private val produce: (GraphicsAsset) -> FakeImage? = { FakeImage() }) : PngDecoder {
+        override fun enabled() = on
+        override fun cache() = view
         val requested = mutableListOf<GraphicsAsset>()
         val images = mutableListOf<FakeImage>()
         val threads = mutableSetOf<Thread>()
@@ -72,8 +77,71 @@ class GraphicsDecodeTest {
 
     @Test fun anImageTheDecoderRejectsStaysAbsent() {
         val frame = GraphicsFrame.parse(packet(listOf(png("a")), pngHeader(4, 3), listOf("a")),
-            png = FakeDecoder { null })
+            png = FakeDecoder(produce = { null }))
         assertNull(frame.takeDecoded(frame.assets.single()))
+        // The verdict is remembered so the GL thread does not decode the same bytes again.
+        assertTrue(frame.pngRejected(frame.assets.single()))
+    }
+
+    private fun bigPng(id: String, side: Int) = """{"id":"$id","format":2,"width":$side,"height":$side,"byteLength":33}"""
+    private fun ids(vararg sides: Pair<String, Int>) = sides.map { bigPng(it.first, it.second) }
+    private fun payloadFor(vararg sides: Int) = sides.fold(ByteArray(0)) { all, side -> all + pngHeader(side, side) }
+
+    @Test fun skipsImagesTheGlThreadAlreadyHoldsOrRefused() {
+        val view = GraphicsCacheView(mapOf("held" to 4 * 4 * 4), setOf("refused"))
+        val decoder = FakeDecoder(view)
+        val assets = ids("held" to 4, "refused" to 4, "fresh" to 4)
+        GraphicsFrame.parse(packet(assets, payloadFor(4, 4, 4), listOf("held", "refused", "fresh")), png = decoder)
+        assertEquals(listOf("fresh"), decoder.requested.map { it.id })
+    }
+
+    @Test fun doesNotDecodeWhatTheCacheBudgetWouldRefuse() {
+        // Three visible textures already hold 48 MiB; the non-visible one could be evicted, so it does not count.
+        val held = GraphicsCacheView(mapOf("v1" to 16 * MIB, "v2" to 16 * MIB, "v3" to 16 * MIB, "old" to 8 * MIB),
+            emptySet())
+        val decoder = FakeDecoder(held)
+        val assets = ids("fresh" to 1024, "big" to 2048, "small" to 512) // 4, 16 and 1 MiB
+        GraphicsFrame.parse(packet(assets, payloadFor(1024, 2048, 512), listOf("v1", "v2", "v3", "fresh", "big", "small")),
+            png = decoder)
+        assertEquals(listOf("fresh", "small"), decoder.requested.map { it.id })
+    }
+
+    @Test fun predecodedBitmapsAreCappedAndTheRestIsLeftForTheGlThread() {
+        val decoder = FakeDecoder()
+        val side = 1024 // 4 MiB each: two fit in the 8 MiB cap, the third does not
+        val frame = GraphicsFrame.parse(packet(ids("a" to side, "b" to side, "c" to side),
+            payloadFor(side, side, side), listOf("a", "b", "c")), png = decoder)
+        assertEquals(listOf("a", "b"), decoder.requested.map { it.id })
+        assertNull(frame.takeDecoded(frame.assets[2]))
+        assertFalse(frame.pngRejected(frame.assets[2]))
+        frame.release()
+        assertEquals(listOf(1, 1), decoder.images.map { it.recycles })
+    }
+
+    @Test fun aSingleImageLargerThanTheCapIsStillDecodedAlone() {
+        val decoder = FakeDecoder()
+        val frame = GraphicsFrame.parse(packet(ids("a" to 2048, "b" to 1024), payloadFor(2048, 1024), listOf("a", "b")),
+            png = decoder)
+        assertEquals(listOf("a"), decoder.requested.map { it.id })
+        assertNotNull(frame.takeDecoded(frame.assets[0]))
+    }
+
+    @Test fun nothingIsDecodedWhileTheDecoderIsDisabled() {
+        val decoder = FakeDecoder(on = false)
+        val frame = GraphicsFrame.parse(packet(listOf(png("a")), pngHeader(4, 3), listOf("a")), png = decoder)
+        assertTrue(decoder.requested.isEmpty())
+        assertNull(frame.takeDecoded(frame.assets.single()))
+    }
+
+    @Test fun outOfMemoryStopsPredecodingWithoutFailingTheFrame() {
+        var calls = 0
+        val decoder = FakeDecoder(produce = { if (++calls == 2) throw OutOfMemoryError() else FakeImage() })
+        val frame = GraphicsFrame.parse(packet(ids("a" to 4, "b" to 4, "c" to 4), payloadFor(4, 4, 4), listOf("a", "b", "c")),
+            png = decoder)
+        assertEquals(2, decoder.requested.size) // "c" is not even tried after the failure
+        assertNotNull(frame.takeDecoded(frame.assets[0]))
+        assertNull(frame.takeDecoded(frame.assets[1]))
+        assertFalse(frame.pngRejected(frame.assets[1])) // left for the GL thread, which retries on its own
     }
 
     @Test fun releaseRecyclesImagesNobodyTookExactlyOnce() {
@@ -90,7 +158,7 @@ class GraphicsDecodeTest {
 
     @Test fun aDecoderFailureFreesEarlierImagesAndPropagates() {
         var calls = 0
-        val decoder = FakeDecoder { if (++calls == 2) throw IllegalStateException("boom") else FakeImage() }
+        val decoder = FakeDecoder(produce = { if (++calls == 2) throw IllegalStateException("boom") else FakeImage() })
         val payload = pngHeader(4, 3) + pngHeader(4, 3)
         assertThrows(IllegalStateException::class.java) {
             GraphicsFrame.parse(packet(listOf(png("a"), png("b")), payload, listOf("a", "b")), png = decoder)

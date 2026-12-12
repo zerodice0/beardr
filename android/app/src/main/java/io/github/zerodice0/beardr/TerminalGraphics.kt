@@ -8,6 +8,7 @@ import io.github.zerodice0.beardr.connection.GRAPHICS_CACHE_ASSETS
 import io.github.zerodice0.beardr.connection.GRAPHICS_CACHE_BYTES
 import io.github.zerodice0.beardr.connection.DecodedImage
 import io.github.zerodice0.beardr.connection.GraphicsAsset
+import io.github.zerodice0.beardr.connection.GraphicsCacheView
 import io.github.zerodice0.beardr.connection.GraphicsFrame
 import io.github.zerodice0.beardr.connection.PngDecoder
 import java.nio.ByteBuffer
@@ -20,13 +21,13 @@ private class BitmapImage(private val bitmap: Bitmap) : DecodedImage {
     override fun recycle() = bitmap.recycle()
 }
 
-/** Runs on the thread that parses the packet, never on the GL thread. */
+/** Used by the parsing thread, and by the GL thread for anything left undecoded. */
 internal object AndroidPngDecoder : PngDecoder {
     override fun decode(bytes: ByteArray, asset: GraphicsAsset): DecodedImage? {
         val bitmap = try {
             BitmapFactory.decodeByteArray(bytes, asset.offset, asset.length,
                 BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888 })
-        } catch (_: RuntimeException) { null } catch (_: OutOfMemoryError) { null } ?: return null
+        } catch (_: RuntimeException) { null } ?: return null
         if (bitmap.width != asset.width || bitmap.height != asset.height || bitmap.config != Bitmap.Config.ARGB_8888) {
             bitmap.recycle()
             return null
@@ -45,14 +46,22 @@ internal class TerminalGraphics {
     private val rejected = hashSetOf<String>()
     private var bytes = 0
 
+    /** Readable from any thread; lets the parser skip images that are already uploaded or refused. */
+    @Volatile var view = GraphicsCacheView.EMPTY
+        private set
+    private fun publish() {
+        view = GraphicsCacheView(textures.mapValues { it.value.asset.cost }, rejected.toSet())
+    }
+
     fun clear(delete: Boolean = true) {
         NativeBridge.graphics(intArrayOf())
         if (delete) textures.values.forEach { it.delete() }
         textures.clear(); forgotten.clear(); rejected.clear(); bytes = 0
+        publish()
     }
 
     /** Always consumes [frame]: images decoded for it are recycled even when the apply fails. */
-    fun apply(frame: GraphicsFrame): GraphicsResult = try { applyFrame(frame) } finally { frame.release() }
+    fun apply(frame: GraphicsFrame): GraphicsResult = try { applyFrame(frame) } finally { frame.release(); publish() }
 
     private fun applyFrame(frame: GraphicsFrame): GraphicsResult {
         val visible = frame.placements.mapTo(hashSetOf()) { it.id }
@@ -119,8 +128,13 @@ internal class TerminalGraphics {
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
             glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
             if (asset.format == 2) {
-                // Decoded while parsing; none means the PNG header or pixels were not acceptable.
-                val image = frame.takeDecoded(asset) ?: return null
+                // Usually decoded while parsing. Otherwise decode here, one bitmap at a time.
+                val image = frame.takeDecoded(asset) ?: run {
+                    if (frame.pngRejected(asset)) return null
+                    val png = frame.assetBytes(asset)
+                    if (!asset.hasPngHeader(png)) return null
+                    AndroidPngDecoder.decode(png, asset)
+                } ?: return null
                 try { image.upload() } finally { image.recycle() }
             } else {
                 val bytes = frame.assetBytes(asset)

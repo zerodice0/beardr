@@ -4,6 +4,7 @@ import android.content.Context
 import android.opengl.GLSurfaceView
 import android.os.SystemClock
 import io.github.zerodice0.beardr.connection.GraphicsFrame
+import io.github.zerodice0.beardr.connection.PngDecoder
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
@@ -33,6 +34,14 @@ internal class TerminalSurface(context: Context, private val onSize: (IntArray, 
     private val pendingGraphics = java.util.concurrent.atomic.AtomicReference<PendingGraphics?>()
     @Volatile var graphicsScroll = 0L
         set(value) { field = value; requestRender() }
+    @Volatile private var foreground = true
+    override fun onPause() { foreground = false; super.onPause() }
+    override fun onResume() { foreground = true; super.onResume() }
+    /** Lets the connection decode PNGs ahead of the GL thread while the surface is drawing. */
+    val pngDecoder = object : PngDecoder by AndroidPngDecoder {
+        override fun enabled() = foreground && !failed
+        override fun cache() = graphics.view
+    }
     fun clearGraphics(epoch: Long) {
         graphicsEpoch = epoch
         pendingGraphics.getAndSet(null)?.frame?.release()

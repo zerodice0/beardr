@@ -90,6 +90,7 @@ internal class TerminalScreen(private val activity: Activity, private val record
         override fun renderGraphics(epoch: Long, frame: GraphicsFrame, consumed: (GraphicsResult?) -> Unit) =
             surface.receiveGraphics(epoch, frame, consumed)
         override fun graphicsStatus(message: String) { graphicsMessage = message }
+        override fun pngDecoder() = if (::surface.isInitialized) surface.pngDecoder else null
 
         override fun disconnected() { updateDisplayed(false) }
 
