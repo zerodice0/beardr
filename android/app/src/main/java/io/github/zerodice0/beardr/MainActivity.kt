@@ -672,7 +672,7 @@ class MainActivity : ComponentActivity() {
         } else showTerminal(first, restoring = restoring && restored != null, openPanel = showPanel || restored == null)
         if (route != Route.TERMINAL) return
 
-        paneRefresh = PaneRefresh(work, catalog, client::listPanes, client::listHosts) { next, freshPanes ->
+        paneRefresh = PaneRefresh(work, catalog, client) { next, freshPanes ->
             catalog = next
             selected = next.updateSelection(selected)
             syncViewing()
@@ -1009,22 +1009,18 @@ class MainActivity : ComponentActivity() {
         val client = gateway
         val bindingHost = selected?.host
         val bindingScope = currentHost?.let { host -> bindingHost?.let { "${host.origin}:$it" } }
-        val herdrAvailable = client?.supportsHerdrCommands == true
+        // An attach starts before its capability refresh finishes. Observe the result independently.
+        val capabilities = key(client) { client?.capabilities?.collectAsState()?.value }
+        val herdrAvailable = capabilities?.herdrCommands == true
+        val canReadHerdr = capabilities?.herdrKeys == true
         var herdrRefresh by remember(bindingScope) { mutableIntStateOf(0) }
-        var readingHerdr by remember(client, bindingScope) { mutableStateOf(false) }
-        var herdrKeys by remember(client, bindingScope, terminal.attachAttempt, herdrRefresh) { mutableStateOf<HerdrKeys?>(null) }
-        LaunchedEffect(client, bindingScope, terminal.attachAttempt, herdrRefresh) {
-            if (client?.supportsHerdrKeys == true && bindingHost != null) {
-                readingHerdr = true
-                herdrKeys = try {
-                    client.readHerdrKeys(bindingHost)
-                } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) { null } finally {
-                    readingHerdr = false
-                }
+        val herdr = remember(client, bindingScope, capabilities?.keyGeneration, herdrRefresh) { HerdrKeyCache() }
+        LaunchedEffect(herdr, canReadHerdr, terminal.attachAttempt) {
+            if (client != null && canReadHerdr && bindingHost != null) {
+                herdr.load { client.readHerdrKeys(bindingHost) }
             }
         }
+        val herdrKeys = herdr.keys.takeIf { canReadHerdr }
         val pi = KeyProfile.forPane(selected) == KeyProfile.PI
         var bindingPath by remember(bindingScope) { mutableStateOf(bindingScope?.let(keys::bindingPath).orEmpty()) }
         var refresh by remember(bindingScope) { mutableIntStateOf(0) }
@@ -1138,8 +1134,8 @@ class MainActivity : ComponentActivity() {
                             push.status.collectAsState().value, savedHosts, pushBusy, ::changePush,
                             privacyPolicy = privacyPolicy,
                             herdrKeys = herdrKeys, herdrAvailable = herdrAvailable,
-                            readingHerdr = readingHerdr,
-                            reloadHerdr = if (bindingHost != null && client?.supportsHerdrKeys == true) {
+                            readingHerdr = herdr.loading,
+                            reloadHerdr = if (bindingHost != null && canReadHerdr) {
                                 { herdrRefresh++ }
                             } else null,
                             hostActions = SettingsHostActions(savedHosts, currentHost, { selectHost(it, fromSettings = true) },
@@ -1218,4 +1214,26 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() { endSetup(); terminal.destroy(); clearConnection(); work.cancel(); super.onDestroy() }
 
+}
+
+// Scoped to one gateway, host, capability generation and manual reload. Failed reads can retry on attach.
+internal class HerdrKeyCache {
+    var keys by mutableStateOf<HerdrKeys?>(null)
+        private set
+    var loading by mutableStateOf(false)
+        private set
+
+    suspend fun load(read: suspend () -> HerdrKeys?) {
+        if (keys != null) return
+        loading = true
+        try {
+            keys = read()
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            keys = null
+        } finally {
+            loading = false
+        }
+    }
 }

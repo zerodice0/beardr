@@ -251,4 +251,22 @@ class PaneRefreshTest {
         assertSame(refreshed, afterClose.updateSelection(refreshed))
         assertEquals(listOf("other-term"), afterClose.visiblePanes.map { it.terminal })
     }
+
+    @Test fun catalogFailurePreservesEntriesButDoesNotAuthorizeRemoteOrVerifyCommand() = runTest {
+        val initial = PaneCatalog(listOf(pane, pane.copy(host = remote.id)), listOf(local, remote))
+        val updates = mutableListOf<Pair<PaneCatalog, Boolean>>()
+        PaneRefresh(backgroundScope, initial, { fail("legacy panes"); emptyList() },
+            { fail("legacy hosts"); emptyList() }, { result, fresh -> updates.add(result to fresh) },
+            listCatalog = { throw IOException() }).use {
+            it.start()
+            runCurrent()
+            val (result, fresh) = updates.single()
+            assertFalse(fresh)
+            assertEquals(initial.entries, result.entries)
+            assertNull(result.hosts)
+            assertFalse(result.allows(remote.id))
+            assertNull(it.reloadAfterCommand())
+            assertEquals(1, updates.size)
+        }
+    }
 }

@@ -8,6 +8,7 @@ import io.github.zerodice0.beardr.savedHostFor
 import io.github.zerodice0.beardr.diagnostics.Diagnostic
 import io.github.zerodice0.beardr.diagnostics.Stage
 import io.github.zerodice0.beardr.storage.StoredCredential
+import io.github.zerodice0.beardr.HerdrKeyCache
 import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -110,6 +111,9 @@ class GatewayTest {
         }
 
         fun next(body: String, status: Int = 200) { server.enqueue(MockResponse().setResponseCode(status).setBody(body)) }
+        suspend fun verifyCatalog(initial: PaneCatalog = PaneCatalog()) = coroutineScope {
+            PaneRefresh(this, initial, gateway) { _, _ -> }.use { it.reloadAfterCommand() }
+        }
         fun nextPair() = next("""{"device_id":"$TEST_DEVICE","token":"$TEST_TOKEN","idle_timeout_seconds":7776000}""", 201)
         fun nextSession(capabilities: String? = null) {
             val response = JSONObject().put("role", "app_device").put("deviceId", TEST_DEVICE)
@@ -485,6 +489,84 @@ class GatewayTest {
         assertEquals(listOf("ssh:second", "ssh:first"), panes.filter { it.selectable }.map { it.host })
     }
 
+    @Test fun catalogServesInitialDiagnosisAndCommandVerificationWithoutSeparateHostRead() = Fixture.run {
+        nextSession("""["pane-catalog"]""")
+        next("""{"id":"${"a".repeat(64)}"}""")
+        val response = """{"panes":[{"host":{"id":"ssh:box"},"paneId":"p1","terminalId":"t1","label":"Box"}],
+            "hosts":[{"id":"local","status":"local_unavailable","stale":true},
+            {"id":"ssh:box","status":"connected","stale":false}]}"""
+        next(response)
+        val initial = gateway.list(null) {}
+        assertTrue(gateway.supportsPaneCatalog)
+        assertEquals(listOf("/api/session", "/api/build", "/api/catalog"), List(3) { takeProtected()?.path })
+        assertFalse(initial.allows("local"))
+        assertTrue(initial.panes.single().selectable)
+        next(response.replace("connected", "connecting"))
+        assertFalse(verifyCatalog(initial)!!.panes.single().selectable)
+        assertEquals("/api/catalog", takeProtected()?.path)
+    }
+
+    @Test fun unavailableLocalWithoutSelectablePaneFailsInitialDiagnosis() = Fixture.run {
+        nextSession("""["pane-catalog"]""")
+        next("""{"id":"${"a".repeat(64)}"}""")
+        next("""{"panes":[],"hosts":[{"id":"local","status":"local_unavailable","stale":true}]}""")
+        val failure = runCatching { gateway.list(null) {} }.exceptionOrNull() as GatewayFailure
+        assertEquals("herdr_unavailable", failure.code)
+    }
+
+    @Test fun rollbackRenegotiatesOnceAndUsesLegacyReadsOnlyForKnownErrors() = Fixture.run {
+        for ((status, code) in listOf(400 to "invalid_app_request", 404 to "unknown_endpoint")) {
+            nextSession("""["pane-catalog"]""")
+            gateway.refreshCapabilities()
+            next("""{"error":{"code":"$code"}}""", status)
+            nextSession()
+            next("[]")
+            next("[]")
+            assertNotNull(verifyCatalog())
+            assertEquals(listOf("/api/session", "/api/catalog", "/api/session", "/api/panes", "/api/hosts"),
+                List(5) { takeProtected()?.path })
+            assertFalse(gateway.supportsPaneCatalog)
+        }
+        nextSession("""["pane-catalog"]""")
+        gateway.refreshCapabilities()
+        next("""{"error":{"code":"invalid_target"}}""", 400)
+        next("""{"panes":[]}""")
+        assertTrue(runCatching { gateway.listCatalog() }.isFailure)
+        assertTrue(runCatching { gateway.listCatalog() }.isFailure)
+        assertEquals(listOf("/api/session", "/api/catalog", "/api/catalog"), List(3) { takeProtected()?.path })
+    }
+
+    @Test fun herdrKeysRetryAfterFailureButReuseSuccessUntilInvalidated() = Fixture.run {
+        val supported = """["herdr-commands","herdr-keys"]"""
+        nextSession(supported)
+        gateway.refreshCapabilities()
+        val first = gateway.capabilities.value
+        val cache = HerdrKeyCache()
+        var reads = 0
+        suspend fun attach() = cache.load { reads++; gateway.readHerdrKeys("local") }
+        next("{}", 500)
+        attach()
+        assertNull(cache.keys)
+        assertFalse(cache.loading)
+        next("""{"source":"unavailable"}""")
+        attach()
+        assertNull(cache.keys)
+        next("""{"source":"defaults","commands":[],"unsupported":[]}""")
+        attach()
+        assertNotNull(cache.keys)
+        nextSession(supported)
+        gateway.refreshCapabilities()
+        assertEquals(first, gateway.capabilities.value)
+        attach()
+        assertEquals(3, reads)
+        nextSession("""["herdr-commands"]""")
+        gateway.refreshCapabilities()
+        assertFalse(gateway.capabilities.value.herdrKeys)
+        nextSession(supported)
+        gateway.refreshCapabilities()
+        assertNotEquals(first.keyGeneration, gateway.capabilities.value.keyGeneration)
+    }
+
     @Test fun listRefreshUsesOnlyPaneAndHostEndpointsAfterConnection() = Fixture.run {
         nextSession()
         next("""{"id":"${"a".repeat(64)}"}""")
@@ -494,7 +576,7 @@ class GatewayTest {
         assertEquals(listOf("/api/session", "/api/build", "/api/panes", "/api/hosts"), List(4) { takeProtected()?.path })
         next("""[{"host":{"id":"local"},"paneId":"p1","terminalId":"t1","label":"Renamed"}]""")
         next("""[{"id":"local","status":"local","stale":false},{"id":"ssh:remote","status":"connecting","stale":true}]""")
-        val listing = PaneCatalog(gateway.listPanes(), gateway.listHosts())
+        val listing = verifyCatalog()!!
         assertEquals("Renamed", listing.panes.single().label)
         assertTrue(listing.hasRemote)
         assertFalse(listing.allows("ssh:remote"))
@@ -512,7 +594,7 @@ class GatewayTest {
 
         coroutineScope {
             val updates = Channel<Pair<PaneCatalog, Boolean>>(Channel.UNLIMITED)
-            PaneRefresh(this, initial, gateway::listPanes, gateway::listHosts) { catalog, fresh ->
+            PaneRefresh(this, initial, gateway) { catalog, fresh ->
                 updates.trySend(catalog to fresh)
             }.use { refresh ->
                 refresh.start(refreshNow = false)

@@ -52,7 +52,11 @@ internal class PaneRefresh(
     private val listPanes: suspend () -> List<Pane>,
     private val listHosts: suspend () -> List<PaneHost>,
     private val update: (PaneCatalog, freshPanes: Boolean) -> Unit,
+    private val listCatalog: suspend () -> PaneCatalog? = { null },
 ) : AutoCloseable {
+    constructor(scope: CoroutineScope, initial: PaneCatalog, gateway: Gateway, update: (PaneCatalog, Boolean) -> Unit) :
+        this(scope, initial, gateway::listPanes, gateway::listHosts, update, gateway::listCatalog)
+
     private var catalog = initial
     private var visible = false
     private var closed = false
@@ -81,16 +85,8 @@ internal class PaneRefresh(
     suspend fun reloadAfterCommand(): PaneCatalog? {
         if (closed) return null
         reading?.cancel()
-        // Keep the poller out until both lists have been read, and cancel with this host.
-        val fresh = scope.async(start = CoroutineStart.LAZY) {
-            val panes = read(listPanes) ?: return@async null
-            val hosts = read(listHosts)
-            if (closed) return@async null
-            catalog = PaneCatalog(panes, hosts)
-            schedule()
-            update(catalog, true)
-            catalog
-        }
+        // Keep the poller out until verification finishes, and cancel with this host.
+        val fresh = scope.async(start = CoroutineStart.LAZY) { reload(afterCommand = true) }
         reading = fresh
         return fresh.await()
     }
@@ -103,14 +99,25 @@ internal class PaneRefresh(
     private fun refresh(force: Boolean) {
         if (closed || (!force && (!visible || reading?.isActive == true))) return
         if (force) reading?.cancel()
-        reading = scope.launch(start = CoroutineStart.LAZY) {
-            val nextPanes = read(listPanes)
-            val nextHosts = read(listHosts)
-            catalog = PaneCatalog(nextPanes ?: catalog.entries, nextHosts)
-            schedule()
-            update(catalog, nextPanes != null)
-        }
+        reading = scope.launch(start = CoroutineStart.LAZY) { reload(afterCommand = false) }
         reading?.start()
+    }
+
+    private suspend fun reload(afterCommand: Boolean): PaneCatalog? {
+        var fresh = true
+        val next = read {
+            listCatalog() ?: run {
+                val panes = read(listPanes)
+                fresh = panes != null
+                if (afterCommand && !fresh) return@read null
+                PaneCatalog(panes ?: catalog.entries, read(listHosts))
+            }
+        }
+        if (closed || (afterCommand && next == null)) return null
+        catalog = next ?: PaneCatalog(catalog.entries, hosts = null)
+        schedule()
+        update(catalog, next != null && fresh)
+        return next
     }
 
     private fun schedule() {

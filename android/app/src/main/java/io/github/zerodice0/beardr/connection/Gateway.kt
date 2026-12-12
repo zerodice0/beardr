@@ -13,6 +13,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -63,6 +66,9 @@ internal fun panePrefetchScope(dispatcher: CoroutineDispatcher = Dispatchers.IO,
     reportFailure: (Throwable) -> Unit = { failure -> Log.w("beardr", panePrefetchFailureLog(failure)) }): CoroutineScope =
     CoroutineScope(dispatcher + SupervisorJob() + CoroutineExceptionHandler { _, failure -> reportFailure(failure) })
 
+private const val PANE_LIMIT = 2L * 1024 * 1024
+private const val HOST_LIMIT = 256L * 1024
+
 class GatewayFailure(val code: String, val guidance: String, val httpStatus: Int? = null,
     val retryAfterSeconds: Long? = null) : IOException()
 data class EmptyWorkspace(val id: String, val label: String)
@@ -95,11 +101,25 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             } else response
         }.build()
     private val closed = AtomicBoolean()
-    @Volatile private var capabilities: Set<String> = emptySet()
+    internal data class Capabilities(val flags: Set<String> = emptySet(), val keyGeneration: Int = 0) {
+        val herdrCommands get() = "herdr-commands" in flags
+        val herdrKeys get() = herdrCommands && "herdr-keys" in flags
+    }
 
-    internal fun supports(capability: String): Boolean = capability in capabilities
-    internal val supportsHerdrCommands get() = supports("herdr-commands")
-    internal val supportsHerdrKeys get() = supportsHerdrCommands && supports("herdr-keys")
+    private val currentCapabilities = MutableStateFlow(Capabilities())
+    internal val capabilities = currentCapabilities.asStateFlow()
+    private fun publishCapabilities(flags: Set<String>) {
+        currentCapabilities.update { old ->
+            val next = old.copy(flags = flags)
+            // Invalidate cached keys even if rollback and recovery occur between two UI frames.
+            if (old.herdrKeys && !next.herdrKeys) next.copy(keyGeneration = old.keyGeneration + 1) else next
+        }
+    }
+
+    internal fun supports(capability: String): Boolean = capability in capabilities.value.flags
+    internal val supportsHerdrCommands get() = capabilities.value.herdrCommands
+    internal val supportsHerdrKeys get() = capabilities.value.herdrKeys
+    internal val supportsPaneCatalog get() = supports("pane-catalog")
     internal val supportsPaneClose get() = supports(PANE_CLOSE_CAPABILITY)
     internal val supportsClosePreview get() = supportsPaneClose && supports(PANE_CLOSE_PROGRAMS_CAPABILITY)
     private val http = client()
@@ -196,17 +216,16 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                     throw failure
                 }
             }
-            capabilities = request("/api/session").use(::readCapabilities)
+            publishCapabilities(request("/api/session").use(::readCapabilities))
             notify(Diagnostic(Stage.AUTH)); stage = Stage.VERSION
             request("/api/build").use {
                 expectResponse(it, Stage.VERSION)
                 if (!HEX.matches(JSONObject(body(it, 4096)).optString("id"))) throw versionFailure()
             }
             notify(Diagnostic(Stage.VERSION)); stage = Stage.HERDR
-            val panes = request("/api/panes").use(::parsePanes)
-            val hosts = request("/api/hosts").use(::parseHosts)
-            val catalog = PaneCatalog(panes, hosts)
-            if (catalog.panes.none { it.selectable } && hosts.any { it.status == "local_unavailable" }) {
+            val catalog = listCatalog(::request) ?: PaneCatalog(
+                request("/api/panes").use(::parsePanes), request("/api/hosts").use(::parseHosts))
+            if (catalog.panes.none { it.selectable } && catalog.hosts?.any { it.status == "local_unavailable" } == true) {
                 throw GatewayFailure("herdr_unavailable", "호스트에서 herdr 세션이 실행 중인지 확인하세요.")
             }
             notify(Diagnostic(Stage.HERDR))
@@ -257,7 +276,31 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                     continuation.resumeWith(runCatching { response.use(::readCapabilities) })
             })
         }
-        capabilities = next
+        publishCapabilities(next)
+    }
+
+    // Null requests the two legacy reads. Any other failure must not trigger extra requests.
+    internal suspend fun listCatalog(): PaneCatalog? = withContext(Dispatchers.IO) {
+        listCatalog { path -> send(http, builder(path).authenticated()) }
+    }
+
+    private suspend fun listCatalog(request: (String) -> Response): PaneCatalog? {
+        if (!supportsPaneCatalog) return null
+        request(AppSignature.CATALOG).use { response ->
+            val rolledBack = when (response.code) {
+                400 -> gatewayError(response)?.optString("code") == "invalid_app_request"
+                404 -> gatewayError(response)?.optString("code") == "unknown_endpoint"
+                else -> false
+            }
+            if (!rolledBack) {
+                expectResponse(response, Stage.HERDR)
+                if (response.code != 200) throw versionFailure()
+                val data = JSONObject(body(response, PANE_LIMIT + HOST_LIMIT + 64))
+                return PaneCatalog(parsePanes(data.getJSONArray("panes")), parseHosts(data.getJSONArray("hosts")))
+            }
+        }
+        refreshCapabilities()
+        return null
     }
 
     // Keep routine list polling separate from session negotiation.
@@ -370,7 +413,10 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
 
     private fun parsePanes(response: Response): List<Pane> {
         expectResponse(response, Stage.HERDR)
-        val entries = JSONArray(body(response, 2 * 1024 * 1024))
+        return parsePanes(JSONArray(body(response, PANE_LIMIT)))
+    }
+
+    private fun parsePanes(entries: JSONArray): List<Pane> {
         return List(entries.length()) { i ->
             val item = entries.getJSONObject(i)
             val machine = item.getJSONObject("host")
@@ -397,7 +443,10 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
 
     private fun parseHosts(response: Response): List<PaneHost> {
         expectResponse(response, Stage.HERDR)
-        val entries = JSONArray(body(response, 256 * 1024))
+        return parseHosts(JSONArray(body(response, HOST_LIMIT)))
+    }
+
+    private fun parseHosts(entries: JSONArray): List<PaneHost> {
         return List(entries.length()) { i ->
             val host = entries.getJSONObject(i)
             PaneHost(host.getString("id"), host.optString("status"), host.opt("stale") != false,

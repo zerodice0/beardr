@@ -87,4 +87,12 @@ class AppSignatureTest {
             }
         }
     }
+
+    @Test fun catalogOnlySignsGetWithoutQuery() {
+        assertEquals("/api/catalog", AppSignature.route("GET", "/api/catalog").path)
+        for (target in listOf("/api/catalog?", "/api/catalog?hostId=local")) {
+            assertThrows(IllegalArgumentException::class.java) { AppSignature.route("GET", target) }
+        }
+        assertThrows(IllegalArgumentException::class.java) { AppSignature.route("POST", "/api/catalog") }
+    }
 }
