@@ -57,6 +57,7 @@ import okhttp3.mockwebserver.RecordedRequest
 import okhttp3.mockwebserver.SocketPolicy
 import okhttp3.tls.HandshakeCertificates
 import okhttp3.tls.HeldCertificate
+import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -735,6 +736,143 @@ class GatewayTest {
                 assertTrue(session.isClosed())
                 assertTrue(frames.isEmpty())
             }
+        }
+    }
+
+    private class Output(val bytes: ByteArray, val snapshot: Boolean, val consume: () -> Unit)
+
+    private fun binaryFrame(kind: Int, offset: Long, payload: ByteArray = ByteArray(0)): ByteString {
+        val buffer = ByteBuffer.allocate(9 + payload.size).order(ByteOrder.LITTLE_ENDIAN)
+        buffer.put(kind.toByte()).putLong(offset).put(payload)
+        return buffer.array().toByteString()
+    }
+
+    // Attaches with the given advertised capabilities and passes the attach frame, the peer socket,
+    // the output callbacks and the status codes to the test.
+    private suspend fun Fixture.withOutput(
+        capabilities: String?,
+        test: (Gateway.Session, JSONObject, WebSocket, LinkedBlockingQueue<Output>, LinkedBlockingQueue<Pair<String, String>>, LinkedBlockingQueue<String>, LinkedBlockingQueue<JSONObject>) -> Unit,
+    ) {
+        nextSession(capabilities)
+        gateway.refreshCapabilities()
+        val frames = LinkedBlockingQueue<JSONObject>()
+        val sockets = LinkedBlockingQueue<WebSocket>()
+        val outputs = LinkedBlockingQueue<Output>()
+        val statuses = LinkedBlockingQueue<String>()
+        val endings = LinkedBlockingQueue<Pair<String, String>>()
+        server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) { sockets.add(webSocket) }
+            override fun onMessage(webSocket: WebSocket, text: String) { frames.add(JSONObject(text)) }
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
+        }))
+        gateway.attach(Pane("host", "terminal", "test", "pane"), 80, 24, object : Gateway.Session.Callbacks {
+            override fun output(bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) { outputs.add(Output(bytes, snapshot, consume)) }
+            override fun status(code: String, guidance: String) { statuses.add(code) }
+            override fun ended(code: String, guidance: String) { endings.add(code to guidance) }
+        }).use { session ->
+            val socket = sockets.poll(2, SECONDS)!!
+            test(session, frames.poll(2, SECONDS)!!, socket, outputs, endings, statuses, frames)
+        }
+    }
+
+    @Test fun binaryOutputIsNegotiatedAndKeepsOffsetsObserverNoticeAcksAndInputPolicy() = Fixture.run {
+        withOutput("""["input-pipeline","pty-binary","future-feature"]""") { session, attach, socket, outputs, endings, statuses, _ ->
+            assertTrue(attach.getBoolean("binaryOutput"))
+            assertTrue(attach.getBoolean("inputPipeline"))
+            // An empty observer snapshot is a header only; data offsets are connection-relative.
+            assertTrue(socket.send(binaryFrame(2, 0)))
+            val snapshot = outputs.poll(2, SECONDS)!!
+            assertTrue(snapshot.snapshot && snapshot.bytes.isEmpty())
+            assertEquals("WS_OBSERVER", statuses.poll(2, SECONDS))
+            assertTrue(socket.send(binaryFrame(3, 3, "abc".toByteArray())))
+            assertTrue(socket.send(binaryFrame(3, 5, byteArrayOf(0xe2.toByte(), 0x82.toByte()))))
+            val first = outputs.poll(2, SECONDS)!!
+            assertFalse(first.snapshot)
+            assertEquals("abc", first.bytes.decodeToString())
+            val second = outputs.poll(2, SECONDS)!!
+            assertEquals(listOf(0xe2, 0x82), second.bytes.map { it.toInt() and 0xff })
+            first.consume()
+            second.consume()
+            assertTrue(socket.send("""{"type":"input-ready","inputWindow":8}"""))
+            assertEquals("WS_READY", statuses.poll(2, SECONDS))
+            assertNull(outputs.poll(100, TimeUnit.MILLISECONDS))
+            // Control and input results stay JSON and keep the fail-and-never-resend policy.
+            session.text("x")
+            assertTrue(socket.send("""{"type":"error","id":1,"code":"input_failed","discardAfter":true}"""))
+            assertEquals("WS_INPUT_REJECTED", endings.poll(2, SECONDS)?.first)
+            assertTrue(session.isClosed())
+        }
+    }
+
+    @Test fun binaryChunksAreAcknowledgedWithCumulativeOffsetsAsJson() = Fixture.run {
+        withOutput("""["pty-binary"]""") { _, _, socket, outputs, _, statuses, frames ->
+            assertTrue(socket.send(binaryFrame(1, 2, "hi".toByteArray())))
+            outputs.poll(2, SECONDS)!!.also { assertTrue(it.snapshot); it.consume() }
+            assertEquals(2L, frames.poll(2, SECONDS)!!.getLong("offset"))
+            assertTrue(socket.send(binaryFrame(3, 3, "!".toByteArray())))
+            outputs.poll(2, SECONDS)!!.consume()
+            val ack = frames.poll(2, SECONDS)!!
+            assertEquals("pty-ack", ack.getString("type"))
+            assertEquals(3L, ack.getLong("offset"))
+            assertTrue(statuses.isEmpty())
+        }
+    }
+
+    @Test fun peersWithoutPtyBinaryNeverGetTheFieldAndRejectBinaryOutput() = Fixture.run {
+        withOutput(null) { session, attach, socket, outputs, endings, _, _ ->
+            assertFalse(attach.has("binaryOutput"))
+            assertTrue(socket.send("""{"type":"snapshot","data":"YQ==","offset":1,"role":"writer"}"""))
+            assertEquals("a", outputs.poll(2, SECONDS)!!.bytes.decodeToString())
+            assertTrue(socket.send(binaryFrame(3, 2, "b".toByteArray())))
+            assertEquals("WS_PROTOCOL", endings.poll(2, SECONDS)?.first)
+            assertTrue(session.isClosed())
+        }
+    }
+
+    @Test fun malformedOrMixedOutputAfterNegotiationEndsWithAProtocolError() = Fixture.run {
+        val hugeOffset = binaryFrame(1, -1)
+        val frames: List<Pair<String, List<Any>>> = listOf(
+            "truncated header" to listOf(ByteArray(8).toByteString()),
+            "unknown kind 0" to listOf(binaryFrame(0, 0)),
+            "unknown kind 4" to listOf(binaryFrame(4, 0)),
+            "data before snapshot" to listOf(binaryFrame(3, 1, "a".toByteArray())),
+            "second snapshot" to listOf(binaryFrame(1, 0), binaryFrame(2, 0)),
+            "offset gap" to listOf(binaryFrame(1, 0), binaryFrame(3, 2, "a".toByteArray())),
+            "offset repeat" to listOf(binaryFrame(1, 1, "a".toByteArray()), binaryFrame(3, 1, "b".toByteArray())),
+            "u64 above Long.MAX_VALUE" to listOf(hugeOffset),
+            "text snapshot" to listOf("""{"type":"snapshot","data":"","offset":0,"role":"writer"}"""),
+            "text data" to listOf(binaryFrame(1, 0), """{"type":"pty-data","data":"YQ==","offset":1}"""),
+        )
+        for ((name, messages) in frames) {
+            withOutput("""["pty-binary"]""") { session, _, socket, _, endings, _, _ ->
+                for (message in messages) {
+                    // The gateway may already have closed after an earlier invalid frame.
+                    when (message) {
+                        is ByteString -> socket.send(message)
+                        else -> socket.send(message as String)
+                    }
+                }
+                assertEquals(name, "WS_PROTOCOL", endings.poll(2, SECONDS)?.first)
+                assertTrue(name, session.isClosed())
+            }
+        }
+    }
+
+    @Test fun parseBinaryOutputReadsKindOffsetAndPayload() {
+        val frame = Gateway.parseBinaryOutput(binaryFrame(2, 0x0102030405L, "z".toByteArray()))
+        assertTrue(frame.snapshot && frame.observer)
+        assertEquals(0x0102030405L, frame.offset)
+        assertEquals("z", frame.payload.decodeToString())
+        assertFalse(Gateway.parseBinaryOutput(binaryFrame(3, 0)).snapshot)
+        assertFalse(Gateway.parseBinaryOutput(binaryFrame(1, 0)).observer)
+        for (invalid in listOf(binaryFrame(0, 0), binaryFrame(4, 0), binaryFrame(1, Long.MIN_VALUE), ByteArray(8).toByteString())) {
+            assertTrue(runCatching { Gateway.parseBinaryOutput(invalid) }.isFailure)
+        }
+    }
+
+    @Test fun refreshedCapabilitiesDropTheBinaryFieldAfterAGatewayRollback() = Fixture.run {
+        for ((capabilities, expected) in listOf("""["pty-binary"]""" to true, """["input-pipeline"]""" to false, null to false)) {
+            withOutput(capabilities) { _, attach, _, _, _, _, _ -> assertEquals(expected, attach.has("binaryOutput")) }
         }
     }
 

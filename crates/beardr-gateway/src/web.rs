@@ -821,6 +821,13 @@ async fn headers(req: axum::extract::Request, next: Next) -> Response {
 /// Optional gateway features that clients may rely on. Unknown entries are ignored by clients.
 const INPUT_PIPELINE: &str = "input-pipeline";
 const INPUT_WINDOW: usize = 8;
+/// Terminal output (`snapshot`, `pty-data`) may be sent as binary WebSocket messages.
+const PTY_BINARY: &str = "pty-binary";
+/// Binary output header: one kind byte and a little-endian `u64` connection-relative offset.
+const BINARY_HEADER: usize = 9;
+const BINARY_SNAPSHOT_WRITER: u8 = 1;
+const BINARY_SNAPSHOT_OBSERVER: u8 = 2;
+const BINARY_PTY_DATA: u8 = 3;
 
 const CAPABILITIES: &[&str] = &[
     "attach-focus",
@@ -830,6 +837,7 @@ const CAPABILITIES: &[&str] = &[
     crate::graphics::ZLIB_CAPABILITY,
     graphics_ws::WINDOW_CAPABILITY,
     INPUT_PIPELINE,
+    PTY_BINARY,
 ];
 
 async fn session(
@@ -1676,6 +1684,8 @@ enum ClientMessage {
         focus: bool,
         #[serde(default)]
         input_pipeline: bool,
+        #[serde(default)]
+        binary_output: bool,
     },
     TakeOver {
         host_id: String,
@@ -1686,6 +1696,8 @@ enum ClientMessage {
         focus: bool,
         #[serde(default)]
         input_pipeline: bool,
+        #[serde(default)]
+        binary_output: bool,
     },
     Input {
         id: u32,
@@ -1740,10 +1752,52 @@ async fn send(ws: &mut WebSocket, value: Value) -> Result<(), End> {
     send_frame(ws, Message::Text(value.to_string().into())).await
 }
 
-async fn output(ws: &mut WebSocket, name: &str, chunk: &Chunk) -> Result<(), End> {
+fn binary_frame(kind: u8, offset: u64, bytes: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(BINARY_HEADER + bytes.len());
+    frame.push(kind);
+    frame.extend_from_slice(&offset.to_le_bytes());
+    frame.extend_from_slice(bytes);
+    frame
+}
+
+/// Sends the attach snapshot. A connection that negotiated `binaryOutput` gets one binary
+/// message (even when the replay is empty); every other connection keeps the JSON/Base64 form.
+async fn snapshot(ws: &mut WebSocket, sub: &Subscription, binary: bool) -> Result<(), End> {
+    let role = if sub.writer_on_join {
+        "writer"
+    } else {
+        "observer"
+    };
+    if binary {
+        let kind = if sub.writer_on_join {
+            BINARY_SNAPSHOT_WRITER
+        } else {
+            BINARY_SNAPSHOT_OBSERVER
+        };
+        return send_frame(
+            ws,
+            Message::Binary(binary_frame(kind, sub.replay.offset, &sub.replay.bytes).into()),
+        )
+        .await;
+    }
     send(
         ws,
-        json!({"type":name, "offset":chunk.offset, "data":STANDARD.encode(&chunk.bytes)}),
+        json!({"type":"snapshot", "offset":sub.replay.offset, "data":STANDARD.encode(&sub.replay.bytes), "role":role}),
+    )
+    .await
+}
+
+async fn output(ws: &mut WebSocket, binary: bool, chunk: &Chunk) -> Result<(), End> {
+    if binary {
+        return send_frame(
+            ws,
+            Message::Binary(binary_frame(BINARY_PTY_DATA, chunk.offset, &chunk.bytes).into()),
+        )
+        .await;
+    }
+    send(
+        ws,
+        json!({"type":"pty-data", "offset":chunk.offset, "data":STANDARD.encode(&chunk.bytes)}),
     )
     .await
 }
@@ -1875,7 +1929,7 @@ async fn socket(ws: &mut WebSocket, app: &Shared, access: &Access) -> Result<End
         result = receive => result.map_err(|_| End::Error)??,
     };
     let takeover = matches!(attach, C::TakeOver { .. });
-    let (host_id, terminal_id, cols, rows, focus_on_attach, pipeline) = match attach {
+    let (host_id, terminal_id, cols, rows, focus_on_attach, pipeline, binary) = match attach {
         C::Attach {
             host_id,
             terminal_id,
@@ -1883,6 +1937,7 @@ async fn socket(ws: &mut WebSocket, app: &Shared, access: &Access) -> Result<End
             rows,
             focus,
             input_pipeline,
+            binary_output,
         }
         | C::TakeOver {
             host_id,
@@ -1891,7 +1946,16 @@ async fn socket(ws: &mut WebSocket, app: &Shared, access: &Access) -> Result<End
             rows,
             focus,
             input_pipeline,
-        } => (host_id, terminal_id, cols, rows, focus, input_pipeline),
+            binary_output,
+        } => (
+            host_id,
+            terminal_id,
+            cols,
+            rows,
+            focus,
+            input_pipeline,
+            binary_output,
+        ),
         _ => return Err(End::Error),
     };
     if terminal_id.len() > 128 || !dimensions(cols, rows) {
@@ -1933,7 +1997,7 @@ async fn socket(ws: &mut WebSocket, app: &Shared, access: &Access) -> Result<End
     let result = tokio::select! {
         biased;
         failure = app.unauthorized(access) => Err(authorization_end(failure)),
-        result = attached_socket(ws, app, access, &sub, pipeline) => result,
+        result = attached_socket(ws, app, access, &sub, pipeline, binary) => result,
     };
     if matches!(result, Err(End::Unauthenticated | End::AppAuthUnavailable)) {
         sub.detach();
@@ -1968,10 +2032,10 @@ async fn attached_socket(
     access: &Access,
     sub: &Subscription,
     pipeline: bool,
+    binary: bool,
 ) -> Result<End, End> {
     use ClientMessage as C;
-    send(ws, json!({"type":"snapshot", "offset":sub.replay.offset, "data":STANDARD.encode(&sub.replay.bytes),
-        "role":if sub.writer_on_join { "writer" } else { "observer" }})).await?;
+    snapshot(ws, sub, binary).await?;
     let mut updates = sub.updates.clone();
     let mut ready = false;
     let mut explicit_focus = tokio::task::JoinSet::new();
@@ -2119,7 +2183,7 @@ async fn attached_socket(
                     send(ws, message).await?;
                     ready = true;
                 },
-                Event::Chunk(chunk) => output(ws, "pty-data", &chunk).await?,
+                Event::Chunk(chunk) => output(ws, binary, &chunk).await?,
             },
         }
     }

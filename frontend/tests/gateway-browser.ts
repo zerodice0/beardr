@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as pause } from 'node:timers/promises';
 import { chromium, type Page, type WebSocketRoute } from 'playwright';
 import type { PaneInfo } from '../src/transport.ts';
+import { binaryOutputFrame, decodeGatewayFrame } from './gateway-frames.ts';
 import { withGateway, type PrepareGateway } from './gateway-fixture.ts';
 import { closeSettings, openSettings } from './sidebar-browser.ts';
 import { checkRenderedFont, recordTerminalFont } from './terminal-font-browser.ts';
@@ -18,7 +19,7 @@ const fontEvidence = fileURLToPath(new URL('../../spike/output/font/', import.me
 const pasteEvidence = fileURLToPath(new URL('../../spike/output/paste/', import.meta.url));
 const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jaxsAAAAASUVORK5CYII=', 'base64');
 type Frame = { type: string; id?: number; offset?: number; data?: string; keys?: string[]; cols?: number; rows?: number; role?: string;
-  hostId?: string; terminalId?: string; focus?: boolean; code?: string; scroll?: { action: string; steps?: number } };
+  hostId?: string; terminalId?: string; focus?: boolean; binaryOutput?: boolean; binary?: boolean; code?: string; scroll?: { action: string; steps?: number } };
 const ready = (page: Page) => page.locator('#connection-indicator[data-ready="true"]').waitFor();
 const observe = (page: Page) => {
   const sent: Frame[] = [], received: Frame[] = [];
@@ -27,7 +28,7 @@ const observe = (page: Page) => {
     if (new URL(ws.url()).pathname !== '/api/ws') return;
     sockets++;
     ws.on('framesent', event => sent.push(JSON.parse(event.payload.toString())));
-    ws.on('framereceived', event => received.push(JSON.parse(event.payload.toString())));
+    ws.on('framereceived', event => received.push(decodeGatewayFrame<Frame>(event.payload)));
   });
   return { sent, received, get sockets() { return sockets; }, output(from = 0) {
     return Buffer.concat(received.slice(from).filter(frame => frame.type === 'snapshot' || frame.type === 'pty-data')
@@ -48,6 +49,18 @@ async function installPasteModeFixture(page: Page, marker = 'BEARDR_PASTE_OFF') 
       listener: EventListenerOrEventListenerObject, options?: boolean | AddEventListenerOptions) {
       if (type !== 'message' || typeof listener !== 'function') return add.call(this, type, listener, options);
       add.call(this, type, event => {
+        if (event instanceof MessageEvent && event.data instanceof ArrayBuffer && event.data.byteLength >= 9) {
+          // Negotiated binary output: [u8 kind][u64 LE offset][bytes]. Same-length replacement keeps offsets.
+          const copy = new Uint8Array(event.data.slice(0));
+          let text = '';
+          for (const byte of copy.subarray(9)) text += String.fromCharCode(byte);
+          if (text.includes(marker)) {
+            const replaced = text.replaceAll(marker, '\x1b[?2004l'.padEnd(marker.length));
+            for (let i = 0; i < replaced.length; i++) copy[9 + i] = replaced.charCodeAt(i);
+            return listener.call(this, new MessageEvent('message', { data: copy.buffer }));
+          }
+          return listener.call(this, event);
+        }
         if (!(event instanceof MessageEvent) || typeof event.data !== 'string') return listener.call(this, event);
         const frame = JSON.parse(event.data);
         if (frame.type === 'snapshot' || frame.type === 'pty-data') {
@@ -172,11 +185,12 @@ await withGateway(lastPaneEvidence, async ({ origin, herdr, root }) => {
         ws.onMessage(async payload => {
           const frame: Frame = JSON.parse(payload.toString());
           sent.push(frame);
-          if (rolledBack && (frame.focus !== undefined || frame.type === 'focus-pane')) {
+          if (rolledBack && (frame.focus !== undefined || frame.binaryOutput !== undefined || frame.type === 'focus-pane')) {
             ws.send(JSON.stringify({ type: 'error', code: 'error' }));
             await ws.close({ code: 1011, reason: 'error' });
           } else if (frame.type === 'attach') {
-            ws.send(JSON.stringify({ type: 'snapshot', data: '', offset: 0, role: 'writer' }));
+            // Answer in the output form the page negotiated.
+            ws.send(frame.binaryOutput ? binaryOutputFrame(1, 0) : JSON.stringify({ type: 'snapshot', data: '', offset: 0, role: 'writer' }));
             ws.send(JSON.stringify({ type: 'input-ready' }));
           }
         });
@@ -191,6 +205,8 @@ await withGateway(lastPaneEvidence, async ({ origin, herdr, root }) => {
       await until(() => sent.filter(frame => frame.type === 'attach').length >= 3, 'Rolled-back attach was not retried');
       await ready(rollbackPage);
       assert.deepEqual(sent.filter(frame => frame.type === 'attach').map(frame => frame.focus), [undefined, false, undefined]);
+      // The stale capability list still offers binary output once; the refreshed list drops it.
+      assert.deepEqual(sent.filter(frame => frame.type === 'attach').map(frame => frame.binaryOutput), [true, true, undefined]);
       assert.equal(probes, 2);
       const lastSocket = socket;
       await rollbackPage.locator('.pane-choice[aria-current="true"]').click();

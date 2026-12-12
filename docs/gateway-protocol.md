@@ -159,13 +159,13 @@ Serve·Proxy·LAN의 `PUT`, `GET`, `DELETE /api/app/v1/push-registration`에는 
 
 ## WebSocket
 
-`/api/ws`의 모든 메시지는 JSON 텍스트다. `hostId`는 로컬 `local` 또는 허용된 `ssh:<profile-id>`다. attach와 입력권은 `(hostId, terminalId)`와 현재 SSH 연결 세대에 묶인다. 세대가 바뀌면 새로 attach해야 하며 입력권·미전송 입력·출력 재생 버퍼를 넘기지 않는다. 터미널 출력은 임의의 바이트를 전달할 수 있도록 표준 Base64를 사용한다. `cols`는 1–500, `rows`는 1–300이어야 한다. 연결 직후 5초 안에 다음 둘 중 하나를 보낸다.
+`/api/ws`의 메시지는 JSON 텍스트다. 다만 아래 「바이너리 출력」을 협상한 연결에서는 터미널 출력(`snapshot`, `pty-data`)만 바이너리 메시지로 온다. `hostId`는 로컬 `local` 또는 허용된 `ssh:<profile-id>`다. attach와 입력권은 `(hostId, terminalId)`와 현재 SSH 연결 세대에 묶인다. 세대가 바뀌면 새로 attach해야 하며 입력권·미전송 입력·출력 재생 버퍼를 넘기지 않는다. 협상하지 않은 연결의 터미널 출력은 임의의 바이트를 전달할 수 있도록 표준 Base64를 사용한다. `cols`는 1–500, `rows`는 1–300이어야 한다. 연결 직후 5초 안에 다음 둘 중 하나를 보낸다.
 
 | 방향 | 메시지 예시 | 설명 |
 | --- | --- | --- |
 | 브라우저 → 게이트웨이 | `{"type":"attach","hostId":"local","terminalId":"term-1","cols":80,"rows":24}` | attach를 열거나 공유한다. 처음 들어온 브라우저가 입력권을 얻는다. 다른 브라우저는 관찰자다. |
 | 브라우저 → 게이트웨이 | `{"type":"take-over","hostId":"local","terminalId":"term-1","cols":80,"rows":24}` | 첫 메시지로만 보낸다. 게이트웨이 내부의 입력 연결을 바꾸거나, 다른 herdr 클라이언트가 독점 중이면 `terminal attach --takeover`로 가져온다. |
-| 게이트웨이 → 브라우저 | `{"type":"snapshot","role":"writer","offset":4,"data":"dGVzdA=="}` | 이전 출력의 마지막 최대 128 KiB와 접속 시 역할(`writer` 또는 `observer`)을 한 번 보낸다. 이전 출력이 없으면 `offset:0`, `data:""`다. `writer`도 `input-ready` 전에는 입력할 수 없다. |
+| 게이트웨이 → 브라우저 | `{"type":"snapshot","role":"writer","offset":4,"data":"dGVzdA=="}` | 이전 출력의 마지막 최대 128 KiB와 접속 시 역할(`writer` 또는 `observer`)을 한 번 보낸다. 이전 출력이 없으면 `offset:0`, `data:""`다(바이너리 출력에서는 본문이 없는 9바이트 메시지). `writer`도 `input-ready` 전에는 입력할 수 없다. |
 | 게이트웨이 → 브라우저 | `{"type":"pty-data","offset":6,"data":"DQo="}` | 새 출력. `offset`은 이 연결의 재전송분을 포함한 누적 원본 바이트 수다. |
 | 브라우저 → 게이트웨이 | `{"type":"pty-ack","offset":6}` | 렌더러가 처리한 마지막 누적 오프셋. 이전/중복 ACK는 무시하고, 미래 오프셋은 오류로 처리한다. |
 | 게이트웨이 → 브라우저 | `{"type":"input-ready"}` | attach의 첫 화면을 확인하고 입력권을 얻으면 보낸다. 이미지 업로드에 쓰는 `imageToken` 필드(32자리 소문자 16진수)를 추가한다. 입력권을 가진 브라우저가 닫히면 가장 먼저 접속한 관찰자가 입력권을 얻는다. |
@@ -185,6 +185,18 @@ Serve·Proxy·LAN의 `PUT`, `GET`, `DELETE /api/app/v1/push-registration`에는 
 클라이언트는 `input`, `send-keys`, `scroll`, 이미지 첨부를 같은 FIFO에 넣는다. 기본 모드는 WebSocket 입력마다 해당 `id`의 `input-accepted` 또는 `error`를 기다린다. 일반 입력 오류는 해당 요청만 거부한다. `pane_not_found`는 스트림도 종료한다. 두 모드 모두 이미지 첨부 전에는 모든 앞선 입력 응답을 기다리고, 첨부 HTTP 요청이 끝날 때까지 뒤의 입력을 보내지 않는다.
 
 `/api/session`이 `input-pipeline` 기능을 알렸을 때만 클라이언트가 `attach` 또는 `take-over`에 `"inputPipeline":true`를 붙일 수 있다. 게이트웨이는 이 연결의 `input-ready`에 `"inputWindow":8`을 넣는다. 각 입력의 `id`는 연결마다 1부터 시작해 32비트 부호 없는 정수 범위에서 순환한다. 입력 응답을 받지 않은 건수는 `inputWindow`를 넘지 않아야 한다. 게이트웨이는 입력을 순서대로 받고, 한 건씩 기존 herdr 경로로 전달한 뒤 `id`별로 응답한다. 앞선 입력의 처리 결과를 기다리는 동안에도 뒤의 입력을 수신할 수 있다. Android와 웹 클라이언트는 attach PTY로 갈 수 있는 입력의 앞뒤에서 응답을 기다린다. 여기에는 휠과 이스케이프 입력(마우스·PgUp·PgDn 등), Ctrl+B, 접두키를 소비할 수 있는 입력이 포함된다. 이 대기는 기존 모드와 같은 전송 타이밍을 유지하지만, PTY 쓰기 완료가 attach의 읽기 완료를 뜻하지 않으므로 pane에서 관찰되는 처리 순서까지 보장하지는 않는다.
+
+#### 바이너리 출력(`pty-binary`)
+
+`/api/session`의 `capabilities`에 `pty-binary`가 있을 때만 클라이언트가 `attach` 또는 `take-over`에 `"binaryOutput":true`를 붙일 수 있다. 협상 결과는 그 연결에만 적용되며 `inputPipeline`·`focus` 협상과 독립이다. 같은 터미널에 붙은 다른 연결, 입력권을 넘겨받는 새 연결, 재연결한 연결은 각자 협상한다.
+
+- 필드가 없으면 게이트웨이는 위 표와 바이트 단위로 같은 JSON·Base64 메시지를 보낸다.
+- 필드가 있으면 `snapshot`과 `pty-data`만 바이너리 메시지로 보낸다. 형식은 `[u8 종류][u64 리틀 엔디언 offset][원시 바이트]`이며 헤더는 9바이트다. 종류 1은 `writer` snapshot, 2는 `observer` snapshot, 3은 `pty-data`다. 이전 출력이 없는 snapshot은 본문 없이 헤더만 보낸다. 입력권 승격은 기존과 같이 JSON `input-ready`로 알린다.
+- `offset`의 뜻은 JSON과 같다. 이 연결이 지금까지 받은 청크의 끝까지의 누적 원본 바이트 수이며, snapshot 청크의 `offset`은 그 snapshot의 길이다. 다른 연결의 `offset`과 비교하지 않는다. `pty-ack`는 같은 값을 JSON 텍스트로 보낸다. 흐름 제어(4008)와 ACK 뒤 재개는 모드와 관계없이 같다.
+- 그 밖의 모든 메시지(`input-ready`, `input-accepted`, `error`, `pty-exit`, 입력, `pty-ack`, `resize`, `detach`)는 JSON 텍스트 그대로다. 입력 순번, `inputWindow`, `discardAfter`, 실패한 입력을 다시 보내지 않는 규칙은 바뀌지 않는다. 클라이언트가 보내는 바이너리 메시지는 모든 연결에서 오류다.
+- 한도: snapshot은 최대 128 KiB, 청크는 최대 8 KiB이므로 헤더를 더해도 메시지 한도(256 KiB)를 넘지 않는다. 본문은 Base64가 없어 JSON보다 약 4/3배 작다. 지연이나 CPU 개선은 측정하지 않았다.
+- 클라이언트는 다음을 프로토콜 오류로 보고 연결을 닫는다. 협상하지 않은 연결의 바이너리 메시지, 협상한 연결의 텍스트 `snapshot`·`pty-data`, 9바이트보다 짧은 메시지, 종류 1~3 밖의 값, snapshot 앞의 `pty-data`나 둘째 snapshot, 연속하지 않는 `offset`, 64비트 부호 있는 정수 범위(웹은 안전 정수 범위)를 넘는 `offset`.
+- 호환성: 구 클라이언트는 필드를 보내지 않으므로 새 게이트웨이와 JSON으로 동작한다. 새 클라이언트가 구 게이트웨이에 붙으면 `capabilities`에 `pty-binary`가 없어 필드를 보내지 않는다. 게이트웨이를 롤백한 직후 클라이언트의 `capabilities` 사본이 낡았다면 `deny_unknown_fields`를 쓰는 구 게이트웨이가 `binaryOutput`을 거부해 연결이 끊긴다. 웹은 연결 오류 뒤 재연결 전에, Android는 같은 pane 연결을 다시 열기 전에 `/api/session`을 다시 읽어 필드를 뺀다(`inputPipeline`과 같은 경로).
 
 파이프라인에서 일반 입력을 처리하지 못하면 해당 `id`의 `error`만 보낸다. 빈 키 목록이나 허용 범위를 벗어난 휠 값은 `input_not_ready`, herdr가 큐 수락을 거부하면 `pane_send_failed`, 붙여넣기 크기 초과나 처리 시간 초과는 `input_failed`로 응답한다. 게이트웨이는 연결을 유지하고 뒤의 입력을 순서대로 계속 처리한다. 실패하거나 시간이 초과된 입력은 일부 실행되었을 수 있으므로 다시 보내지 않는다. attach PTY로 갈 수 있던 입력이 실패하면 접두키가 남아 있을 수 있으므로 클라이언트는 다음 원시 입력의 앞뒤에서도 응답을 기다린다.
 
@@ -239,7 +251,7 @@ pane이 다른 workspace로 옮겨져 herdr가 `pane_not_found`로 요청을 거
 | --- | --- |
 | `listPanes()` / `listHosts()` | `GET /api/panes` / `GET /api/hosts` |
 | `readKeybindings()` | `GET /api/keybindings`; `text`의 값 또는 요청 오류 |
-| `attach()` / `Stream.output` | WebSocket의 첫 `attach` 또는 `take-over`; `snapshot` 뒤 `pty-data`; 데이터는 Base64에서 `Uint8Array`로 변환 |
+| `attach()` / `Stream.output` | WebSocket의 첫 `attach` 또는 `take-over`; `snapshot` 뒤 `pty-data`; 데이터는 Base64(또는 `pty-binary` 협상 시 바이너리 프레임 본문)에서 `Uint8Array`로 변환 |
 | `Stream.inputReady` | `input-ready`에서 `true`, 그 전에 스트림이 끝나면 `false` |
 | `Stream.write` / `Stream.sendKeys` | `input` / `send-keys`; 각 Promise는 일치하는 `input-accepted`로 완료, `error`나 종료 시 거부 |
 | `Stream.attachImage` | 웹 연결의 `POST /api/pane/image`; Promise는 성공 응답을 받으면 완료하고 오류나 연결 종료 시 거부 |

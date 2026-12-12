@@ -411,6 +411,10 @@ async fn proxy_web_pairing_build_probe_and_cookie_never_need_localapi() {
         .as_array()
         .unwrap()
         .contains(&json!("attach-focus")));
+    assert!(session["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("pty-binary")));
     assert_eq!(get("/api/build", cookie).await.unwrap().status(), 200);
     assert_eq!(
         get("/api/push/vapid-public-key", cookie)
@@ -1105,10 +1109,58 @@ async fn read<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         .expect("browser message timed out")
         .unwrap()
         .unwrap();
-    let WsMessage::Text(message) = message else {
-        panic!("unexpected WebSocket message: {message:?}");
-    };
-    serde_json::from_str(&message).unwrap()
+    match message {
+        WsMessage::Text(message) => serde_json::from_str(&message).unwrap(),
+        // Tests that do not care about the output encoding read both forms alike.
+        // The extra `binary` marker lets them assert which form a connection got.
+        WsMessage::Binary(bytes) => decode_binary_output(&bytes),
+        message => panic!("unexpected WebSocket message: {message:?}"),
+    }
+}
+
+/// Parses a negotiated binary output frame into the JSON message shape it replaces.
+fn decode_binary_output(frame: &[u8]) -> Value {
+    assert!(frame.len() >= BINARY_HEADER, "truncated binary frame");
+    let offset = u64::from_le_bytes(frame[1..BINARY_HEADER].try_into().unwrap());
+    let data = STANDARD.encode(&frame[BINARY_HEADER..]);
+    match frame[0] {
+        BINARY_SNAPSHOT_WRITER => {
+            json!({"type":"snapshot","role":"writer","offset":offset,"data":data,"binary":true})
+        }
+        BINARY_SNAPSHOT_OBSERVER => {
+            json!({"type":"snapshot","role":"observer","offset":offset,"data":data,"binary":true})
+        }
+        BINARY_PTY_DATA => json!({"type":"pty-data","offset":offset,"data":data,"binary":true}),
+        kind => panic!("unknown binary frame kind {kind}"),
+    }
+}
+
+/// Reads until `input-ready`, acknowledging output and checking the negotiated encoding.
+async fn ready_with_output(browser: &mut Browser, binary: bool) {
+    loop {
+        let msg = read(browser).await;
+        match msg["type"].as_str() {
+            Some("snapshot" | "pty-data") => {
+                assert_eq!(msg["binary"] == true, binary, "{msg:?}");
+                write(browser, json!({"type":"pty-ack","offset":msg["offset"]})).await;
+            }
+            Some("input-ready") => break,
+            _ => panic!("unexpected ready response: {msg:?}"),
+        }
+    }
+}
+
+#[test]
+fn binary_output_frames_use_a_nine_byte_little_endian_header() {
+    assert_eq!(
+        binary_frame(BINARY_SNAPSHOT_WRITER, 0, b""),
+        [1, 0, 0, 0, 0, 0, 0, 0, 0]
+    );
+    let frame = binary_frame(BINARY_PTY_DATA, 0x0102_0304_0506, b"ab");
+    assert_eq!(frame, [3, 6, 5, 4, 3, 2, 1, 0, 0, b'a', b'b']);
+    assert_eq!(decode_binary_output(&frame)["offset"], 0x0102_0304_0506u64);
+    // A full snapshot and the largest chunk stay below the 256 KiB WebSocket limit.
+    const { assert!(BINARY_HEADER + 128 * 1024 < 256 * 1024) };
 }
 
 async fn ready(browser: &mut Browser) {
@@ -1914,6 +1966,15 @@ async fn fake_herdr_input(
 
 #[tokio::test]
 async fn input_pipeline_continues_after_input_errors_but_discards_on_disconnect() {
+    input_pipeline_flow(false).await;
+}
+
+#[tokio::test]
+async fn binary_output_keeps_input_pipeline_errors_and_discard_policy() {
+    input_pipeline_flow(true).await;
+}
+
+async fn input_pipeline_flow(binary: bool) {
     use std::os::unix::fs::PermissionsExt;
     use tokio::io::{AsyncBufReadExt, BufReader};
     let dir = tempfile::tempdir().unwrap();
@@ -1959,6 +2020,9 @@ async fn input_pipeline_continues_after_input_errors_but_discards_on_disconnect(
         if pipeline {
             attach["inputPipeline"] = true.into();
         }
+        if binary {
+            attach["binaryOutput"] = true.into();
+        }
         write(&mut browser, attach).await;
         loop {
             let msg = read(&mut browser).await;
@@ -1973,6 +2037,7 @@ async fn input_pipeline_continues_after_input_errors_but_discards_on_disconnect(
                 msg["type"].as_str(),
                 Some("snapshot" | "pty-data")
             ));
+            assert_eq!(msg["binary"] == true, binary, "{msg:?}");
             write(
                 &mut browser,
                 json!({"type":"pty-ack","offset":msg["offset"]}),
@@ -2138,17 +2203,18 @@ async fn input_pipeline_continues_after_input_errors_but_discards_on_disconnect(
         .await
         .unwrap()
         .0;
-    write(
-        &mut replacement,
-        json!({"type":"take-over","hostId":"local","terminalId":"t1",
-        "cols":80,"rows":24,"focus":false,"inputPipeline":true}),
-    )
-    .await;
+    // The successor negotiates the other output encoding; each connection keeps its own.
+    let mut takeover = json!({"type":"take-over","hostId":"local","terminalId":"t1",
+        "cols":80,"rows":24,"focus":false,"inputPipeline":true});
+    if !binary {
+        takeover["binaryOutput"] = true.into();
+    }
+    write(&mut replacement, takeover).await;
     assert!(timeout(Duration::from_millis(75), replacement.next())
         .await
         .is_err());
     rpc_reply(blocked, json!({"result":{}})).await;
-    ready(&mut replacement).await;
+    ready_with_output(&mut replacement, !binary).await;
     assert_eq!(input_response(&mut browser).await, reply(1));
     assert_eq!(
         input_response(&mut browser).await,
@@ -2866,6 +2932,15 @@ async fn uploads_time_out_and_lose_their_token_on_takeover() {
 
 #[tokio::test]
 async fn full_output_window_still_accepts_ctrl_c_and_closes_with_4008() {
+    full_output_window_flow(false).await;
+}
+
+#[tokio::test]
+async fn binary_output_window_still_accepts_ctrl_c_and_closes_with_4008() {
+    full_output_window_flow(true).await;
+}
+
+async fn full_output_window_flow(binary: bool) {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
@@ -2893,17 +2968,21 @@ async fn full_output_window_still_accepts_ctrl_c_and_closes_with_4008() {
     let (mut browser, _) = tokio_tungstenite::connect_async(ws_request(addr, ORIGIN))
         .await
         .unwrap();
-    write(
-        &mut browser,
-        json!({"type":"attach","hostId":"local","terminalId":"t1","cols":80,"rows":24}),
-    )
-    .await;
+    let mut attach =
+        json!({"type":"attach","hostId":"local","terminalId":"t1","cols":80,"rows":24});
+    if binary {
+        attach["binaryOutput"] = true.into();
+    }
+    write(&mut browser, attach).await;
     let mut ready = false;
     let mut offset = 0;
     while offset < 256 * 1024 || !ready {
         let msg = read(&mut browser).await;
         match msg["type"].as_str() {
-            Some("snapshot" | "pty-data") => offset = msg["offset"].as_u64().unwrap(),
+            Some("snapshot" | "pty-data") => {
+                assert_eq!(msg["binary"] == true, binary, "{msg:?}");
+                offset = msg["offset"].as_u64().unwrap();
+            }
             Some("input-ready") => ready = true,
             _ => panic!("unexpected flow response: {msg:?}"),
         }
@@ -2928,6 +3007,249 @@ async fn full_output_window_still_accepts_ctrl_c_and_closes_with_4008() {
     web.abort();
     local.abort();
     api.await.unwrap();
+}
+
+// Serves `attach_script` as the herdr attach client behind a minimal fake herdr API.
+async fn output_gateway(
+    dir: &Path,
+    attach_script: &str,
+) -> (Arc<App>, std::net::SocketAddr, Vec<JoinHandle<()>>) {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let sock = dir.join("herdr.sock");
+    let mut app = app(dir, sock.clone());
+    let script = dir.join("attach");
+    std::fs::write(&script, attach_script).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    Arc::get_mut(&mut app).unwrap().herdr.binary = script.into();
+    let local = fake_local(&app.local.0).await;
+    let listener = UnixListener::bind(sock).unwrap();
+    let fake = tokio::spawn(async move {
+        loop {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut conn)
+                .read_line(&mut line)
+                .await
+                .unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            match req["method"].as_str().unwrap() {
+                "pane.list" => rpc_reply(conn, pane_list("p1", "w1")).await,
+                "pane.get" => rpc_reply(conn, pane_get_result(0)).await,
+                method => panic!("unexpected request: {method}"),
+            }
+        }
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = tailscale_test_router(app.clone());
+    let web = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    (app, addr, vec![local, fake, web])
+}
+
+fn attach_message(binary: bool) -> Value {
+    let mut attach = json!({"type":"attach","hostId":"local","terminalId":"t1","cols":80,"rows":24,"focus":false});
+    if binary {
+        attach["binaryOutput"] = true.into();
+    }
+    attach
+}
+
+async fn connect(addr: std::net::SocketAddr) -> Browser {
+    tokio_tungstenite::connect_async(ws_request(addr, ORIGIN))
+        .await
+        .unwrap()
+        .0
+}
+
+/// Reads one raw output frame and checks its WebSocket opcode against the negotiated form.
+async fn read_output(browser: &mut Browser, binary: bool) -> (Value, Option<Vec<u8>>) {
+    let message = timeout(Duration::from_secs(6), browser.next())
+        .await
+        .expect("output timed out")
+        .unwrap()
+        .unwrap();
+    match (message, binary) {
+        (WsMessage::Binary(bytes), true) => (decode_binary_output(&bytes), Some(bytes.to_vec())),
+        (WsMessage::Text(text), false) => (serde_json::from_str(&text).unwrap(), None),
+        (message, binary) => panic!("binary={binary} connection got {message:?}"),
+    }
+}
+
+#[tokio::test]
+async fn binary_output_negotiation_frames_offsets_and_legacy_json() {
+    const BYTES: usize = 160 * 1024;
+    let dir = tempfile::tempdir().unwrap();
+    // The 160 KiB body exceeds the 128 KiB replay, so a late joiner's offset differs from
+    // the writer's absolute progress and must count only what its own snapshot holds.
+    let (app, addr, tasks) = output_gateway(
+        dir.path(),
+        &format!("#!/bin/sh\nstty raw -echo\nprintf '\\033[?2026h'\nhead -c {BYTES} /dev/zero | tr '\\0' a\nexec sleep 30\n"),
+    )
+    .await;
+
+    let mut writer = connect(addr).await;
+    write(&mut writer, attach_message(true)).await;
+    let (first, raw) = read_output(&mut writer, true).await;
+    assert_eq!(first["type"], "snapshot");
+    assert_eq!(first["role"], "writer");
+    assert_eq!(raw.unwrap()[0], BINARY_SNAPSHOT_WRITER);
+    let mut seen = STANDARD.decode(first["data"].as_str().unwrap()).unwrap();
+    assert_eq!(first["offset"].as_u64().unwrap(), seen.len() as u64);
+    write(
+        &mut writer,
+        json!({"type":"pty-ack","offset":first["offset"]}),
+    )
+    .await;
+    let mut ready = false;
+    while seen.iter().filter(|byte| **byte == b'a').count() < BYTES || !ready {
+        let (msg, raw) = timeout(Duration::from_secs(6), async {
+            let message = writer.next().await.unwrap().unwrap();
+            match message {
+                WsMessage::Binary(bytes) => (decode_binary_output(&bytes), Some(bytes.to_vec())),
+                WsMessage::Text(text) => (serde_json::from_str(&text).unwrap(), None),
+                message => panic!("unexpected message {message:?}"),
+            }
+        })
+        .await
+        .unwrap();
+        match msg["type"].as_str().unwrap() {
+            "pty-data" => {
+                let raw = raw.unwrap();
+                assert_eq!(raw[0], BINARY_PTY_DATA);
+                assert!(raw.len() - BINARY_HEADER <= 8 * 1024);
+                seen.extend(STANDARD.decode(msg["data"].as_str().unwrap()).unwrap());
+                assert_eq!(msg["offset"].as_u64().unwrap(), seen.len() as u64);
+                write(
+                    &mut writer,
+                    json!({"type":"pty-ack","offset":msg["offset"]}),
+                )
+                .await;
+            }
+            "input-ready" => {
+                assert!(raw.is_none(), "input-ready stays JSON text");
+                ready = true;
+            }
+            other => panic!("unexpected {other}"),
+        }
+    }
+    let body = seen.strip_prefix(b"\x1b[?2026h").unwrap_or(&seen);
+    assert_eq!(body.len(), BYTES);
+    assert!(body.iter().all(|byte| *byte == b'a'));
+
+    // A binary observer and a legacy observer see the same replay with their own offsets.
+    let mut binary = connect(addr).await;
+    write(&mut binary, attach_message(true)).await;
+    let (snap_binary, raw) = read_output(&mut binary, true).await;
+    assert_eq!(raw.unwrap()[0], BINARY_SNAPSHOT_OBSERVER);
+    let mut legacy = connect(addr).await;
+    write(&mut legacy, attach_message(false)).await;
+    let (snap_legacy, _) = read_output(&mut legacy, false).await;
+    assert_eq!(snap_legacy["role"], "observer");
+    assert_eq!(snap_binary["role"], "observer");
+    assert_eq!(snap_binary["data"], snap_legacy["data"]);
+    assert_eq!(snap_binary["offset"], snap_legacy["offset"]);
+    let replay = STANDARD
+        .decode(snap_binary["data"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(replay.len(), 128 * 1024);
+    assert_eq!(snap_binary["offset"].as_u64().unwrap(), replay.len() as u64);
+    assert_eq!(replay[..], seen[seen.len() - replay.len()..]);
+
+    // Clients never send binary messages, whatever was negotiated.
+    binary
+        .send(WsMessage::Binary(vec![3, 0].into()))
+        .await
+        .unwrap();
+    loop {
+        match binary.next().await.unwrap().unwrap() {
+            WsMessage::Text(text) => {
+                let msg: Value = serde_json::from_str(&text).unwrap();
+                if msg["type"] == "error" {
+                    assert_eq!(msg["code"], "error");
+                    break;
+                }
+            }
+            WsMessage::Binary(_) | WsMessage::Ping(_) => {}
+            other => panic!("unexpected message {other:?}"),
+        }
+    }
+    app.stop.send_replace(true);
+    app.terminals.wait_for_exit().await;
+    tasks.into_iter().for_each(|task| task.abort());
+}
+
+#[tokio::test]
+async fn binary_output_resumes_after_acks_and_keeps_offsets_continuous() {
+    let dir = tempfile::tempdir().unwrap();
+    // The 256 KiB output window blocks the attach client until the client acknowledges.
+    let (app, addr, tasks) = output_gateway(
+        dir.path(),
+        "#!/bin/sh\nstty raw -echo\nprintf '\\033[?2026h'\nexec dd if=/dev/zero bs=8192 count=40 2>/dev/null\n",
+    )
+    .await;
+    // The attach client's startup marker may or may not be part of the forwarded bytes.
+    let data = 40 * 8192;
+    let mut browser = connect(addr).await;
+    write(&mut browser, attach_message(true)).await;
+    let (first, raw) = read_output(&mut browser, true).await;
+    let raw = raw.unwrap();
+    assert!(raw[0] == BINARY_SNAPSHOT_WRITER);
+    let mut offset = first["offset"].as_u64().unwrap();
+    assert_eq!(raw.len() - BINARY_HEADER, offset as usize);
+    let mut acked = 0;
+    let mut stalled = false;
+    let mut ready = false;
+    let mut exited = false;
+    while !exited {
+        let message = timeout(Duration::from_secs(6), browser.next())
+            .await
+            .unwrap();
+        let Some(Ok(message)) = message else { break };
+        let msg = match message {
+            WsMessage::Binary(bytes) => decode_binary_output(&bytes),
+            WsMessage::Text(text) => serde_json::from_str(&text).unwrap(),
+            WsMessage::Close(_) => break,
+            other => panic!("unexpected {other:?}"),
+        };
+        match msg["type"].as_str().unwrap() {
+            "pty-data" => {
+                let len = STANDARD
+                    .decode(msg["data"].as_str().unwrap())
+                    .unwrap()
+                    .len() as u64;
+                assert_eq!(msg["offset"].as_u64().unwrap(), offset + len);
+                offset += len;
+                // Hold the ACK until the window is full, so flow control has to resume.
+                if offset >= 256 * 1024 && !stalled {
+                    stalled = true;
+                    assert!(timeout(Duration::from_millis(150), browser.next())
+                        .await
+                        .is_err());
+                    assert_eq!(offset, 256 * 1024);
+                }
+                // Nothing is left to acknowledge after the final chunk, and a write to a
+                // socket the gateway is closing could discard its pending pty-exit.
+                if stalled && offset < data {
+                    write(&mut browser, json!({"type":"pty-ack","offset":offset})).await;
+                    acked = offset;
+                }
+            }
+            "input-ready" => ready = true,
+            "pty-exit" => exited = true,
+            other => panic!("unexpected {other}"),
+        }
+    }
+    assert!(ready && stalled && exited);
+    assert!(acked > 256 * 1024 && acked <= offset);
+    assert!(
+        offset == data || offset == data + b"\x1b[?2026h".len() as u64,
+        "{offset}"
+    );
+    app.stop.send_replace(true);
+    app.terminals.wait_for_exit().await;
+    tasks.into_iter().for_each(|task| task.abort());
 }
 
 #[tokio::test]

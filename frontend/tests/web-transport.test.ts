@@ -3,10 +3,11 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { fitsPaste, needsPasteConfirmation, sanitizePaste } from '../src/terminal-paste.ts';
-import { GatewayError, webSocketStream } from '../src/web-transport.ts';
+import { GatewayError, WebSocketTransport, webSocketStream } from '../src/web-transport.ts';
 
 class TestSocket extends EventTarget {
   readyState = WebSocket.CONNECTING as number;
+  binaryType: BinaryType = 'blob';
   sent: Array<Record<string, unknown>> = [];
   send(data: string) { this.sent.push(JSON.parse(data)); }
   open() { this.readyState = WebSocket.OPEN; this.dispatchEvent(new Event('open')); }
@@ -16,12 +17,24 @@ class TestSocket extends EventTarget {
     this.dispatchEvent(Object.assign(new Event('close'), { code, reason }));
   }
   receive(data: object) { this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(data) })); }
+  receiveRaw(data: unknown) { this.dispatchEvent(new MessageEvent('message', { data })); }
 }
-function attach(type: 'attach' | 'take-over' = 'attach', focus?: false, supportsFocus = true, supportsInputPipeline = false) {
+function attach(type: 'attach' | 'take-over' = 'attach', focus?: false, supportsFocus = true, supportsInputPipeline = false,
+  supportsBinaryOutput = false) {
   const socket = new TestSocket();
   const stream = webSocketStream(socket as unknown as WebSocket,
-    { type, hostId: 'local', terminalId: 'term-1', cols: 80, rows: 24, focus }, supportsFocus, supportsInputPipeline);
+    { type, hostId: 'local', terminalId: 'term-1', cols: 80, rows: 24, focus }, supportsFocus, supportsInputPipeline, supportsBinaryOutput);
   return { socket, stream };
+}
+
+/** `[u8 kind][u64 LE offset][bytes]`, the negotiated binary output frame. */
+function binaryFrame(kind: number, offset: bigint | number, bytes: ArrayLike<number> = []) {
+  const buffer = new ArrayBuffer(9 + bytes.length);
+  const view = new DataView(buffer);
+  view.setUint8(0, kind);
+  view.setBigUint64(1, BigInt(offset), true);
+  new Uint8Array(buffer, 9).set(bytes);
+  return buffer;
 }
 
 const snapshot = { type: 'snapshot', data: btoa('abc'), offset: 3, role: 'writer' };
@@ -316,6 +329,125 @@ test('takeover rejects outstanding input; reconnect has its own replay offset an
   assert.deepEqual(await second.stream.ended, { kind: 'flow-control', code: 4008 });
   assert.deepEqual((await reader.next()).value, { data: Uint8Array.of(100), offset: 4 });
   assert.equal((await reader.next()).done, true);
+});
+
+test('binary output is negotiated per connection and keeps offsets, roles, ACKs and input intact', async () => {
+  const text = attach();
+  text.socket.open();
+  assert.equal('binaryOutput' in text.socket.sent[0], false);
+  assert.equal(text.socket.binaryType, 'blob');
+  // A connection that did not negotiate rejects binary output as a protocol error.
+  text.socket.receiveRaw(binaryFrame(1, 0));
+  assert.equal((await text.stream.ended).kind, 'error');
+
+  const { socket, stream } = attach('attach', undefined, true, true, true);
+  assert.equal(socket.binaryType, 'arraybuffer');
+  socket.open();
+  assert.equal(socket.sent[0].binaryOutput, true);
+  assert.equal(socket.sent[0].inputPipeline, true);
+  const reader = stream.output[Symbol.asyncIterator]();
+  // An empty snapshot is still a snapshot; it carries only the header.
+  socket.receiveRaw(binaryFrame(2, 0));
+  socket.receiveRaw(binaryFrame(3, 3, [97, 98, 99]));
+  socket.receiveRaw(binaryFrame(3, 4, [0xe2]));
+  assert.deepEqual((await reader.next()).value, { data: new Uint8Array(), offset: 0, snapshotRole: 'observer' });
+  assert.deepEqual((await reader.next()).value, { data: Uint8Array.of(97, 98, 99), offset: 3 });
+  assert.deepEqual((await reader.next()).value, { data: Uint8Array.of(0xe2), offset: 4 });
+  stream.ack(4);
+  assert.deepEqual(socket.sent.at(-1), { type: 'pty-ack', offset: 4 });
+  socket.receive({ ...ready, inputWindow: 2 });
+  assert.equal(await stream.inputReady, true);
+  const accepted = stream.write('x');
+  assert.deepEqual(socket.sent.at(-1), { type: 'input', id: 1, data: 'x' });
+  socket.receive({ type: 'input-accepted', id: 1 });
+  await accepted;
+  stream.close();
+
+  const writer = attach('take-over', undefined, true, false, true);
+  writer.socket.open();
+  assert.equal(writer.socket.sent[0].type, 'take-over');
+  assert.equal(writer.socket.sent[0].binaryOutput, true);
+  writer.socket.receiveRaw(binaryFrame(1, 1, [65]));
+  assert.equal((await writer.stream.output[Symbol.asyncIterator]().next()).value.snapshotRole, 'writer');
+  writer.socket.receiveRaw(binaryFrame(3, 2, [66]));
+  writer.socket.disconnect(4008);
+  assert.deepEqual(await writer.stream.ended, { kind: 'flow-control', code: 4008 });
+});
+
+test('negotiated binary output rejects malformed frames and text output', async () => {
+  const largeOffset = BigInt(Number.MAX_SAFE_INTEGER) + 1n;
+  const cases: Array<[string, (socket: TestSocket) => void]> = [
+    ['truncated header', socket => socket.receiveRaw(binaryFrame(1, 0).slice(0, 8))],
+    ['unknown kind 0', socket => socket.receiveRaw(binaryFrame(0, 0))],
+    ['unknown kind 4', socket => socket.receiveRaw(binaryFrame(4, 0))],
+    ['data before snapshot', socket => socket.receiveRaw(binaryFrame(3, 1, [97]))],
+    ['second snapshot', socket => { socket.receiveRaw(binaryFrame(1, 0)); socket.receiveRaw(binaryFrame(2, 0)); }],
+    ['offset gap', socket => { socket.receiveRaw(binaryFrame(1, 0)); socket.receiveRaw(binaryFrame(3, 2, [97])); }],
+    ['offset repeat', socket => { socket.receiveRaw(binaryFrame(1, 1, [97])); socket.receiveRaw(binaryFrame(3, 1, [98])); }],
+    ['unsafe offset', socket => socket.receiveRaw(binaryFrame(1, largeOffset))],
+    ['u64 maximum', socket => socket.receiveRaw(binaryFrame(1, 2n ** 64n - 1n))],
+    ['blob payload', socket => socket.receiveRaw(new Blob([new Uint8Array(9)]))],
+    ['text snapshot', socket => socket.receive(snapshot)],
+    ['text data after snapshot', socket => { socket.receiveRaw(binaryFrame(1, 0)); socket.receive({ type: 'pty-data', data: btoa('a'), offset: 1 }); }],
+  ];
+  for (const [name, send] of cases) {
+    const { socket, stream } = attach('attach', undefined, true, false, true);
+    socket.open();
+    send(socket);
+    const ended = await stream.ended;
+    assert.equal(ended.kind, 'error', name);
+    assert.equal(await stream.inputReady, false, name);
+    await assert.rejects(stream.write('after failure'), name);
+  }
+});
+
+test('binary output keeps input failure and discard policy on JSON control messages', async () => {
+  const { socket, stream } = attach('attach', undefined, true, true, true);
+  socket.open();
+  socket.receiveRaw(binaryFrame(1, 0));
+  socket.receive({ ...ready, inputWindow: 3 });
+  const codeIs = (code: string) => (error: unknown) => error instanceof GatewayError && error.code === code;
+  const failed = assert.rejects(stream.write('first'), codeIs('input_failed'));
+  const queued = assert.rejects(stream.write('second'), codeIs('input_discarded'));
+  socket.receive({ type: 'error', id: 1, code: 'input_failed', discardAfter: true });
+  await failed;
+  await queued;
+  assert.equal((await stream.ended).kind, 'error');
+  // Neither the failed nor the queued input is sent again, even to a replacement stream.
+  assert.deepEqual(socket.sent.filter(frame => frame.type === 'input').map(frame => frame.id), [1]);
+  const fresh = attach('take-over', undefined, true, true, true);
+  fresh.socket.open();
+  assert.equal(fresh.socket.sent.some(frame => frame.type === 'input'), false);
+});
+
+test('transport follows refreshed capabilities so a rolled-back gateway never sees binaryOutput', () => {
+  const sockets: TestSocket[] = [];
+  const original = { WebSocket: globalThis.WebSocket, location: Object.getOwnPropertyDescriptor(globalThis, 'location') };
+  class FakeWebSocket extends TestSocket {
+    static CONNECTING = original.WebSocket.CONNECTING;
+    static OPEN = original.WebSocket.OPEN;
+    constructor() { super(); sockets.push(this); }
+  }
+  Object.defineProperty(globalThis, 'location', { value: { href: 'https://gateway.test/' }, configurable: true });
+  globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+  try {
+    const transport = new WebSocketTransport(['attach-focus', 'input-pipeline', 'pty-binary']);
+    transport.attach('local', 'term-1', 80, 24, {});
+    sockets[0].open();
+    assert.equal(sockets[0].sent[0].binaryOutput, true);
+    assert.equal(sockets[0].binaryType, 'arraybuffer');
+    // An old gateway rejects unknown fields; the refreshed capability list drops the field.
+    transport.updateCapabilities(['attach-focus', 'input-pipeline']);
+    transport.attach('local', 'term-1', 80, 24, {});
+    sockets[1].open();
+    assert.equal('binaryOutput' in sockets[1].sent[0], false);
+    assert.equal(sockets[1].sent[0].inputPipeline, true);
+    assert.equal(sockets[1].binaryType, 'blob');
+  } finally {
+    globalThis.WebSocket = original.WebSocket;
+    if (original.location) Object.defineProperty(globalThis, 'location', original.location);
+    else Reflect.deleteProperty(globalThis, 'location');
+  }
 });
 
 test('pipelined takeover keeps sent outcomes unknown and drops the unsent tail', async () => {

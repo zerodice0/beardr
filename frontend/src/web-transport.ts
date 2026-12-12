@@ -133,6 +133,7 @@ export function uploadAttachment(query: URLSearchParams, token: string, file: Fi
 export class WebSocketTransport implements Transport {
   private supportsFocus = false;
   private supportsInputPipeline = false;
+  private supportsBinaryOutput = false;
   supportsGraphicsZlib = false;
   supportsGraphicsWindow = false;
   closeTarget?: (target: CloseTarget) => Promise<void>;
@@ -145,6 +146,7 @@ export class WebSocketTransport implements Transport {
   updateCapabilities(capabilities?: readonly string[]) {
     this.supportsFocus = Array.isArray(capabilities) && capabilities.includes('attach-focus');
     this.supportsInputPipeline = Array.isArray(capabilities) && capabilities.includes('input-pipeline');
+    this.supportsBinaryOutput = Array.isArray(capabilities) && capabilities.includes('pty-binary');
     this.supportsGraphicsZlib = Array.isArray(capabilities) && capabilities.includes(graphicsZlibCapability);
     this.supportsGraphicsWindow = Array.isArray(capabilities) && capabilities.includes(graphicsWindowCapability);
     this.closeTarget = Array.isArray(capabilities) && capabilities.includes('pane-close') ? async target => {
@@ -175,7 +177,7 @@ export class WebSocketTransport implements Transport {
   attach(hostId: string, terminalId: string, cols: number, rows: number, opts: { takeover?: boolean; focus?: false }): Stream {
     const url = new URL('/api/ws', location.href);
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
-    return webSocketStream(new WebSocket(url), { type: opts.takeover ? 'take-over' : 'attach', hostId, terminalId, cols, rows, focus: opts.focus }, this.supportsFocus, this.supportsInputPipeline);
+    return webSocketStream(new WebSocket(url), { type: opts.takeover ? 'take-over' : 'attach', hostId, terminalId, cols, rows, focus: opts.focus }, this.supportsFocus, this.supportsInputPipeline, this.supportsBinaryOutput);
   }
 }
 
@@ -211,8 +213,19 @@ function endReason(reason: unknown, exitCode?: unknown): StreamEnd | undefined {
   }
 }
 
-/** Each socket owns its output offsets and pending inputs; reconnect creates a fresh stream. */
-export function webSocketStream(socket: WebSocket, { focus, ...attach }: Attach, supportsFocus: boolean, supportsInputPipeline = false): Stream {
+const binaryHeaderBytes = 9;
+const binarySnapshotWriter = 1;
+const binarySnapshotObserver = 2;
+const binaryPtyData = 3;
+
+/**
+ * Each socket owns its output offsets and pending inputs; reconnect creates a fresh stream.
+ * With `supportsBinaryOutput` the stream asks for binary `snapshot` and `pty-data` messages:
+ * `[u8 kind][u64 LE offset][raw bytes]`, kind 1/2 for a writer/observer snapshot and 3 for data.
+ * The offset keeps the JSON meaning: the connection-relative cumulative end of this chunk.
+ */
+export function webSocketStream(socket: WebSocket, { focus, ...attach }: Attach, supportsFocus: boolean, supportsInputPipeline = false,
+  supportsBinaryOutput = false): Stream {
   let controller!: ReadableStreamDefaultController<OutputChunk>;
   let reportReady!: (value: boolean) => void;
   let reportEnd!: (reason: StreamEnd) => void;
@@ -236,6 +249,7 @@ export function webSocketStream(socket: WebSocket, { focus, ...attach }: Attach,
   let size = dimensions(attach.cols, attach.rows);
   let pendingFocus = false;
   const send = (message: object) => socket.send(JSON.stringify(message));
+  if (supportsBinaryOutput) socket.binaryType = 'arraybuffer';
   function focusPane() {
     if (closed || !supportsFocus) return;
     pendingFocus = socket.readyState === WebSocket.CONNECTING;
@@ -262,7 +276,8 @@ export function webSocketStream(socket: WebSocket, { focus, ...attach }: Attach,
   socket.addEventListener('open', () => {
     if (closed) return;
     try {
-      send({ ...attach, ...size, focus: supportsFocus ? focus : undefined, inputPipeline: supportsInputPipeline || undefined });
+      send({ ...attach, ...size, focus: supportsFocus ? focus : undefined, inputPipeline: supportsInputPipeline || undefined,
+        binaryOutput: supportsBinaryOutput || undefined });
       if (pendingFocus) focusPane();
     } catch (error) { fail(error); }
   });
@@ -272,23 +287,41 @@ export function webSocketStream(socket: WebSocket, { focus, ...attach }: Attach,
     const detailedError = event.code === 1001 || event.code === 1012 ? undefined : endReason(event.reason);
     finish(reason ?? (detailedError?.kind === 'error' ? detailedError : { kind: 'error', error: new GatewayError('error') }));
   });
+  const invalid = () => new Error('게이트웨이가 알 수 없는 메시지를 보냈습니다.');
+  function accept(snapshot: boolean, data: Uint8Array, offset: number, role?: 'writer' | 'observer') {
+    if (seenSnapshot === snapshot) throw invalid();
+    if (!Number.isSafeInteger(offset) || offset !== receivedOffset + data.byteLength) throw invalid();
+    seenSnapshot = true;
+    receivedOffset = offset;
+    const chunk: OutputChunk = { data, offset };
+    if (snapshot && role) chunk.snapshotRole = role;
+    controller.enqueue(chunk);
+  }
   socket.addEventListener('message', event => {
     if (closed) return;
-    const invalid = () => new Error('게이트웨이가 알 수 없는 메시지를 보냈습니다.');
     try {
-      if (typeof event.data !== 'string') throw invalid();
+      if (typeof event.data !== 'string') {
+        // Binary output exists only on a connection that asked for it.
+        if (!supportsBinaryOutput || !(event.data instanceof ArrayBuffer) || event.data.byteLength < binaryHeaderBytes) throw invalid();
+        const view = new DataView(event.data);
+        const kind = view.getUint8(0);
+        const snapshot = kind === binarySnapshotWriter || kind === binarySnapshotObserver;
+        if (!snapshot && kind !== binaryPtyData) throw invalid();
+        const offset = view.getBigUint64(1, true);
+        if (offset > BigInt(Number.MAX_SAFE_INTEGER)) throw invalid();
+        // A view over this message's own buffer; no copy is needed.
+        accept(snapshot, new Uint8Array(event.data, binaryHeaderBytes), Number(offset),
+          snapshot ? (kind === binarySnapshotWriter ? 'writer' : 'observer') : undefined);
+        return;
+      }
       const msg = JSON.parse(event.data);
       switch (msg?.type) {
         case 'snapshot':
         case 'pty-data': {
-          if (seenSnapshot !== (msg.type === 'pty-data') || typeof msg.data !== 'string') throw invalid();
-          const data = Uint8Array.from(atob(msg.data), char => char.charCodeAt(0));
-          if (!Number.isSafeInteger(msg.offset) || msg.offset !== receivedOffset + data.byteLength) throw invalid();
-          seenSnapshot = true;
-          receivedOffset = msg.offset;
-          const chunk: OutputChunk = { data, offset: receivedOffset };
-          if (msg.type === 'snapshot' && (msg.role === 'writer' || msg.role === 'observer')) chunk.snapshotRole = msg.role;
-          controller.enqueue(chunk);
+          // After negotiation the gateway must not mix in Base64 output.
+          if (supportsBinaryOutput || typeof msg.data !== 'string') throw invalid();
+          accept(msg.type === 'snapshot', Uint8Array.from(atob(msg.data), char => char.charCodeAt(0)), msg.offset,
+            msg.role === 'writer' || msg.role === 'observer' ? msg.role : undefined);
           break;
         }
         case 'input-ready':

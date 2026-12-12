@@ -747,7 +747,9 @@ async function testRemoteGraphics(visibilityOnly = false) {
           ws.on('close', () => graphicsClosed++);
         } else if (new URL(ws.url()).pathname === '/api/ws') {
           ws.on('framereceived', ({ payload }) => {
-            const frame = JSON.parse(payload.toString());
+            // Terminal output may be binary; `input-ready` is always JSON text.
+            if (typeof payload !== 'string') return;
+            const frame = JSON.parse(payload);
             if (frame.type === 'input-ready') imageToken = frame.imageToken;
           });
         }

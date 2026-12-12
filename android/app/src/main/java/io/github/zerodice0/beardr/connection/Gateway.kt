@@ -408,7 +408,8 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
     internal fun attach(pane: Pane, cols: Int, rows: Int, callbacks: Session.Callbacks,
         takeOver: Boolean, focus: Boolean, ticket: PaneChallenge?): Session {
         check(!closed.get())
-        return Session(pane, cols, rows, callbacks, takeOver, host.fingerprint != null, focus, supports("attach-focus"), supports("input-pipeline"))
+        return Session(pane, cols, rows, callbacks, takeOver, host.fingerprint != null, focus, supports("attach-focus"), supports("input-pipeline"),
+            supports(BINARY_OUTPUT_CAPABILITY))
             .also {
                 it.start(http, builder("/api/ws").tag(PaneChallenge::class.java, ticket).authenticated())
             }
@@ -528,6 +529,22 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
 
     companion object {
         internal const val VIDEO_CAPABILITY = "video-attach"
+        internal const val BINARY_OUTPUT_CAPABILITY = "pty-binary"
+        private const val BINARY_HEADER = 9
+
+        internal class BinaryOutput(val snapshot: Boolean, val observer: Boolean, val offset: Long, val payload: ByteArray)
+
+        /** Throws on a short header, an unknown kind, or an offset that does not fit a signed 64-bit count. */
+        internal fun parseBinaryOutput(frame: ByteString): BinaryOutput {
+            require(frame.size >= BINARY_HEADER)
+            val kind = frame[0].toInt() and 0xff
+            require(kind in 1..3)
+            var offset = 0L
+            for (i in 7 downTo 0) offset = (offset shl 8) or (frame[1 + i].toLong() and 0xff)
+            // A set top bit is a u64 above Long.MAX_VALUE; reject it rather than wrap negative.
+            require(offset >= 0)
+            return BinaryOutput(kind != 3, kind == 2, offset, frame.substring(BINARY_HEADER).toByteArray())
+        }
         private val cleanup = Executors.newSingleThreadScheduledExecutor()
         private val prefetchWorkers = panePrefetchScope()
     }
@@ -535,7 +552,8 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
     class Session(private val pane: Pane, private var cols: Int, private var rows: Int,
         private val callbacks: Callbacks, internal val takeOver: Boolean, private val lan: Boolean = false,
         private val focus: Boolean = true, private val supportsFocus: Boolean = false,
-        private val supportsInputPipeline: Boolean = false) : WebSocketListener(), AutoCloseable {
+        private val supportsInputPipeline: Boolean = false,
+        private val supportsBinaryOutput: Boolean = false) : WebSocketListener(), AutoCloseable {
         interface Callbacks {
             fun output(bytes: ByteArray, snapshot: Boolean, consume: () -> Unit)
             fun status(code: String, guidance: String)
@@ -586,6 +604,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             val attach = json("type" to if (takeOver) "take-over" else "attach", "hostId" to pane.host, "terminalId" to pane.terminal, "cols" to cols, "rows" to rows)
             if (supportsFocus && !focus) attach.put("focus", false)
             if (supportsInputPipeline) attach.put("inputPipeline", true)
+            if (supportsBinaryOutput) attach.put("binaryOutput", true)
             send(attach)
             if (pendingFocus) focusPane()
         }
@@ -602,15 +621,10 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                 val msg = JSONObject(text)
                 when (val type = msg.getString("type")) {
                     "snapshot", "pty-data" -> {
-                        val snapshot = type == "snapshot"
-                        require(snapshot != snapshotSeen)
-                        val bytes = Base64.getDecoder().decode(msg.getString("data"))
-                        val offset = msg.getLong("offset")
-                        require(offset == received + bytes.size)
-                        snapshotSeen = true
-                        received = offset
-                        if (snapshot && msg.optString("role") == "observer") callbacks.status("WS_OBSERVER", "다른 곳에서 사용 중입니다. 이 화면에서는 볼 수만 있습니다.")
-                        callbacks.output(bytes, snapshot) { ack(offset) }
+                        // After negotiation the gateway must not mix in Base64 output.
+                        require(!supportsBinaryOutput)
+                        acceptOutput(type == "snapshot", Base64.getDecoder().decode(msg.getString("data")),
+                            msg.getLong("offset"), observer = msg.optString("role") == "observer")
                     }
                     "input-ready" -> {
                         require(snapshotSeen && !ready)
@@ -674,8 +688,29 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             } catch (_: Exception) { finish("WS_PROTOCOL", "게이트웨이와 터미널 메시지 형식이 맞지 않습니다.") }
         }
 
+        // The text and binary forms share these checks, so offsets, snapshot ordering and the
+        // observer notice mean the same on both.
+        private fun acceptOutput(snapshot: Boolean, bytes: ByteArray, offset: Long, observer: Boolean) {
+            require(snapshot != snapshotSeen)
+            require(offset == received + bytes.size)
+            snapshotSeen = true
+            received = offset
+            if (snapshot && observer) callbacks.status("WS_OBSERVER", "다른 곳에서 사용 중입니다. 이 화면에서는 볼 수만 있습니다.")
+            callbacks.output(bytes, snapshot) { ack(offset) }
+        }
+
+        // Binary output is `[u8 kind][u64 LE offset][raw bytes]`: kind 1 and 2 are writer and
+        // observer snapshots, kind 3 is data. It is valid only on a connection that asked for it.
         @Synchronized override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-            finish("WS_PROTOCOL", "게이트웨이가 지원하지 않는 메시지를 보냈습니다.")
+            if (stopped) return
+            if (!supportsBinaryOutput) {
+                finish("WS_PROTOCOL", "게이트웨이가 지원하지 않는 메시지를 보냈습니다.")
+                return
+            }
+            try {
+                val frame = parseBinaryOutput(bytes)
+                acceptOutput(frame.snapshot, frame.payload, frame.offset, frame.observer)
+            } catch (_: Exception) { finish("WS_PROTOCOL", "게이트웨이와 터미널 메시지 형식이 맞지 않습니다.") }
         }
         @Synchronized private fun ack(offset: Long) {
             if (!stopped && offset >= acked) { acked = offset; send(json("type" to "pty-ack", "offset" to offset)) }
