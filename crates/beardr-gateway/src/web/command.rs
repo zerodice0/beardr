@@ -157,8 +157,43 @@ fn failure(err: &anyhow::Error, on_missing: Refusal) -> Refusal {
     }
 }
 
+/// The next tab's focused pane worked out from the snapshot alone, or `None` whenever the
+/// snapshot does not carry a complete, consistent picture. Older herdr versions omit
+/// `tabs` or `layouts`; the caller then asks herdr with `tab.list` and `pane.layout`.
+fn step_in_snapshot(
+    raw: &Value,
+    snapshot: &Snapshot<'_>,
+    pane: &Pane<'_>,
+    delta: i8,
+) -> Option<Outcome> {
+    let tabs: Vec<&str> = raw["tabs"]
+        .as_array()?
+        .iter()
+        .filter(|tab| tab["workspace_id"].as_str() == Some(pane.workspace_id))
+        .map(|tab| tab["tab_id"].as_str())
+        .collect::<Option<_>>()?;
+    let layouts = raw["layouts"].as_array()?;
+    let current = tabs.iter().position(|tab| *tab == pane.tab_id)?;
+    if tabs.len() == 1 {
+        return Some(Err("single_tab"));
+    }
+    let next = tabs[(current as i64 + i64::from(delta)).rem_euclid(tabs.len() as i64) as usize];
+    let layout = layouts
+        .iter()
+        .find(|layout| layout["tab_id"].as_str() == Some(next))?;
+    if layout["workspace_id"].as_str() != Some(pane.workspace_id) {
+        return None;
+    }
+    let focused = layout["focused_pane_id"].as_str()?;
+    let target = snapshot
+        .pane(focused)
+        .filter(|target| target.tab_id == next && target.workspace_id == pane.workspace_id)?;
+    Some(Ok(Reached::of(target)))
+}
+
 async fn run(
     herdr: &Herdr,
+    raw: &Value,
     snapshot: &Snapshot<'_>,
     pane: &Pane<'_>,
     action: Action,
@@ -205,6 +240,9 @@ async fn run(
             Ok(Ok(Reached::of(target)))
         }
         Action::TabStep(delta) => {
+            if let Some(outcome) = step_in_snapshot(raw, snapshot, pane, delta) {
+                return Ok(outcome);
+            }
             let reply = herdr
                 .rpc("tab.list", json!({"workspace_id": pane.workspace_id}))
                 .await
@@ -317,7 +355,7 @@ pub(super) async fn handle(
         return failure.response();
     }
     // Once a request is written, a timeout cannot tell whether herdr acted. Never retry.
-    let outcome = match run(&herdr, &snapshot, pane, action).await {
+    let outcome = match run(&herdr, &reply["snapshot"], &snapshot, pane, action).await {
         Ok(outcome) => outcome,
         Err(reason) => return reason.response(),
     };

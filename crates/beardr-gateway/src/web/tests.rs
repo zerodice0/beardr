@@ -1733,6 +1733,26 @@ fn command_snapshot() -> Value {
     }}})
 }
 
+/// The command snapshot of a herdr that reports `tabs` in display order (`number` deliberately
+/// disagrees) and one layout per tab, each with the pane its tab has focused.
+fn layout_snapshot(tabs: &[(&str, &str)], layouts: &[(&str, &str, &str)]) -> Value {
+    let mut snapshot = command_snapshot();
+    snapshot["result"]["snapshot"]["tabs"] = tabs
+        .iter()
+        .enumerate()
+        .map(|(number, (tab, workspace))| {
+            json!({"tab_id":tab,"workspace_id":workspace,"number":10 - number})
+        })
+        .collect();
+    snapshot["result"]["snapshot"]["layouts"] = layouts
+        .iter()
+        .map(|(tab, workspace, focused)| {
+            json!({"tab_id":tab,"workspace_id":workspace,"focused_pane_id":focused})
+        })
+        .collect();
+    snapshot
+}
+
 /// A command request relative to `w1:p1` unless `base` overrides it.
 fn command_body(command: &str, base: Value, extra: Value) -> Value {
     let mut body = json!({
@@ -1783,6 +1803,19 @@ fn case(
     }
 }
 
+fn snapshot_case_with(
+    body: Value,
+    snapshot: Value,
+    rpcs: Vec<(&'static str, Value, Value)>,
+    status: u16,
+    expect: Value,
+) -> CommandCase {
+    CommandCase {
+        snapshot: Some(snapshot),
+        ..case(body, rpcs, status, expect)
+    }
+}
+
 const TEST_MACHINE_ID: &str = concat!("0123456789abcdef", "0123456789abcdef");
 
 #[tokio::test]
@@ -1815,6 +1848,26 @@ async fn herdr_commands_act_on_the_verified_pane_through_the_control_api() {
             found["neighbor_pane_id"] = json!(id);
         }
         ok(json!({"type":"pane_neighbor","neighbor":found}))
+    };
+    let full_tabs = [
+        ("w2:t1", "w2"),
+        ("w1:t3", "w1"),
+        ("w1:t1", "w1"),
+        ("w1:t2", "w1"),
+    ];
+    let full_layouts = [
+        ("w1:t1", "w1", "w1:p2"),
+        ("w1:t2", "w1", "w1:p3"),
+        ("w1:t3", "w1", "w1:p4"),
+        ("w2:t1", "w2", "w2:p5"),
+    ];
+    let snapshot_case = |body: Value,
+                         tabs: &[(&str, &str)],
+                         layouts: &[(&str, &str, &str)],
+                         rpcs: Vec<(&'static str, Value, Value)>,
+                         status: u16,
+                         expect: Value| {
+        snapshot_case_with(body, layout_snapshot(tabs, layouts), rpcs, status, expect)
     };
     let mut cases = vec![
         // New tab: always created in the verified pane's own workspace, without moving focus.
@@ -1979,6 +2032,142 @@ async fn herdr_commands_act_on_the_verified_pane_through_the_control_api() {
             ],
             409,
             json!({"error":{"code":"command_target_changed"}}),
+        ),
+        // A snapshot that carries `tabs` and `layouts` answers a tab step without further RPCs.
+        // Order follows the array, other workspaces are ignored and each tab's own focus is used.
+        snapshot_case(
+            command_body("tab-step", json!({}), json!({"delta":1})),
+            &full_tabs,
+            &full_layouts,
+            vec![],
+            200,
+            reached("w1:p3", "t3", "w1:t2", "w1"),
+        ),
+        snapshot_case(
+            command_body("tab-step", json!({}), json!({"delta":-1})),
+            &full_tabs,
+            &full_layouts,
+            vec![],
+            200,
+            reached("w1:p4", "t4", "w1:t3", "w1"),
+        ),
+        snapshot_case(
+            command_body(
+                "tab-step",
+                json!({"paneId":"w1:p3","terminalId":"t3"}),
+                json!({"delta":1}),
+            ),
+            &full_tabs,
+            &full_layouts,
+            vec![],
+            200,
+            reached("w1:p4", "t4", "w1:t3", "w1"),
+        ),
+        snapshot_case(
+            command_body(
+                "tab-step",
+                json!({"paneId":"w1:p4","terminalId":"t4"}),
+                json!({"delta":1}),
+            ),
+            &full_tabs,
+            &full_layouts,
+            vec![],
+            200,
+            reached("w1:p2", "t2", "w1:t1", "w1"),
+        ),
+        snapshot_case(
+            command_body(
+                "tab-step",
+                json!({"paneId":"w2:p5","terminalId":"t5","workspaceId":"w2"}),
+                json!({"delta":-1}),
+            ),
+            &[("w1:t1", "w1"), ("w2:t1", "w2")],
+            &full_layouts,
+            vec![],
+            200,
+            json!({"pane":null,"reason":"single_tab"}),
+        ),
+        snapshot_case(
+            command_body("tab-step", json!({}), json!({"delta":1})),
+            &[("w1:t1", "w1"), ("w2:t1", "w2")],
+            &full_layouts,
+            vec![],
+            200,
+            json!({"pane":null,"reason":"single_tab"}),
+        ),
+        // An incomplete or inconsistent snapshot falls back to asking herdr, which still decides.
+        // No layout for the next tab:
+        snapshot_case(
+            command_body("tab-step", json!({}), json!({"delta":1})),
+            &full_tabs,
+            &[("w1:t1", "w1", "w1:p2"), ("w1:t3", "w1", "w1:p4")],
+            vec![
+                ("tab.list", json!({"workspace_id":"w1"}), t1_t2_t3.clone()),
+                ("pane.layout", json!({"pane_id":"w1:p3"}), layout("w1:p3")),
+            ],
+            200,
+            reached("w1:p3", "t3", "w1:t2", "w1"),
+        ),
+        // The layout names a pane of another tab: herdr's answer is checked the same way.
+        snapshot_case(
+            command_body("tab-step", json!({}), json!({"delta":1})),
+            &full_tabs,
+            &[
+                ("w1:t1", "w1", "w1:p2"),
+                ("w1:t2", "w1", "w1:p4"),
+                ("w1:t3", "w1", "w1:p4"),
+            ],
+            vec![
+                ("tab.list", json!({"workspace_id":"w1"}), t1_t2_t3.clone()),
+                ("pane.layout", json!({"pane_id":"w1:p3"}), layout("w1:p3")),
+            ],
+            200,
+            reached("w1:p3", "t3", "w1:t2", "w1"),
+        ),
+        // The verified pane's tab is missing from `tabs`: the old path reports the change.
+        snapshot_case(
+            command_body("tab-step", json!({}), json!({"delta":1})),
+            &[("w1:t2", "w1"), ("w1:t3", "w1")],
+            &full_layouts,
+            vec![(
+                "tab.list",
+                json!({"workspace_id":"w1"}),
+                tab_list(&[("w1:t2", "w1"), ("w1:t3", "w1")]),
+            )],
+            409,
+            json!({"error":{"code":"command_target_changed"}}),
+        ),
+        // `tabs` without `layouts`, or an entry that is not a string, is not trusted either.
+        snapshot_case_with(
+            command_body("tab-step", json!({}), json!({"delta":1})),
+            {
+                let mut snapshot = layout_snapshot(&full_tabs, &full_layouts);
+                snapshot["result"]["snapshot"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("layouts");
+                snapshot
+            },
+            vec![
+                ("tab.list", json!({"workspace_id":"w1"}), t1_t2_t3.clone()),
+                ("pane.layout", json!({"pane_id":"w1:p3"}), layout("w1:p3")),
+            ],
+            200,
+            reached("w1:p3", "t3", "w1:t2", "w1"),
+        ),
+        snapshot_case_with(
+            command_body("tab-step", json!({}), json!({"delta":1})),
+            {
+                let mut snapshot = layout_snapshot(&full_tabs, &full_layouts);
+                snapshot["result"]["snapshot"]["tabs"][1] = json!({"tab_id":7,"workspace_id":"w1"});
+                snapshot
+            },
+            vec![
+                ("tab.list", json!({"workspace_id":"w1"}), t1_t2_t3.clone()),
+                ("pane.layout", json!({"pane_id":"w1:p3"}), layout("w1:p3")),
+            ],
+            200,
+            reached("w1:p3", "t3", "w1:t2", "w1"),
         ),
         // Neighbors are asked for with `pane_id` and never move the global focus.
         case(
