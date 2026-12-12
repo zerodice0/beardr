@@ -24,6 +24,9 @@ import android.view.inputmethod.SurroundingText
 import android.view.inputmethod.TextAttribute
 import android.widget.FrameLayout
 import android.widget.TextView
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -113,6 +116,24 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
     var keyLatches: () -> Set<String> = { emptySet() }
     var keyNotice: (String?) -> Unit = {}
     fun clearSelection() { removeCallbacks(hold); selection.clear(); tap = null }
+
+    // A multi-line IME commit waits here for the user's decision. The gate belongs to the view,
+    // not to an input connection, because the IME drops its connection while the dialog is up.
+    private val pasteGate = TerminalPasteGate()
+    var pasteRequest by mutableStateOf<TerminalPasteGate.Request?>(null)
+        private set
+
+    /** Releases the held text only when [confirm] is true and the same terminal is still attached. */
+    fun resolvePaste(request: TerminalPasteGate.Request, confirm: Boolean) {
+        val text = pasteGate.resolve(request, confirm, surface.generation, imeReady && isAttachedToWindow)
+        pasteRequest = pasteGate.pending
+        if (text != null) sendExternalInput { emitText(text) }
+    }
+
+    fun cancelPaste() {
+        pasteGate.cancel()
+        pasteRequest = null
+    }
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         cancelMouseDrag()
@@ -120,6 +141,7 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
         if (surface.observeCursor) cursorChanged()
     }
     override fun onDetachedFromWindow() {
+        cancelPaste()
         cancelMouseDrag()
         cancelImeCheck()
         clearSelection()
@@ -149,6 +171,7 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
         if (ready) {
             if (isFocused && hasWindowFocus()) scheduleImeCheck(showKeyboard = false)
         } else {
+            cancelPaste()
             cancelImeCheck()
             updateCursor()
         }
@@ -167,6 +190,7 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
         if (requestFocus()) scheduleImeCheck(showKeyboard = true)
     }
     fun closeEditor() {
+        cancelPaste()
         cancelMouseDrag()
         cancelImeCheck()
         clearSelection()
@@ -330,7 +354,11 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
     }
 
     override fun performClick(): Boolean { super.performClick(); showKeyboard(); return true }
-    private fun sendExternalInput(action: () -> Unit) { connection?.externalInput(action) ?: action() }
+    private fun sendExternalInput(action: () -> Unit) {
+        // Input typed while a paste awaits its decision would land before it or on another pane.
+        if (pasteGate.pending != null) return
+        connection?.externalInput(action) ?: action()
+    }
 
     fun sendKey(key: String, raw: String? = null) {
         when (val input = resolveTerminalKey(key, raw)) {
@@ -432,7 +460,8 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
         }
 
         private inline fun edit(body: () -> Boolean): Boolean {
-            if (!adopt()) return false
+            // Edits made while a paste awaits its decision are refused, so cancelling leaves nothing sent.
+            if (!adopt() || pasteGate.pending != null) return false
             operationDepth++
             try {
                 return body()
@@ -647,8 +676,24 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
             when {
                 chord != null -> { sendKey(chord); true }
                 enter -> { submitLine(); true }
-                else -> commitReplacement(value, newCursorPosition)
+                else -> commitScreened(value, newCursorPosition)
             }
+        }
+
+        // Several characters in one commit may be pasted content: strip control characters and
+        // hold anything that still contains a line break, which could run commands on arrival.
+        private fun commitScreened(value: String, newCursorPosition: Int): Boolean {
+            val screened = screenImeCommit(value)
+            if (!screened.multiline) return commitReplacement(screened.text, newCursorPosition)
+            holdPaste(screened.text)
+            return true
+        }
+
+        private fun holdPaste(text: String) {
+            // Deliver the preedit first, as the dialog takes focus and the IME will drop its context.
+            finishComposingText()
+            clearCommittedContext()
+            pasteRequest = pasteGate.hold(text, surface.generation)
         }
 
         fun commitHardwareText(value: String): Boolean = edit { commitReplacement(value, 1) }
@@ -698,6 +743,11 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
             val value = text.toString()
             val enter = value == "\n" || value == "\r\n"
             if (duplicate("commit", if (enter) "\n" else value)) return@edit true
+            val screened = if (enter) ImeCommit(value, false) else screenImeCommit(value)
+            if (screened.multiline) {
+                holdPaste(screened.text)
+                return@edit true
+            }
             removeComposingSpans(buffer)
             composingOriginal = ""
             val left = boundaryBefore(buffer, minOf(start, end))
@@ -708,7 +758,7 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
                 reconcile()
                 submitLine()
                 true
-            } else commitReplacement(value, newCursorPosition)
+            } else commitReplacement(screened.text, newCursorPosition)
         }
 
         override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean =

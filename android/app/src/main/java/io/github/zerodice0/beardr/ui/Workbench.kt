@@ -349,6 +349,7 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
                 closePane(target)
             }
         }
+        if (pane != null) PasteConfirm(terminal.input)
         LaunchedEffect(covered, closePane != null, sheetTarget != null) {
             if (covered || closePane == null || sheetTarget == null) sheet = null
             if (covered || closePane == null) confirm = null

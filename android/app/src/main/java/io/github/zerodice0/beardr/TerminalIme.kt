@@ -43,3 +43,42 @@ internal class TerminalImeRequest {
         if (showKeyboard) open()
     }
 }
+
+/** An IME commit after control characters are removed; [multiline] means a line break remains. */
+internal data class ImeCommit(val text: String, val multiline: Boolean)
+
+/**
+ * Screens one IME commit the way the web client screens a paste: everything in the C0 and C1
+ * control sets except tab, line feed and carriage return is dropped. A single code point is a
+ * key the IME maps to text (Esc, Tab, Enter), not pasted content, so it passes unchanged.
+ */
+internal fun screenImeCommit(value: String): ImeCommit {
+    if (value.codePointCount(0, value.length) < 2) return ImeCommit(value, false)
+    val text = buildString(value.length) {
+        for (char in value) if (char.category != CharCategory.CONTROL || char == '\t' || char == '\n' || char == '\r') append(char)
+    }
+    return ImeCommit(text, text.any { it == '\n' || it == '\r' })
+}
+
+/**
+ * Holds one multi-line commit until the user decides. Nothing is sent while a request is
+ * pending, and a decision only releases the text when the terminal it was typed into is still
+ * the one that is attached.
+ */
+internal class TerminalPasteGate {
+    class Request(val text: String, val generation: Int)
+
+    var pending: Request? = null
+        private set
+
+    fun hold(text: String, generation: Int): Request = Request(text, generation).also { pending = it }
+
+    fun cancel() { pending = null }
+
+    /** The text to send for [request], or null when it was cancelled, replaced or went stale. */
+    fun resolve(request: Request, confirm: Boolean, generation: Int, ready: Boolean): String? {
+        if (pending !== request) return null
+        pending = null
+        return request.text.takeIf { confirm && ready && request.generation == generation }
+    }
+}

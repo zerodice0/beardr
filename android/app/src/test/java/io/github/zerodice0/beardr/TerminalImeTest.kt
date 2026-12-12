@@ -60,4 +60,57 @@ class TerminalImeTest {
         request.schedule(true); run(true, true, false)
         assertEquals(listOf("restart", "restart", "open"), actions)
     }
+
+    @Test fun imeCommitDropsControlCharactersButKeepsTextAndTabs() {
+        assertEquals(ImeCommit("[201~", false), screenImeCommit("\u001b[201~"))
+        assertEquals(ImeCommit("ab", false), screenImeCommit("a\u009bb"))
+        assertEquals(ImeCommit("a\tb", false), screenImeCommit("a\tb"))
+        assertEquals(ImeCommit("", false), screenImeCommit("\u001b\u007f"))
+        assertEquals(ImeCommit("안녕하세요 😀", false), screenImeCommit("안녕하세요 😀"))
+    }
+
+    @Test fun imeCommitWithRemainingLineBreakIsMultiline() {
+        assertEquals(ImeCommit("a\r\nb", true), screenImeCommit("a\r\nb"))
+        assertEquals(ImeCommit("ls\n", true), screenImeCommit("l\u001bs\n"))
+        assertEquals(ImeCommit("\n\n", true), screenImeCommit("\n\n"))
+        assertEquals(ImeCommit("[201~\nrm", true), screenImeCommit("\u001b[201~\nrm"))
+    }
+
+    @Test fun singleCodePointCommitPassesUnchangedForKeysTheImeMapsToText() {
+        for (key in listOf("\u001b", "\t", "\n", "\r", "\u007f", "a", "한", "😀")) {
+            assertEquals(ImeCommit(key, false), screenImeCommit(key))
+        }
+    }
+
+    @Test fun pasteGateReleasesConfirmedTextOnceForTheSameTerminal() {
+        val gate = TerminalPasteGate()
+        val request = gate.hold("a\nb", 3)
+        assertEquals(request, gate.pending)
+        assertEquals("a\nb", gate.resolve(request, confirm = true, generation = 3, ready = true))
+        assertNull(gate.pending)
+        assertNull(gate.resolve(request, confirm = true, generation = 3, ready = true))
+    }
+
+    @Test fun pasteGateSendsNothingWhenCancelledStaleOrNotReady() {
+        val gate = TerminalPasteGate()
+        var request = gate.hold("a\nb", 3)
+        assertNull(gate.resolve(request, confirm = false, generation = 3, ready = true))
+        assertNull(gate.pending)
+        request = gate.hold("a\nb", 3)
+        assertNull(gate.resolve(request, confirm = true, generation = 4, ready = true))
+        request = gate.hold("a\nb", 3)
+        assertNull(gate.resolve(request, confirm = true, generation = 3, ready = false))
+        request = gate.hold("a\nb", 3)
+        gate.cancel()
+        assertNull(gate.resolve(request, confirm = true, generation = 3, ready = true))
+    }
+
+    @Test fun pasteGateIgnoresDecisionForReplacedRequest() {
+        val gate = TerminalPasteGate()
+        val first = gate.hold("one\n", 1)
+        val second = gate.hold("two\n", 1)
+        assertNull(gate.resolve(first, confirm = true, generation = 1, ready = true))
+        assertEquals(second, gate.pending)
+        assertEquals("two\n", gate.resolve(second, confirm = true, generation = 1, ready = true))
+    }
 }

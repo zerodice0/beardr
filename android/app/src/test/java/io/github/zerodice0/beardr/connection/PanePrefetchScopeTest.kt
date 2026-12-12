@@ -7,7 +7,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import java.net.UnknownHostException
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Test
 
 class PanePrefetchScopeTest {
@@ -30,5 +32,11 @@ class PanePrefetchScopeTest {
         } finally {
             scope.cancel()
         }
+    }
+
+    @Test fun prefetchFailureLogNamesOnlyTheFailureType() {
+        val log = panePrefetchFailureLog(UnknownHostException("pane-host.example.ts.net: Name or service not known"))
+        assertEquals("Pane challenge prefetch failed: java.net.UnknownHostException", log)
+        assertFalse("pane-host" in log)
     }
 }

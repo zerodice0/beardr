@@ -52,12 +52,12 @@ private const val CLOSE_OUTCOME_UNKNOWN = "닫기가 완료됐는지 확인하�
 private val HEX = Regex("[a-f0-9]{64}")
 private fun json(vararg values: Pair<String, Any>) = JSONObject(mapOf(*values))
 
+/** Names only the failure type: exception messages can carry the host address the user connected to. */
+internal fun panePrefetchFailureLog(failure: Throwable): String =
+    "Pane challenge prefetch failed: ${failure.javaClass.name}"
+
 internal fun panePrefetchScope(dispatcher: CoroutineDispatcher = Dispatchers.IO,
-    reportFailure: (Throwable) -> Unit = { failure ->
-        val detail = failure.message?.lineSequence()?.firstOrNull()?.take(200)
-        Log.w("beardr", "Pane challenge prefetch failed: ${failure.javaClass.name}" +
-            if (detail.isNullOrBlank()) "" else ": $detail")
-    }): CoroutineScope =
+    reportFailure: (Throwable) -> Unit = { failure -> Log.w("beardr", panePrefetchFailureLog(failure)) }): CoroutineScope =
     CoroutineScope(dispatcher + SupervisorJob() + CoroutineExceptionHandler { _, failure -> reportFailure(failure) })
 
 class GatewayFailure(val code: String, val guidance: String, val httpStatus: Int? = null,

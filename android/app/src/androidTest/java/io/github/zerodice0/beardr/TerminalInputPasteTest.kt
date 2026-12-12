@@ -1,0 +1,111 @@
+package io.github.zerodice0.beardr
+
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import androidx.activity.ComponentActivity
+import androidx.test.core.app.ActivityScenario
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class TerminalInputPasteTest {
+    private class Harness(val input: TerminalInputView, val surface: TerminalSurface) {
+        val texts = mutableListOf<String>()
+        val keys = mutableListOf<String>()
+        fun connect(): InputConnection = checkNotNull(input.onCreateInputConnection(EditorInfo()))
+    }
+
+    private fun withInput(body: (Harness) -> Unit) {
+        ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                lateinit var harness: Harness
+                val surface = TerminalSurface(activity, onSize = { _, _, _ -> }, onCursor = {}, onDiagnostic = {}, onContextLost = {})
+                val input = TerminalInputView(activity, surface, onText = { harness.texts += it }, onKeys = { harness.keys += it },
+                    onScroll = { _, _, _ -> }, onPinch = {}, onFont = {}, onInteract = {}, onLink = { error("Unexpected link: $it") })
+                harness = Harness(input, surface)
+                activity.setContentView(input)
+                body(harness)
+            }
+        }
+    }
+
+    @Test fun multilineCommitWaitsForConfirmationAndIsSentOnce() = withInput { h ->
+        val ime = h.connect()
+        assertTrue(ime.commitText("echo a\nrm b", 1))
+        assertTrue(h.texts.isEmpty() && h.keys.isEmpty())
+        val request = checkNotNull(h.input.pasteRequest)
+        assertEquals("echo a\nrm b", request.text)
+        h.input.resolvePaste(request, true)
+        assertEquals(listOf("echo a\nrm b"), h.texts)
+        assertNull(h.input.pasteRequest)
+        h.input.resolvePaste(request, true)
+        assertEquals(1, h.texts.size)
+    }
+
+    @Test fun cancellingSendsNeitherTextNorEdits() = withInput { h ->
+        val ime = h.connect()
+        ime.commitText("a\r\nb", 1)
+        val request = checkNotNull(h.input.pasteRequest)
+        assertFalse(ime.commitText("late", 1))
+        assertFalse(ime.deleteSurroundingText(1, 0))
+        h.input.resolvePaste(request, false)
+        assertTrue(h.texts.isEmpty() && h.keys.isEmpty())
+        assertNull(h.input.pasteRequest)
+        // Typing works again afterwards.
+        val next = h.connect()
+        next.commitText("ab", 1)
+        assertEquals(listOf("ab"), h.texts)
+    }
+
+    @Test fun staleTerminalOrClosedEditorNeverReceivesTheHeldText() = withInput { h ->
+        h.connect().commitText("a\nb", 1)
+        val replaced = checkNotNull(h.input.pasteRequest)
+        h.surface.generation++
+        h.input.resolvePaste(replaced, true)
+        assertTrue(h.texts.isEmpty())
+
+        h.surface.generation++
+        h.connect().commitText("c\nd", 1)
+        val closed = checkNotNull(h.input.pasteRequest)
+        h.input.closeEditor()
+        assertNull(h.input.pasteRequest)
+        h.input.resolvePaste(closed, true)
+        assertTrue(h.texts.isEmpty())
+
+        h.connect().commitText("e\nf", 1)
+        val unready = checkNotNull(h.input.pasteRequest)
+        h.input.setImeReady(false)
+        assertNull(h.input.pasteRequest)
+        h.input.resolvePaste(unready, true)
+        assertTrue(h.texts.isEmpty() && h.keys.isEmpty())
+    }
+
+    @Test fun controlCharactersAreDroppedFromMultiCharacterCommits() = withInput { h ->
+        h.connect().commitText("a\u001b[201~b\u009b", 1)
+        assertEquals(listOf("a[201~b"), h.texts)
+        assertNull(h.input.pasteRequest)
+    }
+
+    @Test fun singleKeysAndEnterKeepTheirKeyPaths() = withInput { h ->
+        val ime = h.connect()
+        ime.commitText("\u001b", 1)
+        ime.commitText("\n", 1)
+        ime.commitText("\r\n", 1)
+        assertEquals(listOf("esc", "enter", "enter"), h.keys)
+        assertTrue(h.texts.isEmpty())
+        assertNull(h.input.pasteRequest)
+    }
+
+    @Test fun hangulCompositionAndCommitStayLocalUntilCommitted() = withInput { h ->
+        val ime = h.connect()
+        ime.setComposingText("ㅎ", 1)
+        ime.setComposingText("하", 1)
+        ime.setComposingText("한", 1)
+        assertTrue(h.texts.isEmpty())
+        ime.commitText("한글", 1)
+        assertEquals("한글", h.texts.joinToString(""))
+        assertNull(h.input.pasteRequest)
+    }
+}
