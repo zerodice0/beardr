@@ -88,13 +88,18 @@ class TerminalInputPasteTest {
         assertNull(h.input.pasteRequest)
     }
 
-    @Test fun singleKeysAndEnterKeepTheirKeyPaths() = withInput { h ->
+    @Test fun unmodifiedEscapeRemainsLiteralAndStandaloneLineBreaksSendEnter() = withInput { h ->
         val ime = h.connect()
-        ime.commitText("\u001b", 1)
-        ime.commitText("\n", 1)
-        ime.commitText("\r\n", 1)
-        assertEquals(listOf("esc", "enter", "enter"), h.keys)
-        assertTrue(h.texts.isEmpty())
+        assertTrue(ime.commitText("\u001b", 1))
+        assertEquals(listOf("\u001b"), h.texts)
+        assertTrue(h.keys.isEmpty())
+        assertNull(h.input.pasteRequest)
+
+        assertTrue(ime.commitText("\n", 1))
+        assertEquals(listOf("enter"), h.keys)
+        assertTrue(ime.commitText("\r\n", 1))
+        assertEquals(listOf("enter", "enter"), h.keys)
+        assertEquals(listOf("\u001b"), h.texts)
         assertNull(h.input.pasteRequest)
     }
 
