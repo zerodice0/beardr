@@ -2629,6 +2629,32 @@ async fn catalog_joins_panes_and_hosts_and_leaves_the_legacy_endpoints_alone() {
     local.abort();
 }
 
+#[test]
+fn catalog_local_status_follows_its_own_list_result_not_the_shared_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("herdr.sock");
+    // A live socket path, so only the list result can mark the host unavailable.
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let app = app(dir.path(), socket);
+    let pane = json!({"paneId":"w1:p1"});
+    // Another request recorded a failure after this request's list succeeded.
+    app.local_list_failed.store(true, Ordering::Relaxed);
+    let body = catalog_body(&app, Ok(vec![pane.clone()]), vec![], vec![]);
+    assert_eq!(body["hosts"][0]["status"], "local");
+    assert_eq!(body["panes"], json!([pane]));
+    // Another request recorded a recovery after this request's list failed.
+    app.local_list_failed.store(false, Ordering::Relaxed);
+    let body = catalog_body(&app, Err(()), vec![], vec![]);
+    assert_eq!(body["hosts"][0]["status"], "local_unavailable");
+    assert_eq!(body["panes"], json!([]));
+    // The legacy hosts endpoint keeps reading the shared flag.
+    assert_eq!(host_rows(&app, false, vec![])[0]["status"], "local");
+    assert_eq!(
+        host_rows(&app, true, vec![])[0]["status"],
+        "local_unavailable"
+    );
+}
+
 #[tokio::test]
 async fn herdr_keys_reports_the_hosts_bindings_and_never_guesses() {
     let dir = tempfile::tempdir().unwrap();

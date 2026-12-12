@@ -1314,13 +1314,12 @@ async fn local_panes(app: &App) -> Result<Vec<Value>, ()> {
     }
 }
 
-fn host_rows(app: &App, remote: Vec<Value>) -> Vec<Value> {
-    let status =
-        if app.local_list_failed.load(Ordering::Relaxed) || app.herdr.check_socket().is_err() {
-            "local_unavailable"
-        } else {
-            "local"
-        };
+fn host_rows(app: &App, local_failed: bool, remote: Vec<Value>) -> Vec<Value> {
+    let status = if local_failed || app.herdr.check_socket().is_err() {
+        "local_unavailable"
+    } else {
+        "local"
+    };
     let mut hosts = vec![
         json!({"id":"local", "label":app.herdr.label, "platform":Herdr::local_platform(),
         "status":status, "updatedAt":null, "stale":false}),
@@ -1343,7 +1342,8 @@ async fn panes(State(app): State<Shared>, _: GatewayAccess) -> Response {
 }
 
 async fn hosts(State(app): State<Shared>, _: GatewayAccess) -> Response {
-    Json(host_rows(&app, app.machines.hosts())).into_response()
+    let failed = app.local_list_failed.load(Ordering::Relaxed);
+    Json(host_rows(&app, failed, app.machines.hosts())).into_response()
 }
 
 /// Panes and hosts in one response. Unlike `panes`, a failed local list with
@@ -1351,9 +1351,21 @@ async fn hosts(State(app): State<Shared>, _: GatewayAccess) -> Response {
 async fn catalog(State(app): State<Shared>, _: GatewayAccess) -> Response {
     let local = local_panes(&app).await;
     let (remote_panes, remote_hosts) = app.machines.catalog();
+    Json(catalog_body(&app, local, remote_panes, remote_hosts)).into_response()
+}
+
+/// The local status comes from this request's own list result, not from the
+/// shared flag that a concurrent request may have rewritten meanwhile.
+fn catalog_body(
+    app: &App,
+    local: Result<Vec<Value>, ()>,
+    remote_panes: Vec<Value>,
+    remote_hosts: Vec<Value>,
+) -> Value {
+    let failed = local.is_err();
     let mut panes = local.unwrap_or_default();
     panes.extend(remote_panes);
-    Json(json!({"panes":panes, "hosts":host_rows(&app, remote_hosts)})).into_response()
+    json!({"panes":panes, "hosts":host_rows(app, failed, remote_hosts)})
 }
 
 #[derive(Deserialize)]
