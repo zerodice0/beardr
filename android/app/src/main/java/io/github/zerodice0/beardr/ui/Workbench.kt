@@ -811,6 +811,10 @@ private fun TreePaneRow(p: Pane, current: Pane?, choose: (Pane) -> Unit, openClo
         val shade = if (pressed) Ink.keyPressed else if (active) Ink.key else Color.Transparent
         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).background(shade, shape).treeBranch(depth, 4.dp)
             .padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            val kind = AgentKind.of(p.agent)
+            // Fixed-size leading slot: the title column below keeps the remaining width and ellipsizes.
+            Icon(kind.icon, contentDescription = kind.title, Modifier.padding(start = 6.dp, end = 8.dp).size(16.dp),
+                tint = if (p.agent.isEmpty()) Ink.faint else Ink.dim)
             Column(Modifier.weight(1f).padding(vertical = 5.dp)) {
                 Copy(label, size = if (merged) 14 else 13, lines = 1)
                 if (secondary.isNotBlank()) Copy(secondary, size = 12, color = Ink.dim, lines = 1)
