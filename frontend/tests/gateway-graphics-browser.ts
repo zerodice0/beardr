@@ -9,7 +9,9 @@ import { dirname, join } from 'node:path';
 import { connect as connectTls } from 'node:tls';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as pause } from 'node:timers/promises';
+import { crc32, deflateSync } from 'node:zlib';
 import { chromium, type Browser, type Page } from 'playwright';
+import { ModuleKind, ScriptTarget, transpileModule } from 'typescript';
 import { withGateway } from './gateway-fixture.ts';
 import { paneSizeProbe, show, startShellClient, trackConnections, visibilityLifecycle } from './gateway-visibility-browser.ts';
 import { closeSettings, openSettings } from './sidebar-browser.ts';
@@ -346,6 +348,66 @@ export async function testGraphicsCompression() {
   });
 }
 
+// Cover every red/alpha combination as well as arbitrary green and blue values,
+// including nonzero color components that Canvas discards at zero alpha.
+function pngPixels(alpha: boolean, gamma = false) {
+  const u32 = (value: number) => { const bytes = Buffer.alloc(4); bytes.writeUInt32BE(value); return bytes; };
+  const chunk = (type: string, data: Buffer) => {
+    const body = Buffer.concat([Buffer.from(type), data]);
+    return Buffer.concat([u32(data.length), body, u32(crc32(body))]);
+  };
+  const rows = Buffer.alloc(256 * (1 + 256 * (alpha ? 4 : 3)));
+  let pos = 0;
+  for (let y = 0; y < 256; y++) {
+    pos++; // Filter: none
+    for (let x = 0; x < 256; x++) {
+      rows[pos++] = x;
+      rows[pos++] = x * 37 + y * 71;
+      rows[pos++] = (x ^ y) * 53 + 1;
+      if (alpha) rows[pos++] = y;
+    }
+  }
+  return Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'),
+    chunk('IHDR', Buffer.concat([u32(256), u32(256), Buffer.from([8, alpha ? 6 : 2, 0, 0, 0])])),
+    ...(gamma ? [chunk('gAMA', u32(100000))] : []), chunk('IDAT', deflateSync(rows)), chunk('IEND', Buffer.alloc(0)),
+  ]).toString('base64');
+}
+
+export async function testPngPixels(browser: Browser) {
+  const page = await browser.newPage();
+  try {
+    const source = await readFile(new URL('../src/terminal-graphics.ts', import.meta.url), 'utf8');
+    const { outputText } = transpileModule(source, { compilerOptions: { module: ModuleKind.ESNext, target: ScriptTarget.ES2022 } });
+    await page.route('https://localhost/**', route => route.fulfill(route.request().url().endsWith('.js')
+      ? { contentType: 'text/javascript', body: outputText } : { contentType: 'text/html', body: '<!doctype html>' }));
+    await page.goto('https://localhost/');
+    const result = await page.evaluate(async inputs => {
+      const url = '/graphics.js';
+      const { graphicsPixels }: typeof import('../src/terminal-graphics.ts') = await import(url);
+      const bitmap = window.createImageBitmap;
+      const decoder = window.ImageDecoder;
+      let calls = 0;
+      window.createImageBitmap = new Proxy(bitmap, {
+        apply(target, self, args) { calls++; return Reflect.apply(target, self, args); },
+      });
+      const results = [];
+      for (const input of inputs) {
+        const bytes = Uint8Array.from(atob(input), c => c.charCodeAt(0));
+        const asset = { id: 'png', byteLength: bytes.length, width: 256, height: 256, format: 2 };
+        Object.defineProperty(window, 'ImageDecoder', { configurable: true, value: undefined });
+        const reference = await graphicsPixels(asset, bytes);
+        Object.defineProperty(window, 'ImageDecoder', { configurable: true, value: decoder });
+        calls = 0;
+        const actual = await graphicsPixels(asset, bytes);
+        if (!reference || !actual || actual.bytes.length !== 256 * 256 * 4) throw new Error('PNG decode failed');
+        results.push({ canvasCalls: calls, mismatch: reference.bytes.findIndex((v, i) => v !== actual.bytes[i]) });
+      }
+      return results;
+    }, [pngPixels(false), pngPixels(true), pngPixels(true, true)]);
+    assert.deepEqual(result, [{ canvasCalls: 0, mismatch: -1 }, { canvasCalls: 0, mismatch: -1 }, { canvasCalls: 1, mismatch: -1 }]);
+  } finally { await page.close(); }
+}
+
 export async function testGatewayGraphics() {
   await testGraphicsCompression();
   await testViewedTabGraphics();
@@ -356,6 +418,7 @@ export async function testGatewayGraphics() {
       args: ['--no-proxy-server', '--host-resolver-rules=MAP *.beardr.test.ts.net 127.0.0.1', ...(process.platform === 'linux'
         ? ['--use-gl=angle', '--use-angle=gl-egl', '--ignore-gpu-blocklist', '--enable-gpu-rasterization'] : [])] });
     try {
+      await testPngPixels(browser);
       const page = await browser.newPage({ ignoreHTTPSErrors: true, viewport: { width: 1080, height: 720 }, hasTouch: true });
       page.setDefaultTimeout(8000);
       const errors: string[] = [];

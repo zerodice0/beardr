@@ -98,6 +98,22 @@ export function pngMatches(asset: Asset, bytes: Uint8Array): boolean {
     header.getUint32(16) === asset.width && header.getUint32(20) === asset.height;
 }
 
+/** After pngMatches, only allow non-interlaced 8-bit RGB(A) without ancillary chunks.
+ * Color metadata such as gAMA can change the RGBA values relative to Canvas. */
+export function pngSimple(bytes: Uint8Array): boolean {
+  if (bytes[24] !== 8 || (bytes[25] !== 2 && bytes[25] !== 6) || bytes[26] || bytes[27] || bytes[28]) return false;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let offset = 33;
+  while (offset + 12 <= bytes.length) {
+    const length = view.getUint32(offset);
+    const type = view.getUint32(offset + 4);
+    if (type === 0x49454e44) return offset > 33 && length === 0 && offset + 12 === bytes.length; // IEND
+    if (type !== 0x49444154 || length > bytes.length - offset - 12) return false; // IDAT
+    offset += length + 12;
+  }
+  return false;
+}
+
 export function parseGraphicsFrame(data: unknown, compression?: 'zlib') {
   if (!(data instanceof ArrayBuffer) || data.byteLength < 4 || data.byteLength > maxWireBytes) {
     throw new Error('graphics frame size');
@@ -215,6 +231,22 @@ export async function graphicsPixels(asset: Asset, bytes: Uint8Array<ArrayBuffer
   }
   // Both the advertised and IHDR sizes must fit before asking Chromium to decode.
   if (!pngMatches(asset, bytes)) return;
+  try {
+    if (typeof ImageDecoder === 'function' && pngSimple(bytes) && await ImageDecoder.isTypeSupported('image/png')) {
+      const decoder = new ImageDecoder({ type: 'image/png', data: bytes });
+      try {
+        const { image } = await decoder.decode();
+        try {
+          if (image.displayWidth !== width || image.displayHeight !== height) return;
+          const pixels = new Uint8Array(rgbaSize(asset));
+          // Older copyTo implementations silently ignore format and may return BGRA.
+          let converted = false;
+          await image.copyTo(pixels, { get format() { converted = true; return 'RGBA' as const; } });
+          if (converted) return { width, height, format: 1, bytes: pixels };
+        } finally { image.close(); }
+      } finally { decoder.close(); }
+    }
+  } catch { /* Unsupported decoder or conversion: let the Canvas path decide. */ }
   try {
     const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
     try {

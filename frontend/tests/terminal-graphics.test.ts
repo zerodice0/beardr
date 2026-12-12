@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { deflateSync } from 'node:zlib';
-import { assetCost, discardGraphicsAssets, GraphicsInbox, graphicsCompression, graphicsPacketWindow, graphicsPixels, graphicsWindowCapability, graphicsZlibCapability, inflateGraphicsAsset, inflateInputChunk, parseGraphicsFrame, pngMatches, sharesFrameBuffer } from '../src/terminal-graphics.ts';
+import { assetCost, discardGraphicsAssets, GraphicsInbox, graphicsCompression, graphicsPacketWindow, graphicsPixels, graphicsWindowCapability, graphicsZlibCapability, inflateGraphicsAsset, inflateInputChunk, parseGraphicsFrame, pngMatches, pngSimple, sharesFrameBuffer } from '../src/terminal-graphics.ts';
 import { WebSocketTransport } from '../src/web-transport.ts';
 
 type Asset = { id: string; width: number; height: number; format: number; byteLength: number;
@@ -145,12 +145,69 @@ test('graphics keeps the wire buffer only for an uncompressed asset that fills t
   assert.equal(assetCost(asset, bytes), 64 * 64 * 4);
 });
 
+const red = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAgAAAAQCAYAAAArij59AAAAFUlEQVR4nGP4z8DwHx9mGFUwkhQAAAl5/wH+h3K7AAAAAElFTkSuQmCC', 'base64');
+
 test('graphics requires PNG dimensions to match IHDR before decode', () => {
-  const bytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAgAAAAQCAYAAAArij59AAAAFUlEQVR4nGP4z8DwHx9mGFUwkhQAAAl5/wH+h3K7AAAAAElFTkSuQmCC', 'base64');
+  const bytes = red;
   const asset = { ...png, width: 8, height: 16 };
   assert.equal(pngMatches(asset, bytes), true);
   assert.equal(pngMatches(asset, bytes.subarray(0, 24)), false);
   assert.equal(pngMatches({ ...asset, width: 9 }, bytes), false);
+});
+
+test('only simple RGB(A) headers and complete IDAT sequences qualify for direct RGBA decoding', () => {
+  const idat = red.subarray(33, -12);
+  const end = red.subarray(-12);
+  const header = red.subarray(0, 33);
+  assert.equal(pngSimple(red), true);
+  assert.equal(pngSimple(Buffer.concat([header, idat, idat, end])), true);
+  for (const [index, value] of [[24, 16], [25, 0], [25, 3], [25, 4], [26, 1], [27, 1], [28, 1]]) {
+    const altered = Buffer.from(red);
+    altered[index] = value;
+    assert.equal(pngSimple(altered), false);
+  }
+  for (const type of ['gAMA', 'iCCP', 'sRGB', 'tEXt', 'tRNS', 'acTL', 'eXIf', 'IHDR']) {
+    const extra = Buffer.alloc(12);
+    extra.write(type, 4);
+    assert.equal(pngSimple(Buffer.concat([header, idat, extra, end])), false, type);
+  }
+  const oversized = Buffer.from(red);
+  oversized.writeUInt32BE(0xffffffff, 33);
+  for (const invalid of [oversized, red.subarray(0, 46), red.subarray(0, -1), Buffer.concat([header, end]),
+    Buffer.concat([red, end])]) assert.equal(pngSimple(invalid), false);
+});
+
+test('PNG decoder and frame close on errors, and only a size mismatch skips Canvas fallback', async () => {
+  const asset = { ...png, width: 8, height: 16, byteLength: red.length };
+  const decoder = Object.getOwnPropertyDescriptor(globalThis, 'ImageDecoder');
+  const bitmap = Object.getOwnPropertyDescriptor(globalThis, 'createImageBitmap');
+  const events: string[] = [];
+  let failure: string;
+  class Decoder {
+    static async isTypeSupported() { return failure !== 'unsupported'; }
+    async decode() {
+      if (failure === 'decode') throw new Error('decode');
+      return { image: { displayWidth: failure === 'size' ? 1 : 8, displayHeight: 16,
+        async copyTo() { if (failure === 'copy') throw new Error('copy'); },
+        close() { events.push('frame'); } } };
+    }
+    close() { events.push('decoder'); }
+  }
+  try {
+    Object.defineProperty(globalThis, 'ImageDecoder', { configurable: true, value: Decoder });
+    Object.defineProperty(globalThis, 'createImageBitmap', { configurable: true, value: () => {
+      events.push('canvas'); throw new Error('unavailable');
+    } });
+    for (const [cause, expected] of Object.entries({ unsupported: ['canvas'], decode: ['decoder', 'canvas'],
+      copy: ['frame', 'decoder', 'canvas'], ignoredFormat: ['frame', 'decoder', 'canvas'], size: ['frame', 'decoder'] })) {
+      failure = cause;
+      assert.equal(await graphicsPixels(asset, red), undefined);
+      assert.deepEqual(events.splice(0), expected, cause);
+    }
+  } finally {
+    if (decoder) Object.defineProperty(globalThis, 'ImageDecoder', decoder); else Reflect.deleteProperty(globalThis, 'ImageDecoder');
+    if (bitmap) Object.defineProperty(globalThis, 'createImageBitmap', bitmap); else Reflect.deleteProperty(globalThis, 'createImageBitmap');
+  }
 });
 
 test('graphics cache keeps visible images and evicts retained assets only under pressure', () => {
