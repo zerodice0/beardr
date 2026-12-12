@@ -75,7 +75,7 @@ test('catalog failures reject startup and provide neither fresh panes nor host a
   const check = async () => { calls.push('check'); return true; };
   await assert.rejects(readPaneCatalog(transport, check), { status });
   for (status of [401, 403, 404, 503, 200]) assert.deepEqual(await readPaneCatalog(transport, check, true), {});
-  assert.equal(denials, 3);
+  assert.equal(denials, 2, 'Only the two 401s signal lost access; an unspecified 403 is not enough');
   assert.deepEqual(calls, Array(6).fill('/api/catalog'));
 });
 

@@ -192,7 +192,8 @@ export class WebSocketTransport implements Transport {
     try { return await apiRequest(path, init); }
     catch (error) {
       if (!(error instanceof GatewayError) || access !== this.accessKey) throw error;
-      if (error.status === 401 || error.status === 403) this.onAccessDenied?.();
+      // A 403 can reject just the requested pi bindings path, not the session.
+      if (error.status === 401 || (error.status === 403 && error.code === 'invalid_origin')) this.onAccessDenied?.();
       // A 404 may also mean a missing target. Preserve the original failure and never replay a write.
       if (error.status === 404 && path.startsWith('herdr/')) await this.onHerdrNotFound?.().catch(() => {});
       throw error;

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { createHerdrRunner, findExactPane, matchHerdrKey, requests, targetOf, usableKeys } from '../src/herdr-commands.ts';
 import { bindHerdrControls } from '../src/herdr-controls.ts';
 import type { HerdrKeys, PaneInfo } from '../src/transport.ts';
@@ -162,7 +162,7 @@ test('another request while busy repeats the status instead of running or queuin
   assert.equal(calls, 2);
 });
 
-test('only successful same-host shortcuts survive pane switches; stale loads cannot replace newer keys', async t => {
+function setupControls(t: TestContext) {
   const element = () => ({ hidden: true, disabled: false, textContent: '', append() {}, replaceChildren() {}, addEventListener() {} });
   const nodes = new Map<string, ReturnType<typeof element>>();
   const previous = Object.getOwnPropertyDescriptor(globalThis, 'document');
@@ -183,6 +183,50 @@ test('only successful same-host shortcuts survive pane switches; stale loads can
   const transport = new WebSocketTransport(['herdr-keys', 'herdr-commands']);
   const controls = bindHerdrControls(transport, { pane: () => pane, bindings: () => new Map(), enabled: true,
     save() {}, ready: () => true, prepare() {}, focus() {}, showBar() {}, notice() {}, literal() {}, run() {} });
+  transport.onAccessDenied = controls.invalidate;
+  return { pane, transport, controls, toggle: nodes.get('herdr-shortcuts')! };
+}
+
+test('pi path errors preserve loaded and pending herdr shortcuts, but gateway access failures revoke them', async t => {
+  const { pane, transport, controls, toggle } = setupControls(t);
+  let status = 403;
+  let code = 'path_outside_pi_directory';
+  let resolve!: (response: Response) => void;
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url.startsWith('/api/herdr/keys?')) return new Promise(done => { resolve = done; });
+    assert.ok(url.startsWith('/api/keybindings?'));
+    return Response.json({ error: { code } }, { status });
+  });
+  const rejectPath = () => assert.rejects(transport.readKeybindings(pane.host.id, 'custom.json'), { code, status });
+  const local = controls.load();
+  resolve(Response.json(keys));
+  await local;
+  assert.equal(toggle.disabled, false);
+  await rejectPath();
+  assert.equal(toggle.disabled, false);
+
+  pane.host.id = 'remote';
+  const remote = controls.load();
+  code = 'remote_keybindings_unsupported';
+  await rejectPath();
+  resolve(Response.json(keys));
+  await remote;
+  assert.equal(toggle.disabled, false);
+
+  code = 'invalid_origin';
+  await rejectPath();
+  assert.equal(toggle.disabled, true);
+  const pending = controls.load();
+  status = 401;
+  code = 'unauthenticated';
+  await rejectPath();
+  resolve(Response.json(keys));
+  await pending;
+  assert.equal(toggle.disabled, true);
+});
+
+test('only successful same-host shortcuts survive pane switches; stale loads cannot replace newer keys', async t => {
+  const { pane, transport, controls, toggle } = setupControls(t);
   const calls: string[] = [];
   let resolve!: (keys: HerdrKeys) => void;
   transport.readHerdrKeys = async host => {
@@ -192,7 +236,6 @@ test('only successful same-host shortcuts survive pane switches; stale loads can
     if (host === 'remote') return new Promise(done => { resolve = done; });
     return keys;
   };
-  const toggle = nodes.get('herdr-shortcuts')!;
   await controls.load();
   pane.paneId = 'p2';
   await controls.load();
