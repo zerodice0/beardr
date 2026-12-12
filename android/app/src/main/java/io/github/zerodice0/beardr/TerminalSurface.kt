@@ -35,13 +35,13 @@ internal class TerminalSurface(context: Context, private val onSize: (IntArray, 
         set(value) { field = value; requestRender() }
     fun clearGraphics(epoch: Long) {
         graphicsEpoch = epoch
-        pendingGraphics.set(null)
+        pendingGraphics.getAndSet(null)?.frame?.release()
         requestRender()
     }
     fun receiveGraphics(epoch: Long, frame: GraphicsFrame, consumed: (GraphicsResult?) -> Unit) {
         // The connection detaches on renderer failure; do not request recovery for this frame.
-        if (failed) return
-        pendingGraphics.set(PendingGraphics(epoch, frame, consumed))
+        if (failed) { frame.release(); return }
+        pendingGraphics.getAndSet(PendingGraphics(epoch, frame, consumed))?.frame?.release()
         requestRender()
     }
     @Volatile var fontDp = 15
@@ -153,7 +153,7 @@ internal class TerminalSurface(context: Context, private val onSize: (IntArray, 
                 if (drawnEpoch != epoch) { graphics.clear(); drawnEpoch = epoch }
                 if (pending != null && pending.epoch == epoch) {
                     pending.consumed(runCatching { graphics.apply(pending.frame) }.getOrNull())
-                }
+                } else pending?.frame?.release()
                 val zoom = preview
                 val frameGeneration = generation
                 val scroll = graphicsScroll
@@ -205,7 +205,7 @@ internal class TerminalSurface(context: Context, private val onSize: (IntArray, 
         if (failed) return
         try { action() } catch (_: Exception) {
             failed = true
-            pendingGraphics.set(null)
+            pendingGraphics.getAndSet(null)?.frame?.release()
             post { onDiagnostic("NATIVE_RENDER_ERROR") }
         }
     }

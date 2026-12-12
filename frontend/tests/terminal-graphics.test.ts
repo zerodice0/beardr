@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { deflateSync } from 'node:zlib';
-import { discardGraphicsAssets, GraphicsInbox, graphicsCompression, graphicsPacketWindow, graphicsWindowCapability, graphicsZlibCapability, inflateGraphicsAsset, parseGraphicsFrame, pngMatches } from '../src/terminal-graphics.ts';
+import { assetCost, discardGraphicsAssets, GraphicsInbox, graphicsCompression, graphicsPacketWindow, graphicsPixels, graphicsWindowCapability, graphicsZlibCapability, inflateGraphicsAsset, inflateInputChunk, parseGraphicsFrame, pngMatches, sharesFrameBuffer } from '../src/terminal-graphics.ts';
 import { WebSocketTransport } from '../src/web-transport.ts';
 
 type Asset = { id: string; width: number; height: number; format: number; byteLength: number;
@@ -74,6 +74,75 @@ test('graphics rejects compressed output beyond the exact budget and incomplete 
   await assert.rejects(inflateGraphicsAsset(compressed, 1024 * 1024 + 1), /mismatch/);
   await assert.rejects(inflateGraphicsAsset(compressed.subarray(0, -1), 1024 * 1024));
   await assert.rejects(inflateGraphicsAsset(Uint8Array.of(...compressed, 0), 1024 * 1024));
+});
+
+test('graphics feeds the inflater in bounded chunks and restores the same pixels', async () => {
+  // Incompressible input keeps the compressed stream large, so chunking is observable.
+  let state = 1;
+  const pixels = Uint8Array.from({ length: 256 * 1024 }, () => (state = (state * 1103515245 + 12345) >>> 0) >>> 24);
+  const compressed = Uint8Array.from(deflateSync(pixels));
+  const sizes: number[] = [];
+  const Real = globalThis.DecompressionStream;
+  globalThis.DecompressionStream = class {
+    readable: ReadableStream<Uint8Array<ArrayBuffer>>;
+    writable: WritableStream<Uint8Array<ArrayBuffer>>;
+    constructor(format: CompressionFormat) {
+      const inner = new Real(format);
+      const writer = inner.writable.getWriter();
+      this.readable = inner.readable;
+      this.writable = new WritableStream<Uint8Array<ArrayBuffer>>({
+        write(chunk) { sizes.push(chunk.length); return writer.write(chunk); },
+        close() { return writer.close(); },
+        abort(reason) { return writer.abort(reason); },
+      });
+    }
+  } as unknown as typeof DecompressionStream;
+  try {
+    assert.deepEqual(await inflateGraphicsAsset(compressed, pixels.length), pixels);
+  } finally { globalThis.DecompressionStream = Real; }
+  assert.equal(sizes.length, Math.ceil(compressed.length / inflateInputChunk));
+  assert.ok(sizes.every(size => size <= inflateInputChunk));
+  assert.ok(sizes.length < Math.ceil(compressed.length / 4096), 'larger chunks than the old 4096 bytes');
+  // Deflate cannot expand a chunk beyond 1032:1, which must stay within the 30 MiB frame budget.
+  assert.ok(inflateInputChunk * 1032 <= 30 * 1024 * 1024);
+});
+
+test('graphics keeps the wire buffer only for an uncompressed asset that fills the frame', async () => {
+  const big = { id: 'big', width: 64, height: 64, format: 1, byteLength: 64 * 64 * 4 };
+  const pixels = Uint8Array.from({ length: big.byteLength }, (_, index) => index);
+  const whole = parseGraphicsFrame(packet([big], pixels));
+  const entry = whole.images.get('big')!;
+  assert.ok(sharesFrameBuffer(entry.asset, entry.bytes));
+  const image = await graphicsPixels(entry.asset, entry.bytes);
+  assert.equal(image?.bytes.buffer, entry.bytes.buffer, 'no copy of the pixel bytes');
+  assert.deepEqual(image?.bytes, pixels);
+  // The retained buffer also holds the header and metadata, so the cost is that buffer's size.
+  assert.equal(assetCost(entry.asset, entry.bytes), Math.max(64 * 64 * 4, entry.bytes.buffer.byteLength));
+
+  // Two equal assets in one frame must each be copied, so neither pins the other's bytes.
+  const pair = parseGraphicsFrame(packet([big, { ...big, id: 'other' }], new Uint8Array(2 * big.byteLength)));
+  for (const { asset, bytes } of pair.images.values()) {
+    const copied = await graphicsPixels(asset, bytes);
+    assert.notEqual(copied?.bytes.buffer, bytes.buffer);
+    assert.equal(copied?.bytes.byteLength, asset.byteLength);
+    assert.equal(assetCost(asset, bytes), 64 * 64 * 4);
+  }
+  // A small asset beside a nearly frame-sized one is copied; the large one keeps the frame.
+  const small = { id: 'small', width: 2, height: 2, format: 1, byteLength: 16 };
+  const mixed = parseGraphicsFrame(packet([big, small], new Uint8Array(big.byteLength + small.byteLength)));
+  const smallEntry = mixed.images.get('small')!;
+  assert.equal(sharesFrameBuffer(smallEntry.asset, smallEntry.bytes), false);
+  assert.notEqual((await graphicsPixels(smallEntry.asset, smallEntry.bytes))?.bytes.buffer, smallEntry.bytes.buffer);
+  const bigEntry = mixed.images.get('big')!;
+  assert.equal((await graphicsPixels(bigEntry.asset, bigEntry.bytes))?.bytes.buffer, bigEntry.bytes.buffer);
+  // Inflated and PNG assets own or decode their own pixels.
+  assert.equal(sharesFrameBuffer({ format: 1, encoding: 'zlib' }, new Uint8Array(8)), false);
+  assert.equal(sharesFrameBuffer({ format: 2, encoding: undefined }, new Uint8Array(8)), false);
+  // RGB keeps its smaller cost model: the retained frame never exceeds the RGBA size.
+  const rgb = { id: 'rgb', width: 64, height: 64, format: 0, byteLength: 64 * 64 * 3 };
+  const { images: rgbImages } = parseGraphicsFrame(packet([rgb], new Uint8Array(rgb.byteLength)));
+  const { asset, bytes } = rgbImages.get('rgb')!;
+  assert.equal(assetCost(asset, bytes), 64 * 64 * 4);
 });
 
 test('graphics requires PNG dimensions to match IHDR before decode', () => {

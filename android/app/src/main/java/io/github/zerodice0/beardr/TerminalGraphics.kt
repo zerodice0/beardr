@@ -6,11 +6,34 @@ import android.opengl.GLES30.*
 import android.opengl.GLUtils
 import io.github.zerodice0.beardr.connection.GRAPHICS_CACHE_ASSETS
 import io.github.zerodice0.beardr.connection.GRAPHICS_CACHE_BYTES
+import io.github.zerodice0.beardr.connection.DecodedImage
 import io.github.zerodice0.beardr.connection.GraphicsAsset
 import io.github.zerodice0.beardr.connection.GraphicsFrame
+import io.github.zerodice0.beardr.connection.PngDecoder
 import java.nio.ByteBuffer
 
 internal data class GraphicsResult(val retry: Set<String>, val missing: Boolean, val loaded: Set<String>)
+
+private class BitmapImage(private val bitmap: Bitmap) : DecodedImage {
+    // Android's bitmap stores premultiplied alpha; the renderer switches blend mode for PNG.
+    override fun upload() = GLUtils.texImage2D(GL_TEXTURE_2D, 0, bitmap, 0)
+    override fun recycle() = bitmap.recycle()
+}
+
+/** Runs on the thread that parses the packet, never on the GL thread. */
+internal object AndroidPngDecoder : PngDecoder {
+    override fun decode(bytes: ByteArray, asset: GraphicsAsset): DecodedImage? {
+        val bitmap = try {
+            BitmapFactory.decodeByteArray(bytes, asset.offset, asset.length,
+                BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888 })
+        } catch (_: RuntimeException) { null } catch (_: OutOfMemoryError) { null } ?: return null
+        if (bitmap.width != asset.width || bitmap.height != asset.height || bitmap.config != Bitmap.Config.ARGB_8888) {
+            bitmap.recycle()
+            return null
+        }
+        return BitmapImage(bitmap)
+    }
+}
 
 /** Only the GL thread owns textures. The cached backing store is RGBA8, never a second bitmap copy. */
 internal class TerminalGraphics {
@@ -28,7 +51,10 @@ internal class TerminalGraphics {
         textures.clear(); forgotten.clear(); rejected.clear(); bytes = 0
     }
 
-    fun apply(frame: GraphicsFrame): GraphicsResult {
+    /** Always consumes [frame]: images decoded for it are recycled even when the apply fails. */
+    fun apply(frame: GraphicsFrame): GraphicsResult = try { applyFrame(frame) } finally { frame.release() }
+
+    private fun applyFrame(frame: GraphicsFrame): GraphicsResult {
         val visible = frame.placements.mapTo(hashSetOf()) { it.id }
         fun live(id: String) = id in visible || id in frame.retained
         forgotten.retainAll { live(it) }
@@ -53,7 +79,7 @@ internal class TerminalGraphics {
                 forgotten.add(asset.id)
                 continue
             }
-            val texture = upload(asset, frame.assetBytes(asset))
+            val texture = upload(asset, frame)
             if (texture == null) { rejected.add(asset.id); continue }
             textures[asset.id] = texture
             loaded.add(asset.id)
@@ -78,7 +104,7 @@ internal class TerminalGraphics {
             missing.isNotEmpty() || visible.any { it in rejected }, loaded)
     }
 
-    private fun upload(asset: GraphicsAsset, bytes: ByteArray): Texture? {
+    private fun upload(asset: GraphicsAsset, frame: GraphicsFrame): Texture? {
         val names = IntArray(1)
         glGenTextures(1, names, 0)
         val name = names[0]
@@ -93,15 +119,11 @@ internal class TerminalGraphics {
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
             glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
             if (asset.format == 2) {
-                if (!asset.hasPngHeader(bytes)) return null
-                val bitmap = BitmapFactory.decodeByteArray(bytes, asset.offset, asset.length,
-                    BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888 }) ?: return null
-                try {
-                    if (bitmap.width != asset.width || bitmap.height != asset.height || bitmap.config != Bitmap.Config.ARGB_8888) return null
-                    // Android's bitmap stores premultiplied alpha; the renderer switches blend mode for PNG.
-                    GLUtils.texImage2D(GL_TEXTURE_2D, 0, bitmap, 0)
-                } finally { bitmap.recycle() }
+                // Decoded while parsing; none means the PNG header or pixels were not acceptable.
+                val image = frame.takeDecoded(asset) ?: return null
+                try { image.upload() } finally { image.recycle() }
             } else {
+                val bytes = frame.assetBytes(asset)
                 val format = if (asset.format == 0) GL_RGB else GL_RGBA
                 val storage = if (asset.format == 0) GL_RGB8 else GL_RGBA8
                 glTexImage2D(GL_TEXTURE_2D, 0, storage, asset.width, asset.height, 0, format, GL_UNSIGNED_BYTE,

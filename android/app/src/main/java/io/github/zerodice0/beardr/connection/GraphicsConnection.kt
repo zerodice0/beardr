@@ -1,5 +1,6 @@
 package io.github.zerodice0.beardr.connection
 
+import io.github.zerodice0.beardr.AndroidPngDecoder
 import io.github.zerodice0.beardr.GraphicsResult
 import kotlinx.coroutines.CancellationException
 import kotlin.coroutines.resume
@@ -27,7 +28,7 @@ internal const val GRAPHICS_WINDOW_CAPABILITY = "graphics-window"
 /** Shares the terminal's lifecycle, not its socket or flow control. State is owned by Main. */
 internal class GraphicsConnection(private val scope: CoroutineScope, private val clear: (Long) -> Unit,
     private val render: (Long, GraphicsFrame, (GraphicsResult?) -> Unit) -> Unit, private val status: (String) -> Unit,
-    private val parse: (ByteString, Boolean) -> GraphicsFrame = { bytes, zlib -> GraphicsFrame.parse(bytes.toByteArray(), zlib) },
+    private val parse: (ByteString, Boolean) -> GraphicsFrame = { bytes, zlib -> GraphicsFrame.parse(bytes.toByteArray(), zlib, AndroidPngDecoder) },
     private val onPacketQueued: (() -> Unit)? = null) {
     private data class Target(val gateway: Gateway, val pane: Pane, val viewer: String = UUID.randomUUID().toString())
     private var target: Target? = null
@@ -179,7 +180,10 @@ internal class GraphicsConnection(private val scope: CoroutineScope, private val
                                     try { runCatching { parse(head, zlib) } } finally { decodeLock.unlock() }
                                 } else null
                                 scope.launch {
-                                    if (ticket != epoch || socket !== webSocket) return@launch
+                                    if (ticket != epoch || socket !== webSocket) {
+                                        decoded?.getOrNull()?.release()
+                                        return@launch
+                                    }
                                     consuming = coroutineContext[Job]
                                     consume(webSocket, ticket, incoming, zlib, head, decoded)
                                 }
@@ -224,6 +228,7 @@ internal class GraphicsConnection(private val scope: CoroutineScope, private val
             }).getOrNull()
             ready = null
             if (frame == null) { reopen(); return }
+            if (ticket != epoch || socket !== webSocket) { frame.release(); return }
             val live = frame.placements.mapTo(frame.retained.toMutableSet()) { it.id }
             retried.retainAll(live)
             // TerminalSurface has a single pending slot. Don't submit another

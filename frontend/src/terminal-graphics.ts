@@ -146,13 +146,17 @@ export function parseGraphicsFrame(data: unknown, compression?: 'zlib') {
   return { scene, images };
 }
 
+// Deflate expands at most 1032:1, so one input chunk of this size cannot make the decoder
+// buffer more than the 30 MiB frame budget before the output check below sees it.
+export const inflateInputChunk = 16 * 1024;
+
 // Called only after the complete frame's declared and dimension-derived sizes are bounded.
 export async function inflateGraphicsAsset(bytes: Uint8Array<ArrayBuffer>, length: number) {
   let offset = 0;
   const input = new ReadableStream<Uint8Array<ArrayBuffer>>({
     pull(controller) {
       // Limit how much output a single input chunk can make the decoder buffer.
-      const end = Math.min(bytes.length, offset + 4096);
+      const end = Math.min(bytes.length, offset + inflateInputChunk);
       controller.enqueue(bytes.subarray(offset, end));
       offset = end;
       if (offset === bytes.length) controller.close();
@@ -191,9 +195,24 @@ export function discardGraphicsAssets(cache: ReadonlyMap<string, number>, visibl
   return discard;
 }
 
-async function pixels(asset: Asset, bytes: Uint8Array<ArrayBuffer>): Promise<Image | undefined> {
+/**
+ * An uncompressed RGB/RGBA asset that fills nearly the whole wire frame can keep the frame's
+ * buffer instead of a copy. Anything smaller is copied so a small asset never pins a large frame.
+ */
+export function sharesFrameBuffer(asset: Pick<Asset, 'format' | 'encoding'>, bytes: Uint8Array): boolean {
+  return asset.format !== 2 && asset.encoding === undefined && bytes.byteLength * 8 >= bytes.buffer.byteLength * 7;
+}
+
+/** Cache cost of an asset: its RGBA size, or the frame buffer it keeps alive when that is larger. */
+export function assetCost(asset: Asset, bytes: Uint8Array): number {
+  return sharesFrameBuffer(asset, bytes) ? Math.max(rgbaSize(asset), bytes.buffer.byteLength) : rgbaSize(asset);
+}
+
+export async function graphicsPixels(asset: Asset, bytes: Uint8Array<ArrayBuffer>): Promise<Image | undefined> {
   const { width, height, format } = asset;
-  if (format !== 2) return { width, height, format, bytes: asset.encoding ? bytes : bytes.slice() };
+  if (format !== 2) {
+    return { width, height, format, bytes: asset.encoding || sharesFrameBuffer(asset, bytes) ? bytes : bytes.slice() };
+  }
   // Both the advertised and IHDR sizes must fit before asking Chromium to decode.
   if (!pngMatches(asset, bytes)) return;
   try {
@@ -219,7 +238,7 @@ export function connectTerminalGraphics(terminal: Terminal, pane: Pick<PaneInfo,
   const buffer = terminal.wasmTerm;
   if (!buffer) return { stop() {}, refresh() {} };
   const original = buffer.graphics;
-  const assets = new Map<string, { image: Image; id: number; generation: bigint }>();
+  const assets = new Map<string, { image: Image; id: number; generation: bigint; cost: number }>();
   const generations = new Map<number, bigint>();
   const images = new Map<number, Image>();
   let nextId = 0;
@@ -352,8 +371,8 @@ export function connectTerminalGraphics(terminal: Terminal, pane: Pick<PaneInfo,
       for (const id of scene.omitted) if (live(id)) forgotten.add(id);
       const additions = [...incoming.values()]
         .filter(({ asset }) => visible.has(asset.id) && !assets.has(asset.id) && !rejected.has(asset.id));
-      const cache = new Map([...assets].map(([id, entry]) => [id, rgbaSize(entry.image)]));
-      const cost = additions.reduce((total, { asset }) => total + rgbaSize(asset), 0);
+      const cache = new Map([...assets].map(([id, entry]) => [id, entry.cost]));
+      const cost = additions.reduce((total, { asset, bytes }) => total + assetCost(asset, bytes), 0);
       for (const id of discardGraphicsAssets(cache, visible, retained, byteCount, cost, additions.length)) {
         const entry = assets.get(id)!;
         assets.delete(id);
@@ -363,16 +382,16 @@ export function connectTerminalGraphics(terminal: Terminal, pane: Pick<PaneInfo,
         if (retained.has(id)) forgotten.add(id);
       }
       for (const { asset, bytes } of additions) {
-        const cost = rgbaSize(asset);
+        const cost = assetCost(asset, bytes);
         if (byteCount + cost > cacheBytes || assets.size >= maxCacheAssets) { forgotten.add(asset.id); continue; }
-        const image = await pixels(asset, bytes);
+        const image = await graphicsPixels(asset, bytes);
         if (stopped || ws !== socket) return;
         if (!image) { rejected.add(asset.id); continue; }
         forgotten.delete(asset.id);
         retried.delete(asset.id);
         const id = ++nextId;
         const generation = BigInt(id);
-        assets.set(asset.id, { image, id, generation });
+        assets.set(asset.id, { image, id, generation, cost });
         generations.set(id, generation);
         images.set(id, image);
         byteCount += cost;

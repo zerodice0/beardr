@@ -29,19 +29,41 @@ internal data class GraphicsAsset(val id: String, val width: Int, val height: In
     }
 }
 
+/** A decoded image waiting for the GL thread. It is created off that thread; only [upload] needs it. */
+internal interface DecodedImage {
+    /** Copies the pixels into the bound GL_TEXTURE_2D. GL thread only. */
+    fun upload()
+    fun recycle()
+}
+
+/** Decodes a PNG asset to pixels, or returns null when the image cannot be shown. */
+internal fun interface PngDecoder {
+    fun decode(bytes: ByteArray, asset: GraphicsAsset): DecodedImage?
+}
+
 internal data class GraphicsPlacement(val id: String, val col: Int, val row: Int, val cols: Int, val rows: Int,
     val sourceX: Int, val sourceY: Int, val sourceWidth: Int, val sourceHeight: Int, val offsetX: Int,
     val offsetY: Int, val z: Int)
 
 internal data class GraphicsFrame(val scene: GraphicsGeometry, val visible: Boolean, val more: Boolean,
     val assets: List<GraphicsAsset>, val placements: List<GraphicsPlacement>, val retained: Set<String>,
-    val omitted: Set<String>, private val bytes: ByteArray, private val inflated: Map<String, ByteArray>) {
+    val omitted: Set<String>, private val bytes: ByteArray, private val inflated: Map<String, ByteArray>,
+    private val decoded: MutableMap<String, DecodedImage> = hashMapOf()) {
     fun assetBytes(asset: GraphicsAsset): ByteArray = inflated[asset.id] ?: bytes
+
+    /** Hands over the image decoded while parsing; the caller must recycle it. */
+    @Synchronized fun takeDecoded(asset: GraphicsAsset): DecodedImage? = decoded.remove(asset.id)
+
+    /** Frees images no one took (frame dropped, superseded or only partly applied). Safe to repeat. */
+    @Synchronized fun release() {
+        decoded.values.forEach { it.recycle() }
+        decoded.clear()
+    }
 
     companion object {
         const val MAX_BYTES = 4 + METADATA_BYTES + FRAME_BYTES
 
-        fun parse(bytes: ByteArray, zlib: Boolean = false): GraphicsFrame {
+        fun parse(bytes: ByteArray, zlib: Boolean = false, png: PngDecoder? = null): GraphicsFrame {
             require(bytes.size in 4..MAX_BYTES)
             val metadata = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).int
             require(metadata in 0..minOf(METADATA_BYTES, bytes.size - 4))
@@ -97,7 +119,22 @@ internal data class GraphicsFrame(val scene: GraphicsGeometry, val visible: Bool
                     put(asset.id, inflate(bytes, start, length, asset.length))
                 }
             }
-            return GraphicsFrame(grid, visible, more, assets, placements, retained, omitted, bytes, inflated)
+            // Decode here, off the GL thread, so the render thread only uploads. Assets with no
+            // placement are never uploaded, and their bitmaps would only wait for memory.
+            val images = hashMapOf<String, DecodedImage>()
+            try {
+                if (png != null) {
+                    val shown = placements.mapTo(hashSetOf()) { it.id }
+                    for (asset in assets) {
+                        if (asset.format != 2 || asset.id !in shown || !asset.hasPngHeader(bytes)) continue
+                        png.decode(bytes, asset)?.let { images[asset.id] = it }
+                    }
+                }
+            } catch (failure: Throwable) {
+                images.values.forEach { it.recycle() }
+                throw failure
+            }
+            return GraphicsFrame(grid, visible, more, assets, placements, retained, omitted, bytes, inflated, images)
         }
 
         private fun inflate(bytes: ByteArray, offset: Int, size: Int, length: Int): ByteArray {

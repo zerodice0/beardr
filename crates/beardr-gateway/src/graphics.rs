@@ -4,7 +4,6 @@
 //! Wire layout reference: herdr v0.9.5 src/protocol/{wire,endpoint}.rs.
 
 use anyhow::{bail, ensure, Context, Result};
-use flate2::{Compress, Compression, FlushCompress, Status};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -15,6 +14,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 use crate::host::Herdr;
+
+mod asset_codec;
 
 const MAX_FRAME: usize = 32 * 1024 * 1024;
 // herdr's transaction limit reserves 2 MiB of its 32 MiB frame for the grid.
@@ -34,14 +35,6 @@ pub const ZLIB_CAPABILITY: &str = "graphics-zlib";
 #[serde(rename_all = "lowercase")]
 pub enum AssetCompression {
     Zlib,
-}
-
-fn zlib(pixels: &[u8], level: u32) -> Result<Option<Vec<u8>>> {
-    // A stream cannot save bandwidth if it doesn't finish within this budget.
-    let mut output = Vec::with_capacity(pixels.len());
-    let mut codec = Compress::new(Compression::new(level), true);
-    let status = codec.compress_vec(pixels, &mut output, FlushCompress::Finish)?;
-    Ok((status == Status::StreamEnd && output.len() < pixels.len()).then_some(output))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize)]
@@ -420,7 +413,7 @@ impl Scene<'_> {
             decoded += cost;
             let mut data = Cow::Borrowed(pixels);
             if let Some(codec @ AssetCompression::Zlib) = compression.filter(|_| asset.format < 2) {
-                if let Some(compressed) = zlib(pixels, ZLIB_LEVEL)? {
+                if let Some(compressed) = asset_codec::compress(pixels, ZLIB_LEVEL)? {
                     asset.encoding = Some(AssetEncoding {
                         encoding: codec,
                         decoded_byte_length: asset.byte_length,
@@ -746,6 +739,42 @@ mod tests {
         }
         assert_eq!(start, compressed.len());
         assert_eq!(restored, raw[raw_start..]);
+    }
+
+    #[test]
+    fn rgba_asset_that_barely_shrinks_is_sent_raw_even_when_compression_is_negotiated() {
+        let wire = surface();
+        // Pseudo-random bytes: zlib cannot make them meaningfully smaller.
+        let mut state = 0x2545f4914f6cdd1du64;
+        let pixels: Vec<u8> = (0..512 * 1024)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 32) as u8
+            })
+            .collect();
+        let mut scene = scene(&wire, "a").unwrap().unwrap();
+        scene.meta.assets.push(AssetKey {
+            id: "noise".into(),
+            width: 512,
+            height: 256,
+            format: 1,
+            byte_length: pixels.len() as u64,
+            encoding: None,
+        });
+        scene.pixels.push(&pixels);
+        let frame = scene
+            .encode(&mut Vec::new(), Some(AssetCompression::Zlib))
+            .unwrap()
+            .remove(0);
+        let len = u32::from_le_bytes(frame[..4].try_into().unwrap()) as usize;
+        let meta: serde_json::Value = serde_json::from_slice(&frame[4..4 + len]).unwrap();
+        let asset = meta["assets"].as_array().unwrap().last().unwrap();
+        assert_eq!(asset["id"], "noise");
+        assert!(asset.get("encoding").is_none() && asset.get("decodedByteLength").is_none());
+        assert_eq!(asset["byteLength"], pixels.len());
+        assert_eq!(&frame[frame.len() - pixels.len()..], pixels.as_slice());
     }
 
     #[test]
