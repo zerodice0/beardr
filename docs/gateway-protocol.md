@@ -112,12 +112,13 @@ Serve·Proxy·LAN의 `PUT`, `GET`, `DELETE /api/app/v1/push-registration`에는 
 
 | 메서드·경로 | 요청과 성공 응답 |
 | --- | --- |
-| `GET /api/session` | `role`은 `owner`(자동 인증), `device`(페어링한 브라우저), `app_device`(서명 인증을 사용한 앱) 중 하나다. `device`와 `app_device`에는 `deviceId`가 포함된다. 웹 응답의 `ownerAutoAuth`와 `canManageDevices`는 각각 현재 설정과 기기 관리 권한을 나타내는 불리언 값이다. `canManageDevices`는 유효한 관리자 기기 쿠키가 있을 때만 `true`이며, `role`이 `owner`인 경우에도 같은 규칙을 적용한다. 인증에 성공한 모든 응답에는 지원 기능을 나타내는 최상위 문자열 배열 `capabilities`가 포함된다(예: `["attach-focus", "video-attach", "pane-close", "pane-close-programs", "herdr-commands", "herdr-keys"]`). 배열이나 항목이 없으면 미지원으로 처리하고, 모르는 항목은 무시한다. 미인증은 401. |
+| `GET /api/session` | `role`은 `owner`(자동 인증), `device`(페어링한 브라우저), `app_device`(서명 인증을 사용한 앱) 중 하나다. `device`와 `app_device`에는 `deviceId`가 포함된다. 웹 응답의 `ownerAutoAuth`와 `canManageDevices`는 각각 현재 설정과 기기 관리 권한을 나타내는 불리언 값이다. `canManageDevices`는 유효한 관리자 기기 쿠키가 있을 때만 `true`이며, `role`이 `owner`인 경우에도 같은 규칙을 적용한다. 인증에 성공한 모든 응답에는 지원 기능을 나타내는 최상위 문자열 배열 `capabilities`가 포함된다(예: `["attach-focus", "video-attach", "pane-close", "pane-close-programs", "herdr-commands", "herdr-keys", "pane-catalog"]`). 배열이나 항목이 없으면 미지원으로 처리하고, 모르는 항목은 무시한다. 미인증은 401. |
 | `POST /api/devices/pair` | `{"secret":"<secret>","label":"Phone"}`(QR) 또는 `{"code":"012345","label":"Phone"}`(직접 입력). `label`은 선택이다. `secret`과 `code`를 모두 보내거나 둘 다 보내지 않으면 400 `invalid_pairing_credential`이다. 성공하면 204와 `Set-Cookie`를 반환한다. 무효인 QR 비밀은 401 `invalid_qr_secret`, 틀렸거나 만료된 직접 입력 코드는 401 `invalid_code`와 `error.attemptsRemaining`(0이면 새 코드 필요), 직접 입력 제한은 429 `rate_limited`와 `Retry-After`(초)로 응답한다. |
 | `GET /api/devices` | 관리자 표시가 있는 웹 기기만 사용한다. 소유자 자동 인증만으로는 목록이나 해지 API를 쓸 수 없다. `{"devices":[{"id":"…","label":"Phone","createdAt":1750000000,"admin":false,"kind":"app","path":"tailscale","lastUsedAt":1750000000}]}`. `kind`는 `web` 또는 `app`이며, 현재 `path`는 `tailscale`이다. 앱에는 관리자 표시를 붙일 수 없다. `createdAt`과 앱에만 있는 `lastUsedAt`은 Unix 초다. |
 | `DELETE /api/devices/{id}` | 목록과 같은 권한이 필요하다. 성공 204, 없는 기기 404. 호스트 CLI의 `devices list`와 `devices revoke <기기 ID>`로도 관리할 수 있다. |
 | `GET /api/hosts` | 로컬과 허용된 저장 머신의 `[{"id":"…","label":"…","platform":"linux","status":"connected","updatedAt":1750000000,"stale":false}]`. `status`는 로컬의 `local`(로컬 herdr 목록 조회가 실패하면 `local_unavailable`) 또는 원격의 `connecting`, `connected`, `unavailable`, `auth_required`, `host_key_error`, `ssh_unsupported`, `herdr_missing`, `target_changed`, `incompatible`이다. `platform`은 확인 전, `updatedAt`은 원격 목록을 읽기 전 `null`이다. `updatedAt`은 마지막 조회 성공 시각(Unix 초)이다. |
 | `GET /api/panes` | `PaneInfo[]`. 예: `[{"paneId":"w1:p1","terminalId":"term-1","label":"🟧 [main] orange-beaver","host":{"id":"local","label":"devbox","platform":"linux"},"workspace":{"id":"w1","label":"beardr","number":1,"agentStatus":"working"},"tab":{"id":"w1:t1","label":"1","number":1},"agent":"pi","agentStatus":"working","summary":"Running tests","color":"orange"}]`. herdr 사이드바와 같은 이름을 쓴다. `label`은 pane 이름(rename), `display_agent`, 터미널 제목, `agent`, pane ID 순으로 처음 있는 값이다. `workspace`·`tab`의 `number`(1–9999)와 `agentStatus`(`working`, `blocked`, `done`, `idle`, 탭에는 없음), pane의 `agent`, `agentStatus`, `summary`, `color`는 값이 있을 때만 포함한다. herdr의 `unknown` 상태는 생략한다. `summary`는 현재 상태의 `state_labels` 값, 없으면 `tokens.summary`다. `color`는 `tokens.color` 중 `red`, `orange`, `yellow`, `green`, `blue`, `purple`, `cyan`, `magenta`만 넘긴다. 이름과 요약은 pane 출력에서 올 수 있으므로 게이트웨이가 제어 문자와 방향 재정의 문자를 지우고 공백을 하나로 줄인 뒤 이름은 80자, 요약은 160자로 자른다. 브라우저도 같은 정리를 한 번 더 하고 텍스트로만 표시한다. 상태와 요약은 목록을 다시 읽을 때 갱신된다(저장 머신이 있으면 5초마다, 없으면 탭이 다시 보일 때). 원격 ID는 `ssh:<profile-id>`이며 원격 pane은 마지막 성공 목록을 사용한다. `stale: true`인 머신의 pane은 새로 attach할 수 없다. |
+| `GET /api/catalog` | `{"panes":PaneInfo[],"hosts":HostStatus[]}`. 두 배열은 `GET /api/panes`, `GET /api/hosts`와 같은 형식이며, 한 번의 호출로 로컬 목록, 원격 캐시의 pane과 호스트 상태를 함께 읽는다. 원격 pane과 호스트 상태는 한 번에 같은 캐시에서 읽으므로 서로 어긋나지 않는다. 쿼리는 없다(앱은 쿼리가 붙은 요청을 서명할 수 없고 400을 받는다. 웹 경로는 쿼리를 무시한다). **로컬 herdr 목록이 실패해도 200**이며, 그때 `hosts[0].status`는 `local_unavailable`이고 `panes`는 원격 pane만(원격이 없으면 빈 배열) 담는다. 이것이 `GET /api/panes`와 다른 점이다. 그쪽은 로컬 실패에 원격 호스트가 없으면 503 `herdr_unavailable`을 돌려준다. 인증 규칙은 `/api/panes`와 같다. `capabilities`에 `pane-catalog`가 있을 때만 호출하고, 없으면 `/api/panes`와 `/api/hosts`를 따로 호출한다. `/api/panes`와 `/api/hosts`의 경로·응답·오류는 그대로이며, `/api/catalog`와 `/api/panes`는 로컬 목록 실패 여부를 기억해 `/api/hosts`의 `local_unavailable` 판정에 쓴다. |
 | `GET /api/herdr/keys?hostId=…` | herdr 단축키 설정을 읽어 지원하는 명령만 정규화해서 돌려준다. 자세한 형식은 아래 「herdr 명령」을 참고한다. `capabilities`에 `herdr-keys`가 있을 때만 호출한다. |
 | `POST /api/herdr/command` | pane 기준으로 새 탭, 분할, 탭 이동, 이웃 pane 조회를 실행한다. 자세한 형식은 아래 「herdr 명령」을 참고한다. `capabilities`에 `herdr-commands`가 있을 때만 호출한다. |
 | `GET /api/keybindings?hostId=local[&path=…]` | `{"text":"{}"}` 또는 파일이 없으면 `{"text":null}`. 기본값은 pi 에이전트 디렉터리의 `keybindings.json`. 절대 경로 및 `~/` 경로도 이 디렉터리 아래에서만 허용한다. 상대 경로는 디렉터리를 기준으로 해석한다. 원격은 경로를 지정하지 않으면 `{"text":null}`을 반환하고 경로를 지정하면 403 `remote_keybindings_unsupported`를 반환한다. 로컬은 `keybindings.json` 이름만 허용한다. pi 에이전트 디렉터리 자체는 현재 사용자 소유의 심볼릭 링크여도 되지만, 상위 경로 이동과 그 아래의 심볼릭 링크는 거부한다. |
@@ -187,7 +188,7 @@ Serve·Proxy·LAN의 `PUT`, `GET`, `DELETE /api/app/v1/push-registration`에는 
 
 #### 단축키 설정: `GET /api/herdr/keys?hostId=…`
 
-`/api/session`의 `capabilities`에 `herdr-keys`가 있을 때만 호출한다. 앱은 `beardr-app-http-v1` 프로필로 `hostId` 쿼리를 포함해 서명하며, 허용하는 쿼리 필드는 `hostId`뿐이다(`GET /api/keybindings`와 비슷하지만 `path`는 없다). 소유자와 페어링한 브라우저는 쿠키로 인증한다. `hostId`는 하나만 허용하며, 다른 쿼리 필드나 `hostId`의 중복은 400 `invalid_herdr_keys_request`다.
+`/api/session`의 `capabilities`에 `herdr-keys`가 있을 때만 호출한다. 앱은 `beardr-app-http-v1` 프로필로 `hostId` 쿼리를 포함해 서명하며, 허용하는 쿼리 필드는 `hostId`뿐이다(`GET /api/keybindings`와 비슷하지만 `path`는 없다). 소유자와 페어링한 브라우저는 쿠키로 인증한다. `hostId`는 하나만 허용하며, 다른 쿼리 필드나 `hostId`의 중복은 400 `invalid_herdr_keys_request`다. 클라이언트는 같은 호스트에서 성공한 응답을 다시 쓰고, 호스트를 바꾸거나 사용자가 직접 새로고침할 때, 그리고 이전 조회가 실패했을 때만 다시 조회한다. 실패한 결과는 저장하지 않는다. 호스트에서 herdr 설정을 고친 내용은 이 새로고침이나 호스트 변경 뒤에 반영된다.
 
 ```json
 {
@@ -318,7 +319,7 @@ pane이 다른 workspace로 옮겨져 herdr가 `pane_not_found`로 요청을 거
 
 | Transport 항목 | 대응 |
 | --- | --- |
-| `listPanes()` / `listHosts()` | `GET /api/panes` / `GET /api/hosts` |
+| `listPanes()` / `listHosts()` | `GET /api/panes` / `GET /api/hosts`. `pane-catalog`가 있으면 `GET /api/catalog` 한 번으로 둘을 함께 읽을 수 있다. |
 | `readKeybindings()` | `GET /api/keybindings`; `text`의 값 또는 요청 오류 |
 | `attach()` / `Stream.output` | WebSocket의 첫 `attach` 또는 `take-over`; `snapshot` 뒤 `pty-data`; 데이터는 Base64(또는 `pty-binary` 협상 시 바이너리 프레임 본문)에서 `Uint8Array`로 변환 |
 | `Stream.inputReady` | `input-ready`에서 `true`, 그 전에 스트림이 끝나면 `false` |

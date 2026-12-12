@@ -641,6 +641,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/devices", get(devices))
         .route("/api/devices/{id}", delete(revoke))
         .route("/api/panes", get(panes))
+        .route("/api/catalog", get(catalog))
         .route("/api/close", post(close::handle))
         .route("/api/close/preview", post(close::handle))
         .route("/api/herdr/command", post(command::handle))
@@ -840,6 +841,7 @@ const CAPABILITIES: &[&str] = &[
     "pane-close-programs",
     "herdr-commands",
     "herdr-keys",
+    "pane-catalog",
     crate::graphics::ZLIB_CAPABILITY,
     graphics_ws::WINDOW_CAPABILITY,
     INPUT_PIPELINE,
@@ -1300,22 +1302,18 @@ async fn push_unsubscribe(
     }
 }
 
-async fn panes(State(app): State<Shared>, _: GatewayAccess) -> Response {
+/// Reads the local pane list and records whether it failed, for `hosts`.
+async fn local_panes(app: &App) -> Result<Vec<Value>, ()> {
     let local = app.herdr.list().await;
     app.local_list_failed
         .store(!matches!(local, Ok(Value::Array(_))), Ordering::Relaxed);
-    let remote = app.machines.panes();
     match local {
-        Ok(Value::Array(mut panes)) => {
-            panes.extend(remote);
-            Json(panes).into_response()
-        }
-        _ if !app.machines.hosts().is_empty() => Json(remote).into_response(),
-        _ => error(StatusCode::SERVICE_UNAVAILABLE, "herdr_unavailable"),
+        Ok(Value::Array(panes)) => Ok(panes),
+        _ => Err(()),
     }
 }
 
-async fn hosts(State(app): State<Shared>, _: GatewayAccess) -> Response {
+fn host_rows(app: &App, remote: Vec<Value>) -> Vec<Value> {
     let status =
         if app.local_list_failed.load(Ordering::Relaxed) || app.herdr.check_socket().is_err() {
             "local_unavailable"
@@ -1326,8 +1324,35 @@ async fn hosts(State(app): State<Shared>, _: GatewayAccess) -> Response {
         json!({"id":"local", "label":app.herdr.label, "platform":Herdr::local_platform(),
         "status":status, "updatedAt":null, "stale":false}),
     ];
-    hosts.extend(app.machines.hosts());
-    Json(hosts).into_response()
+    hosts.extend(remote);
+    hosts
+}
+
+async fn panes(State(app): State<Shared>, _: GatewayAccess) -> Response {
+    let local = local_panes(&app).await;
+    let remote = app.machines.panes();
+    match local {
+        Ok(mut panes) => {
+            panes.extend(remote);
+            Json(panes).into_response()
+        }
+        _ if !app.machines.hosts().is_empty() => Json(remote).into_response(),
+        _ => error(StatusCode::SERVICE_UNAVAILABLE, "herdr_unavailable"),
+    }
+}
+
+async fn hosts(State(app): State<Shared>, _: GatewayAccess) -> Response {
+    Json(host_rows(&app, app.machines.hosts())).into_response()
+}
+
+/// Panes and hosts in one response. Unlike `panes`, a failed local list with
+/// no remote hosts is still a 200 with an empty list and `local_unavailable`.
+async fn catalog(State(app): State<Shared>, _: GatewayAccess) -> Response {
+    let local = local_panes(&app).await;
+    let (remote_panes, remote_hosts) = app.machines.catalog();
+    let mut panes = local.unwrap_or_default();
+    panes.extend(remote_panes);
+    Json(json!({"panes":panes, "hosts":host_rows(&app, remote_hosts)})).into_response()
 }
 
 #[derive(Deserialize)]

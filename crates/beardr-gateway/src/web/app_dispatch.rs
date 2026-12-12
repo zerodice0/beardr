@@ -39,9 +39,8 @@ pub(super) async fn dispatch(State(app): State<Shared>, mut req: Request, next: 
         };
     }
     let (access_required, origin_required) = match req.uri().path() {
-        "/api/session" | "/api/panes" | "/api/hosts" | "/api/keybindings" | "/api/herdr/keys" => {
-            (true, false)
-        }
+        "/api/session" | "/api/panes" | "/api/hosts" | "/api/catalog" | "/api/keybindings"
+        | "/api/herdr/keys" => (true, false),
         "/api/ws" | "/api/graphics" | "/api/pane/image" | "/api/close" | "/api/close/preview"
         | "/api/herdr/command" => (true, true),
         _ => (false, false),

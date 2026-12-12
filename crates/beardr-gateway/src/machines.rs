@@ -1148,6 +1148,28 @@ impl Machines {
             .collect()
     }
 
+    /// Remote panes and host rows from one pass over the registry, taking each
+    /// entry's cache once so a pane never disagrees with its host's status.
+    pub fn catalog(&self) -> (Vec<Value>, Vec<Value>) {
+        let registry = self.0.lock().unwrap();
+        let mut panes = Vec::new();
+        let mut hosts = Vec::new();
+        for entry in registry.entries.values() {
+            let label = entry.label.lock().unwrap().clone();
+            let state = entry.cache.lock().unwrap();
+            hosts.push(
+                json!({"id":format!("{HOST_PREFIX}{}", entry.profile.id), "label":label,
+                "platform":state.platform, "status":state.status(), "updatedAt":state.last_list,
+                "stale":state.stale}),
+            );
+            for mut pane in state.panes.clone() {
+                pane["host"]["label"] = json!(label);
+                panes.push(pane);
+            }
+        }
+        (panes, hosts)
+    }
+
     fn reconcile(&self, profiles: Vec<Profile>) -> Vec<Arc<Entry>> {
         let mut registry = self.0.lock().unwrap();
         let mut desired = BTreeMap::new();

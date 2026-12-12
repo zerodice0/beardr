@@ -2520,6 +2520,115 @@ async fn remote_commands_refresh_the_pane_list_and_notice_a_replaced_route() {
     local.abort();
 }
 
+/// Serves the four list calls behind `Herdr::list` until the task is aborted.
+fn fake_pane_list(listener: UnixListener) -> JoinHandle<()> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    tokio::spawn(async move {
+        loop {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            if BufReader::new(&mut conn)
+                .read_line(&mut line)
+                .await
+                .unwrap()
+                == 0
+            {
+                continue;
+            }
+            let request: Value = serde_json::from_str(&line).unwrap();
+            let result = match request["method"].as_str().unwrap() {
+                "pane.list" => json!({"panes":[{"pane_id":"w1:p1","terminal_id":"t1",
+                    "workspace_id":"w1","tab_id":"w1:t1","title":"Shell"}]}),
+                "workspace.list" => {
+                    json!({"workspaces":[{"workspace_id":"w1","number":1,"label":"main"}]})
+                }
+                "tab.list" => json!({"tabs":[{"tab_id":"w1:t1","number":1,"label":"1"}]}),
+                "agent.list" => json!({"agents":[]}),
+                method => panic!("unexpected test method {method}"),
+            };
+            rpc_reply(conn, json!({"result":result})).await;
+        }
+    })
+}
+
+#[tokio::test]
+async fn catalog_joins_panes_and_hosts_and_leaves_the_legacy_endpoints_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("herdr.sock");
+    let app = app(dir.path(), socket.clone());
+    let local = fake_local(&app.local.0).await;
+    let router = tailscale_test_router(app.clone());
+    let get = |ip, path: &str| {
+        router
+            .clone()
+            .oneshot(req("GET", path, ip).body(Body::empty()).unwrap())
+    };
+    let read = |response: Response| async move {
+        let status = response.status().as_u16();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 16 * 1024).await.unwrap())
+                .unwrap();
+        (status, body)
+    };
+    let local_down = json!({"id":"local","label":"Test PC","platform":Herdr::local_platform(),
+        "status":"local_unavailable","updatedAt":null,"stale":false});
+    // No local herdr and no remote machine: the catalog still names the host
+    // state, while the legacy pane list keeps its 503.
+    assert_eq!(
+        read(get(OWNER, "/api/catalog").await.unwrap()).await,
+        (200, json!({"panes":[], "hosts":[local_down.clone()]}))
+    );
+    let (status, error) = read(get(OWNER, "/api/panes").await.unwrap()).await;
+    assert_eq!(
+        (status, &error["error"]["code"]),
+        (503, &json!("herdr_unavailable"))
+    );
+    let (status, hosts) = read(get(OWNER, "/api/hosts").await.unwrap()).await;
+    assert_eq!((status, hosts), (200, json!([local_down.clone()])));
+    // With a remote machine the local failure leaves the remote host and its panes.
+    app.machines
+        .add_test_route(TEST_MACHINE_ID, app.herdr.clone(), vec![]);
+    let (status, catalog) = read(get(OWNER, "/api/catalog").await.unwrap()).await;
+    assert_eq!(status, 200);
+    assert_eq!(catalog["panes"], json!([]));
+    assert_eq!(catalog["hosts"][0], local_down);
+    assert_eq!(catalog["hosts"][1]["id"], format!("ssh:{TEST_MACHINE_ID}"));
+    let (_, panes) = read(get(OWNER, "/api/panes").await.unwrap()).await;
+    let (_, hosts) = read(get(OWNER, "/api/hosts").await.unwrap()).await;
+    assert_eq!((&panes, &hosts), (&catalog["panes"], &catalog["hosts"]));
+    // Once herdr answers, the catalog and the legacy endpoints agree again.
+    let server = fake_pane_list(UnixListener::bind(&socket).unwrap());
+    let (status, catalog) = read(get(OWNER, "/api/catalog").await.unwrap()).await;
+    assert_eq!(status, 200);
+    assert_eq!(catalog["panes"].as_array().unwrap().len(), 1);
+    assert_eq!(catalog["panes"][0]["host"]["id"], "local");
+    assert_eq!(catalog["hosts"][0]["status"], "local");
+    let (_, panes) = read(get(OWNER, "/api/panes").await.unwrap()).await;
+    let (_, hosts) = read(get(OWNER, "/api/hosts").await.unwrap()).await;
+    assert_eq!((&panes, &hosts), (&catalog["panes"], &catalog["hosts"]));
+    // The web route ignores a query; a stranger and a write method are refused.
+    assert_eq!(
+        get(OWNER, "/api/catalog?hostId=local")
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(get(GUEST, "/api/catalog").await.unwrap().status(), 401);
+    let post = router
+        .clone()
+        .oneshot(
+            req("POST", "/api/catalog", OWNER)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(post.status().is_client_error());
+    server.abort();
+    local.abort();
+}
+
 #[tokio::test]
 async fn herdr_keys_reports_the_hosts_bindings_and_never_guesses() {
     let dir = tempfile::tempdir().unwrap();
@@ -2610,7 +2719,7 @@ async fn herdr_keys_reports_the_hosts_bindings_and_never_guesses() {
     );
     // The capabilities are announced so older clients and newer gateways can tell each other apart.
     let (_, session) = read(get(OWNER, None, "/api/session").await.unwrap()).await;
-    for capability in ["herdr-commands", "herdr-keys"] {
+    for capability in ["herdr-commands", "herdr-keys", "pane-catalog"] {
         assert!(session["capabilities"]
             .as_array()
             .unwrap()
@@ -4912,6 +5021,19 @@ esac
     assert_eq!(stale["stale"], true);
     assert_eq!(stale["status"], "unavailable");
     assert_eq!(get_panes().await.as_array().unwrap().len(), 2);
+    let joined = router
+        .clone()
+        .oneshot(req("GET", "/api/catalog", OWNER).body(body()).unwrap())
+        .await
+        .unwrap();
+    let joined: Value = serde_json::from_slice(
+        &axum::body::to_bytes(joined.into_body(), 16384)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(joined["hosts"], hosts);
+    assert_eq!(joined["panes"], get_panes().await);
     let mut denied = connect(ws_request(addr, ORIGIN)).await;
     write(&mut denied, open("attach", host(GOOD), "term_abcd")).await;
     assert_eq!(
@@ -6436,6 +6558,49 @@ mod signed_app {
                 "{target}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn signed_catalog_is_a_query_free_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path(), dir.path().join("herdr.sock"));
+        let router = proxy_test_router(app.clone());
+        let (client, _) = pair_proxy(&app, &router, 70).await;
+        let read = |target: &str, index: u8| {
+            let router = router.clone();
+            let client = &client;
+            let target = target.to_owned();
+            async move {
+                let nonce = nonce(&router, client, index).await;
+                router
+                    .oneshot(client.request("GET", &target, b"", &nonce, "http"))
+                    .await
+                    .unwrap()
+            }
+        };
+        let response = read("/api/catalog", 71).await;
+        // Success on a signed read hands out the next nonce, as for the other reads.
+        assert!(response.headers().contains_key("beardr-next-nonce"));
+        let catalog = json(response, StatusCode::OK).await;
+        assert_eq!(catalog["panes"], json!([]));
+        assert_eq!(catalog["hosts"][0]["id"], "local");
+        assert_eq!(catalog["hosts"][0]["status"], "local_unavailable");
+        for (target, index) in [("/api/catalog?hostId=local", 72), ("/api/catalog?x", 73)] {
+            assert!(
+                read(target, index).await.status().is_client_error(),
+                "{target}"
+            );
+        }
+        // Writes on this path are not in the profile.
+        let nonce = nonce(&router, &client, 74).await;
+        let post = client.request("POST", "/api/catalog", b"", &nonce, "http");
+        assert!(router
+            .clone()
+            .oneshot(post)
+            .await
+            .unwrap()
+            .status()
+            .is_client_error());
     }
 
     #[tokio::test]

@@ -43,9 +43,10 @@ impl Route {
             ("GET", "/api/app/v1/push-registration") => (Self::PushGet, &[], &[]),
             ("DELETE", "/api/app/v1/push-registration") => (Self::PushDelete, &[], &[]),
             ("GET", "/api/ws" | "/api/graphics") => (Self::Socket, &[], &[]),
-            ("GET", "/api/session" | "/api/hosts" | "/api/panes" | "/api/build") => {
-                (Self::Read, &[], &[])
-            }
+            (
+                "GET",
+                "/api/session" | "/api/hosts" | "/api/panes" | "/api/catalog" | "/api/build",
+            ) => (Self::Read, &[], &[]),
             ("GET", "/api/keybindings") => (Self::Read, &["hostId", "path"], &["hostId"]),
             ("GET", "/api/herdr/keys") => (Self::Read, &["hostId"], &["hostId"]),
             ("POST", "/api/close" | "/api/close/preview" | "/api/herdr/command") => {
