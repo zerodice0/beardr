@@ -466,7 +466,7 @@ async fn control(listener: UnixListener, app: Arc<App>, status: String) {
                         } else {
                             String::new()
                         };
-                        app.sharing.refresh_idle_catalog(&app.machines).await;
+                        app.sharing.fresh_catalog(&app.machines).await;
                         let machines = app.machines.status();
                         let serve_cli = app
                             .serve_cli

@@ -1064,7 +1064,7 @@ async fn machine_rows(app: Shared, request: IngressRequest, schedule: bool) -> R
     if !access.owner(&app) && !admin {
         return machine_problem(MachineError::AdminRequired);
     }
-    app.sharing.refresh_idle_catalog(&app.machines).await;
+    app.sharing.fresh_catalog(&app.machines).await;
     match app.sharing.list(&app.machines, schedule) {
         Ok(machines) => Json(json!({"canManage": admin, "machines": machines})).into_response(),
         Err(err) => machine_problem(err),

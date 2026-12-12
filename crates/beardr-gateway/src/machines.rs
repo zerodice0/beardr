@@ -6,7 +6,7 @@ use std::{
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
-    sync::{Arc, Mutex},
+    sync::{atomic::Ordering, Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -1285,6 +1285,12 @@ impl Machines {
         registry.idle() && registry.catalog_age().is_none_or(|age| age >= max_age)
     }
 
+    /// Makes the last catalog read look `age` old.
+    #[cfg(test)]
+    pub(crate) fn age_catalog(&self, age: Duration) {
+        self.0.lock().unwrap().catalog_at = Some(Instant::now() - age);
+    }
+
     pub async fn run(&self, sharing: Arc<Sharing>, stop: watch::Receiver<bool>) {
         self.run_with(sharing, stop, Cadence::DEFAULT).await
     }
@@ -1295,33 +1301,58 @@ impl Machines {
         mut stop: watch::Receiver<bool>,
         cadence: Cadence,
     ) {
+        enum Trigger {
+            Tick,
+            Changed,
+            Demand,
+        }
         let mut workers = JoinSet::new();
         let mut changed = sharing.changed.subscribe();
         let mut tick = interval(cadence.tick);
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let permits = Arc::new(Semaphore::new(4));
+        sharing.loop_active.store(true, Ordering::Release);
         loop {
             tokio::select! {
                 _ = async { let _ = stop.wait_for(|stopped| *stopped).await; } => break,
                 _ = workers.join_next(), if !workers.is_empty() => {},
-                from_change = async { tokio::select! { _ = tick.tick() => false, _ = changed.changed() => true } } => {
+                trigger = async { tokio::select! {
+                    _ = tick.tick() => Trigger::Tick,
+                    _ = changed.changed() => Trigger::Changed,
+                    _ = sharing.demand.notified() => Trigger::Demand,
+                } } => {
                     // Revoke removed IDs before waiting on the catalog command.
                     sharing.refresh_policy(self).await;
                     // The policy check above stays on every tick. Only the catalog
                     // read is skipped, and only while it cannot affect any access.
-                    if !from_change && self.idle_catalog_fresh(cadence.idle) { continue; }
+                    let skip = match trigger {
+                        Trigger::Tick => self.idle_catalog_fresh(cadence.idle),
+                        Trigger::Changed => false,
+                        // A request found the idle catalog stale; it may have been
+                        // refreshed since, in which case the waiter can proceed.
+                        Trigger::Demand => !self.idle_catalog_stale(cadence.tick),
+                    };
+                    if skip {
+                        if matches!(trigger, Trigger::Demand) {
+                            sharing.catalog_done.send_modify(|count| *count += 1);
+                        }
+                        continue;
+                    }
                     let result = tokio::select! {
                         _ = stop.wait_for(|stopped| *stopped) => break,
                         _ = changed.changed() => { tick.reset_immediately(); continue; }
                         rows = catalog(&sharing.herdr) => rows,
                     };
-                    let Some(rows) = self.record_catalog(result) else { continue };
+                    let rows = self.record_catalog(result);
+                    sharing.catalog_done.send_modify(|count| *count += 1);
+                    let Some(rows) = rows else { continue };
                     for entry in self.reconcile(rows) {
                         workers.spawn(worker(entry, sharing.state.clone(), sharing.ssh.clone(), permits.clone()));
                     }
                 }
             }
         }
+        sharing.loop_active.store(false, Ordering::Release);
         self.reconcile(Vec::new());
         while workers.join_next().await.is_some() {}
     }

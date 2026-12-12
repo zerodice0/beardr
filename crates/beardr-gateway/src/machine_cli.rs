@@ -27,10 +27,12 @@ pub async fn control(app: &Arc<App>, command: &str) -> Option<String> {
     }
     let (action, id) = command.split_once(' ').unwrap_or((command, ""));
     let result = match action {
-        "machines-list" | "machines-catalog" if id.is_empty() => app
-            .sharing
-            .list(&app.machines, action == "machines-list")
-            .map(|rows| json!(rows)),
+        "machines-list" | "machines-catalog" if id.is_empty() => {
+            app.sharing.fresh_catalog(&app.machines).await;
+            app.sharing
+                .list(&app.machines, action == "machines-list")
+                .map(|rows| json!(rows))
+        }
         "machines-check" => app
             .sharing
             .check(&app.machines, id, None)

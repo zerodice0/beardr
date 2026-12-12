@@ -5601,6 +5601,54 @@ async fn device_management_requires_a_paired_admin_with_either_owner_policy() {
 }
 
 #[tokio::test]
+async fn cli_machine_listings_ask_the_loop_for_a_stale_idle_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = dir.path().join("calls");
+    let catalog = dir.path().join("catalog");
+    std::fs::write(
+        &catalog,
+        format!("#!/bin/sh\necho x >> {}\necho '[]'\n", calls.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&catalog, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut app = app(dir.path(), dir.path().join("herdr.sock"));
+    Arc::get_mut(&mut app).unwrap().sharing = Arc::new(Sharing::new(
+        crate::machines::Policy::default(),
+        catalog.into_os_string(),
+        "ssh".into(),
+        dir.path().to_owned(),
+    ));
+    let reads = || std::fs::read_to_string(&calls).map_or(0, |text| text.lines().count());
+    let (stop, stopped) = watch::channel(false);
+    let manager = tokio::spawn({
+        let app = app.clone();
+        async move { app.machines.run(app.sharing.clone(), stopped).await }
+    });
+    timeout(Duration::from_secs(2), async {
+        while reads() < 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for (index, action) in ["machines-list\n", "machines-catalog\n"]
+        .into_iter()
+        .enumerate()
+    {
+        // A catalog read a moment ago is reused; an old one is read again first.
+        let before = reads();
+        let reply = crate::machine_cli::control(&app, action).await.unwrap();
+        assert!(serde_json::from_str::<Value>(&reply).unwrap()["result"].is_array());
+        assert_eq!(reads(), before);
+        app.machines.age_catalog(Duration::from_secs(30));
+        crate::machine_cli::control(&app, action).await.unwrap();
+        assert_eq!(reads(), before + 1, "{index}");
+    }
+    stop.send_replace(true);
+    manager.await.unwrap();
+}
+
+#[tokio::test]
 async fn owner_policy_storage_failure_still_revokes_active_grants() {
     let dir = tempfile::tempdir().unwrap();
     let app = app(dir.path(), dir.path().join("herdr.sock"));
