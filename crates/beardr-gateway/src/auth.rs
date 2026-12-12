@@ -1,6 +1,5 @@
 use std::{
     collections::{HashMap, VecDeque},
-    fs::File,
     io::{self, Write},
     net::IpAddr,
     path::PathBuf,
@@ -172,10 +171,9 @@ pub struct Auth {
 
 impl Auth {
     pub fn load(path: PathBuf) -> io::Result<Self> {
-        let devices = match File::open(&path) {
-            Ok(file) => serde_json::from_reader(file)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(error),
+        let devices = match crate::state_file::read_private(&path)? {
+            Some(bytes) => serde_json::from_slice(&bytes)?,
+            None => Vec::new(),
         };
         Ok(Self {
             path,
@@ -853,5 +851,70 @@ mod tests {
         assert_eq!(reloaded.devices()[0].label, "Test device");
         assert!(reloaded.revoke(&id).unwrap());
         assert_eq!(Auth::load(file).unwrap().check(&token, &node), None);
+    }
+
+    #[test]
+    fn device_file_is_read_only_when_private_and_never_rewritten_on_refusal() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("devices.json");
+        let mut auth = Auth::load(file.clone()).unwrap();
+        assert!(!file.exists());
+        let node = NodeIdentity {
+            stable_id: "node".into(),
+            user: 42,
+        };
+        let now = Instant::now();
+        let code = auth.issue(now);
+        let token = auth
+            .pair(
+                "100.64.0.10".parse().unwrap(),
+                node.clone(),
+                &code,
+                "Phone",
+                now,
+            )
+            .unwrap();
+        assert_eq!(std::fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
+        assert!(Auth::load(file.clone())
+            .unwrap()
+            .check(&token, &node)
+            .is_some());
+
+        let saved = std::fs::read(&file).unwrap();
+        for mode in [0o644, 0o640, 0o666] {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+            let error = Auth::load(file.clone()).err().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(std::fs::metadata(&file).unwrap().mode() & 0o777, mode);
+            assert_eq!(std::fs::read(&file).unwrap(), saved);
+        }
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let link = dir.path().join("link-devices.json");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert_eq!(
+            Auth::load(link.clone()).err().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(std::fs::read(&file).unwrap(), saved);
+    }
+
+    #[test]
+    fn unreadable_or_malformed_device_file_is_an_error_not_an_empty_list() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("devices.json");
+        std::fs::write(&file, b"{not json").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            Auth::load(file.clone()).err().unwrap().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), b"{not json");
+        let not_dir = dir.path().join("not-a-dir");
+        std::fs::write(&not_dir, b"").unwrap();
+        assert!(Auth::load(not_dir.join("devices.json")).is_err());
     }
 }

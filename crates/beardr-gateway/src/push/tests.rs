@@ -227,6 +227,91 @@ async fn sends_encrypted_transition_and_test_then_removes_404_and_410() {
     assert!(server.await.unwrap_err().is_cancelled());
 }
 
+fn private_file(path: &std::path::Path, bytes: &[u8], mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, bytes).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[test]
+fn state_files_are_created_private_and_reload_preserves_registrations() {
+    use std::os::unix::fs::MetadataExt;
+    let directory = tempfile::tempdir().unwrap();
+    let push = Push::load(directory.path()).unwrap();
+    assert!(!directory.path().join("vapid.json").exists());
+    assert!(!directory.path().join("push-subscriptions.json").exists());
+    let public_key = push.public_key().unwrap();
+    let (subscription, ..) =
+        browser_subscription("https://fcm.googleapis.com/fcm/send/example".into());
+    push.register("phone", subscription.clone(), || true)
+        .unwrap();
+    for name in ["vapid.json", "push-subscriptions.json"] {
+        let mode = std::fs::metadata(directory.path().join(name))
+            .unwrap()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "{name}");
+    }
+    let reloaded = Push::load(directory.path()).unwrap();
+    assert_eq!(reloaded.public_key().unwrap(), public_key);
+    assert_eq!(
+        reloaded.store.lock().unwrap().subscriptions[0].subscription,
+        subscription
+    );
+}
+
+#[test]
+fn broad_or_linked_push_state_is_refused_and_left_untouched() {
+    use std::os::unix::fs::MetadataExt;
+    for name in ["vapid.json", "push-subscriptions.json"] {
+        let directory = tempfile::tempdir().unwrap();
+        let seed = Push::load(directory.path()).unwrap();
+        let public_key = seed.public_key().unwrap();
+        let (subscription, ..) =
+            browser_subscription("https://fcm.googleapis.com/fcm/send/example".into());
+        seed.register("phone", subscription, || true).unwrap();
+        let path = directory.path().join(name);
+        let saved = std::fs::read(&path).unwrap();
+
+        for mode in [0o644, 0o640, 0o666] {
+            private_file(&path, &saved, mode);
+            let error = Push::load(directory.path()).err().unwrap();
+            assert!(
+                format!("{error:#}").contains("chmod 600"),
+                "{name}: {error:#}"
+            );
+            assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, mode);
+            assert_eq!(std::fs::read(&path).unwrap(), saved);
+        }
+        private_file(&path, &saved, 0o600);
+
+        let target = directory.path().join("target.json");
+        std::fs::rename(&path, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(Push::load(directory.path()).is_err(), "{name}");
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_symlink());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::rename(&target, &path).unwrap();
+        assert_eq!(
+            Push::load(directory.path()).unwrap().public_key().unwrap(),
+            public_key
+        );
+    }
+}
+
+#[test]
+fn invalid_private_vapid_file_is_not_replaced_and_missing_is_not_a_read_error() {
+    let directory = tempfile::tempdir().unwrap();
+    let vapid = directory.path().join("vapid.json");
+    private_file(&vapid, b"{broken", 0o600);
+    assert!(Push::load(directory.path()).is_err());
+    assert_eq!(std::fs::read(&vapid).unwrap(), b"{broken");
+
+    let blocked = tempfile::tempdir().unwrap();
+    let file_parent = blocked.path().join("file");
+    std::fs::write(&file_parent, b"").unwrap();
+    assert!(Push::load(&file_parent).is_err());
+}
+
 #[test]
 fn validates_endpoint_and_exact_browser_keys() {
     let (subscription, ..) =

@@ -13,6 +13,7 @@ mod proxy;
 mod pty;
 mod push;
 mod serve_cli;
+mod state_file;
 mod terminal;
 mod web;
 
