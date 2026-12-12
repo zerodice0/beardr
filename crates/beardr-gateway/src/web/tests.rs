@@ -541,6 +541,145 @@ async fn frontend_build_identifies_the_served_html_and_controls_static_caching()
 }
 
 #[tokio::test]
+async fn static_files_negotiate_precompressed_siblings_by_accept_encoding() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(dir.path(), dir.path().join("no-herdr.sock"));
+    let router = tailscale_test_router(app);
+    std::fs::write(dir.path().join("index.html"), BUILD_META).unwrap();
+    std::fs::write(dir.path().join("index.html.br"), "stale html").unwrap();
+    std::fs::create_dir(dir.path().join("assets")).unwrap();
+    let write = |path: &str, bytes: &[u8]| std::fs::write(dir.path().join(path), bytes).unwrap();
+    write("assets/app-A-BC_DEF.js", b"plain js");
+    write("assets/app-A-BC_DEF.js.br", b"brotli js");
+    write("assets/app-A-BC_DEF.js.gz", b"gzip js");
+    write("assets/gz-only.css", b"plain css");
+    write("assets/gz-only.css.gz", b"gzip css");
+    write("assets/old.wasm", b"plain wasm");
+    write("assets/orphan.js.br", b"orphan");
+    write("assets/font.woff2", b"font");
+    write("assets/font.woff2.br", b"font br");
+    std::fs::create_dir(dir.path().join("assets/dir.js.br")).unwrap();
+    write("assets/dir.js", b"plain dir");
+    let get = |method: &str, path: &str, encoding: Option<&str>| {
+        let mut request = req(method, path, OWNER);
+        if let Some(encoding) = encoding {
+            request = request.header(header::ACCEPT_ENCODING, encoding);
+        }
+        router.clone().oneshot(request.body(body()).unwrap())
+    };
+    let check = |response: Response| async move {
+        let headers = response.headers().clone();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
+        let encoding = headers
+            .get(header::CONTENT_ENCODING)
+            .map(|value| value.to_str().unwrap().to_owned());
+        (status, headers, encoding, bytes)
+    };
+    for (accept, encoding, content) in [
+        (Some("br, gzip"), Some("br"), "brotli js"),
+        (Some("gzip, br"), Some("br"), "brotli js"),
+        (Some("gzip, deflate, br;q=0.5"), Some("gzip"), "gzip js"),
+        (Some("br;q=0, gzip"), Some("gzip"), "gzip js"),
+        (Some("BR"), Some("br"), "brotli js"),
+        (Some("*"), Some("br"), "brotli js"),
+        (Some("*;q=0, gzip"), Some("gzip"), "gzip js"),
+        (Some("gzip;q=0, br;q=0"), None, "plain js"),
+        (Some("br;q=0, *;q=0.5"), Some("gzip"), "gzip js"),
+        (Some("identity"), None, "plain js"),
+        (Some("deflate"), None, "plain js"),
+        (Some("br;q=oops"), None, "plain js"),
+        (None, None, "plain js"),
+    ] {
+        let (status, headers, got, bytes) =
+            check(get("GET", "/assets/app-A-BC_DEF.js", accept).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{accept:?}");
+        assert_eq!(got.as_deref(), encoding, "{accept:?}");
+        assert_eq!(bytes, content, "{accept:?}");
+        assert_eq!(headers[header::VARY], "Accept-Encoding", "{accept:?}");
+        assert_eq!(headers[header::CONTENT_LENGTH], content.len().to_string());
+        // Type, cache policy and the nosniff and CSP headers follow the original path.
+        assert_eq!(
+            headers[header::CONTENT_TYPE],
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(
+            headers[header::CACHE_CONTROL],
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert!(headers.contains_key(header::CONTENT_SECURITY_POLICY));
+    }
+    // HEAD reports the selected representation without sending it.
+    let (status, headers, got, bytes) = check(
+        get("HEAD", "/assets/app-A-BC_DEF.js", Some("br"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(got.as_deref(), Some("br"));
+    assert_eq!(headers[header::CONTENT_LENGTH], "9");
+    assert_eq!(headers[header::VARY], "Accept-Encoding");
+    assert!(bytes.is_empty());
+    // The next encoding is used when the preferred sibling is absent.
+    let (_, headers, got, bytes) = check(
+        get("GET", "/assets/gz-only.css", Some("br, gzip"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(got.as_deref(), Some("gzip"));
+    assert_eq!(bytes, "gzip css");
+    assert_eq!(headers[header::CONTENT_TYPE], "text/css; charset=utf-8");
+    // A bundle from before precompression has no siblings and keeps working.
+    let (_, headers, got, bytes) = check(
+        get("GET", "/assets/old.wasm", Some("br, gzip"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!((got, bytes.as_ref()), (None, &b"plain wasm"[..]));
+    assert_eq!(headers[header::CONTENT_TYPE], "application/wasm");
+    assert_eq!(headers[header::VARY], "Accept-Encoding");
+    // A directory named like a sibling is not a sibling.
+    let (_, _, got, bytes) = check(get("GET", "/assets/dir.js", Some("br")).await.unwrap()).await;
+    assert_eq!((got, bytes.as_ref()), (None, &b"plain dir"[..]));
+    // A sibling never makes up for a missing original.
+    let response = get("GET", "/assets/orphan.js", Some("br")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    // Types that are already compressed, and index.html, are not negotiated.
+    for path in ["/assets/font.woff2", "/", "/index.html"] {
+        let (status, headers, got, bytes) =
+            check(get("GET", path, Some("br")).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert_eq!(got, None, "{path}");
+        assert!(!headers.contains_key(header::VARY), "{path}");
+        assert_ne!(bytes, "stale html", "{path}");
+    }
+    // Path limits apply to the requested path before any sibling is looked up.
+    for path in ["/assets/../index.html", "/.hidden.js", "/assets/.x.js"] {
+        let response = get("GET", path, Some("br")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+    // A sibling can still be fetched by name as the opaque file it is.
+    let (_, headers, got, _) = check(
+        get("GET", "/assets/app-A-BC_DEF.js.br", Some("br"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(got, None);
+    assert_eq!(headers[header::CONTENT_TYPE], "application/octet-stream");
+    assert!(!headers.contains_key(header::VARY));
+    // Other methods stay rejected.
+    let response = get("POST", "/assets/app-A-BC_DEF.js", Some("br"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test]
 async fn build_probe_is_bound_to_the_instance_one_use_and_expires() {
     let dir = tempfile::tempdir().unwrap();
     let app = app(dir.path(), dir.path().join("no-herdr.sock"));

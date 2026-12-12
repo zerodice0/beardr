@@ -47,6 +47,7 @@ use crate::{
 mod app_dispatch;
 mod close;
 mod graphics_ws;
+mod static_encoding;
 use app_dispatch::GatewayAccess;
 
 pub struct App {
@@ -1530,7 +1531,12 @@ fn static_cache(path: &std::path::Path) -> &'static str {
     }
 }
 
-async fn static_file(State(app): State<Shared>, method: axum::http::Method, uri: Uri) -> Response {
+async fn static_file(
+    State(app): State<Shared>,
+    method: axum::http::Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
     use axum::http::Method;
     if !matches!(method, Method::GET | Method::HEAD) {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
@@ -1558,9 +1564,41 @@ async fn static_file(State(app): State<Shared>, method: axum::http::Method, uri:
         Some("webmanifest") => "application/manifest+json",
         _ => "application/octet-stream",
     };
-    let Ok(mut bytes) = tokio::fs::read(app.dist.join(path)).await else {
-        return StatusCode::NOT_FOUND.into_response();
+    let compressible = static_encoding::is_compressible(path);
+    let mut precompressed = None;
+    if compressible {
+        for candidate in static_encoding::acceptable(&headers) {
+            let Ok(bytes) = tokio::fs::read(app.dist.join(candidate.sibling(path))).await else {
+                continue;
+            };
+            // A sibling without its original would serve a path that does not exist.
+            if tokio::fs::metadata(app.dist.join(path))
+                .await
+                .is_ok_and(|meta| meta.is_file())
+            {
+                precompressed = Some((candidate, bytes));
+                break;
+            }
+        }
+    }
+    let (encoding, bytes) = match precompressed {
+        Some((encoding, bytes)) => (Some(encoding), bytes),
+        None => match tokio::fs::read(app.dist.join(path)).await {
+            Ok(bytes) => (None, bytes),
+            Err(_) => return StatusCode::NOT_FOUND.into_response(),
+        },
     };
+    static_response(&method, path, mime, bytes, encoding, compressible)
+}
+
+fn static_response(
+    method: &axum::http::Method,
+    path: &std::path::Path,
+    mime: &'static str,
+    mut bytes: Vec<u8>,
+    encoding: Option<static_encoding::Encoding>,
+    compressible: bool,
+) -> Response {
     if path == std::path::Path::new("index.html") {
         if let Ok(html) = std::str::from_utf8(&bytes) {
             // Hash the exact bytes served by this request, not a later API read.
@@ -1572,12 +1610,12 @@ async fn static_file(State(app): State<Shared>, method: axum::http::Method, uri:
         }
     }
     let len = bytes.len().to_string();
-    let bytes = if method == Method::HEAD {
+    let bytes = if method == axum::http::Method::HEAD {
         Vec::new()
     } else {
         bytes
     };
-    (
+    let mut response = (
         [
             (header::CONTENT_TYPE, mime),
             (header::CONTENT_LENGTH, &len),
@@ -1585,7 +1623,18 @@ async fn static_file(State(app): State<Shared>, method: axum::http::Method, uri:
         ],
         bytes,
     )
-        .into_response()
+        .into_response();
+    let headers = response.headers_mut();
+    if let Some(encoding) = encoding {
+        headers.insert(
+            header::CONTENT_ENCODING,
+            HeaderValue::from_static(encoding.token()),
+        );
+    }
+    if compressible {
+        headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
+    response
 }
 
 async fn upgrade(
