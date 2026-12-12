@@ -47,6 +47,7 @@ pub struct Sharing {
     writer: Arc<tokio::sync::Mutex<()>>,
     checks: Arc<Semaphore>,
     background: Arc<Semaphore>,
+    catalog_gate: Arc<tokio::sync::Mutex<()>>,
     readiness: Mutex<BTreeMap<String, CachedCheck>>,
 }
 
@@ -68,6 +69,7 @@ impl Sharing {
             writer: Default::default(),
             checks: Arc::new(Semaphore::new(CHECK_CONCURRENCY)),
             background: Arc::new(Semaphore::new(1)),
+            catalog_gate: Default::default(),
             readiness: Mutex::default(),
         }
     }
@@ -79,6 +81,39 @@ impl Sharing {
             .await
             .unwrap_or_else(|err| Err(err.into()));
         machines.0.lock().unwrap().apply_policy(snapshot);
+    }
+
+    /// Reads the saved-machine catalog now when the gateway is idle and the
+    /// last read is older than the regular refresh interval. The registry loop
+    /// reads it less often while nothing is shared, so a viewer of the
+    /// management list or status report asks for it here. Requests share one
+    /// read, and a read that finished within the interval is reused, so a
+    /// client polling every second never starts a process per request.
+    pub async fn refresh_idle_catalog(self: &Arc<Self>, machines: &Arc<Machines>) {
+        self.refresh_idle_catalog_within(machines, REFRESH).await
+    }
+
+    async fn refresh_idle_catalog_within(
+        self: &Arc<Self>,
+        machines: &Arc<Machines>,
+        max_age: Duration,
+    ) {
+        if !machines.idle_catalog_stale(max_age) {
+            return;
+        }
+        let gate = self.catalog_gate.clone().lock_owned().await;
+        if !machines.idle_catalog_stale(max_age) {
+            return;
+        }
+        let (herdr, machines) = (self.herdr.clone(), machines.clone());
+        // A disconnected caller must not leave the read unrecorded, or the next
+        // request would start another process.
+        let _ = tokio::spawn(async move {
+            let _gate = gate;
+            let result = catalog(&herdr).await;
+            machines.record_catalog(result);
+        })
+        .await;
     }
 
     pub fn list(
@@ -847,6 +882,172 @@ esac"#,
             probe(&profile, ssh.as_os_str(), dir.path())
         );
         assert_eq!(result, Err(MachineError::HerdrVersion));
+    }
+
+    /// A sharing fixture whose catalog command appends a line to `calls` and
+    /// prints an empty catalog. The allow list is read from `settings`.
+    fn counting_fixture(dir: &Path, settings: &Path) -> (Arc<Sharing>, PathBuf) {
+        let calls = dir.join("calls");
+        write_script(
+            &dir.join("catalog"),
+            &format!("echo x >> {}\necho '[]'\n", calls.display()),
+        );
+        let sharing = Arc::new(Sharing::new(
+            Policy {
+                file: Some(settings.to_owned()),
+                env_override: None,
+                saved: Some(dir.join("machines.json")),
+            },
+            dir.join("catalog").into_os_string(),
+            "ssh".into(),
+            dir.to_owned(),
+        ));
+        (sharing, calls)
+    }
+
+    fn write_settings(path: &Path, body: &str) {
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn call_count(calls: &Path) -> usize {
+        fs::read_to_string(calls).map_or(0, |text| text.lines().count())
+    }
+
+    const FAST: Cadence = Cadence {
+        tick: Duration::from_millis(20),
+        idle: Duration::from_secs(60),
+    };
+
+    #[tokio::test]
+    async fn idle_loop_reads_the_catalog_once_but_keeps_checking_policy_every_tick() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("env");
+        write_settings(&settings, "OTHER=1\n");
+        let (sharing, calls) = counting_fixture(dir.path(), &settings);
+        let machines = Arc::new(Machines::default());
+        let (stop, stopped) = watch::channel(false);
+        let task = tokio::spawn({
+            let (machines, sharing) = (machines.clone(), sharing.clone());
+            async move { machines.run_with(sharing, stopped, FAST).await }
+        });
+        sleep(Duration::from_millis(400)).await;
+        // About twenty ticks have run; only the first one read the catalog.
+        assert_eq!(call_count(&calls), 1);
+        // A new share is applied by the policy check on a later tick, and the
+        // gateway then returns to reading the catalog on every tick.
+        write_settings(&settings, &format!("{ALLOW}={A}\n"));
+        timeout(Duration::from_secs(2), async {
+            while !machines.0.lock().unwrap().allowed.contains(A) {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("policy change is picked up");
+        let after_grant = call_count(&calls);
+        sleep(Duration::from_millis(300)).await;
+        assert!(call_count(&calls) >= after_grant + 5);
+        // Removing the share is also seen on a tick and returns to the idle cadence.
+        write_settings(&settings, "OTHER=1\n");
+        timeout(Duration::from_secs(2), async {
+            while !machines.0.lock().unwrap().allowed.is_empty() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("revocation is picked up");
+        sleep(Duration::from_millis(100)).await;
+        let settled = call_count(&calls);
+        sleep(Duration::from_millis(300)).await;
+        assert_eq!(call_count(&calls), settled);
+        stop.send_replace(true);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn idle_loop_reads_the_catalog_again_after_the_idle_interval_and_on_a_share_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("env");
+        write_settings(&settings, "OTHER=1\n");
+        let (sharing, calls) = counting_fixture(dir.path(), &settings);
+        let machines = Arc::new(Machines::default());
+        let (stop, stopped) = watch::channel(false);
+        let cadence = Cadence {
+            tick: Duration::from_millis(20),
+            idle: Duration::from_millis(300),
+        };
+        let task = tokio::spawn({
+            let (machines, sharing) = (machines.clone(), sharing.clone());
+            async move { machines.run_with(sharing, stopped, cadence).await }
+        });
+        sleep(Duration::from_millis(700)).await;
+        let periodic = call_count(&calls);
+        assert!((2..=4).contains(&periodic), "{periodic}");
+        let before = call_count(&calls);
+        sharing.changed.send_replace(());
+        timeout(Duration::from_secs(1), async {
+            while call_count(&calls) == before {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a share change reads the catalog at once");
+        stop.send_replace(true);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn viewers_share_one_idle_catalog_read_per_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("env");
+        write_settings(&settings, "OTHER=1\n");
+        let (sharing, calls) = counting_fixture(dir.path(), &settings);
+        let machines = Arc::new(Machines::default());
+        sharing.refresh_policy(&machines).await;
+        let max_age = Duration::from_millis(300);
+        // Concurrent first requests read once.
+        tokio::join!(
+            sharing.refresh_idle_catalog_within(&machines, max_age),
+            sharing.refresh_idle_catalog_within(&machines, max_age),
+            sharing.refresh_idle_catalog_within(&machines, max_age),
+        );
+        assert_eq!(call_count(&calls), 1);
+        // A client polling every 50 ms reuses the read.
+        for _ in 0..4 {
+            sleep(Duration::from_millis(50)).await;
+            sharing
+                .refresh_idle_catalog_within(&machines, max_age)
+                .await;
+        }
+        assert_eq!(call_count(&calls), 1);
+        // Once the read is older than the interval it is refreshed, even when the
+        // caller gives up while waiting.
+        sleep(Duration::from_millis(300)).await;
+        let _ = timeout(
+            Duration::from_millis(1),
+            sharing.refresh_idle_catalog_within(&machines, max_age),
+        )
+        .await;
+        timeout(Duration::from_secs(1), async {
+            while call_count(&calls) < 2 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("stale catalog is read again");
+        sleep(Duration::from_millis(50)).await;
+        sharing
+            .refresh_idle_catalog_within(&machines, max_age)
+            .await;
+        assert_eq!(call_count(&calls), 2);
+        // A gateway with a share keeps its own cadence and never reads here.
+        write_settings(&settings, &format!("{ALLOW}={A}\n"));
+        sharing.refresh_policy(&machines).await;
+        sleep(Duration::from_millis(350)).await;
+        sharing
+            .refresh_idle_catalog_within(&machines, max_age)
+            .await;
+        assert_eq!(call_count(&calls), 2);
     }
 
     #[test]

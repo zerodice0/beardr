@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{ensure, Context, Result};
@@ -33,6 +33,9 @@ use crate::{
 
 pub const ALLOW: &str = "BEARDR_ALLOWED_MACHINES";
 const REFRESH: Duration = Duration::from_secs(5);
+/// How often the saved-machine catalog is read while nothing is shared and no
+/// management list is being viewed. Policy checks keep the `REFRESH` cadence.
+const IDLE_REFRESH: Duration = Duration::from_secs(60);
 const COMMAND_LIMIT: Duration = Duration::from_secs(6);
 const PROTOCOL: u64 = 22;
 const HOST_PREFIX: &str = "ssh:";
@@ -958,6 +961,34 @@ struct Registry {
     known: Vec<Profile>,
     policy_error: Option<String>,
     catalog_failures: u8,
+    /// When the catalog command last finished, whether or not it succeeded.
+    catalog_at: Option<Instant>,
+}
+
+impl Registry {
+    /// With no allowed ID and no running entry the catalog only feeds the
+    /// management list and the status report; it cannot revoke anything.
+    fn idle(&self) -> bool {
+        self.allowed.is_empty() && self.entries.is_empty()
+    }
+
+    fn catalog_age(&self) -> Option<Duration> {
+        self.catalog_at.map(|at| at.elapsed())
+    }
+}
+
+/// Catalog polling intervals of the registry loop.
+#[derive(Clone, Copy)]
+struct Cadence {
+    tick: Duration,
+    idle: Duration,
+}
+
+impl Cadence {
+    const DEFAULT: Self = Self {
+        tick: REFRESH,
+        idle: IDLE_REFRESH,
+    };
 }
 
 #[derive(Default)]
@@ -1222,39 +1253,69 @@ impl Machines {
             .collect()
     }
 
-    pub async fn run(&self, sharing: Arc<Sharing>, mut stop: watch::Receiver<bool>) {
+    /// Stores a catalog result. Returns the profiles to reconcile, or `None`
+    /// while a failure is still within the tolerated count.
+    fn record_catalog(&self, result: MachineResult<Vec<Profile>>) -> Option<Vec<Profile>> {
+        let mut registry = self.0.lock().unwrap();
+        registry.catalog_at = Some(Instant::now());
+        match result {
+            Ok(rows) => {
+                registry.catalog_failures = 0;
+                registry.known.clone_from(&rows);
+                Some(rows)
+            }
+            Err(_) => {
+                registry.catalog_failures = registry.catalog_failures.saturating_add(1);
+                (registry.catalog_failures >= FAILURE_LIMIT).then(Vec::new)
+            }
+        }
+    }
+
+    /// True when nothing depends on the catalog and the last read is recent
+    /// enough for the idle cadence.
+    fn idle_catalog_fresh(&self, limit: Duration) -> bool {
+        let registry = self.0.lock().unwrap();
+        registry.idle() && registry.catalog_age().is_some_and(|age| age < limit)
+    }
+
+    /// True when the gateway is idle and a viewer would see a catalog older
+    /// than `max_age`. A busy gateway keeps the catalog fresh on its own.
+    fn idle_catalog_stale(&self, max_age: Duration) -> bool {
+        let registry = self.0.lock().unwrap();
+        registry.idle() && registry.catalog_age().is_none_or(|age| age >= max_age)
+    }
+
+    pub async fn run(&self, sharing: Arc<Sharing>, stop: watch::Receiver<bool>) {
+        self.run_with(sharing, stop, Cadence::DEFAULT).await
+    }
+
+    async fn run_with(
+        &self,
+        sharing: Arc<Sharing>,
+        mut stop: watch::Receiver<bool>,
+        cadence: Cadence,
+    ) {
         let mut workers = JoinSet::new();
         let mut changed = sharing.changed.subscribe();
-        let mut tick = interval(REFRESH);
+        let mut tick = interval(cadence.tick);
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let permits = Arc::new(Semaphore::new(4));
         loop {
             tokio::select! {
                 _ = async { let _ = stop.wait_for(|stopped| *stopped).await; } => break,
                 _ = workers.join_next(), if !workers.is_empty() => {},
-                _ = async { tokio::select! { _ = tick.tick() => {}, _ = changed.changed() => {} } } => {
+                from_change = async { tokio::select! { _ = tick.tick() => false, _ = changed.changed() => true } } => {
                     // Revoke removed IDs before waiting on the catalog command.
                     sharing.refresh_policy(self).await;
+                    // The policy check above stays on every tick. Only the catalog
+                    // read is skipped, and only while it cannot affect any access.
+                    if !from_change && self.idle_catalog_fresh(cadence.idle) { continue; }
                     let result = tokio::select! {
                         _ = stop.wait_for(|stopped| *stopped) => break,
                         _ = changed.changed() => { tick.reset_immediately(); continue; }
                         rows = catalog(&sharing.herdr) => rows,
                     };
-                    let rows = {
-                        let mut registry = self.0.lock().unwrap();
-                        match result {
-                            Ok(rows) => {
-                                registry.catalog_failures = 0;
-                                registry.known.clone_from(&rows);
-                                rows
-                            }
-                            Err(_) => {
-                                registry.catalog_failures = registry.catalog_failures.saturating_add(1);
-                                if registry.catalog_failures < FAILURE_LIMIT { continue; }
-                                Vec::new()
-                            }
-                        }
-                    };
+                    let Some(rows) = self.record_catalog(result) else { continue };
                     for entry in self.reconcile(rows) {
                         workers.spawn(worker(entry, sharing.state.clone(), sharing.ssh.clone(), permits.clone()));
                     }
