@@ -63,6 +63,30 @@ class GraphicsFrameTest {
         }
     }
 
+    @Test fun onlyCompactLargeInflatesAreDeferredAndTheWorkerStillChecksTheStream() {
+        val pixels = ByteArray(2048 * 1024 * 4)
+        val compressed = zlib(pixels)
+        val scene = withAssets(compressedAsset(pixels.size, compressed.size, 1, 2048, 1024))
+        val bytes = packet(scene, compressed)
+        fun onReader(data: ByteArray) = GraphicsFrame.parse(data, zlib = true, png = null, onReader = true)
+        assertNull(onReader(bytes))
+        val frame = GraphicsFrame.parse(bytes, zlib = true)
+        assertArrayEquals(pixels, frame.assetBytes(frame.assets.single()))
+        assertThrows(IllegalArgumentException::class.java) {
+            GraphicsFrame.parse(bytes, zlib = false, png = null, onReader = true)
+        }
+        assertThrows(IllegalArgumentException::class.java) { onReader(bytes.copyOf(bytes.size - 1)) }
+        val corrupt = bytes.clone().also { it[it.lastIndex] = (it.last().toInt() xor 1).toByte() }
+        assertNull(onReader(corrupt))
+        assertThrows(java.util.zip.DataFormatException::class.java) { GraphicsFrame.parse(corrupt, zlib = true) }
+
+        val small = zlib(ByteArray(4))
+        assertNotNull(onReader(packet(withAssets(compressedAsset(4, small.size, 1, 1, 1)), small)))
+        assertNotNull(onReader(packet(metadata)))
+        // Metadata padding alone can make a second wire copy too expensive.
+        assertNotNull(onReader(packet(scene + " ".repeat(64 * 1024), compressed)))
+    }
+
     @Test fun rejectsMismatchedOversizedAndOverexpandingCompressedAssets() {
         val compressed = zlib(ByteArray(1024 * 1024))
         fun parse(length: Int, format: Int = 1, width: Int = 1, height: Int = 1, payload: ByteArray = compressed) =

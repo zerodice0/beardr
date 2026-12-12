@@ -12,6 +12,8 @@ internal const val GRAPHICS_CACHE_ASSETS = 256
 private const val FRAME_BYTES = 30 * 1024 * 1024
 private const val METADATA_BYTES = 3 * 1024 * 1024
 private const val LIMIT = 4096
+private const val DEFER_INFLATE_BYTES = 8 * 1024 * 1024
+private const val MAX_REPARSE_BYTES = 64 * 1024
 
 internal data class GraphicsGeometry(val cols: Int, val rows: Int, val cellWidth: Int, val cellHeight: Int) {
     fun json(): JSONObject = JSONObject().put("cols", cols).put("rows", rows)
@@ -85,7 +87,11 @@ internal data class GraphicsFrame(val scene: GraphicsGeometry, val visible: Bool
     companion object {
         const val MAX_BYTES = 4 + METADATA_BYTES + FRAME_BYTES
 
-        fun parse(bytes: ByteArray, zlib: Boolean = false, png: PngDecoder? = null): GraphicsFrame {
+        fun parse(bytes: ByteArray, zlib: Boolean = false, png: PngDecoder? = null): GraphicsFrame =
+            checkNotNull(parse(bytes, zlib, png, onReader = false))
+
+        /** A null result leaves a small wire packet for the consumer to inflate off the socket reader. */
+        fun parse(bytes: ByteArray, zlib: Boolean, png: PngDecoder?, onReader: Boolean): GraphicsFrame? {
             require(bytes.size in 4..MAX_BYTES)
             val metadata = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).int
             require(metadata in 0..minOf(METADATA_BYTES, bytes.size - 4))
@@ -121,6 +127,10 @@ internal data class GraphicsFrame(val scene: GraphicsGeometry, val visible: Bool
                 asset
             } }
             require(offset == bytes.size)
+            // Re-parsing a compact packet is cheap compared to expanding several MiB on the reader.
+            // Don't make a second large wire copy or predecode any PNG before deciding to defer.
+            if (onReader && bytes.size <= MAX_REPARSE_BYTES && compressed.isNotEmpty() &&
+                assets.sumOf { if (it.id in compressed) it.length else 0 } >= DEFER_INFLATE_BYTES) return null
             val placements = scene.array("placements", LIMIT) { i -> getJSONObject(i).run {
                 val col = int("col", 0, grid.cols - 1)
                 val row = int("row", 0, grid.rows - 1)

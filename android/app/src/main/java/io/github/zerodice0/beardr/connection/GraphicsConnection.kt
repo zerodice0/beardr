@@ -30,8 +30,8 @@ internal class GraphicsConnection(private val scope: CoroutineScope, private val
     private val parse: ((ByteString, Boolean) -> GraphicsFrame)? = null,
     private val onPacketQueued: (() -> Unit)? = null,
     private val decoder: () -> PngDecoder? = { null }) {
-    private fun parseFrame(bytes: ByteString, zlib: Boolean): GraphicsFrame =
-        parse?.invoke(bytes, zlib) ?: GraphicsFrame.parse(bytes.toByteArray(), zlib, decoder())
+    private fun parseFrame(bytes: ByteString, zlib: Boolean, onReader: Boolean): GraphicsFrame? =
+        parse?.invoke(bytes, zlib) ?: GraphicsFrame.parse(bytes.toByteArray(), zlib, decoder(), onReader)
     /** Owns a parsed frame until exactly one party takes it, so no path can drop it unreleased. */
     private class Handoff(frame: Result<GraphicsFrame>?) {
         private val slot = java.util.concurrent.atomic.AtomicReference(frame)
@@ -182,10 +182,13 @@ internal class GraphicsConnection(private val scope: CoroutineScope, private val
                         when (incoming.offer(bytes)) {
                             GraphicsInbox.Offer.START -> {
                                 val head = incoming.next() ?: return
-                                // Decode an idle inbox on the OkHttp reader. If an old socket
-                                // is still decoding, wait off Main instead of blocking this one.
+                                // Leave expensive inflates and contention with a previous socket to consume().
                                 val decoded = if (decodeLock.tryLock()) {
-                                    try { runCatching { parseFrame(head, zlib) } } finally { decodeLock.unlock() }
+                                    try {
+                                        parseFrame(head, zlib, onReader = true)?.let { Result.success(it) }
+                                    } catch (failure: Throwable) {
+                                        Result.failure(failure)
+                                    } finally { decodeLock.unlock() }
                                 } else null
                                 val handoff = Handoff(decoded)
                                 // A scope cancelled before the coroutine starts never runs its body, so the
@@ -238,7 +241,8 @@ internal class GraphicsConnection(private val scope: CoroutineScope, private val
                         withContext(Dispatchers.Default) {
                             // withContext drops its value when the caller is cancelled meanwhile, so
                             // remember the frame to release it in that case.
-                            runCatching { parseFrame(bytes, zlib) }.also { produced = it.getOrNull() }
+                            runCatching { checkNotNull(parseFrame(bytes, zlib, onReader = false)) }
+                                .also { produced = it.getOrNull() }
                         }
                     }).getOrNull()
                 } catch (cancelled: Throwable) {
