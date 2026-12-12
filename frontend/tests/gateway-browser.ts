@@ -19,7 +19,7 @@ const fontEvidence = fileURLToPath(new URL('../../spike/output/font/', import.me
 const pasteEvidence = fileURLToPath(new URL('../../spike/output/paste/', import.meta.url));
 const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jaxsAAAAASUVORK5CYII=', 'base64');
 type Frame = { type: string; id?: number; offset?: number; data?: string; keys?: string[]; cols?: number; rows?: number; role?: string;
-  hostId?: string; terminalId?: string; focus?: boolean; binaryOutput?: boolean; binary?: boolean; code?: string; scroll?: { action: string; steps?: number } };
+  hostId?: string; terminalId?: string; focus?: boolean; inputPipeline?: boolean; binaryOutput?: boolean; binary?: boolean; code?: string; scroll?: { action: string; steps?: number } };
 const ready = (page: Page) => page.locator('#connection-indicator[data-ready="true"]').waitFor();
 const observe = (page: Page) => {
   const sent: Frame[] = [], received: Frame[] = [];
@@ -191,7 +191,8 @@ await withGateway(lastPaneEvidence, async ({ origin, herdr, root }) => {
           } else if (frame.type === 'attach') {
             // Answer in the output form the page negotiated.
             ws.send(frame.binaryOutput ? binaryOutputFrame(1, 0) : JSON.stringify({ type: 'snapshot', data: '', offset: 0, role: 'writer' }));
-            ws.send(JSON.stringify({ type: 'input-ready' }));
+            // A connection that negotiated the input pipeline must be told its window (2 to 8).
+            ws.send(JSON.stringify(frame.inputPipeline ? { type: 'input-ready', inputWindow: 8 } : { type: 'input-ready' }));
           }
         });
       });
