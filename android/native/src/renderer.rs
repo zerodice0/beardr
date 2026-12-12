@@ -197,11 +197,11 @@ impl Renderer {
         gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
         if !atlas.uploads.is_empty() {
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-            for upload in atlas.uploads.drain(..) {
-                let [x, y, w, h] = upload.rect.map(|n| n as i32);
+            atlas.upload_batches(|rect, pixels| {
+                let [x, y, w, h] = rect.map(|n| n as i32);
                 gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, x, y, w, h, glow::RGBA, glow::UNSIGNED_BYTE,
-                    glow::PixelUnpackData::Slice(Some(&upload.pixels)));
-            }
+                    glow::PixelUnpackData::Slice(Some(pixels)));
+            });
         }
         Ok(())
     }

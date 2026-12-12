@@ -96,9 +96,27 @@ impl Shelf {
     }
 }
 
+/// A pending texture rectangle whose RGBA bytes live in `Atlas::staging`
+/// starting at `offset`. `shelf` identifies the allocation region so that
+/// uploads from one shelf row can later be merged safely.
 pub struct Upload {
     pub rect: [usize; 4],
-    pub pixels: Vec<u8>,
+    offset: usize,
+    shelf: usize,
+}
+
+/// Pending-upload bytes kept between draws. A burst of new glyphs may grow the
+/// staging buffers beyond this; they shrink back once the burst is uploaded.
+const STAGING_RETAIN: usize = 1 << 20;
+/// Merged rectangles may not exceed this multiple of the glyph area they
+/// cover, which bounds the zero padding added below shorter glyphs.
+const MERGE_AREA_FACTOR: usize = 2;
+const NO_SHELF: usize = usize::MAX;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UploadStats {
+    pub calls: usize,
+    pub bytes: usize,
 }
 
 #[derive(Default)]
@@ -124,6 +142,8 @@ pub struct Atlas {
     colors: crate::color_font::Cache,
     scale: ScaleContext,
     pub uploads: Vec<Upload>,
+    staging: Vec<u8>,
+    merged: Vec<u8>,
     pub size: usize,
     pub generation: u64,
     shelves: Vec<Shelf>,
@@ -142,7 +162,7 @@ impl Atlas {
         let mut result = Self { glyphs: HashMap::new(), masks: HashMap::new(),
             #[cfg(target_os = "android")]
             colors: crate::color_font::Cache::default(),
-            scale: ScaleContext::new(), uploads: Vec::new(), size: INITIAL_ATLAS_SIZE, generation: 0,
+            scale: ScaleContext::new(), uploads: Vec::new(), staging: Vec::new(), merged: Vec::new(), size: INITIAL_ATLAS_SIZE, generation: 0,
             shelves: Vec::new(), deferred: Deferred::default(), color_ready: Vec::new(),
             queue_ready: false, queue_full: false, new_bitmaps: 0, bitmap_limit: usize::MAX,
             #[cfg(target_os = "android")]
@@ -159,7 +179,63 @@ impl Atlas {
         self.shelves.push(Shelf::new(0, 1, self.size, self.size));
         self.generation += 1;
         self.uploads.clear();
-        self.uploads.push(Upload { rect: [0, 0, 1, 1], pixels: vec![255; 4] });
+        self.staging.clear();
+        self.uploads.push(Upload { rect: [0, 0, 1, 1], offset: 0, shelf: NO_SHELF });
+        self.staging.extend_from_slice(&[255; 4]);
+    }
+    /// RGBA bytes of one pending upload.
+    pub fn pixels(&self, upload: &Upload) -> &[u8] {
+        &self.staging[upload.offset..upload.offset + upload.rect[2] * upload.rect[3] * 4]
+    }
+    /// Hands every pending upload to `submit` as `(rect, rgba)` and empties the
+    /// queue. Uploads that touch edge to edge in one shelf row are submitted as
+    /// one rectangle. Texels below a shorter member lie inside the same row, so
+    /// no other glyph owns them; they are zero, like the gutters.
+    pub fn upload_batches(&mut self, mut submit: impl FnMut([usize; 4], &[u8])) -> UploadStats {
+        // Rectangles never overlap within a generation, so order is free.
+        self.uploads.sort_unstable_by_key(|u| (u.shelf, u.rect[1], u.rect[0]));
+        let mut merged = std::mem::take(&mut self.merged);
+        let mut stats = UploadStats::default();
+        let mut first = 0;
+        while first < self.uploads.len() {
+            let head = &self.uploads[first];
+            let [x0, y0, mut w, mut h] = head.rect;
+            let mut covered = w * h;
+            let mut end = first + 1;
+            while let Some(next) = self.uploads.get(end) {
+                let [x, y, nw, nh] = next.rect;
+                let (width, height, area) = (w + nw, h.max(nh), covered + nw * nh);
+                if next.shelf != head.shelf || head.shelf == NO_SHELF || y != y0 || x != x0 + w
+                    || width * height > area * MERGE_AREA_FACTOR { break; }
+                (w, h, covered) = (width, height, area);
+                end += 1;
+            }
+            if end == first + 1 {
+                submit(head.rect, &self.staging[head.offset..head.offset + w * h * 4]);
+            } else {
+                merged.clear();
+                merged.resize(w * h * 4, 0);
+                for member in &self.uploads[first..end] {
+                    let [x, _, mw, mh] = member.rect;
+                    for row in 0..mh {
+                        let src = member.offset + row * mw * 4;
+                        let dst = (row * w + x - x0) * 4;
+                        merged[dst..dst + mw * 4].copy_from_slice(&self.staging[src..src + mw * 4]);
+                    }
+                }
+                submit([x0, y0, w, h], &merged);
+            }
+            stats.calls += 1;
+            stats.bytes += w * h * 4;
+            first = end;
+        }
+        self.uploads.clear();
+        self.staging.clear();
+        self.staging.shrink_to(STAGING_RETAIN);
+        merged.clear();
+        merged.shrink_to(STAGING_RETAIN);
+        self.merged = merged;
+        stats
     }
     pub fn reset_for_zoom(&mut self) { self.size = INITIAL_ATLAS_SIZE; self.clear(); }
     pub fn begin_draw(&mut self, bitmap_limit: usize) {
@@ -262,8 +338,8 @@ impl Atlas {
         if width == 0 || height == 0 { return Ok(EMPTY_GLYPH); }
         let (w, h) = (width + 2, height + 2);
         if w > MAX_ATLAS_SIZE || h >= MAX_ATLAS_SIZE { return Err("glyph exceeds atlas dimensions".into()); }
-        let [x, y] = loop {
-            if let Some(position) = self.shelves.iter_mut().find_map(|shelf| shelf.place(w, h)) { break position; }
+        let ([x, y], shelf) = loop {
+            if let Some(found) = self.shelves.iter_mut().enumerate().find_map(|(i, shelf)| shelf.place(w, h).map(|p| (p, i))) { break found; }
             if self.size == MAX_ATLAS_SIZE {
                 self.clear();
             } else {
@@ -275,7 +351,9 @@ impl Atlas {
         };
         // Upload a one-texel gutter as well. With no CPU mirror the area
         // outside an upload is undefined and must never be sampled.
-        let mut data = vec![0; w * h * 4];
+        let offset = self.staging.len();
+        self.staging.resize(offset + w * h * 4, 0);
+        let data = &mut self.staging[offset..];
         for row in 0..h {
             if !extend_edges && (row == 0 || row == h - 1) { continue; }
             let sy = row.saturating_sub(1).min(height - 1);
@@ -289,7 +367,7 @@ impl Atlas {
                 data[dst..dst + 4].copy_from_slice(&rgba);
             }
         }
-        self.uploads.push(Upload { rect: [x, y, w, h], pixels: data });
+        self.uploads.push(Upload { rect: [x, y, w, h], offset, shelf });
         Ok(Glyph { uv: [(x + 1) as f32, (y + 1) as f32, (x + 1 + width) as f32, (y + 1 + height) as f32],
             width: width as f32, height: height as f32, left, top, color: colored })
     }
@@ -353,8 +431,8 @@ mod tests {
         let left = atlas.mask('▒', [0.0, 0.0, 15.0, 17.0]).unwrap().unwrap();
         let right = atlas.mask('▒', [15.0, 0.0, 15.0, 17.0]).unwrap().unwrap();
         assert_ne!(left.uv, right.uv);
-        let first = &atlas.uploads[1].pixels;
-        let second = &atlas.uploads[2].pixels;
+        let first = atlas.pixels(&atlas.uploads[1]);
+        let second = atlas.pixels(&atlas.uploads[2]);
         let alpha = |data: &[u8], x: usize, y: usize| -> u8 { data[(y * 17 + x) * 4 + 3] };
         assert_ne!(alpha(first, 15, 3), alpha(second, 1, 3));
         assert_eq!(alpha(first, 15, 3), alpha(first, 16, 3));
@@ -372,10 +450,10 @@ mod tests {
         let mut count = 0;
         for expected in [INITIAL_ATLAS_SIZE * 2, MAX_ATLAS_SIZE] {
             while atlas.size < expected {
-                atlas.uploads.clear();
+                atlas.upload_batches(|_, _| {});
                 atlas.insert(64, 64, 0.0, 64.0, false, false, &ink).unwrap();
                 assert_eq!(atlas.uploads.len(), 1);
-                assert_eq!(atlas.uploads[0].pixels.len(), 66 * 66 * 4);
+                assert_eq!(atlas.pixels(&atlas.uploads[0]).len(), 66 * 66 * 4);
                 let [x, y, w, h] = atlas.uploads[0].rect;
                 assert!(occupied.iter().all(|&[ox, oy, ow, oh]| x >= ox + ow || x + w <= ox || y >= oy + oh || y + h <= oy));
                 occupied.push([x, y, w, h]);
@@ -389,5 +467,102 @@ mod tests {
         assert_eq!(atlas.size, INITIAL_ATLAS_SIZE);
         assert!(atlas.glyphs.is_empty());
         assert_eq!(atlas.uploads[0].rect, [0, 0, 1, 1]);
+    }
+
+    fn ink(width: usize, height: usize, seed: usize) -> Vec<u8> {
+        (0..width * height).map(|i| (seed * 31 + i * 7) as u8 | 1).collect()
+    }
+
+    #[test]
+    fn merged_uploads_write_the_same_texels_as_per_glyph_uploads() {
+        const SIDE: usize = 2048;
+        let mut atlas = Atlas::new();
+        let mut state = 12345usize;
+        let mut next = |n: usize| { state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (state >> 33) % n };
+        let mut mirror = vec![0xAB_u8; SIDE * SIDE * 4];
+        let mut expected: Vec<([usize; 4], Vec<u8>)> = Vec::new();
+        let (mut calls, mut glyph_uploads, mut merged_bytes, mut glyph_bytes) = (0, 0, 0, 0);
+        for round in 0..8 {
+            for n in 0..250 {
+                let (w, h) = (6 + next(20), 8 + next(32));
+                let (colored, edges) = (n % 5 == 0, n % 7 == 0);
+                let src = ink(w, h, round * 250 + n);
+                let rgba: Vec<u8> = if colored { src.iter().flat_map(|&v| [v, v ^ 0x55, v ^ 0xaa, 255]).collect() } else { src };
+                atlas.insert(w, h, 0.0, 0.0, colored, edges, &rgba).unwrap();
+            }
+            assert!(atlas.size <= SIDE);
+            // The reference is the per-glyph upload of the pre-merge bytes.
+            let pending: Vec<_> = atlas.uploads.iter().map(|u| (u.rect, atlas.pixels(u).to_vec())).collect();
+            glyph_uploads += pending.len();
+            glyph_bytes += pending.iter().map(|(_, p)| p.len()).sum::<usize>();
+            expected.extend(pending);
+            let stats = atlas.upload_batches(|[x, y, w, h], pixels| {
+                assert_eq!(pixels.len(), w * h * 4);
+                for row in 0..h {
+                    let dst = ((y + row) * SIDE + x) * 4;
+                    mirror[dst..dst + w * 4].copy_from_slice(&pixels[row * w * 4..(row + 1) * w * 4]);
+                }
+            });
+            calls += stats.calls;
+            merged_bytes += stats.bytes;
+            assert!(atlas.uploads.is_empty());
+            // Earlier rounds must survive padding written by later batches.
+            for ([x, y, w, h], pixels) in &expected {
+                for row in 0..*h {
+                    let at = ((y + row) * SIDE + x) * 4;
+                    assert_eq!(&mirror[at..at + w * 4], &pixels[row * w * 4..(row + 1) * w * 4], "rect {x},{y},{w},{h}");
+                }
+            }
+        }
+        assert_eq!(atlas.generation, 1);
+        assert!(calls * 3 < glyph_uploads, "{calls} calls for {glyph_uploads} glyph uploads");
+        assert!(merged_bytes <= glyph_bytes * MERGE_AREA_FACTOR, "{merged_bytes} bytes vs {glyph_bytes}");
+    }
+
+    #[test]
+    fn uploads_merge_only_adjacent_rectangles_of_the_same_row() {
+        let mut atlas = Atlas::new();
+        let a = ink(10, 10, 1);
+        atlas.insert(10, 10, 0.0, 0.0, false, false, &a).unwrap();
+        atlas.insert(10, 10, 0.0, 0.0, false, false, &a).unwrap();
+        let tall = ink(10, 400, 2);
+        atlas.insert(10, 400, 0.0, 0.0, false, false, &tall).unwrap();
+        let mut rects = Vec::new();
+        let stats = atlas.upload_batches(|rect, pixels| { assert_eq!(pixels.len(), rect[2] * rect[3] * 4); rects.push(rect); });
+        // Two equal glyphs merge, a tall glyph stays alone because padding
+        // would exceed the area limit, and the white texel is never merged.
+        assert_eq!(rects, [[0, 1, 24, 12], [24, 1, 12, 402], [0, 0, 1, 1]]);
+        assert_eq!(stats.calls, 3);
+        assert_eq!(stats.bytes, (1 + 24 * 12 + 12 * 402) * 4);
+    }
+
+    #[test]
+    fn staging_capacity_is_reused_but_trimmed_after_a_large_burst() {
+        let mut atlas = Atlas::new();
+        let small = ink(8, 8, 3);
+        atlas.insert(8, 8, 0.0, 0.0, false, false, &small).unwrap();
+        atlas.upload_batches(|_, _| {});
+        let capacity = atlas.staging.capacity();
+        assert!(capacity > 0);
+        atlas.insert(8, 8, 0.0, 0.0, false, false, &small).unwrap();
+        assert_eq!(atlas.staging.capacity(), capacity);
+        atlas.upload_batches(|_, _| {});
+        let big = ink(1000, 1000, 4);
+        atlas.insert(1000, 1000, 0.0, 0.0, false, false, &big).unwrap();
+        assert!(atlas.staging.capacity() > STAGING_RETAIN);
+        atlas.upload_batches(|_, _| {});
+        assert!(atlas.staging.capacity() <= STAGING_RETAIN);
+        assert!(atlas.uploads.is_empty() && atlas.staging.is_empty());
+    }
+
+    #[test]
+    fn clearing_the_atlas_restarts_staging_with_the_white_texel() {
+        let mut atlas = Atlas::new();
+        atlas.insert(8, 8, 0.0, 0.0, false, false, &ink(8, 8, 5)).unwrap();
+        atlas.reset_for_zoom();
+        assert_eq!(atlas.uploads.len(), 1);
+        assert_eq!(atlas.uploads[0].rect, [0, 0, 1, 1]);
+        assert_eq!(atlas.pixels(&atlas.uploads[0]), [255; 4]);
+        assert_eq!(atlas.staging.len(), 4);
     }
 }
