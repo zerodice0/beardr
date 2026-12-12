@@ -162,7 +162,12 @@ async function checkBrowser(page: Page, fixture: Fixture, custom: boolean) {
   page.on('response', response => {
     if (response.status() === 429) errors.push(`429 ${new URL(response.url()).pathname}`);
   });
-  page.on('request', req => { if (new URL(req.url()).pathname === commandPath) posts.push(req.postDataJSON()); });
+  let keyReads = 0;
+  page.on('request', req => {
+    const path = new URL(req.url()).pathname;
+    if (path === commandPath) posts.push(req.postDataJSON());
+    if (path === '/api/herdr/keys') keyReads++;
+  });
   page.on('websocket', ws => {
     if (new URL(ws.url()).pathname !== '/api/ws') return;
     ws.on('framesent', event => {
@@ -304,6 +309,10 @@ async function checkBrowser(page: Page, fixture: Fixture, custom: boolean) {
   assert.equal(previous.tabId, first.tabId);
   assert.deepEqual(await perform(previous, { command: 'tab-step', delta: 1 }, () => editor.press('Control+Shift+l')), tab);
   await openSettings(page);
+  assert.equal(keyReads, 1, 'Same-host navigation should reuse the loaded shortcuts');
+  const [reloaded] = await Promise.all([page.waitForResponse('**/api/herdr/keys?hostId=local'), page.locator('#herdr-reload').click()]);
+  assert.ok(reloaded.ok());
+  assert.equal(keyReads, 2);
   await switchKeys.uncheck();
   await closeSettings(page);
   await ready.waitFor();

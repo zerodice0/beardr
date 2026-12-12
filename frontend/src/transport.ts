@@ -125,8 +125,12 @@ export type HerdrKeys = {
   unsupported: (Chord & { prefix: boolean })[];
 };
 
+export type PaneCatalog = { panes: PaneInfo[]; hosts: HostStatus[] };
+
 export interface Transport {
   onHerdrNotFound?: () => Promise<void>;
+  onAccessChanged?: () => void;
+  onAccessDenied?: () => void;
   herdrCommand?(request: HerdrTarget & HerdrCommand): Promise<HerdrResult>;
   readHerdrKeys?(hostId: string): Promise<HerdrKeys>;
   readonly supportsGraphicsZlib?: boolean;
@@ -134,6 +138,7 @@ export interface Transport {
   /** Defined only when the gateway advertises pane-close. No attachment is needed. */
   closeTarget?(target: CloseTarget): Promise<void>;
   closePrograms?(target: CloseTarget): Promise<Record<string, string>>;
+  listCatalog?(): Promise<PaneCatalog>;
   listPanes(): Promise<PaneInfo[]>;
   listHosts?(): Promise<HostStatus[]>;
   attach(hostId: string, terminalId: string, cols: number, rows: number,

@@ -1,7 +1,7 @@
 import { byId } from './editor.ts';
 import { showStartupError, start } from './main.ts';
 import { markAutomaticReload, takeAutomaticReload } from './reload-intent.ts';
-import { currentAccess, manageDevices, showDeviceAccess, takePairSecret, waitForPairing } from './web-access.ts';
+import { type Access, currentAccess, manageDevices, showDeviceAccess, takePairSecret, waitForPairing } from './web-access.ts';
 import { WebSocketTransport } from './web-transport.ts';
 
 function showWorkbench() {
@@ -17,6 +17,10 @@ async function timedAccess(controller = new AbortController()) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+function identity(access: Access) {
+  return JSON.stringify([access.role, access.role === 'device' && access.deviceId, access.ownerAutoAuth, access.canManageDevices]);
 }
 
 async function boot() {
@@ -37,22 +41,26 @@ async function boot() {
   manageDevices();
   showDeviceAccess(access);
   let settingsRefresh: AbortController | undefined;
-  const transport = new WebSocketTransport(access.capabilities);
+  const transport = new WebSocketTransport(access.capabilities, identity(access));
+  let accessGeneration = 0;
+  async function refreshAccess(controller?: AbortController) {
+    const generation = ++accessGeneration;
+    const next = await timedAccess(controller);
+    if (generation === accessGeneration) transport.updateCapabilities(next?.capabilities, next ? identity(next) : undefined);
+    return next;
+  }
   await start(transport, {
     automaticReload,
     onSettingsOpen() {
       settingsRefresh?.abort();
       const refresh = new AbortController();
       settingsRefresh = refresh;
-      void timedAccess(refresh).catch(() => null)
+      void refreshAccess(refresh).catch(() => null)
         .then(next => { if (settingsRefresh === refresh) showDeviceAccess(next); });
     },
     async checkAccess() {
-      const next = await timedAccess();
-      if (next) {
-        transport.updateCapabilities(next.capabilities);
-        return true;
-      }
+      const next = await refreshAccess();
+      if (next) return true;
       markAutomaticReload(history);
       location.reload();
       return false;

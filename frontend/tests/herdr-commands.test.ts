@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHerdrRunner, findExactPane, matchHerdrKey, requests, targetOf, usableKeys } from '../src/herdr-commands.ts';
+import { bindHerdrControls } from '../src/herdr-controls.ts';
 import type { HerdrKeys, PaneInfo } from '../src/transport.ts';
 import { currentAccess } from '../src/web-access.ts';
 import { GatewayError, WebSocketTransport } from '../src/web-transport.ts';
@@ -159,4 +160,75 @@ test('another request while busy repeats the status instead of running or queuin
   assert.equal(calls, 1);
   await run(pane, 'tab-next');
   assert.equal(calls, 2);
+});
+
+test('only successful same-host shortcuts survive pane switches; stale loads cannot replace newer keys', async t => {
+  const element = () => ({ hidden: true, disabled: false, textContent: '', append() {}, replaceChildren() {}, addEventListener() {} });
+  const nodes = new Map<string, ReturnType<typeof element>>();
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, 'document', previous);
+    else Reflect.deleteProperty(globalThis, 'document');
+  });
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: {
+    addEventListener() {}, createElement: element,
+    getElementById(id: string) {
+      const node = element();
+      nodes.set(id, node);
+      return node;
+    },
+  } });
+  const pane: PaneInfo = { host: { id: 'local', label: 'Local', platform: 'linux' }, workspace: { id: 'w', label: 'W' },
+    tab: { id: 't', label: 'T' }, paneId: 'p', terminalId: 'a', label: '1' };
+  const transport = new WebSocketTransport(['herdr-keys', 'herdr-commands']);
+  const controls = bindHerdrControls(transport, { pane: () => pane, bindings: () => new Map(), enabled: true,
+    save() {}, ready: () => true, prepare() {}, focus() {}, showBar() {}, notice() {}, literal() {}, run() {} });
+  const calls: string[] = [];
+  let resolve!: (keys: HerdrKeys) => void;
+  transport.readHerdrKeys = async host => {
+    calls.push(host);
+    if (calls.length === 2) throw new TypeError('offline');
+    if (calls.length === 3) return { ...keys, source: 'unavailable' };
+    if (host === 'remote') return new Promise(done => { resolve = done; });
+    return keys;
+  };
+  const toggle = nodes.get('herdr-shortcuts')!;
+  await controls.load();
+  pane.paneId = 'p2';
+  await controls.load();
+  assert.deepEqual(calls, ['local']);
+  assert.equal(toggle.disabled, false);
+  await controls.load(true);
+  assert.equal(toggle.disabled, true);
+  await controls.load();
+  assert.equal(toggle.disabled, true);
+  await controls.load();
+  assert.equal(toggle.disabled, false);
+  pane.host.id = 'remote';
+  const old = controls.load();
+  assert.equal(toggle.disabled, true);
+  pane.host.id = 'local';
+  await controls.load();
+  resolve({ ...keys, source: 'unavailable' });
+  await old;
+  assert.equal(toggle.disabled, false);
+  pane.host.id = 'remote';
+  const revoked = controls.load();
+  controls.invalidate();
+  resolve(keys);
+  await revoked;
+  assert.equal(toggle.disabled, true);
+  assert.deepEqual(calls, ['local', 'local', 'local', 'local', 'remote', 'local', 'remote']);
+});
+
+test('identity and capability changes notify the controls after negotiation, not on identical session refreshes', () => {
+  const transport = new WebSocketTransport(['herdr-keys', 'herdr-commands'], 'owner');
+  const changes: boolean[] = [];
+  transport.onAccessChanged = () => changes.push(!!transport.readHerdrKeys);
+  transport.updateCapabilities(['herdr-commands', 'herdr-keys'], 'owner');
+  assert.deepEqual(changes, []);
+  transport.updateCapabilities(['herdr-commands', 'herdr-keys'], 'device');
+  transport.updateCapabilities(['herdr-commands'], 'device');
+  transport.updateCapabilities(['herdr-commands', 'herdr-keys'], 'device');
+  assert.deepEqual(changes, [true, false, true]);
 });

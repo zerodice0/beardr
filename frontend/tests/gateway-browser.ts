@@ -111,9 +111,9 @@ await withGateway(lastPaneEvidence, async ({ origin, herdr, root }) => {
     const page = await browser.newPage({ ignoreHTTPSErrors: true, viewport: { width: 1440, height: 900 } });
     const frames = observe(page);
     const url = `https://owner.${origin}/`;
-    const listed = page.waitForResponse('**/api/panes');
+    const listed = page.waitForResponse('**/api/catalog');
     await page.goto(url);
-    const panes = await (await listed).json() as PaneInfo[];
+    const panes = (await (await listed).json()).panes as PaneInfo[];
     assert.equal(panes.length, 2);
     const [first, last] = panes;
     const attachments = (from: number) => frames.sent.slice(from).filter(frame => frame.type === 'attach' || frame.type === 'take-over')
@@ -306,11 +306,11 @@ await withGateway(evidence, async ({ origin, issueCode, issueQr, revokeQr, issue
     await installPasteModeFixture(owner);
     owner.on('pageerror', error => errors.push(error.message));
     const frames = observe(owner);
-    const panes = owner.waitForResponse('**/api/panes');
+    const panes = owner.waitForResponse('**/api/catalog');
     const ownerSession = owner.waitForResponse('**/api/session');
     await owner.goto(`https://owner.${origin}/`);
     assert.equal((await (await ownerSession).json()).role, 'owner');
-    const listed = await (await panes).json();
+    const { panes: listed } = await (await panes).json();
     assert.equal(listed.length, 1);
     assert.equal(listed[0].host.label, 'Isolated test PC');
     assert.deepEqual([listed[0].workspace.label, typeof listed[0].workspace.number], ['Gateway test', 'number']);

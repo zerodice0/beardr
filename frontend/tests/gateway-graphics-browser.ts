@@ -472,9 +472,9 @@ export async function testGatewayGraphics() {
           },
         });
       });
-      const pending = page.waitForResponse('**/api/panes');
+      const pending = page.waitForResponse('**/api/catalog');
       await page.goto(`https://owner.${origin}/`);
-      const panes = await (await pending).json() as PaneInfo[];
+      const panes = (await (await pending).json()).panes as PaneInfo[];
       assert.equal(panes.length, 2);
       const [target, sibling] = panes;
       const probe = join(root, 'pty-probe.py');

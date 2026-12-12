@@ -3,7 +3,81 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { fitsPaste, needsPasteConfirmation, sanitizePaste } from '../src/terminal-paste.ts';
-import { GatewayError, WebSocketTransport, webSocketStream } from '../src/web-transport.ts';
+import { GatewayError, readPaneCatalog, WebSocketTransport, webSocketStream } from '../src/web-transport.ts';
+
+test('pane-catalog reads both arrays in one GET, including local failure with or without remote panes', async t => {
+  const calls: string[] = [];
+  const hosts = [{ id: 'local', status: 'local_unavailable' }];
+  const panes: { paneId: string }[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    calls.push(`${init.method ?? 'GET'} ${url}`);
+    return Response.json({ panes, hosts });
+  });
+  const transport = new WebSocketTransport(['pane-catalog']);
+  assert.deepEqual(await readPaneCatalog(transport), { panes, hosts });
+  hosts.push({ id: 'remote', status: 'connected' });
+  panes.push({ paneId: 'remote-pane' });
+  assert.deepEqual(await readPaneCatalog(transport, undefined, true), { panes, hosts });
+  assert.deepEqual(calls, ['GET /api/catalog', 'GET /api/catalog']);
+});
+
+test('legacy sessions read panes before hosts and tolerate independent failures', async t => {
+  const transport = new WebSocketTransport();
+  assert.equal(transport.listCatalog, undefined);
+  const calls: string[] = [];
+  let code = 'herdr_unavailable';
+  let failHosts = false;
+  const hosts = [{ id: 'local', status: 'local_unavailable' }];
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    calls.push(url);
+    if (url === '/api/hosts') return failHosts ? new Response(null, { status: 502 }) : Response.json(hosts);
+    return code ? Response.json({ error: { code } }, { status: 503 }) : Response.json([]);
+  });
+  assert.deepEqual(await readPaneCatalog(transport), { panes: [], hosts });
+  code = 'other_error';
+  await assert.rejects(readPaneCatalog(transport), { code });
+  assert.deepEqual(await readPaneCatalog(transport, undefined, true), { panes: undefined, hosts });
+  code = '';
+  failHosts = true;
+  assert.deepEqual(await readPaneCatalog(transport), { panes: [], hosts: undefined });
+  assert.deepEqual(calls, ['/api/panes', '/api/hosts', '/api/panes', '/api/panes', '/api/hosts', '/api/panes', '/api/hosts']);
+});
+
+test('a rolled-back catalog probes the session once, then falls back without retrying catalog', async t => {
+  const transport = new WebSocketTransport(['pane-catalog']);
+  const calls: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    calls.push(url);
+    if (url === '/api/catalog') return Response.json({ error: { code: 'unknown_endpoint' } }, { status: 404 });
+    return Response.json([]);
+  });
+  const check = async () => { calls.push('check'); transport.updateCapabilities([]); return true; };
+  assert.deepEqual(await readPaneCatalog(transport, check), { panes: [], hosts: [] });
+  assert.deepEqual(await readPaneCatalog(transport, check, true), { panes: [], hosts: [] });
+  assert.deepEqual(calls, ['/api/catalog', 'check', '/api/panes', '/api/hosts', '/api/panes', '/api/hosts']);
+  transport.updateCapabilities(['pane-catalog']);
+  calls.length = 0;
+  const offline = async () => { calls.push('check'); throw new TypeError('offline'); };
+  assert.deepEqual(await readPaneCatalog(transport, offline, true), { panes: [], hosts: [] });
+  assert.deepEqual(calls, ['/api/catalog', 'check', '/api/panes', '/api/hosts']);
+});
+
+test('catalog failures reject startup and provide neither fresh panes nor host access on refresh', async t => {
+  const transport = new WebSocketTransport(['pane-catalog']);
+  const calls: string[] = [];
+  let status = 401;
+  let denials = 0;
+  transport.onAccessDenied = () => { denials++; };
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    calls.push(url);
+    return Response.json({ error: { code: 'error' } }, { status });
+  });
+  const check = async () => { calls.push('check'); return true; };
+  await assert.rejects(readPaneCatalog(transport, check), { status });
+  for (status of [401, 403, 404, 503, 200]) assert.deepEqual(await readPaneCatalog(transport, check, true), {});
+  assert.equal(denials, 3);
+  assert.deepEqual(calls, Array(6).fill('/api/catalog'));
+});
 
 class TestSocket extends EventTarget {
   readyState = WebSocket.CONNECTING as number;

@@ -44,10 +44,17 @@ await withGateway(evidence, async ({ origin, root, herdr, rpc }) => {
           { id: 'local', label: 'Isolated test PC', platform: 'linux', status: 'local', stale: false, updatedAt: null },
           { id: 'ssh:fixture', label: '공유 테스트 머신', platform: null, status: 'unavailable', stale: true, updatedAt: null },
         ];
-        await page.route('**/api/hosts', route => route.fulfill({ json: hosts }));
-        const list = page.waitForResponse('**/api/panes');
+        await page.addInitScript(fixture => {
+          const fetch = window.fetch.bind(window);
+          window.fetch = async (...args) => {
+            const response = await fetch(...args);
+            if (new URL(response.url).pathname !== '/api/catalog' || !response.ok) return response;
+            return Response.json({ ...await response.json(), hosts: fixture });
+          };
+        }, hosts);
+        const list = page.waitForResponse('**/api/catalog');
         await page.goto(url);
-        const panes = await (await list).json() as PaneInfo[];
+        const panes = (await (await list).json()).panes as PaneInfo[];
         assert.equal(panes.filter(pane => pane.workspace.id === initial.workspaces[0].workspace_id).length, 3);
         const parent = panes.find(pane => pane.workspace.label === parentLabel)!;
         const worktree = panes.find(pane => pane.workspace.label === linkedLabel)!;

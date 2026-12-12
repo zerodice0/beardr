@@ -81,8 +81,8 @@ async function testLastRemotePane(browser: Browser, base: string, local: PaneInf
     let connecting = true;
     const hosts = await page.evaluate(async () => await (await fetch('/api/hosts')).json() as HostStatus[]);
     const waitingHosts = hosts.map(host => host.id === hostId ? { ...host, status: 'connecting' } : host);
-    await page.route('**/api/panes', route => connecting ? route.fulfill({ json: [local] }) : route.continue());
-    await page.route('**/api/hosts', route => connecting ? route.fulfill({ json: waitingHosts }) : route.continue());
+    await page.route('**/api/catalog', route => connecting
+      ? route.fulfill({ json: { panes: [local], hosts: waitingHosts } }) : route.continue());
     await page.reload();
     await assertAttach(3, local);
     connecting = false;

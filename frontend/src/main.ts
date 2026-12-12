@@ -28,7 +28,7 @@ import { createTerminalSelection } from './terminal-selection.ts';
 import { bindTerminalTouch, canReportTouch } from './terminal-touch.ts';
 import { bindTerminalViewport } from './terminal-viewport.ts';
 import { hostAllowsPane, type CloseTarget, type HostStatus, type NamedId, type PaneInfo, type Stream, type StreamEnd, type Transport } from './transport.ts';
-import { GatewayError } from './web-transport.ts';
+import { GatewayError, readPaneCatalog } from './web-transport.ts';
 import { isTransientEnd, reconnectDelay } from './reconnect.ts';
 import { bindSidebar } from './sidebar.ts';
 import { bindPushSettings, listenForPushSelection, type PushSelection } from './push.ts';
@@ -164,20 +164,10 @@ export async function start(transport: Transport, options: {
   }
   const imageAttachment = bindImageAttachment(byId<HTMLButtonElement>('attach-image'),
     byId<HTMLInputElement>('image-picker'), byId('image-status'));
-  async function readPanes() {
-    try { return await transport.listPanes(); }
-    catch (error) {
-      if (error instanceof GatewayError && error.code === 'herdr_unavailable') return [];
-      throw error;
-    }
-  }
-  const paneRequest = readPanes();
-  const [ghostty, initialPanes, initialHosts, fontFamily] = await Promise.all([
-    Ghostty.load(wasmUrl), paneRequest,
-    paneRequest.then(() => transport.listHosts?.()).catch(() => undefined), loadTerminalFont(),
+  const [ghostty, initial, fontFamily] = await Promise.all([
+    Ghostty.load(wasmUrl), readPaneCatalog(transport, options.checkAccess), loadTerminalFont(),
   ]);
-  let panes = initialPanes;
-  let hosts = initialHosts;
+  let { panes, hosts } = initial;
   // Use the keyboard's platform, not the remote host's. An iPad can report MacIntel.
   const isMacOS = navigator.platform.startsWith('Mac') && navigator.maxTouchPoints === 0;
   const memory = new Map<Profile, KeyEntry[]>();
@@ -570,12 +560,11 @@ export async function start(transport: Transport, options: {
   });
   herdr.describe();
 
-  transport.onHerdrNotFound = async () => {
-    if (!await options.checkAccess?.()) return;
-    if (!transport.herdrCommand || !transport.readHerdrKeys) {
-      herdr.cancel(true);
-      void herdr.load();
-    }
+  transport.onHerdrNotFound = async () => { await options.checkAccess?.(); };
+  transport.onAccessDenied = herdr.invalidate;
+  transport.onAccessChanged = () => {
+    herdr.cancel(true);
+    void herdr.load(true);
     renderBar();
     renderPanes();
   };
@@ -807,13 +796,17 @@ export async function start(transport: Transport, options: {
           enableConnectionAction('연결 가져오기', current, true);
         } else if (reason.error instanceof GatewayError && /^(machine_|unknown_host$)/u.test(reason.error.code)) {
           setStatus(message(reason.error));
-          if (reason.error.code === 'unknown_host') connectionAction.hidden = true;
+          if (reason.error.code === 'unknown_host') {
+            herdr.invalidate();
+            connectionAction.hidden = true;
+          }
           void refreshPanes();
         } else if (isTransientEnd(reason)) {
           void scheduleReconnect(current, reason);
         } else {
           setStatus(message(reason.error));
           if (reason.error instanceof GatewayError && (reason.error.code === 'unauthenticated' || reason.error.status === 401)) {
+            herdr.invalidate();
             connectionAction.hidden = true;
             void options.checkAccess?.().catch(() => {});
           }
@@ -1326,9 +1319,10 @@ export async function start(transport: Transport, options: {
     refreshing = true;
     const generation = ++refreshGeneration;
     try {
-      const nextPanes = await readPanes().catch(() => undefined);
-      const nextHosts = await transport.listHosts?.().catch(() => undefined);
+      const { panes: nextPanes, hosts: nextHosts } = await readPaneCatalog(transport, options.checkAccess, true);
       if (generation !== refreshGeneration) return;
+      const hostId = session?.pane.host.id;
+      if (hostId && hostAllowsPane(hostId, hosts) && !hostAllowsPane(hostId, nextHosts)) herdr.invalidate();
       panes = nextPanes ?? panes;
       hosts = nextHosts;
       renderPanes();

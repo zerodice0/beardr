@@ -227,9 +227,9 @@ export async function testGatewayVisibility() {
       const page = await browser.newPage({ ignoreHTTPSErrors: true, viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
       page.setDefaultTimeout(8000);
       const sockets = trackConnections(page);
-      const panes = page.waitForResponse('**/api/panes');
+      const panes = page.waitForResponse('**/api/catalog');
       await page.goto(`https://owner.${origin}/`);
-      const [pane] = await (await panes).json() as PaneInfo[];
+      const [pane] = (await (await panes).json()).panes as PaneInfo[];
       assert.equal(pane.paneId, id);
       // The probe is itself a shell command. Keep it alive while checking composition delivery.
       await visibilityLifecycle(page, pane, probe, sockets, { compose: true });

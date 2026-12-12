@@ -1,6 +1,6 @@
 import { isUnsupportedVideoAttachment, isVideoAttachment } from './attachment-media.ts';
 import { graphicsWindowCapability, graphicsZlibCapability } from './terminal-graphics.ts';
-import { type CloseTarget, type HostStatus, type OutputChunk, type PaneInfo, type Stream, type StreamEnd, type TerminalScroll, type Transport } from './transport.ts';
+import { type CloseTarget, type HostStatus, type OutputChunk, type PaneCatalog, type PaneInfo, type Stream, type StreamEnd, type TerminalScroll, type Transport } from './transport.ts';
 
 export const MAX_IMAGE_BYTES = 32 * 1024 * 1024;
 export const MAX_VIDEO_BYTES = 200 * 1024 * 1024;
@@ -135,32 +135,79 @@ export function uploadAttachment(query: URLSearchParams, token: string, file: Fi
   });
 }
 
+type CheckAccess = () => Promise<boolean>;
+
+// Startup needs a pane list. During refresh, missing panes mean keep the old
+// rows, but never treat them as fresh for command navigation or restoration.
+export function readPaneCatalog(transport: Transport, checkAccess?: CheckAccess): Promise<{ panes: PaneInfo[]; hosts?: HostStatus[] }>;
+export function readPaneCatalog(transport: Transport, checkAccess: CheckAccess | undefined, refresh: true): Promise<Partial<PaneCatalog>>;
+export async function readPaneCatalog(transport: Transport, checkAccess?: CheckAccess, refresh = false): Promise<Partial<PaneCatalog>> {
+  if (transport.listCatalog) {
+    try { return await transport.listCatalog(); }
+    catch (error) {
+      if (!(error instanceof GatewayError && error.status === 404 && error.code === 'unknown_endpoint')) {
+        if (refresh) return {};
+        throw error;
+      }
+      // A rollback can happen after negotiation. Probe once, then use the
+      // legacy endpoints for this read even if the session still advertises it.
+      if (await checkAccess?.().catch(() => undefined) === false) {
+        if (refresh) return {};
+        throw error;
+      }
+    }
+  }
+  const panes = await transport.listPanes().catch(error => {
+    if (error instanceof GatewayError && error.code === 'herdr_unavailable') return [];
+    if (!refresh) throw error;
+    return undefined;
+  });
+  // The legacy host status reflects the result of the preceding pane lookup.
+  const hosts = await transport.listHosts?.().catch(() => undefined);
+  return { panes, hosts };
+}
+
 export class WebSocketTransport implements Transport {
   private supportsFocus = false;
   private supportsInputPipeline = false;
   private supportsBinaryOutput = false;
   supportsGraphicsZlib = false;
   supportsGraphicsWindow = false;
+  listCatalog?: Transport['listCatalog'];
   onHerdrNotFound?: Transport['onHerdrNotFound'];
+  onAccessChanged?: Transport['onAccessChanged'];
+  onAccessDenied?: Transport['onAccessDenied'];
+  private accessKey?: string;
   herdrCommand?: Transport['herdrCommand'];
   readHerdrKeys?: Transport['readHerdrKeys'];
   closeTarget?: (target: CloseTarget) => Promise<void>;
   closePrograms?: (target: CloseTarget) => Promise<Record<string, string>>;
 
-  constructor(capabilities?: readonly string[]) {
-    this.updateCapabilities(capabilities);
+  constructor(capabilities?: readonly string[], identity?: string) {
+    this.updateCapabilities(capabilities, identity);
   }
 
-  private async herdrRequest(path: string, init: RequestInit) {
+  private async request(path: string, init?: RequestInit) {
+    const access = this.accessKey;
     try { return await apiRequest(path, init); }
     catch (error) {
+      if (!(error instanceof GatewayError) || access !== this.accessKey) throw error;
+      if (error.status === 401 || error.status === 403) this.onAccessDenied?.();
       // A 404 may also mean a missing target. Preserve the original failure and never replay a write.
-      if (error instanceof GatewayError && error.status === 404) await this.onHerdrNotFound?.().catch(() => {});
+      if (error.status === 404 && path.startsWith('herdr/')) await this.onHerdrNotFound?.().catch(() => {});
       throw error;
     }
   }
 
-  updateCapabilities(capabilities?: readonly string[]) {
+  updateCapabilities(capabilities?: readonly string[], identity?: string) {
+    const key = JSON.stringify([identity, Array.isArray(capabilities) ? [...capabilities].sort() : []]);
+    if (this.accessKey === key) return;
+    this.accessKey = key;
+    this.listCatalog = Array.isArray(capabilities) && capabilities.includes('pane-catalog') ? async () => {
+      const result = await (await this.request('catalog')).json();
+      if (!Array.isArray(result?.panes) || !Array.isArray(result?.hosts)) throw new GatewayError('error');
+      return result;
+    } : undefined;
     this.supportsFocus = Array.isArray(capabilities) && capabilities.includes('attach-focus');
     this.supportsInputPipeline = Array.isArray(capabilities) && capabilities.includes('input-pipeline');
     this.supportsBinaryOutput = Array.isArray(capabilities) && capabilities.includes('pty-binary');
@@ -168,7 +215,7 @@ export class WebSocketTransport implements Transport {
     this.supportsGraphicsWindow = Array.isArray(capabilities) && capabilities.includes(graphicsWindowCapability);
     this.herdrCommand = Array.isArray(capabilities) && capabilities.includes('herdr-commands') ? async request => {
       try {
-        const response = await this.herdrRequest('herdr/command', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        const response = await this.request('herdr/command', { method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(request), signal: AbortSignal.timeout(15000), redirect: 'error' });
         return await response.json();
       } catch (error) {
@@ -177,7 +224,7 @@ export class WebSocketTransport implements Transport {
       }
     } : undefined;
     this.readHerdrKeys = Array.isArray(capabilities) && capabilities.includes('herdr-keys') ? async hostId =>
-      (await this.herdrRequest(`herdr/keys?${new URLSearchParams({ hostId })}`, { signal: AbortSignal.timeout(10000) })).json() : undefined;
+      (await this.request(`herdr/keys?${new URLSearchParams({ hostId })}`, { signal: AbortSignal.timeout(10000) })).json() : undefined;
     this.closeTarget = Array.isArray(capabilities) && capabilities.includes('pane-close') ? async target => {
       try { await this.requestClose('close', target); }
       catch (error) {
@@ -187,20 +234,21 @@ export class WebSocketTransport implements Transport {
     } : undefined;
     this.closePrograms = this.closeTarget && capabilities?.includes('pane-close-programs') ? async target =>
       (await (await this.requestClose('close/preview', target)).json()).programs : undefined;
+    this.onAccessChanged?.();
   }
 
   private requestClose(path: string, target: CloseTarget) {
-    return apiRequest(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(target) });
+    return this.request(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(target) });
   }
 
-  async listPanes(): Promise<PaneInfo[]> { return (await apiRequest('panes')).json(); }
+  async listPanes(): Promise<PaneInfo[]> { return (await this.request('panes')).json(); }
 
-  async listHosts(): Promise<HostStatus[]> { return (await apiRequest('hosts')).json(); }
+  async listHosts(): Promise<HostStatus[]> { return (await this.request('hosts')).json(); }
 
   async readKeybindings(hostId: string, path?: string): Promise<string | null> {
     const query = new URLSearchParams({ hostId });
     if (path !== undefined) query.set('path', path);
-    return (await (await apiRequest(`keybindings?${query}`)).json()).text;
+    return (await (await this.request(`keybindings?${query}`)).json()).text;
   }
 
   attach(hostId: string, terminalId: string, cols: number, rows: number, opts: { takeover?: boolean; focus?: false }): Stream {

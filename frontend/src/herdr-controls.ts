@@ -39,11 +39,12 @@ export function bindHerdrControls(transport: Transport, options: {
   const reload = byId<HTMLButtonElement>('herdr-reload');
   const guide = byId('herdr-guide');
   let keys: HerdrKeys | undefined;
+  let keyHost: string | undefined;
   let generation = 0;
   let loading = false;
   enabled.checked = options.enabled;
   enabled.onchange = () => options.save(enabled.checked);
-  reload.onclick = () => { void load(); };
+  reload.onclick = () => { void load(true); };
 
   function describe() {
     const pane = options.pane();
@@ -76,9 +77,23 @@ export function bindHerdrControls(transport: Transport, options: {
     }
   }
 
-  async function load() {
+  function invalidate() {
+    ++generation;
+    keyHost = undefined;
+    keys = undefined;
+    loading = false;
+    cancel();
+    describe();
+  }
+
+  async function load(force = false) {
     const host = options.pane()?.host.id;
+    if (!force && host && host === keyHost && keys && transport.readHerdrKeys && transport.herdrCommand) {
+      describe(); // The pane's pi bindings can differ even on the same host.
+      return;
+    }
     const token = ++generation;
+    keyHost = host;
     keys = undefined;
     loading = !!host && !!transport.readHerdrKeys && !!transport.herdrCommand;
     describe();
@@ -161,5 +176,5 @@ export function bindHerdrControls(transport: Transport, options: {
   for (const type of ['compositionstart', 'beforeinput', 'paste']) {
     document.addEventListener(type, () => cancel(true), true);
   }
-  return { load, describe, open, cancel, keydown };
+  return { load, invalidate, describe, open, cancel, keydown };
 }
