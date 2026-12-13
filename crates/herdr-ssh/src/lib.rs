@@ -8,7 +8,9 @@ pub mod mobile;
 
 use bytes::Bytes;
 use russh::client;
-use russh::keys::{self, Algorithm, EcdsaCurve, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey};
+use russh::keys::{
+    self, Algorithm, EcdsaCurve, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey,
+};
 use russh::{ChannelMsg, Disconnect};
 use std::collections::VecDeque;
 use std::fmt;
@@ -82,27 +84,45 @@ fn parse_private_key(openssh: &str, passphrase: Option<&str>) -> Result<PrivateK
     let key = PrivateKey::from_openssh(openssh)
         .map_err(|error| SshError::new(format!("invalid OpenSSH private key: {error}")))?;
     let key = if key.is_encrypted() {
-        let password = passphrase.ok_or_else(|| SshError::new("private key requires a passphrase"))?;
-        key.decrypt(password)
-            .map_err(|error| SshError::new(format!("cannot decrypt OpenSSH private key: {error}")))?
+        let password =
+            passphrase.ok_or_else(|| SshError::new("private key requires a passphrase"))?;
+        key.decrypt(password).map_err(|error| {
+            SshError::new(format!("cannot decrypt OpenSSH private key: {error}"))
+        })?
     } else {
         key
     };
     match key.algorithm() {
-        Algorithm::Ed25519 | Algorithm::Ecdsa { curve: EcdsaCurve::NistP256 } => Ok(key),
-        algorithm => Err(SshError::new(format!("unsupported private key algorithm: {algorithm}; use ed25519 or ecdsa-sha2-nistp256"))),
+        Algorithm::Ed25519
+        | Algorithm::Ecdsa {
+            curve: EcdsaCurve::NistP256,
+        } => Ok(key),
+        algorithm => Err(SshError::new(format!(
+            "unsupported private key algorithm: {algorithm}; use ed25519 or ecdsa-sha2-nistp256"
+        ))),
     }
 }
 
-fn verify_host_key(check: &HostKeyCheck, host: &str, port: u16, key: &PublicKey) -> Result<(), SshError> {
+fn verify_host_key(
+    check: &HostKeyCheck,
+    host: &str,
+    port: u16,
+    key: &PublicKey,
+) -> Result<(), SshError> {
     let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
     let reject = |reason: String| {
-        SshError::new(format!("SSH host key rejected for {host}:{port}: {reason}; presented {fingerprint}"))
+        SshError::new(format!(
+            "SSH host key rejected for {host}:{port}: {reason}; presented {fingerprint}"
+        ))
     };
     match check {
         HostKeyCheck::Sha256Fingerprint(expected) if expected == &fingerprint => Ok(()),
         HostKeyCheck::Sha256Fingerprint(expected) => Err(reject(format!("expected {expected}"))),
-        HostKeyCheck::Sha256Fingerprints(expected) if expected.iter().any(|pin| pin == &fingerprint) => Ok(()),
+        HostKeyCheck::Sha256Fingerprints(expected)
+            if expected.iter().any(|pin| pin == &fingerprint) =>
+        {
+            Ok(())
+        }
         HostKeyCheck::Sha256Fingerprints(expected) if expected.is_empty() => {
             Err(reject("no SHA256 fingerprints configured".into()))
         }
@@ -112,7 +132,9 @@ fn verify_host_key(check: &HostKeyCheck, host: &str, port: u16, key: &PublicKey)
         HostKeyCheck::KnownHostsFile(path) => {
             match keys::check_known_hosts_path(host, port, key, path) {
                 Ok(true) => Ok(()),
-                Ok(false) => Err(reject("host is not in the configured known_hosts file".into())),
+                Ok(false) => Err(reject(
+                    "host is not in the configured known_hosts file".into(),
+                )),
                 Err(error) => Err(reject(error.to_string())),
             }
         }
@@ -128,7 +150,10 @@ struct HostVerifier {
 impl client::Handler for HostVerifier {
     type Error = SshError;
 
-    async fn check_server_key(&mut self, key: &keys::PublicKeyOrCertificate) -> Result<bool, SshError> {
+    async fn check_server_key(
+        &mut self,
+        key: &keys::PublicKeyOrCertificate,
+    ) -> Result<bool, SshError> {
         match key {
             keys::PublicKeyOrCertificate::PublicKey { key, .. } => {
                 verify_host_key(&self.check, &self.host, self.port, key)?;
@@ -229,7 +254,8 @@ struct CompletionGuard(Arc<Shared>);
 impl Drop for CompletionGuard {
     fn drop(&mut self) {
         if !lock(&self.0.state).finished {
-            self.0.finish(&Err(SshError::new("SSH worker terminated unexpectedly")));
+            self.0
+                .finish(&Err(SshError::new("SSH worker terminated unexpectedly")));
         }
     }
 }
@@ -256,12 +282,20 @@ impl ControlInner {
         // Keep the lock through join so concurrent close calls all wait for shutdown.
         let mut worker = lock(&self.worker);
         if let Some(handle) = worker.handle.take() {
-            worker.result = Some(handle.join().unwrap_or_else(|_| Err(SshError::new("SSH worker panicked"))));
+            worker.result = Some(
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err(SshError::new("SSH worker panicked"))),
+            );
         }
         if self.parent.is_some() {
             let mut state = lock(&self.shared.state);
             while !state.finished {
-                state = self.shared.changed.wait(state).unwrap_or_else(|poison| poison.into_inner());
+                state = self
+                    .shared
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(|poison| poison.into_inner());
             }
             return state.error.clone().map_or(Ok(()), Err);
         }
@@ -291,25 +325,35 @@ impl ExecControl {
         self.exec_with_setup_timeout(command, SETUP_TIMEOUT)
     }
 
-    fn exec_with_setup_timeout(&self, command: &str, timeout: Duration) -> Result<ExecChannel, SshError> {
+    fn exec_with_setup_timeout(
+        &self,
+        command: &str,
+        timeout: Duration,
+    ) -> Result<ExecChannel, SshError> {
         {
             let state = lock(&self.inner.shared.state);
             if state.closed || state.finished {
                 return Err(SshError::new("SSH channel closed"));
             }
         }
-        let requests = self.inner.requests.as_ref().ok_or_else(|| SshError::new("SSH connection unavailable"))?;
+        let requests = self
+            .inner
+            .requests
+            .as_ref()
+            .ok_or_else(|| SshError::new("SSH connection unavailable"))?;
         let shared = Arc::new(Shared::default());
         let (cancel, cancellation) = watch::channel(false);
         let (input, incoming) = async_mpsc::unbounded_channel();
         let (ready, accepted) = mpsc::sync_channel(1);
-        let control = ExecControl { inner: Arc::new(ControlInner {
-            shared: shared.clone(),
-            cancel,
-            worker: Mutex::new(Worker::default()),
-            requests: Some(requests.clone()),
-            parent: Some(self.clone()),
-        }) };
+        let control = ExecControl {
+            inner: Arc::new(ControlInner {
+                shared: shared.clone(),
+                cancel,
+                worker: Mutex::new(Worker::default()),
+                requests: Some(requests.clone()),
+                parent: Some(self.clone()),
+            }),
+        };
         let request = OpenRequest {
             command: command.to_owned(),
             completion: CompletionGuard(shared),
@@ -335,7 +379,9 @@ impl ExecControl {
                 Err(setup_timeout_error(timeout))
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                let error = control.close().err().unwrap_or_else(|| SshError::new("SSH worker stopped before exec was accepted"));
+                let error = control.close().err().unwrap_or_else(|| {
+                    SshError::new("SSH worker stopped before exec was accepted")
+                });
                 Err(error)
             }
         }
@@ -368,10 +414,14 @@ impl ExecCancellation {
             state.0 = true;
             state.1.take()
         };
-        if let Some(control) = control { let _ = control.close(); }
+        if let Some(control) = control {
+            let _ = control.close();
+        }
     }
 
-    pub fn is_cancelled(&self) -> bool { lock(&self.inner).0 }
+    pub fn is_cancelled(&self) -> bool {
+        lock(&self.inner).0
+    }
 
     fn register(&self, control: &ExecControl) -> Result<(), SshError> {
         let mut state = lock(&self.inner);
@@ -404,12 +454,17 @@ impl Read for ExecReader {
             return Ok(0);
         }
         let shared = &self.control.inner.shared;
-        let deadline = self.read_timeout.and_then(|timeout| Instant::now().checked_add(timeout));
+        let deadline = self
+            .read_timeout
+            .and_then(|timeout| Instant::now().checked_add(timeout));
         let mut state = lock(&shared.state);
         loop {
             if state.closed {
                 // Interrupted is retried by Read::read_exact, so cancellation must be terminal.
-                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "SSH connection closed"));
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "SSH connection closed",
+                ));
             }
             if let Some(front) = state.stdout.front_mut() {
                 let count = buffer.len().min(front.len());
@@ -431,12 +486,21 @@ impl Read for ExecReader {
             state = if let Some(deadline) = deadline {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "SSH read timed out"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "SSH read timed out",
+                    ));
                 }
-                shared.changed.wait_timeout(state, remaining)
-                    .unwrap_or_else(|poison| poison.into_inner()).0
+                shared
+                    .changed
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .0
             } else {
-                shared.changed.wait(state).unwrap_or_else(|poison| poison.into_inner())
+                shared
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(|poison| poison.into_inner())
             };
         }
     }
@@ -460,25 +524,38 @@ impl Write for ExecWriter {
         let shared = &self.control.inner.shared;
         let mut state = lock(&shared.state);
         if state.closed || state.finished {
-            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "SSH connection closed"));
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "SSH connection closed",
+            ));
         }
         state.write_result = None;
         let count = buffer.len().min(WRITE_CHUNK);
         // There is exactly one non-clonable writer, and it waits for each acknowledgement:
         // at most one 32 KiB input request can be queued, despite the channel API's name.
-        self.input.send(Input::Data(Bytes::copy_from_slice(&buffer[..count])))
+        self.input
+            .send(Input::Data(Bytes::copy_from_slice(&buffer[..count])))
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "SSH worker stopped"))?;
         loop {
             if state.closed {
-                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "SSH connection closed"));
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "SSH connection closed",
+                ));
             }
             if let Some(result) = state.write_result.take() {
                 return result.map(|()| count).map_err(io::Error::other);
             }
             if state.finished {
-                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "SSH worker stopped"));
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "SSH worker stopped",
+                ));
             }
-            state = shared.changed.wait(state).unwrap_or_else(|poison| poison.into_inner());
+            state = shared
+                .changed
+                .wait(state)
+                .unwrap_or_else(|poison| poison.into_inner());
         }
     }
 
@@ -486,7 +563,10 @@ impl Write for ExecWriter {
     fn flush(&mut self) -> io::Result<()> {
         let state = lock(&self.control.inner.shared.state);
         if state.closed || state.finished {
-            Err(io::Error::new(io::ErrorKind::BrokenPipe, "SSH connection closed"))
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "SSH connection closed",
+            ))
         } else {
             Ok(())
         }
@@ -508,8 +588,14 @@ pub struct ExecChannel {
 impl ExecChannel {
     fn new(control: ExecControl, input: async_mpsc::UnboundedSender<Input>) -> Self {
         Self {
-            reader: ExecReader { control: control.clone(), read_timeout: None },
-            writer: ExecWriter { control: control.clone(), input },
+            reader: ExecReader {
+                control: control.clone(),
+                read_timeout: None,
+            },
+            writer: ExecWriter {
+                control: control.clone(),
+                input,
+            },
             control,
         }
     }
@@ -552,7 +638,11 @@ pub fn exec(config: &SshConfig, command: &str) -> Result<ExecChannel, SshError> 
 }
 
 /// Like [`exec`], but permits cancellation before setup returns a channel.
-pub fn exec_cancellable(config: &SshConfig, command: &str, cancellation: &ExecCancellation) -> Result<ExecChannel, SshError> {
+pub fn exec_cancellable(
+    config: &SshConfig,
+    command: &str,
+    cancellation: &ExecCancellation,
+) -> Result<ExecChannel, SshError> {
     exec_setup(config, command, SETUP_TIMEOUT, Some(cancellation))
 }
 
@@ -560,16 +650,29 @@ fn setup_timeout_error(timeout: Duration) -> SshError {
     SshError::new(format!("SSH setup timed out after {timeout:?}"))
 }
 
-fn exec_with_setup_timeout(config: &SshConfig, command: &str, setup_timeout: Duration) -> Result<ExecChannel, SshError> {
+fn exec_with_setup_timeout(
+    config: &SshConfig,
+    command: &str,
+    setup_timeout: Duration,
+) -> Result<ExecChannel, SshError> {
     exec_setup(config, command, setup_timeout, None)
 }
 
-fn exec_setup(config: &SshConfig, command: &str, setup_timeout: Duration, cancellation: Option<&ExecCancellation>) -> Result<ExecChannel, SshError> {
+fn exec_setup(
+    config: &SshConfig,
+    command: &str,
+    setup_timeout: Duration,
+    cancellation: Option<&ExecCancellation>,
+) -> Result<ExecChannel, SshError> {
     if cancellation.is_some_and(ExecCancellation::is_cancelled) {
         return Err(SshError::new("SSH setup cancelled"));
     }
     let key = parse_private_key(&config.private_key_openssh, config.passphrase.as_deref())?;
-    let verifier = HostVerifier { host: config.host.clone(), port: config.port, check: config.host_key.clone() };
+    let verifier = HostVerifier {
+        host: config.host.clone(),
+        port: config.port,
+        check: config.host_key.clone(),
+    };
     let user = config.user.clone();
     let command = command.to_owned();
     let shared = Arc::new(Shared::default());
@@ -578,27 +681,50 @@ fn exec_setup(config: &SshConfig, command: &str, setup_timeout: Duration, cancel
     let (input, incoming) = async_mpsc::unbounded_channel();
     let (requests, openings) = async_mpsc::unbounded_channel();
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-    let handle = thread::Builder::new().name("herdr-ssh".into()).spawn(move || {
-        let _guard = CompletionGuard(worker_shared.clone());
-        let result = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            Ok(runtime) => {
-                let result = runtime.block_on(run(verifier, user, key, command, &worker_shared, incoming, cancellation_rx, ready_tx, setup_timeout, openings));
-                runtime.shutdown_timeout(CLOSE_TIMEOUT);
-                result
-            }
-            Err(error) => Err(SshError::from(error)),
-        };
-        worker_shared.finish(&result);
-        result
-    })?;
-    let control = ExecControl { inner: Arc::new(ControlInner {
-        shared,
-        cancel,
-        worker: Mutex::new(Worker { handle: Some(handle), result: None }),
-        requests: Some(requests),
-        parent: None,
-    }) };
-    if let Some(cancellation) = cancellation { cancellation.register(&control)?; }
+    let handle = thread::Builder::new()
+        .name("herdr-ssh".into())
+        .spawn(move || {
+            let _guard = CompletionGuard(worker_shared.clone());
+            let result = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => {
+                    let result = runtime.block_on(run(
+                        verifier,
+                        user,
+                        key,
+                        command,
+                        &worker_shared,
+                        incoming,
+                        cancellation_rx,
+                        ready_tx,
+                        setup_timeout,
+                        openings,
+                    ));
+                    runtime.shutdown_timeout(CLOSE_TIMEOUT);
+                    result
+                }
+                Err(error) => Err(SshError::from(error)),
+            };
+            worker_shared.finish(&result);
+            result
+        })?;
+    let control = ExecControl {
+        inner: Arc::new(ControlInner {
+            shared,
+            cancel,
+            worker: Mutex::new(Worker {
+                handle: Some(handle),
+                result: None,
+            }),
+            requests: Some(requests),
+            parent: None,
+        }),
+    };
+    if let Some(cancellation) = cancellation {
+        cancellation.register(&control)?;
+    }
     // Backstop the runtime timer too: cancellation covers all asynchronous setup.
     match ready_rx.recv_timeout(setup_timeout + CLOSE_TIMEOUT) {
         Ok(()) => Ok(ExecChannel::new(control, input)),
@@ -607,7 +733,10 @@ fn exec_setup(config: &SshConfig, command: &str, setup_timeout: Duration, cancel
             Err(setup_timeout_error(setup_timeout))
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
-            let error = control.close().err().unwrap_or_else(|| SshError::new("SSH worker stopped before exec was accepted"));
+            let error = control
+                .close()
+                .err()
+                .unwrap_or_else(|| SshError::new("SSH worker stopped before exec was accepted"));
             Err(error)
         }
     }
@@ -649,7 +778,14 @@ async fn accept_exec(
 }
 
 async fn run_helper(session: Arc<client::Handle<HostVerifier>>, request: OpenRequest) {
-    let OpenRequest { command, completion, incoming, mut cancellation, ready, timeout } = request;
+    let OpenRequest {
+        command,
+        completion,
+        incoming,
+        mut cancellation,
+        ready,
+        timeout,
+    } = request;
     let shared = &completion.0;
     let mut channel = None;
     let setup = async {
@@ -710,7 +846,11 @@ async fn run(
         };
         let address = (verifier.host.clone(), verifier.port);
         let mut session = client::connect(Arc::new(config), address, verifier).await?;
-        if !session.authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), None)).await?.success() {
+        if !session
+            .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), None))
+            .await?
+            .success()
+        {
             return Err(SshError::new("SSH public-key authentication rejected"));
         }
         let mut channel = session.channel_open_session().await?;
@@ -747,11 +887,14 @@ async fn run(
     helpers.abort_all();
     while helpers.join_next().await.is_some() {}
     let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
-        let _ = session.disconnect(Disconnect::ByApplication, "client closed", "en").await;
+        let _ = session
+            .disconnect(Disconnect::ByApplication, "client closed", "en")
+            .await;
         if let Ok(mut session) = Arc::try_unwrap(session) {
             let _ = (&mut session).await;
         }
-    }).await;
+    })
+    .await;
     result
 }
 
@@ -798,7 +941,8 @@ async fn run_channel(
     let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
         let _ = writer.eof().await;
         let _ = writer.close().await;
-    }).await;
+    })
+    .await;
     result
 }
 

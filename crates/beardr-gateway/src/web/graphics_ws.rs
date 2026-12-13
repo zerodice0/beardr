@@ -352,7 +352,7 @@ async fn run(
         _ = superseded => Ok(Some(REPLACED)),
         result = async {
             let mut slot = app.graphics.active.lock().await;
-            serve(ws, &herdr, socket, target, (viewer, browser), (compression, window), &mut slot, || {
+            serve(ws, (&herdr, socket), target, (viewer, browser), (compression, window), &mut slot, || {
                 app.touch(access).map_err(|err| anyhow::anyhow!("app authorization: {err:?}"))
             }).await
         } => result.map(|()| None),
@@ -361,8 +361,7 @@ async fn run(
 
 async fn serve(
     ws: &mut WebSocket,
-    herdr: &crate::host::Herdr,
-    socket: PathBuf,
+    (herdr, socket): (&crate::host::Herdr, PathBuf),
     target: SurfaceTarget,
     (viewer, browser): (Option<String>, Geometry),
     (compression, window): (Option<AssetCompression>, bool),
