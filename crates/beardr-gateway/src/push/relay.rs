@@ -38,6 +38,8 @@ pub(crate) struct Credentials {
     pub send_token: String,
     pub p256dh: String,
     pub auth: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub live_updates: bool,
 }
 
 impl Credentials {
@@ -65,12 +67,17 @@ pub(super) struct Link {
 #[derive(Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(crate) enum RegistrationState {
-    None,
+    None {
+        live_updates: bool,
+    },
     Linked {
         #[serde(skip_serializing_if = "Option::is_none")]
         retry_at: Option<u64>,
+        live_updates: bool,
     },
-    NeedsRegistration,
+    NeedsRegistration {
+        live_updates: bool,
+    },
 }
 
 pub(crate) struct PushRelay {
@@ -130,12 +137,14 @@ impl PushRelay {
                 // Check while holding the push store lock so a revoke cannot finish cleanup
                 // ahead of this PUT. The auth lock is released before writing the file.
                 authorize()?;
-                if data
-                    .links
-                    .get(device)
-                    .is_some_and(|link| link.host_id == host_id && link.credentials == credentials)
-                {
-                    return Ok(());
+                if let Some(link) = data.links.get_mut(device) {
+                    // A capability change is not a key rotation. Preserve quota and retry state.
+                    let mut previous = link.credentials.clone();
+                    previous.live_updates = credentials.live_updates;
+                    if link.host_id == host_id && previous == credentials {
+                        link.credentials = credentials;
+                        return Ok(());
+                    }
                 }
                 // The Worker deletes by capability, not ID. Aliasing a capability under two IDs
                 // could delete the live registration when the superseded one is cleaned up.
@@ -166,11 +175,16 @@ impl PushRelay {
                     let deadline = link.not_before.max(data.paused_until);
                     RegistrationState::Linked {
                         retry_at: (deadline > now).then_some(deadline),
+                        live_updates: link.credentials.live_updates,
                     }
                 } else if data.needs_registration.contains_key(device) {
-                    RegistrationState::NeedsRegistration
+                    RegistrationState::NeedsRegistration {
+                        live_updates: false,
+                    }
                 } else {
-                    RegistrationState::None
+                    RegistrationState::None {
+                        live_updates: false,
+                    }
                 }
             })
             .map_err(|_| Failure::PushUnavailable)
@@ -280,12 +294,15 @@ impl PushRelay {
                 _ = tick.tick() => {
                     let now = unix_seconds();
                     let instant = Instant::now();
-                    let events = notifications.0.lock().unwrap().app.due(instant);
+                    let (events, live) = {
+                        let mut observation = notifications.0.lock().unwrap();
+                        (observation.app.due(instant), observation.live.due(instant))
+                    };
                     let Ok((links, cleanup, pause)) = self.store.read(|data| (data.links.clone(), data.cleanup.clone(), data.paused_until)) else { continue; };
-                    queues.retain(|device, queue| links.get(device).is_some_and(|link| link.credentials.registration_id == queue.registration));
+                    queues.retain(|device, queue| links.get(device).is_some_and(|link| queue.matches(link)));
                     for (device, link) in links {
                         let queue = queues.entry(device.clone()).or_insert_with(|| Queue::new(&link));
-                        queue.add(&events, instant);
+                        queue.add(if queue.live_updates { &live } else { &events }, instant);
                         if queue.busy || sends.len() >= 16 || pause > now || !link.ready(now) { continue; }
                         let Some(mut message) = queue.take(instant, now) else { continue; };
                         queue.busy = true;
@@ -335,7 +352,7 @@ impl PushRelay {
                     }
                 }
                 Some((device, link, result)) = sends.next(), if !sends.is_empty() => {
-                    if let Some(queue) = queues.get_mut(&device).filter(|q| q.registration == link.credentials.registration_id) {
+                    if let Some(queue) = queues.get_mut(&device).filter(|q| q.matches(&link)) {
                         queue.busy = false;
                     }
                     let Some((mut message, outcome)) = result else { continue; };
@@ -365,7 +382,7 @@ impl PushRelay {
                         let Some(time) = time else { continue; };
                         message.not_before = time.max(now.saturating_add(backoff(message.attempts, 30)));
                     }
-                    if let Some(queue) = queues.get_mut(&device).filter(|q| q.registration == link.credentials.registration_id) {
+                    if let Some(queue) = queues.get_mut(&device).filter(|q| q.matches(&link)) {
                         queue.requeue(message, Instant::now());
                     }
                 }
@@ -414,6 +431,7 @@ pub(super) struct Event {
     pub terminal: TerminalKey,
     pub state: State,
     title: String,
+    changed_us: u64,
     due: Instant,
     cancelled: Arc<AtomicBool>,
 }
@@ -464,6 +482,10 @@ impl Events {
                 terminal: terminal.clone(),
                 state,
                 title: title.into(),
+                changed_us: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_micros() as u64,
                 due,
                 cancelled: Arc::default(),
             },
@@ -471,8 +493,45 @@ impl Events {
         ));
     }
 
+    pub fn working(&self, pane: &PaneKey) -> bool {
+        self.0
+            .iter()
+            .any(|(event, _)| event.pane == *pane && event.state == State::Working)
+    }
+
+    // A start may already be on a phone. Invalidate queued copies, then send a
+    // silent removal, never a completion, when viewing or losing the pane.
+    pub fn dismiss(&mut self, remove: impl Fn(&Event) -> bool) {
+        let mut active = Vec::new();
+        self.0.retain(|(event, delivered)| {
+            if event.state == State::Other || !remove(event) {
+                return true;
+            }
+            event.cancelled.store(true, Ordering::Release);
+            if *delivered && event.state == State::Working {
+                active.push(event.clone());
+            }
+            false
+        });
+        for event in active {
+            self.track(
+                &event.pane,
+                &event.terminal,
+                &event.title,
+                State::Other,
+                Instant::now(),
+            );
+        }
+    }
+
     fn due(&mut self, now: Instant) -> Vec<Event> {
-        self.0.retain(|(event, _)| event.valid(now));
+        // Keep the pane identity until the phone's timeout, not the message itself.
+        self.0.retain(|(event, delivered)| {
+            event.valid(now)
+                || (*delivered
+                    && event.state == State::Working
+                    && now < event.due + Duration::from_secs(3600))
+        });
         self.0
             .iter_mut()
             .filter_map(|(event, delivered)| {
@@ -488,15 +547,22 @@ impl Events {
 
 struct Queue {
     registration: String,
+    live_updates: bool,
     busy: bool,
     pending: HashMap<PaneKey, Event>,
     retry: Option<Message>,
 }
 
 impl Queue {
+    fn matches(&self, link: &Link) -> bool {
+        self.registration == link.credentials.registration_id
+            && self.live_updates == link.credentials.live_updates
+    }
+
     fn new(link: &Link) -> Self {
         Self {
             registration: link.credentials.registration_id.clone(),
+            live_updates: link.credentials.live_updates,
             busy: false,
             pending: HashMap::new(),
             retry: None,
@@ -547,12 +613,28 @@ impl Queue {
         if self.pending.is_empty() {
             return None;
         }
-        let events = self
-            .pending
-            .drain()
-            .map(|(_, event)| event)
-            .filter(|event| event.valid(now))
-            .collect::<Vec<_>>();
+        self.pending.retain(|_, event| event.valid(now));
+        let events = if self.live_updates {
+            // A summary cannot replace individual ongoing notifications.
+            let key = self
+                .pending
+                .values()
+                .min_by_key(|event| {
+                    (
+                        event.state != State::Blocked,
+                        event.state == State::Working,
+                        event.due,
+                    )
+                })?
+                .pane
+                .clone();
+            vec![self.pending.remove(&key)?]
+        } else {
+            self.pending
+                .drain()
+                .map(|(_, event)| event)
+                .collect::<Vec<_>>()
+        };
         (!events.is_empty()).then_some(Message {
             events,
             ciphertext: String::new(),
@@ -584,10 +666,11 @@ impl Message {
             let PaneKey { machine, pane } = &event.pane;
             Payload {
                 title: event.title.clone(),
-                body: if blocked > 0 {
-                    "입력을 기다립니다"
-                } else {
-                    "작업이 끝났습니다"
+                body: match event.state {
+                    State::Working => "작업 중입니다",
+                    State::Blocked => "입력을 기다립니다",
+                    State::Done => "작업이 끝났습니다",
+                    State::Other => "알림 닫기",
                 },
                 tag: format!("{machine}/{pane}"),
                 machine_id: Some(machine.clone()),
@@ -618,6 +701,21 @@ impl Message {
     fn encrypt(&self, link: &Link, now: u64) -> anyhow::Result<String> {
         let plaintext = Plaintext {
             alert: self.payload(),
+            state: self
+                .events
+                .first()
+                .filter(|_| link.credentials.live_updates)
+                .map(|event| match event.state {
+                    State::Working => "working",
+                    State::Blocked => "blocked",
+                    State::Done => "done",
+                    State::Other => "cancel",
+                }),
+            changed_us: self
+                .events
+                .first()
+                .filter(|_| link.credentials.live_updates)
+                .map(|event| event.changed_us),
             host_id: &link.host_id,
             sent_at: now,
             nonce: crate::image::random_hex::<16>(),
@@ -631,6 +729,10 @@ impl Message {
 struct Plaintext<'a> {
     #[serde(flatten)]
     alert: Payload,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    changed_us: Option<u64>,
     host_id: &'a str,
     sent_at: u64,
     nonce: String,

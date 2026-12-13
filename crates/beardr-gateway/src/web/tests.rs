@@ -7757,7 +7757,10 @@ mod signed_app {
                 .unwrap()
                 .into();
             if let Some(state) = state {
-                assert_eq!(json(response, StatusCode::OK).await, json!({"state":state}));
+                assert_eq!(
+                    json(response, StatusCode::OK).await,
+                    json!({"state":state,"live_updates":false})
+                );
             } else {
                 assert_eq!(response.status(), StatusCode::NO_CONTENT);
             }
@@ -7858,7 +7861,7 @@ mod signed_app {
                 if configured {
                     assert_eq!(
                         json(response, StatusCode::OK).await,
-                        json!({"state":"none"})
+                        json!({"state":"none","live_updates":false})
                     );
                 } else {
                     assert_eq!(

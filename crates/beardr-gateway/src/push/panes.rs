@@ -57,6 +57,7 @@ impl PaneState {
         self.team_pending = matches!(status, State::Working | State::Blocked)
             && (was_team_pending || activity.has_active_team());
         if self.status != status {
+            let previous = self.status;
             self.status = status;
             // Only a pending team counts as completion on idle.
             // Ordinary idle panes still need herdr's explicit done state.
@@ -65,11 +66,30 @@ impl PaneState {
             } else {
                 status
             };
+            let key = PaneKey {
+                machine: machine.into(),
+                pane: pane.into(),
+            };
+            // A focused agent can finish directly in idle. Only close an actual
+            // live turn; don't create a new Web Push or legacy alert on idle.
+            if previous == State::Working && effective == Some("idle") && !was_team_pending {
+                let mut observation = notifications.0.lock().unwrap();
+                if observation.live.working(&key) {
+                    observation.live.cancel(|event| event.pane == key);
+                    observation.live.track(
+                        &key,
+                        &TerminalKey {
+                            machine: machine.into(),
+                            terminal: self.terminal.clone(),
+                        },
+                        &self.title,
+                        State::Done,
+                        Instant::now(),
+                    );
+                }
+            }
             notifications.transition(
-                PaneKey {
-                    machine: machine.into(),
-                    pane: pane.into(),
-                },
+                key,
                 TerminalKey {
                     machine: machine.into(),
                     terminal: self.terminal.clone(),

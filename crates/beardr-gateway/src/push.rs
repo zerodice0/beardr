@@ -473,6 +473,7 @@ struct Observation {
     waiting: Vec<Waiting>,
     viewers: HashMap<TerminalKey, usize>,
     app: relay::Events,
+    live: relay::Events,
 }
 
 #[derive(Default)]
@@ -513,6 +514,7 @@ impl Notifications {
         *state.viewers.entry(key.clone()).or_insert(0) += 1;
         state.waiting.retain(|item| item.terminal != key);
         state.app.cancel(|item| item.terminal == key);
+        state.live.dismiss(|item| item.terminal == key);
         Viewing {
             notifications: self,
             key,
@@ -536,13 +538,28 @@ impl Notifications {
                     && !matches!(next, State::Working | State::Blocked))
         });
         state.app.cancel(|item| item.pane == pane);
+        if next == State::Other || state.viewers.contains_key(&terminal) {
+            state
+                .live
+                .dismiss(|item| item.pane == pane && item.state != State::Done);
+            return;
+        }
+        let working = state.live.working(&pane);
+        state.live.cancel(|item| item.pane == pane);
         let seconds = match next {
             State::Blocked => 10,
             State::Done => 60,
-            State::Working | State::Other => return,
+            State::Working | State::Other => 0,
         };
-        if !state.viewers.contains_key(&terminal) {
-            let deadline = now + Duration::from_secs(seconds);
+        let deadline = now + Duration::from_secs(seconds);
+        state.live.track(
+            &pane,
+            &terminal,
+            &title,
+            next,
+            if working { now } else { deadline },
+        );
+        if next != State::Working {
             state.app.track(&pane, &terminal, &title, next, deadline);
             state.waiting.push(Waiting {
                 pane,
@@ -558,6 +575,7 @@ impl Notifications {
         let mut state = self.0.lock().unwrap();
         state.waiting.retain(|item| item.pane.machine != machine);
         state.app.cancel(|item| item.pane.machine == machine);
+        state.live.dismiss(|item| item.pane.machine == machine);
     }
 
     pub fn clear_blocked(&self, machine: &str, pane: Option<&str>) {
@@ -566,6 +584,11 @@ impl Notifications {
             item.pane.machine != machine
                 || pane.is_some_and(|pane| item.pane.pane != pane)
                 || item.state != State::Blocked
+        });
+        state.live.dismiss(|item| {
+            item.pane.machine == machine
+                && pane.is_none_or(|pane| item.pane.pane == pane)
+                && matches!(item.state, State::Working | State::Blocked)
         });
         state.app.cancel(|item| {
             item.pane.machine == machine

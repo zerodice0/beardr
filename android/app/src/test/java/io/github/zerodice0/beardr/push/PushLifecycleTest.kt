@@ -22,6 +22,50 @@ import org.junit.Assert.*
 import org.junit.Test
 
 internal class PushLifecycleTest {
+    @Test fun liveUpdatesNegotiateOnlyWithSupportingGatewaysAndUpgradeExistingLinks() = fixture {
+        assertFalse(supportsLiveUpdates(35))
+        assertTrue(supportsLiveUpdates(36))
+        queueRegistration("b")
+        sync()
+        assertEquals("GET", request(gatewayServer).method)
+        val old = JSONObject(request(gatewayServer).body.readUtf8())
+        assertFalse(old.has("live_updates"))
+        gatewayServer.enqueue(response(200, """{"state":"linked","live_updates":false}"""))
+        gatewayServer.enqueue(response(204))
+        sync()
+        assertEquals("GET", request(gatewayServer).method)
+        val updated = JSONObject(request(gatewayServer).body.readUtf8())
+        assertTrue(updated.getBoolean("live_updates"))
+        assertEquals(old.getString("registration_id"), updated.getString("registration_id"))
+        assertEquals(1, relayServer.requestCount)
+    }
+
+    @Test fun completedPaneDoesNotRestartOnOutOfOrderDeliveryEvenAfterRestart() = fixture {
+        queueRegistration("b")
+        sync()
+        val chronology = mutableListOf<String?>()
+        fun message(status: String, offset: Long) = PushMessage.parse(JSONObject().apply {
+            put("title", "test"); put("body", "status"); put("tag", "local/test")
+            put("machine_id", "local"); put("pane_id", "test"); put("host_id", seedId)
+            put("sent_at", now); put("nonce", offset.toString().padStart(32, '0'))
+            put("state", status); put("changed_us", now * 1_000_000 + offset)
+        }.toString().encodeToByteArray(), seedId, now)
+        fun deliver(status: String, offset: Long) {
+            val message = message(status, offset)
+            state.accept("host", slot!!, message, now) { chronology += message.state }
+        }
+        deliver("working", 1)
+        deliver("blocked", 2)
+        deliver("done", 4)
+        restart()
+        deliver("working", 3)
+        deliver("working", 5)
+        deliver("cancel", 6)
+        assertEquals(listOf("working", "blocked", "done", "working", "cancel"), chronology)
+        assertThrows(IllegalArgumentException::class.java) { message("unexpected", 7) }
+        assertEquals(3_600_000L, LIVE_TIMEOUT_MS)
+    }
+
     @Test fun disabledHostDoesNotRequestATokenOrUseEitherEndpoint() = fixture {
         state.disable("host")
         lifecycle.sync("host", "a".repeat(32), gateway) { error("Token requested without opt-in") }
@@ -322,7 +366,7 @@ internal class PushLifecycleTest {
                 }
             }
             gatewayClient = Gateway(host, auth, client)
-            gateway = GatewayPushTransport(gatewayClient)
+            gateway = GatewayPushTransport(gatewayClient, liveUpdates = true)
             lifecycle = PushLifecycle(state, relay, { now }, jitter = { it })
             state.enable("host", seedId)
         }

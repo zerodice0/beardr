@@ -245,6 +245,11 @@ internal class AndroidPush private constructor(private val context: Context) {
         notifications.createNotificationChannel(NotificationChannel(CHANNEL, "pane 알림", NotificationManager.IMPORTANCE_DEFAULT))
         if (!permitted()) return
         val tag = notificationTag(localId, message.tag)
+        if (message.state == "cancel") {
+            synchronized(notificationLock) { notifications.cancel(tag, NOTIFICATION_ID) }
+            return
+        }
+        if (message.state == "working" && !supportsLiveUpdates(Build.VERSION.SDK_INT)) return
         val target = JSONObject().put("localId", localId).put("epoch", slot.epoch).put("id", slot.registration?.relay?.id)
             .put("machine", message.machine).put("pane", message.pane)
         val launch = Intent(context, MainActivity::class.java).setAction(TAP).setData(Uri.parse("beardr-push:$tag"))
@@ -256,7 +261,12 @@ internal class AndroidPush private constructor(private val context: Context) {
         val notification = Notification.Builder(context, CHANNEL).setSmallIcon(R.drawable.ic_push)
             .setContentTitle(message.title).setContentText(message.body).setSubText(hostLabel)
             .setContentIntent(pending).setAutoCancel(true).setPublicVersion(publicVersion)
-            .setVisibility(Notification.VISIBILITY_PRIVATE).build()
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .apply {
+                if (Build.VERSION.SDK_INT >= 36 && message.state == "working") {
+                    liveUpdate(requireNotNull(message.changedUs) / 1000)
+                }
+            }.build()
         // Serialize posting with the view transition so a racing delivery cannot outlive its cancellation.
         synchronized(notificationLock) {
             if (viewedTags?.suppresses(tag) == true) return

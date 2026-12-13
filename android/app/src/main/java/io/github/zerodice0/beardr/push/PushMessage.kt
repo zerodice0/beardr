@@ -81,7 +81,8 @@ internal object PushEncryption {
     }
 }
 
-internal data class PushMessage(val title: String, val body: String, val tag: String, val machine: String?, val pane: String?, val nonce: String) {
+internal data class PushMessage(val title: String, val body: String, val tag: String, val machine: String?, val pane: String?, val nonce: String,
+    val state: String? = null, val changedUs: Long? = null) {
     companion object {
         fun parse(bytes: ByteArray, hostId: String, now: Long): PushMessage {
             val data = JSONObject(bytes.decodeToString(throwOnInvalidSequence = true))
@@ -99,7 +100,16 @@ internal data class PushMessage(val title: String, val body: String, val tag: St
             val machine = optional("machine_id")
             val pane = optional("pane_id")
             require((machine == null) == (pane == null))
-            return PushMessage(required("title"), required("body"), required("tag"), machine, pane, nonce)
+            val state = optional("state")
+            val tag = required("tag")
+            val changedUs = if (state != null) {
+                require(state in setOf("working", "blocked", "done", "cancel"))
+                require(machine != null && tag == "$machine/$pane")
+                val time = (data.get("changed_us") as Number).toLong()
+                require(time / 1_000_000 in timestamp - 360..timestamp)
+                time
+            } else null
+            return PushMessage(required("title"), required("body"), tag, machine, pane, nonce, state, changedUs)
         }
     }
 }

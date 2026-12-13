@@ -24,6 +24,7 @@ pub(crate) fn credentials() -> Credentials {
         send_token: "2".repeat(64),
         p256dh: B64.encode(hex::decode(PUBLIC).unwrap()),
         auth: B64.encode(hex::decode(AUTH).unwrap()),
+        live_updates: false,
     }
 }
 
@@ -66,6 +67,8 @@ fn vector_plaintext(host: String, time: u64, index: usize, summary: bool) -> Pla
     };
     Plaintext {
         alert,
+        state: None,
+        changed_us: None,
         host_id: if host == HOST { HOST } else { OTHER },
         sent_at: time,
         nonce: format!("{index:032x}"),
@@ -218,7 +221,7 @@ fn credentials_conflicts_idempotence_and_cleanup_are_persistent() {
     }
     assert!(matches!(
         relay.state(&device, NOW),
-        Ok(RegistrationState::None)
+        Ok(RegistrationState::None { .. })
     ));
     assert_eq!(
         relay.link(&device, &host, creds.clone(), || Err(Failure::Unauthorized)),
@@ -263,7 +266,7 @@ fn credentials_conflicts_idempotence_and_cleanup_are_persistent() {
     let restarted = PushRelay::with_relay(temp.path(), dummy_relay());
     assert!(matches!(
         restarted.state(&device, NOW),
-        Ok(RegistrationState::None)
+        Ok(RegistrationState::None { .. })
     ));
     assert_eq!(
         restarted
@@ -309,7 +312,7 @@ fn ten_attempts_per_utc_minute_and_retry_after_survive_restart() {
     let relay = PushRelay::with_relay(temp.path(), dummy_relay());
     assert_eq!(
         serde_json::to_value(relay.state(&device, NOW).unwrap()).unwrap(),
-        json!({"state":"linked", "retry_at": NOW + 75})
+        json!({"state":"linked", "live_updates":false, "retry_at": NOW + 75})
     );
     relay
         .link(&device, &host, credentials(), || Ok(()))
@@ -318,7 +321,7 @@ fn ten_attempts_per_utc_minute_and_retry_after_survive_restart() {
     assert!(relay.claim(&device, &link, NOW + 75).unwrap());
     assert_eq!(
         serde_json::to_value(relay.state(&device, NOW + 75).unwrap()).unwrap(),
-        json!({"state":"linked"})
+        json!({"state":"linked", "live_updates":false})
     );
     relay
         .record(
@@ -332,13 +335,13 @@ fn ten_attempts_per_utc_minute_and_retry_after_survive_restart() {
         .unwrap();
     assert_eq!(
         serde_json::to_value(relay.state(&device, NOW + 75).unwrap()).unwrap(),
-        json!({"state":"linked", "retry_at": NOW + 360})
+        json!({"state":"linked", "live_updates":false, "retry_at": NOW + 360})
     );
     relay.record(&device, &link, Outcome::Gone).unwrap();
     let relay = PushRelay::with_relay(temp.path(), dummy_relay());
     assert!(matches!(
         relay.state(&device, NOW),
-        Ok(RegistrationState::NeedsRegistration)
+        Ok(RegistrationState::NeedsRegistration { .. })
     ));
     assert!(
         !String::from_utf8(fs::read(temp.path().join("app-push.json")).unwrap())
@@ -822,4 +825,75 @@ async fn local_worker_relay_registration_send_and_delete() {
         _ = relay.run(&notifications, &apps) => panic!(),
         result = tokio::time::timeout(Duration::from_secs(10), verify) => result.unwrap(),
     }
+}
+
+fn live_queue() -> Queue {
+    let mut link = Link {
+        host_id: "a".repeat(32),
+        credentials: credentials(),
+        minute: 0,
+        count: 0,
+        not_before: 0,
+    };
+    link.credentials.live_updates = true;
+    Queue::new(&link)
+}
+
+#[test]
+fn live_updates_send_working_only_to_consenting_devices_and_close_on_view() {
+    let notifications = Notifications::default();
+    let now = Instant::now();
+    event(&notifications, "p", "Live", State::Working, now);
+    let (legacy_events, live_events) = {
+        let mut observation = notifications.0.lock().unwrap();
+        (observation.app.due(now), observation.live.due(now))
+    };
+    let mut legacy = queue();
+    legacy.add(&legacy_events, now);
+    assert!(legacy.take(now, NOW).is_none());
+    let mut live = live_queue();
+    live.add(&live_events, now);
+    let message = live.take(now, NOW).unwrap();
+    assert_eq!(message.payload().body, "작업 중입니다");
+    // Mark as delivered, then viewing must produce a silent dismissal.
+    let _viewer = notifications.viewing("local", "p");
+    let events = notifications
+        .0
+        .lock()
+        .unwrap()
+        .live
+        .due(now + Duration::from_secs(1));
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].state, State::Other);
+}
+
+#[test]
+fn focused_idle_finish_completes_a_live_turn_without_legacy_alert() {
+    let notifications = Notifications::default();
+    let now = Instant::now();
+    event(&notifications, "p", "Live", State::Working, now);
+    let key = PaneKey {
+        machine: "local".into(),
+        pane: "p".into(),
+    };
+    notifications.0.lock().unwrap().live.due(now);
+    notifications.transition(
+        key,
+        TerminalKey {
+            machine: "local".into(),
+            terminal: "p".into(),
+        },
+        "Live".into(),
+        State::Other,
+        now,
+    );
+    let events = notifications
+        .0
+        .lock()
+        .unwrap()
+        .live
+        .due(now + Duration::from_secs(1));
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].state, State::Other);
+    assert!(notifications.0.lock().unwrap().app.due(now).is_empty());
 }

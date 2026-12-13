@@ -12,12 +12,15 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 
-internal class GatewayPushTransport(private val gateway: Gateway) : PushGateway {
+internal class GatewayPushTransport(
+    private val gateway: Gateway,
+    override val liveUpdates: Boolean = supportsLiveUpdates(android.os.Build.VERSION.SDK_INT),
+) : PushGateway {
     override suspend fun state() = checkNotNull(gateway.pushRegistration("GET"))
-    override suspend fun put(registration: PushRegistration) {
+    override suspend fun put(registration: PushRegistration, liveUpdates: Boolean?) {
         gateway.pushRegistration("PUT", JSONObject().put("registration_id", registration.relay.id)
             .put("send_token", registration.relay.send).put("p256dh", pushB64(registration.keys.publicPoint))
-            .put("auth", pushB64(registration.keys.auth)))
+            .put("auth", pushB64(registration.keys.auth)).put("live_updates", liveUpdates))
     }
     override suspend fun delete() { gateway.pushRegistration("DELETE") }
 }

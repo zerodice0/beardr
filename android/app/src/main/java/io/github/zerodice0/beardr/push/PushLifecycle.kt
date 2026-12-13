@@ -44,6 +44,7 @@ internal data class PushSlot(
     val checkedAt: Long? = null,
     val sendRetryAt: Long? = null,
     val postUncertain: Boolean = false,
+    val changes: Map<String, Long> = emptyMap(),
 ) {
     fun jobDueAt() = retryAt.takeIf { block == null && (!linked || retryAt > 0) }
 }
@@ -94,7 +95,14 @@ internal class PushState(private val read: () -> PushBook, private val save: (Pu
         if (!current.linked || current.epoch != slot.epoch || current.registration?.relay?.id != slot.registration?.relay?.id) return
         val nonces = current.nonces.filterValues { it > now }
         if (message.nonce in nonces) return
-        save(book.copy(slots = book.slots + (localId to current.copy(nonces = nonces + (message.nonce to now + 600)))))
+        // FCM may deliver a delayed start after the completion, even with distinct nonces.
+        val recent = current.changes.filterValues { it / 1_000_000 >= now - 690 }
+        val changes = message.changedUs?.let {
+            if (it <= (recent[message.tag] ?: 0L)) return
+            recent + (message.tag to it)
+        } ?: recent
+        save(book.copy(slots = book.slots + (localId to current.copy(
+            nonces = nonces + (message.nonce to now + 600), changes = changes))))
         display()
     }
 }
@@ -119,11 +127,12 @@ internal interface PushRelay {
     suspend fun delete(manage: String)
 }
 
-internal data class RemotePushStatus(val state: String, val retryAt: Long?)
+internal data class RemotePushStatus(val state: String, val retryAt: Long?, val liveUpdates: Boolean? = null)
 
 internal interface PushGateway {
     suspend fun state(): RemotePushStatus
-    suspend fun put(registration: PushRegistration)
+    val liveUpdates: Boolean
+    suspend fun put(registration: PushRegistration, liveUpdates: Boolean? = null)
     suspend fun delete()
 }
 
@@ -178,7 +187,10 @@ internal class PushLifecycle(
                     registration = null
                 }
             }
+            // Older gateways reject unknown PUT fields. Negotiate only when GET advertised support.
+            val liveUpdates = remote.liveUpdates?.let { gateway.liveUpdates }
             if (registration != null && current()?.linked == true) {
+                if (remote.liveUpdates != liveUpdates) gateway.put(registration, liveUpdates)
                 update { success(it, remote.retryAt) }
                 return@serialized
             }
@@ -196,7 +208,7 @@ internal class PushLifecycle(
                 } ?: return@serialized
             }
             if (current() == null) return@serialized
-            gateway.put(registration)
+            gateway.put(registration, liveUpdates)
             update { success(it) }
         } catch (error: CancellationException) {
             throw error

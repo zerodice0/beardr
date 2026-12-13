@@ -664,7 +664,8 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                                     is Long -> value
                                     else -> null
                                 } else null
-                                RemotePushStatus(state, retryAt?.takeIf { it in 0..(Long.MAX_VALUE / 1000) })
+                                RemotePushStatus(state, retryAt?.takeIf { it in 0..(Long.MAX_VALUE / 1000) },
+                                    json.opt("live_updates") as? Boolean)
                             } else if (method != "GET" && it.code == 204) null
                             else throw appUnsupported(it.code)
                         }
