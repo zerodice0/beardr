@@ -551,21 +551,30 @@ await withGateway(evidence, async ({ origin, issueCode, issueQr, revokeQr, issue
     await command('beardr-order');
     await until(() => frames.output(captureAt).includes('ORDER_CAPTURE_READY'), 'Raw pane fixture not ready');
     const orderAt = frames.sent.length;
-    await owner.locator('#terminal textarea').evaluate(input => {
-      input.focus();
-      for (let i = 0; i < 80; i++) {
-        input.dispatchEvent(new InputEvent('beforeinput', {
-          inputType: 'insertText', data: `x${String(i).padStart(3, '0')}`, bubbles: true, cancelable: true,
-        }));
-        input.dispatchEvent(new KeyboardEvent('keydown', {
-          key: 'Enter', code: 'Enter', shiftKey: true, bubbles: true, cancelable: true,
-        }));
-      }
-    });
+    // The client queues at most 64 unsent inputs, so send eight pairs (16 inputs) at a time and wait
+    // for the gateway to accept every one before the next batch. All 80 pairs are still sent in order.
+    const orderInputs = () => frames.sent.slice(orderAt).filter(frame => frame.type === 'input' || frame.type === 'send-keys');
+    await owner.locator('#terminal textarea').evaluate(input => input.focus());
+    for (let first = 0; first < 80; first += 8) {
+      await owner.locator('#terminal textarea').evaluate((input, first) => {
+        for (let i = first; i < first + 8; i++) {
+          input.dispatchEvent(new InputEvent('beforeinput', {
+            inputType: 'insertText', data: `x${String(i).padStart(3, '0')}`, bubbles: true, cancelable: true,
+          }));
+          input.dispatchEvent(new KeyboardEvent('keydown', {
+            key: 'Enter', code: 'Enter', shiftKey: true, bubbles: true, cancelable: true,
+          }));
+        }
+      }, first);
+      await until(() => {
+        const batch = orderInputs();
+        return batch.length >= (first + 8) * 2 && batch.every(frame => frames.received.some(ack => ack.type === 'input-accepted' && ack.id === frame.id));
+      }, `Gateway did not accept input pairs ${first}-${first + 7}`);
+    }
     await until(() => /ORDER_CAPTURE_(OK|MISMATCH)/.test(frames.output(captureAt)),
       'Pane did not receive 80 raw + logical input pairs');
     assert.ok(frames.output(captureAt).includes('ORDER_CAPTURE_OK'), frames.output(captureAt).match(/ORDER_CAPTURE_MISMATCH[^\r\n]*/)?.[0]);
-    const ordered = frames.sent.slice(orderAt).filter(frame => frame.type === 'input' || frame.type === 'send-keys');
+    const ordered = orderInputs();
     assert.equal(ordered.filter(frame => frame.type === 'send-keys' && frame.keys?.[0] === 'shift+enter').length, 80);
     console.log('input order smoke: pane received 80 raw text + logical Shift+Enter pairs in order');
 
