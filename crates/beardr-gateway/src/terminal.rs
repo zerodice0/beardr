@@ -132,7 +132,15 @@ pub struct Chunk {
     pub bytes: Vec<u8>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum AttachMode {
+    Normal,
+    TakeOver,
+    Observe,
+}
+
 struct Client {
+    observer_only: bool,
     base: u64,
     ack: u64,
     sent: u64,
@@ -186,7 +194,10 @@ impl Output {
         }
         client.end.send_replace(Some(reason));
         if self.writer == Some(id) {
-            self.writer = self.clients.keys().next().copied();
+            self.writer = self
+                .clients
+                .iter()
+                .find_map(|(&id, client)| (!client.observer_only).then_some(id));
         }
         true
     }
@@ -230,7 +241,8 @@ impl Output {
         self.tail.drain(..(base - start) as usize);
     }
 
-    fn join(&mut self, takeover: bool) -> (u64, watch::Receiver<Option<End>>, Chunk) {
+    fn join(&mut self, mode: AttachMode) -> (u64, watch::Receiver<Option<End>>, Chunk) {
+        let takeover = mode == AttachMode::TakeOver;
         if takeover {
             if let Some(writer) = self.writer {
                 self.remove(writer, End::Takeover, Instant::now());
@@ -251,6 +263,7 @@ impl Output {
         self.clients.insert(
             id,
             Client {
+                observer_only: mode == AttachMode::Observe,
                 base,
                 ack: base,
                 sent: start + to as u64,
@@ -260,7 +273,7 @@ impl Output {
                 image_token: None,
             },
         );
-        if self.writer.is_none() || takeover {
+        if (self.writer.is_none() && mode != AttachMode::Observe) || takeover {
             self.writer = Some(id);
         }
         self.trim();
@@ -754,8 +767,9 @@ impl Terminals {
         terminal: &str,
         cols: u16,
         rows: u16,
-        takeover: bool,
+        mode: AttachMode,
     ) -> Result<Subscription> {
+        let takeover = mode == AttachMode::TakeOver;
         ensure!(!*self.stop.borrow(), "gateway shutting down");
         let key = session_key(host_id, terminal, herdr);
         loop {
@@ -788,7 +802,7 @@ impl Terminals {
                         .await
                         .context("previous attach did not exit")?;
                     } else if let Some(joined) =
-                        Self::join(session.clone(), cols, rows, takeover).await?
+                        Self::join(session.clone(), cols, rows, mode).await?
                     {
                         return Ok(joined);
                     }
@@ -828,7 +842,7 @@ impl Terminals {
             let (pty, child) = Pty::spawn(command, cols, rows)?;
             let (signal, updates) = watch::channel(0);
             let mut out = Output::new();
-            let (id, end, replay) = out.join(false);
+            let (id, end, replay) = out.join(mode);
             let session = Arc::new(Session {
                 pty: Mutex::new(TerminalPty {
                     pty: Arc::new(pty),
@@ -857,7 +871,7 @@ impl Terminals {
                 id,
                 end,
                 replay,
-                writer_on_join: true,
+                writer_on_join: mode != AttachMode::Observe,
                 updates,
             });
         }
@@ -867,7 +881,7 @@ impl Terminals {
         session: Arc<Session>,
         cols: u16,
         rows: u16,
-        takeover: bool,
+        mode: AttachMode,
     ) -> Result<Option<Subscription>> {
         let mut state = session.serial_input.lock().await;
         let mut out = session.out.lock().unwrap();
@@ -879,7 +893,7 @@ impl Terminals {
         }
         ensure!(!out.pane_missing, "attach ended; reconnect");
         ensure!(out.clients.len() < 16, "too many viewers");
-        let (id, end, replay) = out.join(takeover);
+        let (id, end, replay) = out.join(mode);
         if out.writer == Some(id) {
             state.bottom_checked = None;
             session.resize(cols, rows);
@@ -1813,7 +1827,7 @@ printf 'truncated\033[?1016$p\033[?u\033['
     fn credit_pause_resume_and_replay() {
         let now = Instant::now();
         let mut out = Output::new();
-        let (first, _, _) = out.join(false);
+        let (first, _, _) = out.join(AttachMode::Normal);
         for i in 0..HIGH / CHUNK {
             assert_eq!(out.budget(now), CHUNK);
             out.publish(&vec![i as u8; CHUNK], now);
@@ -1821,7 +1835,7 @@ printf 'truncated\033[?1016$p\033[?u\033['
         assert_eq!(out.budget(now), 0);
         assert!(!out.ack(first, HIGH as u64, now)); // never sent
         out.clients.get_mut(&first).unwrap().sent = HIGH as u64;
-        let (second, _, replay) = out.join(false);
+        let (second, _, replay) = out.join(AttachMode::Normal);
         assert_eq!(out.writer, Some(first));
         assert_eq!(replay.bytes.len(), REPLAY);
         assert_eq!(replay.bytes[0], ((HIGH - REPLAY) / CHUNK) as u8);
@@ -1840,7 +1854,7 @@ printf 'truncated\033[?1016$p\033[?u\033['
         data.resize(REPLAY, b'a');
         data.extend_from_slice(&"한".as_bytes()[..2]);
         out.publish(&data, now);
-        let (id, _, replay) = out.join(false);
+        let (id, _, replay) = out.join(AttachMode::Normal);
         assert_eq!(replay.bytes, vec![b'a'; REPLAY - 4]);
         assert_eq!(replay.offset, (REPLAY - 4) as u64);
         assert_eq!(out.clients[&id].base, 4);
@@ -1848,7 +1862,7 @@ printf 'truncated\033[?1016$p\033[?u\033['
         assert!(!out.ack(id, replay.offset + 1, now));
         assert!(out.ack(id, replay.offset, now));
         out.publish(&"한".as_bytes()[2..], now);
-        let (_, _, next_replay) = out.join(false);
+        let (_, _, next_replay) = out.join(AttachMode::Normal);
         assert!(std::str::from_utf8(&next_replay.bytes)
             .unwrap()
             .ends_with('한'));
@@ -1857,8 +1871,8 @@ printf 'truncated\033[?1016$p\033[?u\033['
     #[test]
     fn advancing_acks_do_not_extend_ten_second_pause() {
         let mut out = Output::new();
-        let (slow, slow_end, _) = out.join(false);
-        let (fast, fast_end, _) = out.join(false);
+        let (slow, slow_end, _) = out.join(AttachMode::Normal);
+        let (fast, fast_end, _) = out.join(AttachMode::Normal);
         let now = Instant::now();
         out.publish(&vec![0; HIGH], now);
         for client in out.clients.values_mut() {
@@ -1879,13 +1893,29 @@ printf 'truncated\033[?1016$p\033[?u\033['
     }
 
     #[test]
+    fn route_observer_never_writes_even_after_writer_detaches() {
+        let mut out = Output::new();
+        let (observer, _, _) = out.join(AttachMode::Observe);
+        assert_eq!(out.writer, None);
+        let (writer, _, _) = out.join(AttachMode::Normal);
+        let (next, _, _) = out.join(AttachMode::Normal);
+        out.detach(writer);
+        assert_eq!(out.writer, Some(next));
+        out.detach(next);
+        assert_eq!(out.writer, None);
+        assert!(out.clients.contains_key(&observer));
+        let (explicit, _, _) = out.join(AttachMode::TakeOver);
+        assert_eq!(out.writer, Some(explicit));
+    }
+
+    #[test]
     fn only_the_last_subscriber_detaches_the_session() {
         let mut out = Output::new();
-        let (writer, writer_end, _) = out.join(false);
-        let (replacement, _, _) = out.join(true);
+        let (writer, writer_end, _) = out.join(AttachMode::Normal);
+        let (replacement, _, _) = out.join(AttachMode::TakeOver);
         assert_eq!(*writer_end.borrow(), Some(End::Takeover));
         assert!(!out.detached);
-        let (observer, _, _) = out.join(false);
+        let (observer, _, _) = out.join(AttachMode::Normal);
         out.detach(writer);
         out.detach(replacement);
         assert!(!out.detached);
@@ -1897,11 +1927,11 @@ printf 'truncated\033[?1016$p\033[?u\033['
     #[test]
     fn unexpected_drop_and_flow_preserve_attach_until_the_idle_deadline() {
         let mut out = Output::new();
-        let (writer, _, _) = out.join(false);
+        let (writer, _, _) = out.join(AttachMode::Normal);
         let now = Instant::now();
         out.remove(writer, End::Normal, now);
         assert!(!out.detach_expired(now + IDLE - Duration::from_millis(1)));
-        let (_, end, _) = out.join(false);
+        let (_, end, _) = out.join(AttachMode::Normal);
         assert!(!out.detach_expired(now + IDLE));
         out.publish(&vec![0; HIGH], now);
         let stalled = now + STALL;
@@ -1915,8 +1945,8 @@ printf 'truncated\033[?1016$p\033[?u\033['
     fn stall_and_takeover_remove_only_the_affected_client() {
         let now = Instant::now();
         let mut out = Output::new();
-        let (first, first_end, _) = out.join(false);
-        let (second, second_end, _) = out.join(false);
+        let (first, first_end, _) = out.join(AttachMode::Normal);
+        let (second, second_end, _) = out.join(AttachMode::Normal);
         out.publish(&vec![0; HIGH], now);
         out.clients.get_mut(&second).unwrap().sent = HIGH as u64;
         out.ack(second, HIGH as u64, now);
@@ -1924,7 +1954,7 @@ printf 'truncated\033[?1016$p\033[?u\033['
         assert_eq!(out.budget(now + STALL), CHUNK);
         assert_eq!(*first_end.borrow(), Some(End::Flow));
         assert_eq!(out.writer, Some(second));
-        let (third, _, _) = out.join(true);
+        let (third, _, _) = out.join(AttachMode::TakeOver);
         assert_eq!(out.writer, Some(third));
         assert_eq!(*second_end.borrow(), Some(End::Takeover));
         assert!(!out.clients.contains_key(&first));

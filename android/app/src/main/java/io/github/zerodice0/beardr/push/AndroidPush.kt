@@ -20,6 +20,7 @@ import io.github.zerodice0.beardr.BuildConfig
 import io.github.zerodice0.beardr.MainActivity
 import io.github.zerodice0.beardr.R
 import io.github.zerodice0.beardr.connection.Gateway
+import io.github.zerodice0.beardr.connection.GatewayRoutes
 import io.github.zerodice0.beardr.connection.HostIdentity
 import io.github.zerodice0.beardr.connection.Pane
 import io.github.zerodice0.beardr.connection.SignedGatewayAuth
@@ -65,6 +66,7 @@ internal class AndroidPush private constructor(private val context: Context) {
     private var viewedTags = emptySet<PaneNotificationTags>()
     private val jobs = context.getSystemService(JobScheduler::class.java)
     private val tokenMutex = Mutex()
+    private val routeMutex = Mutex()
     private var runningJob = false
     private var scheduledAt: Long? = null
 
@@ -92,12 +94,23 @@ internal class AndroidPush private constructor(private val context: Context) {
     suspend fun enable(host: HostIdentity) {
         if (!available || !permitted()) return
         val credential = identity.load(host) as? StoredCredential.App ?: throw IOException("Host is not paired")
-        state.enable(CredentialCipher.id(host), credential.hostId)
+        routeMutex.withLock {
+            val routes = GatewayRoutes(identity.hosts(), identity::gatewayId)
+            if (routes.group(host).any { CredentialCipher.id(it) in state.snapshot().slots }) return
+            state.enable(CredentialCipher.id(host), credential.hostId)
+        }
         schedule()
         refresh(host, recentCheckOk = true)
     }
 
     suspend fun disable(host: HostIdentity) {
+        routeMutex.withLock {
+            GatewayRoutes(identity.hosts(), identity::gatewayId).group(host).forEach { disableProfile(it) }
+        }
+    }
+
+    private suspend fun disableProfile(host: HostIdentity) {
+        if (CredentialCipher.id(host) !in state.snapshot().slots) return
         deactivate(host)
         scope.launch { safely { deletedAtGateway(host); afterChange() } }
     }
@@ -156,6 +169,12 @@ internal class AndroidPush private constructor(private val context: Context) {
 
     private suspend fun sync(host: HostIdentity, recentCheckOk: Boolean = false, connected: Boolean = false) {
         val id = CredentialCipher.id(host)
+        // Old installations may already have two slots before both routes are known.
+        routeMutex.withLock {
+            val routes = GatewayRoutes(identity.hosts(), identity::gatewayId)
+            val owner = routes.notificationHost(host, state.snapshot().slots.keys)
+            routes.group(host).filter { it != owner }.forEach { disableProfile(it) }
+        }
         val slot = state.snapshot().slots[id] ?: return
         val credential = identity.load(host) as? StoredCredential.App
         if (slot.hostId != credential?.hostId) { state.disable(id); return }
@@ -220,7 +239,10 @@ internal class AndroidPush private constructor(private val context: Context) {
         if (!available) return
         runCatching {
             receivePush(state, id, ciphertext, now()) { localId, slot, message ->
-                val host = identity.hosts().firstOrNull { CredentialCipher.id(it) == localId } ?: return@receivePush
+                val hosts = identity.hosts()
+                val host = hosts.firstOrNull { CredentialCipher.id(it) == localId } ?: return@receivePush
+                val owner = GatewayRoutes(hosts, identity::gatewayId).notificationHost(host, state.snapshot().slots.keys)
+                if (owner != host) return@receivePush
                 if ((identity.load(host) as? StoredCredential.App)?.hostId == slot.hostId) show(localId, host.origin, slot, message)
             }
         }

@@ -20,7 +20,7 @@ import io.github.zerodice0.beardr.connection.TerminalConnection
 /** Owns the native renderer and editor independently of Compose's layout and hierarchy. */
 internal class TerminalScreen(private val activity: Activity, private val record: (String) -> Unit,
     private val setFont: (Int) -> Unit, private val onLink: (TerminalLink) -> Unit,
-    private val onDisplayChanged: () -> Unit) : WorkbenchTerminal {
+    private val switchRoute: () -> Boolean, private val onDisplayChanged: () -> Unit) : WorkbenchTerminal {
     private companion object { val runningMouseMode = MouseMode() }
     override val mouseMode = runningMouseMode
     private lateinit var surface: TerminalSurface
@@ -98,6 +98,7 @@ internal class TerminalScreen(private val activity: Activity, private val record
         override fun pngDecoder() = if (::surface.isInitialized) surface.pngDecoder else null
 
         override fun disconnected() { updateDisplayed(false) }
+        override fun switchRoute() = this@TerminalScreen.switchRoute()
 
         override fun invalidated(generation: Int) {
             updateDisplayed(false)

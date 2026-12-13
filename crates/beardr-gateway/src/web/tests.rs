@@ -7286,6 +7286,26 @@ mod signed_app {
         )
         .await;
         lan_client.token = Some(paired["token"].as_str().unwrap().into());
+        async fn read_session(router: &Router, client: &Client, index: u8) -> serde_json::Value {
+            let challenge = nonce(router, client, index).await;
+            let request = client.request("GET", "/api/session", b"", &challenge, "http");
+            json(
+                router.clone().oneshot(request).await.unwrap(),
+                StatusCode::OK,
+            )
+            .await
+        }
+        let proxied = read_session(&proxy, &proxy_client, 90).await;
+        assert!(proxied.get("gatewayId").is_none() && proxied.get("gatewayPath").is_none());
+        assert!(!proxied["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("gateway-id")));
+        let lan_session = read_session(&lan_routes, &lan_client, 91).await;
+        let cli_session = read_session(&cli, &client, 92).await;
+        assert_eq!(lan_session["gatewayPath"], "lan");
+        assert_eq!(cli_session["gatewayPath"], "tailscale");
+        assert_eq!(lan_session["gatewayId"], cli_session["gatewayId"]);
         lan_client.origin = ORIGIN.into();
         lan_client.authority = None;
         assert_eq!(
@@ -8037,6 +8057,12 @@ mod signed_app {
         let session = json(ok, StatusCode::OK).await;
         assert_eq!(session["role"], "app_device");
         assert_eq!(session["deviceId"], id);
+        assert_eq!(session["gatewayPath"], "tailscale");
+        assert_eq!(session["gatewayId"].as_str().unwrap().len(), 64);
+        assert!(session["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("gateway-id")));
         let capabilities = session["capabilities"].as_array().unwrap();
         assert!(capabilities.contains(&json!("attach-focus")));
         assert!(capabilities.contains(&json!("video-attach")));

@@ -77,7 +77,7 @@ class GatewayTest {
             previousHost = previousHost, challengeBudget = PaneChallengeBudget())
         private val trusted = HandshakeCertificates.Builder().addTrustedCertificate(cert.certificate).build()
         fun gatewayWith(auth: GatewayAuth, target: HostIdentity = host,
-            dispatcher: okhttp3.Dispatcher = okhttp3.Dispatcher()) = Gateway(target, auth, OkHttpClient.Builder()
+            dispatcher: okhttp3.Dispatcher = okhttp3.Dispatcher(), routeId: String? = null) = Gateway(target, auth, OkHttpClient.Builder()
             .dispatcher(dispatcher)
             .dns(object : Dns { override fun lookup(hostname: String) = listOf(InetAddress.getLoopbackAddress()) })
             .apply {
@@ -95,7 +95,8 @@ class GatewayTest {
                     override fun createSocket(host: InetAddress?, port: Int, local: InetAddress?, localPort: Int): Socket = error("Unbound sockets only")
                 })
             }
-            .sslSocketFactory(trusted.sslSocketFactory(), trusted.trustManager).build())
+            .sslSocketFactory(trusted.sslSocketFactory(), trusted.trustManager).build(),
+            expectedGatewayId = routeId, observerOnly = routeId != null)
         val gateway = gatewayWith(auth)
         private val count = AtomicInteger()
         val challengeOverrides = LinkedBlockingQueue<MockResponse>()
@@ -395,6 +396,7 @@ class GatewayTest {
             val diagnostics = mutableListOf<Diagnostic>()
             val error = runCatching { gateway.list(null, diagnostics::add) }.exceptionOrNull() as GatewayFailure
             assertEquals("tls_pin_mismatch", error.code)
+            assertFalse(gateway.retryAnotherRoute)
             assertEquals(Stage.TLS, diagnostics.last().stage)
             assertNull(store.moved)
             assertEquals(0, server.requestCount)
@@ -1029,10 +1031,13 @@ class GatewayTest {
     // the output callbacks and the status codes to the test.
     private suspend fun Fixture.withOutput(
         capabilities: String?,
+        client: Gateway = gateway,
         test: (Gateway.Session, JSONObject, WebSocket, LinkedBlockingQueue<Output>, LinkedBlockingQueue<Pair<String, String>>, LinkedBlockingQueue<String>, LinkedBlockingQueue<JSONObject>) -> Unit,
     ) {
-        nextSession(capabilities)
-        gateway.refreshCapabilities()
+        if (client === gateway) {
+            nextSession(capabilities)
+            client.refreshCapabilities()
+        }
         val frames = LinkedBlockingQueue<JSONObject>()
         val sockets = LinkedBlockingQueue<WebSocket>()
         val outputs = LinkedBlockingQueue<Output>()
@@ -1043,13 +1048,34 @@ class GatewayTest {
             override fun onMessage(webSocket: WebSocket, text: String) { frames.add(JSONObject(text)) }
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
         }))
-        gateway.attach(Pane("host", "terminal", "test", "pane"), 80, 24, object : Gateway.Session.Callbacks {
+        client.attach(Pane("host", "terminal", "test", "pane"), 80, 24, object : Gateway.Session.Callbacks {
             override fun output(bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) { outputs.add(Output(bytes, snapshot, consume)) }
             override fun status(code: String, guidance: String) { statuses.add(code) }
             override fun ended(code: String, guidance: String) { endings.add(code to guidance) }
         }).use { session ->
             val socket = sockets.poll(2, SECONDS)!!
             test(session, frames.poll(2, SECONDS)!!, socket, outputs, endings, statuses, frames)
+        }
+    }
+
+    @Test fun switchedRouteChecksIdentityAndRejectsWriterSnapshot() = Fixture.run {
+        val id = "c".repeat(64)
+        fun routeSession(value: String) = next("""{"role":"app_device","deviceId":"$TEST_DEVICE",
+            "capabilities":["attach-focus","gateway-id","pty-binary"],"gatewayId":"$value","gatewayPath":"tailscale"}""")
+        gatewayWith(auth, routeId = id).use { client ->
+            routeSession("d".repeat(64))
+            val error = runCatching { client.list(null) {} }.exceptionOrNull() as GatewayFailure
+            assertEquals("gateway_identity_changed", error.code)
+            assertFalse(client.retryAnotherRoute)
+            routeSession(id)
+            client.refreshCapabilities()
+            withOutput(null, client) { _, attach, socket, _, endings, _, _ ->
+                assertEquals("attach", attach.getString("type"))
+                assertTrue(attach.getBoolean("observerOnly"))
+                assertFalse(attach.getBoolean("focus"))
+                assertTrue(socket.send(binaryFrame(1, 0)))
+                assertNotNull(endings.poll(2, SECONDS))
+            }
         }
     }
 

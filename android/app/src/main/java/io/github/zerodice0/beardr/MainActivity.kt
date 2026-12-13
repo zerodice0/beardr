@@ -40,6 +40,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsAnimationCompat
 import androidx.core.view.WindowInsetsCompat
 import io.github.zerodice0.beardr.connection.Gateway
+import io.github.zerodice0.beardr.connection.GatewayRoutes
 import io.github.zerodice0.beardr.connection.GatewayFailure
 import io.github.zerodice0.beardr.connection.HostIdentity
 import io.github.zerodice0.beardr.connection.HostRemoval
@@ -64,6 +65,7 @@ import io.github.zerodice0.beardr.diagnostics.Stage
 import io.github.zerodice0.beardr.push.AndroidPush
 import io.github.zerodice0.beardr.push.notificationPane
 import io.github.zerodice0.beardr.push.viewedPane
+import io.github.zerodice0.beardr.storage.CredentialCipher
 import io.github.zerodice0.beardr.storage.DeferredPaneRestore
 import io.github.zerodice0.beardr.storage.IdentityStore
 import io.github.zerodice0.beardr.storage.LastPane
@@ -123,7 +125,7 @@ class MainActivity : ComponentActivity() {
     private val work = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var slots: TerminalSlots<TerminalScreen>
     private val terminal get() = slots.active.terminal
-    private fun newTerminal() = TerminalScreen(this, diagnostics::record, keys::size, ::terminalLink) { syncViewing() }
+    private fun newTerminal() = TerminalScreen(this, diagnostics::record, keys::size, ::terminalLink, ::switchRoute) { syncViewing() }
     private var terminalImeInsets by mutableStateOf(TerminalImeInsets())
 
     private fun tracksTerminalIme() = route == Route.TERMINAL && !settings && setupRoute == null
@@ -286,7 +288,7 @@ class MainActivity : ComponentActivity() {
                 } ?: return@launch
                 resetLaunchIntent()
                 val host = target.gateway(savedHosts) ?: return@launch
-                if (route == Route.TERMINAL && host == currentHost) {
+                if (route == Route.TERMINAL && currentHost in routes().group(host)) {
                     endSetup()
                     panePush.pending = target
                     if (started) {
@@ -658,7 +660,29 @@ class MainActivity : ComponentActivity() {
 
     private fun connect(host: HostIdentity, input: PairingInput?, restore: LastPane? = null,
         previousHost: HostIdentity? = null, notification: LastPane? = null, selection: HostSelection? = null) {
+        val attempts = if (input == null && previousHost == null) routes().attempts(host) else listOf(host)
+        attemptConnection(attempts.first(), input, restore, previousHost, notification, selection,
+            alternative = attempts.getOrNull(1), switched = attempts.first() != host)
+    }
+
+    private fun routes() = GatewayRoutes(savedHosts, store::gatewayId)
+
+    private fun switchRoute(): Boolean {
+        if (route != Route.TERMINAL || visibleRoute != route || removingHost || settings || !started) return false
+        val host = currentHost ?: return false
+        val pane = selected ?: return false
+        val alternative = routes().attempts(host).firstOrNull { it != host } ?: return false
+        val restore = LastPane(CredentialCipher.id(host), pane.host, pane.id, exact = true)
+        attemptConnection(alternative, null, restore, null, null, null, alternative = null, switched = true)
+        return true
+    }
+
+    private fun attemptConnection(host: HostIdentity, input: PairingInput?, restore: LastPane?,
+        previousHost: HostIdentity?, notification: LastPane?, selection: HostSelection?,
+        alternative: HostIdentity?, switched: Boolean) {
         if (removingHost || !requireLanSupport(host)) return
+        val expected = if (input == null) store.gatewayId(host) else null
+        if (switched && expected == null) return
         val startedAt = SystemClock.elapsedRealtime()
         val autoOpen = restore != null || notification != null
         endSetup()
@@ -667,7 +691,10 @@ class MainActivity : ComponentActivity() {
         resetConnectionState()
         val ticket = epoch
         steps.clear(); running = true; ready = false
-        val client = connection.replace { Gateway(host, SignedGatewayAuth(host, store, previousHost = previousHost)) }
+        val client = connection.replace {
+            Gateway(host, SignedGatewayAuth(host, store, previousHost = previousHost),
+                expectedGatewayId = expected, observerOnly = switched)
+        }
         currentHost = host
         fun active() = ticket == epoch && !isDestroyed && gateway === client
         work.launch {
@@ -686,10 +713,17 @@ class MainActivity : ComponentActivity() {
             if (updatedHosts != null) savedHosts = updatedHosts
             runOnUiThread {
                 if (!active()) return@runOnUiThread
+                if (result.isFailure && alternative != null && client.retryAnotherRoute) {
+                    attemptConnection(alternative, null, restore, null, notification, selection, null, switched = true)
+                    return@runOnUiThread
+                }
                 running = false; ready = result.isSuccess
                 if (client.pairingCompleted) hostSelection = selection?.copy(needsPairing = false)
                 catalog = result.getOrElse { PaneCatalog() }
-                if (ready) push.refresh(host, recentCheckOk = true, connected = true)
+                if (ready) {
+                    store.rememberGateway(host, client.gatewayId)
+                    push.refresh(host, recentCheckOk = true, connected = true)
+                }
                 when {
                     autoOpen && !ready -> {
                         val error = steps.values.lastOrNull { it.code != null }
@@ -697,8 +731,10 @@ class MainActivity : ComponentActivity() {
                         if (error != null) setStatus(error.code!!, error.guidance.orEmpty())
                     }
                     autoOpen -> {
-                        val remembered = restore?.takeIf { it.gateway(listOf(host)) != null } ?: store.rememberedPane(host)
-                        enterWorkbench(remembered, notification, startedAt, restoring = true)
+                        fun local(target: LastPane?) = target?.takeIf { it.gateway(routes().group(host)) != null }
+                            ?.copy(gatewayId = CredentialCipher.id(host))
+                        val remembered = local(restore) ?: store.rememberedPane(host)
+                        enterWorkbench(remembered, local(notification), startedAt, restoring = true)
                     }
                     ready && selection?.openOnSuccess == true ->
                         enterWorkbench(store.rememberedPane(host), null, startedAt, restoring = false, showPanel = false)
@@ -979,7 +1015,8 @@ class MainActivity : ComponentActivity() {
                 displayed = slot.terminal.displayed, connected = slot.terminal.connected)
         }
         val host = currentHost
-        push.viewing(host, panes.map(catalog::notificationPane), revisit)
+        push.viewing(host?.let { routes().notificationHost(it, push.status.value.keys) },
+            panes.map(catalog::notificationPane), revisit)
         val next = if (host == null) emptyList() else panes.map { host to it.recentId }
         val previous = viewing
         if (next == previous && !revisit) return
@@ -1269,7 +1306,9 @@ class MainActivity : ComponentActivity() {
                         else SettingsScreen(keys, selected, reporting.available, consent, ::changeCrashConsent,
                             { licenses = true }, ::share, ::back, showNotice, inlineImages, terminal.graphicsMessage, ::changeInlineImages,
                             bindings, bindingPath, reloadBindings, push.available, pushPermitted,
-                            push.status.collectAsState().value, savedHosts, pushBusy, ::changePush,
+                            push.status.collectAsState().value, savedHosts.map {
+                                routes().notificationHost(it, push.status.value.keys)
+                            }.distinct(), pushBusy, ::changePush,
                             privacyPolicy = privacyPolicy,
                             herdrKeys = herdrKeys, herdrAvailable = herdrAvailable,
                             readingHerdr = herdr.loading,

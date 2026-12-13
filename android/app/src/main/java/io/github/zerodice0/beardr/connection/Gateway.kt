@@ -87,7 +87,14 @@ data class Pane(val host: String, val terminal: String, val label: String, val i
     val hostPlatform: String = "", val repoKey: String = "", val emptyParents: List<EmptyWorkspace> = emptyList())
 
 class Gateway internal constructor(private val host: HostIdentity, private val auth: GatewayAuth,
-    transport: OkHttpClient = OkHttpClient()) : AutoCloseable {
+    transport: OkHttpClient = OkHttpClient(), private val expectedGatewayId: String? = null,
+    private val observerOnly: Boolean = false) : AutoCloseable {
+    @Volatile internal var gatewayId: String? = null
+        private set
+    @Volatile internal var retryAnotherRoute = false
+        private set
+    // A switched route must stream a snapshot before it can switch again.
+    @Volatile internal var canSwitchSocket = !observerOnly
     internal val isLan get() = host.fingerprint != null
     @Volatile internal var pairingCompleted = false
         private set
@@ -295,6 +302,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             if (failure.code in setOf("tls_pin_mismatch", "lan_tls_failed")) stage = Stage.TLS
             else if (failure.code == "app_auth_unsupported") stage = Stage.VERSION
             else if (failure.code in setOf("device_key_unavailable", "credential_store_failed", "app_repair_required")) stage = Stage.AUTH
+            retryAnotherRoute = error is IOException && error !is GatewayFailure && retryRoute(stage, failure.code)
             notify(Diagnostic(stage, failure.code, failure.guidance, failure.httpStatus))
             throw failure
         }
@@ -304,9 +312,13 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
         expectResponse(response, Stage.AUTH)
         val data = try { JSONObject(body(response, 4096)) } catch (_: JSONException) { throw appUnsupported(response.code) }
         auth.checkSession(data)
-        return data.optJSONArray("capabilities")?.let { array ->
+        val flags = data.optJSONArray("capabilities")?.let { array ->
             (0 until array.length()).mapNotNull { array.opt(it) as? String }.toSet()
         }.orEmpty()
+        val id = authenticatedGatewayId(host, data, flags)
+        if (expectedGatewayId != null && id != expectedGatewayId) throw routeMismatch()
+        gatewayId = id
+        return flags
     }
 
     internal suspend fun refreshCapabilities() {
@@ -622,7 +634,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
         takeOver: Boolean, focus: Boolean, ticket: PaneChallenge?): Session {
         check(!closed.get())
         return Session(pane, cols, rows, callbacks, takeOver, host.fingerprint != null, focus, supports("attach-focus"), supports("input-pipeline"),
-            supports(BINARY_OUTPUT_CAPABILITY))
+            supports(BINARY_OUTPUT_CAPABILITY), observerOnly && !takeOver)
             .also {
                 it.start(http, builder("/api/ws").tag(PaneChallenge::class.java, ticket).authenticated())
             }
@@ -767,7 +779,8 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
         private val callbacks: Callbacks, internal val takeOver: Boolean, private val lan: Boolean = false,
         private val focus: Boolean = true, private val supportsFocus: Boolean = false,
         private val supportsInputPipeline: Boolean = false,
-        private val supportsBinaryOutput: Boolean = false) : WebSocketListener(), AutoCloseable {
+        private val supportsBinaryOutput: Boolean = false,
+        private val observerOnly: Boolean = false) : WebSocketListener(), AutoCloseable {
         interface Callbacks {
             fun output(bytes: ByteArray, snapshot: Boolean, consume: () -> Unit)
             fun status(code: String, guidance: String)
@@ -821,7 +834,8 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             if (stopped) return
             open = true
             val attach = json("type" to if (takeOver) "take-over" else "attach", "hostId" to pane.host, "terminalId" to pane.terminal, "cols" to cols, "rows" to rows)
-            if (supportsFocus && !focus) attach.put("focus", false)
+            if (observerOnly) attach.put("observerOnly", true)
+            if (supportsFocus && (!focus || observerOnly)) attach.put("focus", false)
             if (supportsInputPipeline) attach.put("inputPipeline", true)
             if (supportsBinaryOutput) attach.put("binaryOutput", true)
             send(attach)
@@ -846,7 +860,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                             msg.getLong("offset"), observer = msg.optString("role") == "observer")
                     }
                     "input-ready" -> {
-                        require(snapshotSeen && !ready)
+                        require(snapshotSeen && !ready && !observerOnly)
                         if (supportsInputPipeline) {
                             inputWindow = (msg.opt("inputWindow") as? Int)?.takeIf { it in 2..8 }
                                 ?: throw IllegalArgumentException()
@@ -916,6 +930,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             require(offset == received + bytes.size)
             snapshotSeen = true
             received = offset
+            require(!snapshot || !observerOnly || observer)
             if (snapshot && observer) callbacks.status("WS_OBSERVER", "다른 곳에서 사용 중입니다. 이 화면에서는 볼 수만 있습니다.")
             callbacks.output(bytes, snapshot) { ack(offset) }
         }

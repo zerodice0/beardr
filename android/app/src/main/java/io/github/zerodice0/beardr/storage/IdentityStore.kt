@@ -56,6 +56,15 @@ class IdentityStore(context: Context) : CredentialStore {
     private fun file(host: HostIdentity) = AtomicFile(File(directory, "${CredentialCipher.id(host)}.json"))
     private fun read(file: AtomicFile) = JSONObject(file.readFully().toString(Charsets.UTF_8))
 
+    private fun routeKey(host: HostIdentity) = "gateway-id:${CredentialCipher.id(host)}"
+
+    internal fun gatewayId(host: HostIdentity): String? = lastPane.getString(routeKey(host), null)
+        ?.takeIf { it.matches(Regex("[a-f0-9]{64}")) }
+
+    internal fun rememberGateway(host: HostIdentity, id: String?) {
+        lastPane.edit().putString(routeKey(host), id).apply()
+    }
+
     @Synchronized override fun save(host: HostIdentity, credential: StoredCredential.App) {
         val plaintext = JSONObject().put("deviceId", credential.deviceId).put("keyId", credential.keyId)
             .put("token", credential.token).toString().encodeToByteArray()
@@ -65,6 +74,7 @@ class IdentityStore(context: Context) : CredentialStore {
         val saved = JSONObject().put("origin", host.origin).put("fingerprint", host.fingerprint)
             .put("version", "app-v1").put("hostId", credential.hostId)
             .put("iv", base64.encodeToString(iv)).put("ciphertext", base64.encodeToString(encrypted))
+        rememberGateway(host, null)
         write(file(host), saved)
     }
 
@@ -121,7 +131,7 @@ class IdentityStore(context: Context) : CredentialStore {
             file.delete()
             check(!file.baseFile.exists())
         }
-        lastPane.edit().apply { paneHistory.removedKeys(CredentialCipher.id(host)).forEach { remove(it) } }.apply()
+        lastPane.edit().remove(routeKey(host)).apply { paneHistory.removedKeys(CredentialCipher.id(host)).forEach { remove(it) } }.apply()
     }
 
     @Synchronized internal fun remember(host: HostIdentity, hostId: String, paneId: String) {

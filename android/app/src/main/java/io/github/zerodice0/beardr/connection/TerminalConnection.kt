@@ -17,6 +17,7 @@ internal class TerminalConnection(private val listener: Listener) {
     interface Listener {
         fun invalidated(generation: Int)
         fun disconnected() {}
+        fun switchRoute(): Boolean = false
         fun attaching(pane: Pane)
         fun output(generation: Int, bytes: ByteArray, snapshot: Boolean, consume: () -> Unit)
         fun status(code: String, guidance: String, retry: Boolean)
@@ -228,6 +229,7 @@ internal class TerminalConnection(private val listener: Listener) {
                                 if (ticket != generation) return@launch
                                 if (snapshot) {
                                     restorePending = false
+                                    selection.gateway.canSwitchSocket = true
                                     selection.viewed()
                                     if (!rendererFailed) graphics.attached()
                                 }
@@ -279,6 +281,8 @@ internal class TerminalConnection(private val listener: Listener) {
         val fallback = target?.restoreFailed.takeIf { restorePending }
         restorePending = false
         rePairRequired = code == "unauthenticated" || code == "device_key_unavailable"
+        if (code in setOf("lan_connection_failed", "lan_tls_failed", "TLS_WS", "WS_CONNECT") &&
+            target?.gateway?.canSwitchSocket == true && listener.switchRoute()) return
         if (fallback != null && code != "attach_busy" && code != "app_auth_unavailable") fallback(code, guidance)
         else listener.status(code, guidance, !rePairRequired)
     }

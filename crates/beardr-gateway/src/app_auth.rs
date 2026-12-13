@@ -274,7 +274,36 @@ impl Table {
     }
 }
 
+// A non-secret routing hint, never an authentication credential. Do not replace
+// an unreadable or malformed identity, or disclose it through proxy sessions.
+fn gateway_id(state: &Path) -> io::Result<String> {
+    let path = state.join("gateway-id");
+    if !path.try_exists()? {
+        let mut next = tempfile::NamedTempFile::new_in(state)?;
+        next.write_all(crate::image::random_hex::<32>().as_bytes())?;
+        next.as_file().sync_all()?;
+        match next.persist_noclobber(&path) {
+            Ok(_) => File::open(state)?.sync_all()?,
+            Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(err) => return Err(err.error),
+        }
+    }
+    let meta = path.symlink_metadata()?;
+    if meta.is_file() && meta.len() == 64 {
+        let value = std::fs::read_to_string(path)?;
+        if value.len() == 64
+            && value
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        {
+            return Ok(value);
+        }
+    }
+    Err(io::ErrorKind::InvalidData.into())
+}
+
 pub struct Apps {
+    gateway_id: Option<String>,
     path: PathBuf,
     records: Option<Vec<Record>>,
     clock: Clock,
@@ -315,6 +344,7 @@ impl Apps {
             .map(|(at, rows)| Self::expiry_candidates(rows, at.wall.as_secs()));
         Self {
             path,
+            gateway_id: gateway_id(state).ok(),
             records,
             clock: Clock::new(start, floor),
             pending_expiry,
@@ -649,6 +679,16 @@ impl Apps {
         Ok(())
     }
 
+    pub fn route(&self, id: &str) -> Option<(&str, &'static str)> {
+        let row = self.records.as_ref()?.iter().find(|row| row.id == id)?;
+        let kind = match row.binding {
+            Binding::Lan { .. } => "lan",
+            Binding::Tailscale { .. } | Binding::ServeCli { .. } => "tailscale",
+            Binding::Proxy { .. } => return None,
+        };
+        Some((self.gateway_id.as_deref()?, kind))
+    }
+
     pub fn devices(&mut self) -> Vec<Value> {
         let _ = self.time();
         self.records.iter().flatten().map(|row| json!({"id":row.id,"label":row.label,"createdAt":row.created_at,"admin":false,"kind":"app","lastUsedAt":row.observed.max(row.last_used_at),"path":match row.binding { Binding::Tailscale{..} | Binding::ServeCli{..} => "tailscale", Binding::Lan{..} => "lan", Binding::Proxy{..} => "proxy" }})).collect()
@@ -709,6 +749,17 @@ impl Apps {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn route_identity_is_stable_and_never_repairs_corruption() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let id = gateway_id(a.path()).unwrap();
+        assert_eq!(gateway_id(a.path()).unwrap(), id);
+        assert_ne!(gateway_id(b.path()).unwrap(), id);
+        std::fs::write(a.path().join("gateway-id"), "broken").unwrap();
+        assert!(Apps::load(a.path()).gateway_id.is_none());
+    }
 
     fn scope(device: Option<&str>, peer: u8) -> Scope {
         Scope {

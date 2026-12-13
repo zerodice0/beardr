@@ -41,7 +41,9 @@ use crate::{
     machines::{MachineError, Machines, Sharing},
     owner_auth::OwnerAuth,
     push::{self, Push},
-    terminal::{Chunk, End, ImageTarget, Input, PaneNotFound, Scroll, Subscription, Terminals},
+    terminal::{
+        AttachMode, Chunk, End, ImageTarget, Input, PaneNotFound, Scroll, Subscription, Terminals,
+    },
 };
 
 mod app_dispatch;
@@ -868,8 +870,16 @@ async fn session(
     node: Option<Extension<NodeIdentity>>,
 ) -> Response {
     if let Access::AppDevice(id) = access {
-        return Json(json!({"role":"app_device","deviceId":id,"capabilities":CAPABILITIES}))
-            .into_response();
+        let mut data = json!({"role":"app_device","deviceId":id,"capabilities":CAPABILITIES});
+        if let Some((gateway, path)) = app.app_auth.lock().unwrap().route(&id) {
+            data["gatewayId"] = json!(gateway);
+            data["gatewayPath"] = json!(path);
+            data["capabilities"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("gateway-id"));
+        }
+        return Json(data).into_response();
     }
     let access = browser_identity(&app, &request, node.as_ref().map(|node| &node.0), access);
     let can_manage_devices = access.admin(&app.auth.lock().unwrap());
@@ -1733,6 +1743,8 @@ async fn upgrade(
 )]
 enum ClientMessage {
     Attach {
+        #[serde(default)]
+        observer_only: bool,
         host_id: String,
         terminal_id: String,
         cols: u16,
@@ -1988,9 +2000,17 @@ async fn socket(ws: &mut WebSocket, app: &Shared, access: &Access) -> Result<End
         failure = app.unauthorized(access) => return Err(authorization_end(failure)),
         result = receive => result.map_err(|_| End::Error)??,
     };
-    let takeover = matches!(attach, C::TakeOver { .. });
+    let mode = match attach {
+        C::TakeOver { .. } => AttachMode::TakeOver,
+        C::Attach {
+            observer_only: true,
+            ..
+        } => AttachMode::Observe,
+        _ => AttachMode::Normal,
+    };
     let (host_id, terminal_id, cols, rows, focus_on_attach, pipeline, binary) = match attach {
         C::Attach {
+            observer_only: _,
             host_id,
             terminal_id,
             cols,
@@ -2029,7 +2049,7 @@ async fn socket(ws: &mut WebSocket, app: &Shared, access: &Access) -> Result<End
     };
     let attach = app
         .terminals
-        .attach((&host_id, &herdr), &terminal_id, cols, rows, takeover);
+        .attach((&host_id, &herdr), &terminal_id, cols, rows, mode);
     let sub = tokio::select! {
         biased;
         failure = app.unauthorized(access) => return Err(authorization_end(failure)),
@@ -2051,7 +2071,7 @@ async fn socket(ws: &mut WebSocket, app: &Shared, access: &Access) -> Result<End
     // A blocked WebSocket send must not stall the shared focus lock. Dropping
     // the set on socket exit cancels the independently polled focus task.
     let mut focus_task = tokio::task::JoinSet::new();
-    if focus_on_attach {
+    if focus_on_attach && mode != AttachMode::Observe {
         spawn_view_focus(&mut focus_task, app, access, &sub, true);
     }
     let result = tokio::select! {
