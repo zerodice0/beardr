@@ -1108,9 +1108,12 @@ class GatewayTest {
     @Test fun onlyTheRestoredSelectionRemainsReadOnlyAcrossRetriesAndSplit() = Fixture.run {
         val dispatcher = StandardTestDispatcher()
         val frames = LinkedBlockingQueue<JSONObject>()
+        val takeovers = LinkedBlockingQueue<WebSocket>()
+        val statuses = mutableListOf<String>()
         val peer = object : WebSocketListener() {
             override fun onMessage(webSocket: WebSocket, text: String) {
                 val frame = JSONObject(text)
+                if (frame.getString("type") == "take-over") takeovers.add(webSocket)
                 if (frame.getString("type") in setOf("attach", "take-over")) frames.add(frame)
             }
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
@@ -1127,11 +1130,17 @@ class GatewayTest {
                 frames.remove()
             }
         }
+        suspend fun awaitStatus(code: String) = withTimeout(2_000) {
+            while (code !in statuses) {
+                dispatcher.scheduler.runCurrent()
+                if (code !in statuses) delay(10)
+            }
+        }
         gatewayWith(auth, routeRestore = true).use { client ->
             nextFocusSession(true)
             client.refreshCapabilities()
             Dispatchers.setMain(dispatcher)
-            val primary = testTerminalConnection(mutableListOf())
+            val primary = testTerminalConnection(statuses, onReady = { statuses.add("input-ready") })
             val split = testTerminalConnection(mutableListOf())
             try {
                 for (connection in listOf(primary, split)) {
@@ -1152,9 +1161,27 @@ class GatewayTest {
                 assertFalse(other.has("observerOnly"))
                 assertFalse(other.getBoolean("focus"))
                 assertTrue(open(refresh = true) { primary.retry() }.getBoolean("observerOnly"))
+                val denied = open(refresh = true) { primary.retry(takeOver = true) }
+                assertEquals("take-over", denied.getString("type"))
+                assertTrue(takeovers.remove().send("""{"type":"error","code":"attach_busy"}"""))
+                awaitStatus("attach_busy")
+                primary.setForeground(false)
+                val stillObserver = open(refresh = true) { primary.setForeground(true) }
+                assertEquals("attach", stillObserver.getString("type"))
+                assertTrue(stillObserver.getBoolean("observerOnly"))
+
                 val takeover = open(refresh = true) { primary.retry(takeOver = true) }
                 assertEquals("take-over", takeover.getString("type"))
                 assertFalse(takeover.has("observerOnly"))
+                val writer = takeovers.remove()
+                assertTrue(writer.send("""{"type":"snapshot","data":"","offset":0,"role":"writer"}"""))
+                assertTrue(writer.send("""{"type":"input-ready"}"""))
+                awaitStatus("input-ready")
+                primary.setForeground(false)
+                val resumed = open(refresh = true) { primary.setForeground(true) }
+                assertEquals("attach", resumed.getString("type"))
+                assertFalse(resumed.has("observerOnly"))
+
                 val selected = open {
                     primary.select(client, Pane("local", "next", "next", "p3"), {}, null)
                     primary.start()
@@ -1671,13 +1698,14 @@ class GatewayTest {
         }
     }
 
-    private fun testTerminalConnection(statuses: MutableList<String>, reportScroll: (Long) -> Unit = {}) =
+    private fun testTerminalConnection(statuses: MutableList<String>, onReady: () -> Unit = {},
+        reportScroll: (Long) -> Unit = {}) =
         TerminalConnection(object : TerminalConnection.Listener {
             override fun invalidated(generation: Int) = Unit
             override fun attaching(pane: Pane) = Unit
             override fun output(generation: Int, bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) = consume()
             override fun status(code: String, guidance: String, retry: Boolean) { statuses.add(code) }
-            override fun inputReady(canAttachImage: Boolean) = Unit
+            override fun inputReady(canAttachImage: Boolean) = onReady()
             override fun scrollOffset(offset: Long) = reportScroll(offset)
             override fun clearGraphics(epoch: Long) = Unit
             override fun renderGraphics(epoch: Long, frame: GraphicsFrame, consumed: (GraphicsResult?) -> Unit) = Unit

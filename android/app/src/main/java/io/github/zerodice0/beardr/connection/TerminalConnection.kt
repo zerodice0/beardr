@@ -31,7 +31,7 @@ internal class TerminalConnection(private val listener: Listener) {
     }
 
     private data class Target(val gateway: Gateway, val pane: Pane, val viewed: () -> Unit,
-        val restoreFailed: ((String, String) -> Unit)?, val observerOnly: Boolean, var opened: Boolean = false)
+        val restoreFailed: ((String, String) -> Unit)?, var observerOnly: Boolean, var opened: Boolean = false)
     private data class OpenRequest(val takeOver: Boolean = false, val focus: Boolean = true,
         val ticket: PaneChallenge? = null)
 
@@ -64,7 +64,7 @@ internal class TerminalConnection(private val listener: Listener) {
     fun select(gateway: Gateway, pane: Pane, viewed: () -> Unit, restoreFailed: ((String, String) -> Unit)?,
         focus: Boolean = true, ticket: PaneChallenge? = null, observerOnly: Boolean = false) {
         if (target != null) detach()
-        // Keep route recovery read-only across retries and surface loss, not across pane selections.
+        // Keep this selection read-only across reconnects until the gateway grants input.
         target = Target(gateway, pane, viewed, restoreFailed, observerOnly)
         requestedOpen = OpenRequest(focus = focus, ticket = ticket)
         graphics.select(gateway, pane)
@@ -221,6 +221,7 @@ internal class TerminalConnection(private val listener: Listener) {
                 val (cols, rows) = size ?: return@launch
                 val request = requestedOpen
                 requestedOpen = null
+                val takeOver = recovery?.takeOver ?: request?.takeOver ?: false
                 openingTicket = request?.ticket
                 session = selection.gateway.attach(selection.pane, cols, rows, object : Gateway.Session.Callbacks {
                     override fun output(bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) {
@@ -241,6 +242,7 @@ internal class TerminalConnection(private val listener: Listener) {
                     override fun inputReady(canAttachImage: Boolean) {
                         scope.launch {
                             if (ticket != generation) return@launch
+                            if (takeOver) selection.observerOnly = false
                             listener.inputReady(canAttachImage)
                             refreshScroll()
                         }
@@ -259,7 +261,7 @@ internal class TerminalConnection(private val listener: Listener) {
                     override fun ended(code: String, guidance: String) {
                         scope.launch { if (ticket == generation) failed(code, guidance) }
                     }
-                }, takeOver = recovery?.takeOver ?: request?.takeOver ?: false, focus = request?.focus == true,
+                }, takeOver = takeOver, focus = request?.focus == true,
                     ticket = openingTicket, observerOnly = selection.observerOnly)
                 selection.opened = true
                 size?.let { (w, h) -> session?.resize(w, h) }
