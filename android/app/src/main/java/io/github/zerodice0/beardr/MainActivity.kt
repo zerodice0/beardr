@@ -126,7 +126,7 @@ class MainActivity : ComponentActivity() {
     private var currentHost: HostIdentity? = null
     private var catalog by mutableStateOf(PaneCatalog())
     private var paneRefresh: PaneRefresh? = null
-    private var pendingPush: LastPane? = null
+    private val panePush = PanePushSelection()
     private var deferredRestore: DeferredPaneRestore? = null
     private var epoch = 0
     private var addAddress: HostIdentity? = null
@@ -245,14 +245,16 @@ class MainActivity : ComponentActivity() {
         else {
             launchTask?.cancel()
             launchTask = work.launch {
-                savedHosts = withContext(Dispatchers.IO) { store.hosts() }
-                if (receiveLink(intent)) return@launch
-                val target = withContext(Dispatchers.IO) { push.tap(intent) } ?: return@launch
+                val target = panePush.resolveTap {
+                    savedHosts = withContext(Dispatchers.IO) { store.hosts() }
+                    if (receiveLink(intent)) return@resolveTap null
+                    withContext(Dispatchers.IO) { push.tap(intent) }
+                } ?: return@launch
                 setIntent(Intent(Intent.ACTION_MAIN))
                 val host = target.gateway(savedHosts) ?: return@launch
                 if (route == Route.TERMINAL && host == currentHost) {
                     endSetup()
-                    pendingPush = target
+                    panePush.pending = target
                     if (started) {
                         if (target.find(catalog.panes) != null) applyPendingPush()
                         else refreshPanes()
@@ -330,7 +332,7 @@ class MainActivity : ComponentActivity() {
         paneRefresh = null
         closingPane = false
         commandOwner = null
-        pendingPush = null
+        panePush.pending = null
         deferredRestore = null
     }
 
@@ -663,7 +665,7 @@ class MainActivity : ComponentActivity() {
         val host = currentHost ?: return
         recent = store.recentPanes(host)
         val (target, pushed, restored, first) = initialPane(host, remembered, notification, catalog.panes)
-        pendingPush = notification?.takeIf { pushed == null }
+        panePush.pending = notification?.takeIf { pushed == null }
         deferredRestore = target?.takeIf { pushed == null && it.hostId != "local" && !catalog.allows(it.hostId) }
             ?.let { DeferredPaneRestore(it, startedAt) }
         if (first == null) {
@@ -681,7 +683,7 @@ class MainActivity : ComponentActivity() {
                 deferredRestore?.take(if (freshPanes) next.panes else emptyList(), SystemClock.elapsedRealtime())
                     ?.let { showTerminal(it, updatePanels = false, focus = false) }
             }
-        }.also { if (started) it.start(refreshNow = pendingPush != null) }
+        }.also { if (started) it.start(refreshNow = panePush.pending != null) }
         prefetchPaneChoice()
     }
 
@@ -802,14 +804,13 @@ class MainActivity : ComponentActivity() {
 
     private fun choosePane(pane: Pane, explicitChoice: Boolean) {
         val latest = catalog.find(pane)?.takeIf { it.selectable } ?: return
+        if (explicitChoice) panePush.onExplicitChoice()
         deferredRestore = null
         showTerminal(latest, explicitChoice = explicitChoice)
     }
 
     private fun applyPendingPush() {
-        val target = pendingPush ?: return
-        pendingPush = null
-        target.find(catalog.panes)?.let { choosePane(it, explicitChoice = false) }
+        panePush.take(catalog.panes)?.let { choosePane(it, explicitChoice = false) }
     }
 
     private fun showTerminal(pane: Pane, restoring: Boolean = false, openPanel: Boolean = false,
