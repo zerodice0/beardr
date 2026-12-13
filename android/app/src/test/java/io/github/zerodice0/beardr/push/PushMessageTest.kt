@@ -118,32 +118,29 @@ internal class PushMessageTest {
     private fun fileState(file: File) = PushState({ file.readText().takeIf(String::isNotEmpty)?.let { PushBookCodec.decode(JSONObject(it)) }
         ?: PushBook() }, { file.writeText(PushBookCodec.encode(it).toString()) })
 
-    @Test fun approvalOfferIsReadOnlyWhenWellFormedAndNeverBlocksTheAlert() {
+    @Test fun approvalOfferNeedsExactV2MetadataAndNeverBlocksTheAlert() {
         val rid = "0123456789abcdef0123456789abcdef"
+        fun offer() = JSONObject().put("v", 2).put("request_id", rid).put("expires_at_ms", 1_900_000_000_000L)
         fun parse(approval: Any?) = PushMessage.parse(
             payload().apply { if (approval != null) put("approval", approval) }.toString().encodeToByteArray(), host, now)
         assertNull(parse(null).approval)
-        val ok = parse(JSONObject().put("request_id", rid).put("expires_at_ms", 1_900_000_000_000L))
+        val ok = parse(offer())
         assertEquals(ApprovalOffer(rid, 1_900_000_000_000L), ok.approval)
         assertTrue(ok.approval!!.active(1_899_999_999_999L))
         assertFalse(ok.approval!!.active(1_900_000_000_000L))
         for (bad in listOf(
-            JSONObject().put("request_id", rid.uppercase()).put("expires_at_ms", 5L),
-            JSONObject().put("request_id", "short").put("expires_at_ms", 5L),
-            JSONObject().put("request_id", rid).put("expires_at_ms", 0L),
-            JSONObject().put("request_id", rid).put("expires_at_ms", "5"),
-            JSONObject().put("request_id", rid).put("expires_at_ms", 5L).put("key", "y"),
-            JSONObject().put("request_id", rid),
-            "text",
+            offer().apply { remove("v") }, offer().put("v", 1), offer().put("v", "2"),
+            offer().put("request_id", rid.uppercase()), offer().put("request_id", "short"),
+            offer().put("expires_at_ms", 0L), offer().put("expires_at_ms", "5"),
+            offer().put("reviewToken", "ab".repeat(16)), offer().put("detail", "test"),
+            offer().apply { remove("expires_at_ms") }, "text",
         )) {
             val message = parse(bad)
             assertNull(bad.toString(), message.approval)
             assertEquals("done", message.body)
         }
-        // Controls need a pane to act on.
         val noPane = JSONObject().put("host_id", host).put("sent_at", now).put("nonce", "1".repeat(32))
-            .put("title", "t").put("body", "b").put("tag", "beardr-summary")
-            .put("approval", JSONObject().put("request_id", rid).put("expires_at_ms", 5L))
+            .put("title", "t").put("body", "b").put("tag", "beardr-summary").put("approval", offer())
         assertNull(PushMessage.parse(noPane.toString().encodeToByteArray(), host, now).approval)
     }
 

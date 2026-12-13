@@ -317,7 +317,8 @@ internal class SignedGatewayAuth(
             val response = proceed(prepared ?: sign(request, identity, token, checkNotNull(nonce)))
             try {
                 if (prepared != null && response.code == 101 && ticket != null) challengeBudget.used(host, ticket.marker)
-                if (attempt == 0 && recover(response, start, allowNonce = true)) {
+                if (attempt == 0 && request.url.encodedPath != AppSignature.APPROVAL &&
+                    recover(response, start, allowNonce = true)) {
                     response.close()
                     continue
                 }

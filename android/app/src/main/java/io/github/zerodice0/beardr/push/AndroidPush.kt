@@ -20,7 +20,11 @@ import android.os.Build
 import io.github.zerodice0.beardr.BuildConfig
 import io.github.zerodice0.beardr.MainActivity
 import io.github.zerodice0.beardr.R
+import io.github.zerodice0.beardr.connection.AppSignature
+import io.github.zerodice0.beardr.connection.ApprovalPreview
 import io.github.zerodice0.beardr.connection.ApprovalResult
+import io.github.zerodice0.beardr.connection.ApprovalSendGuard
+import io.github.zerodice0.beardr.connection.ApprovalTarget
 import io.github.zerodice0.beardr.connection.Gateway
 import io.github.zerodice0.beardr.connection.GatewayFailure
 import io.github.zerodice0.beardr.connection.GatewayRoutes
@@ -31,12 +35,17 @@ import io.github.zerodice0.beardr.storage.CredentialCipher
 import io.github.zerodice0.beardr.storage.IdentityStore
 import io.github.zerodice0.beardr.storage.LastPane
 import io.github.zerodice0.beardr.storage.StoredCredential
+import io.github.zerodice0.beardr.storage.toHex
+import java.security.MessageDigest
+import java.util.UUID
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
@@ -60,6 +69,8 @@ internal class AndroidPush private constructor(private val context: Context) {
     val status = mutableStatus.asStateFlow()
     private val disk = PushDisk(context, ::publish)
     private val state = disk.state
+    private val approvalAttempts by lazy { context.getSharedPreferences("approval-attempts", Context.MODE_PRIVATE) }
+    private val approvalLock = Any()
     private val tokens = pushTokenSource(context)
     private val relay = BuildConfig.PUSH_RELAY_ORIGIN.toHttpUrlOrNull()?.let(::HttpPushRelay)
     private val lifecycle = relay?.let { PushLifecycle(state, it, ::now) }
@@ -295,9 +306,9 @@ internal class AndroidPush private constructor(private val context: Context) {
                 }
             }
         message.approval?.takeIf { message.machine != null && message.pane != null && it.active(System.currentTimeMillis()) }?.let { offer ->
-            // The actions stay in the private version only, and a request that expires takes its buttons with it.
+            // The review action stays private and expires with the request.
             builder.setTimeoutAfter((offer.expiresAtMs - System.currentTimeMillis()).coerceAtLeast(1))
-            for (approve in listOf(true, false)) builder.addAction(approvalAction(tag, target, offer, approve))
+            builder.addAction(approvalAction(target, offer))
         }
         val notification = builder.build()
         // Serialize posting with the view transition so a racing delivery cannot outlive its cancellation.
@@ -308,77 +319,145 @@ internal class AndroidPush private constructor(private val context: Context) {
         }
     }
 
-    private fun approvalAction(tag: String, target: JSONObject, offer: ApprovalOffer, approve: Boolean): Notification.Action {
-        val decision = if (approve) "approve" else "deny"
-        val sealed = disk.seal("approval", JSONObject(target.toString()).put("requestId", offer.requestId)
-            .put("expiresAtMs", offer.expiresAtMs).put("decision", decision).put("tag", tag)).toString()
-        val launch = Intent(context, ApprovalActivity::class.java).setAction(APPROVAL)
-            .setData(Uri.parse("beardr-approval:$tag/$decision")).putExtra("target", sealed)
-        val pending = PendingIntent.getActivity(context, 0, launch, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        return Notification.Action.Builder(null, if (approve) "승인" else "거부", pending).apply {
-            // An activity action already asks a locked device to unlock first; API 31 lets the system insist on it.
+    private fun approvalAction(target: JSONObject, offer: ApprovalOffer): Notification.Action {
+        val sealed = disk.seal(APPROVAL_SEAL, JSONObject(target.toString()).put("requestId", offer.requestId)
+            .put("expiresAtMs", offer.expiresAtMs)).toString()
+        val launch = Intent(context, ApprovalActivity::class.java).setAction(APPROVAL_REVIEW)
+            .setData(Uri.parse("beardr-approval-review:${UUID.randomUUID()}"))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("target", sealed)
+        val pending = PendingIntent.getActivity(context, 0, launch, PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE)
+        return Notification.Action.Builder(null, "내용 확인", pending).apply {
             if (Build.VERSION.SDK_INT >= 31) setAuthenticationRequired(true)
         }.build()
     }
 
-    /**
-     * Applies an approval action. Nothing is sent while the device is locked or after the offer
-     * expired, and the gateway still refuses a request that is no longer the live one.
-     */
-    suspend fun decide(intent: Intent): ApprovalOutcome {
-        if (!available || intent.action != APPROVAL) return ApprovalOutcome.Invalid
-        val data = runCatching {
-            val raw = intent.getStringExtra("target")?.takeIf { it.length <= 8192 } ?: return ApprovalOutcome.Invalid
-            disk.open("approval", JSONObject(raw))
-        }.getOrNull() ?: return ApprovalOutcome.Invalid
-        val keyguard = context.getSystemService(KeyguardManager::class.java)
-        when (approvalGate(!keyguard.isKeyguardLocked && !keyguard.isDeviceLocked, System.currentTimeMillis(), data.optLong("expiresAtMs"))) {
-            ApprovalGate.Locked -> return ApprovalOutcome.Locked
-            ApprovalGate.Expired -> return ApprovalOutcome.Expired
+    private fun unlocked(): Boolean {
+        val keyguard = context.getSystemService(KeyguardManager::class.java) ?: return false
+        return !keyguard.isKeyguardLocked && !keyguard.isDeviceLocked
+    }
+
+    private fun guard(target: ApprovalTarget, foreground: () -> Boolean) = ApprovalSendGuard {
+        when (approvalGate(foreground() && unlocked(), System.currentTimeMillis(), target.expiresAtMs)) {
+            ApprovalGate.Locked -> throw GatewayFailure("approval_locked", ApprovalOutcome.Locked.message)
+            ApprovalGate.Expired -> throw GatewayFailure("approval_expired", ApprovalOutcome.Expired.message)
             ApprovalGate.Go -> Unit
         }
-        return try {
-            val localId = data.getString("localId")
-            val slot = state.snapshot().slots[localId]?.takeIf { it.linked && it.epoch == data.getString("epoch") &&
-                it.registration?.relay?.id == data.getString("id") } ?: return ApprovalOutcome.Invalid
-            val host = identity.hosts().firstOrNull { CredentialCipher.id(it) == localId } ?: return ApprovalOutcome.Invalid
-            if ((identity.load(host) as? StoredCredential.App)?.hostId != slot.hostId) return ApprovalOutcome.Invalid
-            val approve = when (data.getString("decision")) { "approve" -> true; "deny" -> false; else -> return ApprovalOutcome.Invalid }
-            val machine = data.getString("machine")
-            val pane = data.getString("pane")
-            val requestId = data.getString("requestId")
-            // The notification's own route first, then the other paired route of the same gateway.
-            // Each route signs with its own credential. Only a route that could not be reached at
-            // all hands over; anything else ends the attempt, so a decision is never sent twice.
-            val routes = GatewayRoutes(identity.hosts(), identity::gatewayId).attempts(host)
-            val ordered = listOf(host) + routes.filter { it != host }
-            val result = firstReachableAnswer(ordered) { route ->
-                val owner = route == host
-                val expected = if (owner) null else identity.gatewayId(route) ?: return@firstReachableAnswer null
-                if (!owner && runCatching { identity.load(route) }.getOrNull() !is StoredCredential.App) return@firstReachableAnswer null
-                Gateway(route, SignedGatewayAuth(route, identity), expectedGatewayId = expected).use { client ->
-                    if (client.refreshCapabilitiesIfReachable()) client.decideApproval(machine, pane, requestId, approve) else null
+    }
+
+    private fun approvalSource(intent: Intent): ApprovalSource? {
+        if (!available || intent.action != APPROVAL_REVIEW) return null
+        val raw = intent.getStringExtra("target")?.takeIf { it.length <= 8192 } ?: return null
+        val data = disk.open(APPROVAL_SEAL, JSONObject(raw))
+        val localId = data.getString("localId")
+        val hosts = identity.hosts()
+        val host = hosts.firstOrNull { CredentialCipher.id(it) == localId } ?: return null
+        val slot = state.snapshot().slots[localId]?.takeIf { it.linked && it.epoch == data.getString("epoch") &&
+            it.registration?.relay?.id == data.getString("id") } ?: return null
+        if ((identity.load(host) as? StoredCredential.App)?.hostId != slot.hostId) return null
+        val target = ApprovalTarget(data.getString("machine"), data.getString("pane"), data.getString("requestId"),
+            data.getLong("expiresAtMs"))
+        if (target.host != "local" || target.pane.isBlank() || !AppSignature.hex(target.requestId, 32)) return null
+        val gatewayId = identity.gatewayId(host)
+        val routes = GatewayRoutes(hosts, identity::gatewayId).attempts(host)
+        return ApprovalSource(listOf(host) + routes.filter { it != host }, gatewayId, target)
+    }
+
+    private class ApprovalSource(val routes: List<HostIdentity>, val gatewayId: String?, val target: ApprovalTarget)
+
+    // Retain only a hash of the random request id and its expiry. A process restart must not
+    // allow an old notification to resend an ambiguous decision. Reserve before network I/O.
+    private fun approvalKey(target: ApprovalTarget) =
+        MessageDigest.getInstance("SHA-256").digest(target.requestId.encodeToByteArray()).toHex()
+
+    private fun reserveDecision(target: ApprovalTarget): Boolean = synchronized(approvalLock) {
+        val key = approvalKey(target)
+        if (approvalAttempts.contains(key)) return@synchronized false
+        val now = System.currentTimeMillis()
+        if (now >= target.expiresAtMs) return@synchronized false
+        val editor = approvalAttempts.edit()
+        approvalAttempts.all.forEach { (id, expiry) -> if (expiry is Long && expiry <= now) editor.remove(id) }
+        editor.putLong(key, target.expiresAtMs).commit()
+    }
+
+    suspend fun review(intent: Intent, foreground: () -> Boolean): ApprovalReviewResult = try {
+        if (!foreground() || !unlocked()) ApprovalOutcome.Locked else loadReview(intent, foreground)
+    } catch (error: CancellationException) {
+        throw error
+    } catch (error: GatewayFailure) {
+        approvalFailure(error, decision = false)
+    } catch (_: IOException) {
+        ApprovalOutcome.Failed
+    } catch (_: Exception) {
+        ApprovalOutcome.Invalid
+    }
+
+    private suspend fun loadReview(intent: Intent, foreground: () -> Boolean): ApprovalReviewResult {
+        val source = approvalSource(intent) ?: return ApprovalOutcome.Invalid
+        val check = guard(source.target, foreground)
+        check.check()
+        if (approvalAttempts.contains(approvalKey(source.target))) return ApprovalOutcome.OutcomeUnknown
+        return firstReachableAnswer(source.routes) { route ->
+            val credential = identity.load(route) as? StoredCredential.App ?: return@firstReachableAnswer ApprovalOutcome.Invalid
+            Gateway(route, SignedGatewayAuth(route, identity), expectedGatewayId = source.gatewayId).use { client ->
+                if (!client.refreshCapabilitiesIfReachable(check)) return@firstReachableAnswer null
+                when (val result = client.previewApproval(source.target, check)) {
+                    is ApprovalPreview -> {
+                        check.check()
+                        ApprovalReview(result.tool, result.detail, ReviewedApproval(route, client.gatewayId, credential.deviceId, result.decision))
+                    }
+                    is ApprovalResult -> approvalOutcome(result, approve = false)
                 }
             }
-            when (result) {
-                ApprovalResult.Applied -> {
-                    notifications.cancel(data.getString("tag"), NOTIFICATION_ID)
-                    if (approve) ApprovalOutcome.Approved else ApprovalOutcome.Denied
-                }
-                ApprovalResult.Stale -> ApprovalOutcome.Stale
-                ApprovalResult.InputHeld -> ApprovalOutcome.InputHeld
-                ApprovalResult.Unavailable -> ApprovalOutcome.Unavailable
-                ApprovalResult.Unsupported -> ApprovalOutcome.Unsupported
-            }
-        } catch (error: CancellationException) {
-            throw error
-        } catch (_: GatewayFailure) {
-            ApprovalOutcome.Failed
-        } catch (_: IOException) {
-            ApprovalOutcome.Failed
-        } catch (_: Exception) {
-            ApprovalOutcome.Invalid
         }
+    }
+
+    suspend fun decide(intent: Intent, review: ReviewedApproval, approve: Boolean, foreground: () -> Boolean): ApprovalOutcome = try {
+        if (!foreground() || !unlocked()) ApprovalOutcome.Locked else submitDecision(intent, review, approve, foreground)
+    } catch (error: CancellationException) {
+        throw error
+    } catch (error: GatewayFailure) {
+        approvalFailure(error, decision = true)
+    } catch (_: Exception) {
+        ApprovalOutcome.OutcomeUnknown
+    }
+
+    private suspend fun submitDecision(intent: Intent, review: ReviewedApproval, approve: Boolean,
+        foreground: () -> Boolean): ApprovalOutcome {
+        val source = approvalSource(intent) ?: return ApprovalOutcome.Invalid
+        val routedCredential = identity.load(review.route) as? StoredCredential.App ?: return ApprovalOutcome.Invalid
+        if (source.target != review.decision.target || review.route !in source.routes ||
+            (source.gatewayId != null && source.gatewayId != review.gatewayId) ||
+            routedCredential.deviceId != review.deviceId) return ApprovalOutcome.Invalid
+        val check = guard(source.target, foreground)
+        check.check()
+        // No route change for a reviewed decision. Recheck the signed gateway identity and
+        // capability on the same path before the only POST that can carry the decision.
+        Gateway(review.route, SignedGatewayAuth(review.route, identity), expectedGatewayId = review.gatewayId).use { client ->
+            if (!client.refreshCapabilitiesIfReachable(check)) return ApprovalOutcome.Failed
+            if (!client.supportsApprovalReview) return ApprovalOutcome.Unsupported
+            currentCoroutineContext().ensureActive()
+            check.check()
+            if (!reserveDecision(source.target)) return ApprovalOutcome.OutcomeUnknown
+            val result = client.decideApproval(review.decision, approve, check)
+            // The extension may have applied it before the socket reply disappeared.
+            return if (result == ApprovalResult.Unavailable) ApprovalOutcome.OutcomeUnknown else approvalOutcome(result, approve)
+        }
+    }
+
+    private fun approvalFailure(error: GatewayFailure, decision: Boolean) = when (error.code) {
+        "approval_locked" -> ApprovalOutcome.Locked
+        "approval_expired" -> ApprovalOutcome.Expired
+        "unauthenticated", "app_repair_required", "device_key_unavailable", "gateway_identity_changed" -> ApprovalOutcome.RouteRefused
+        else -> if (decision) ApprovalOutcome.OutcomeUnknown else ApprovalOutcome.Failed
+    }
+
+    private fun approvalOutcome(result: ApprovalResult, approve: Boolean) = when (result) {
+        ApprovalResult.Applied -> if (approve) ApprovalOutcome.Approved else ApprovalOutcome.Denied
+        ApprovalResult.Stale -> ApprovalOutcome.Stale
+        ApprovalResult.InputHeld -> ApprovalOutcome.InputHeld
+        ApprovalResult.Unavailable -> ApprovalOutcome.Unavailable
+        ApprovalResult.Unsupported -> ApprovalOutcome.Unsupported
+        ApprovalResult.Unreviewable -> ApprovalOutcome.Unreviewable
     }
 
     fun tap(intent: Intent): LastPane? {
@@ -404,7 +483,8 @@ internal class AndroidPush private constructor(private val context: Context) {
         private const val NOTIFICATION_ID = 1
         private const val JOB = 0x626561
         internal const val TAP = "io.github.zerodice0.beardr.PUSH_TAP"
-        internal const val APPROVAL = "io.github.zerodice0.beardr.PUSH_APPROVAL"
+        private const val APPROVAL_REVIEW = "io.github.zerodice0.beardr.PUSH_APPROVAL_REVIEW"
+        private const val APPROVAL_SEAL = "approval-review"
         private fun now() = System.currentTimeMillis() / 1000
         @SuppressLint("StaticFieldLeak") // Holds the application context, not an activity.
         @Volatile private var instance: AndroidPush? = null

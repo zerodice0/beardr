@@ -1975,38 +1975,135 @@ class GatewayTest {
         assertNotNull(AppSignature.route("GET", "/api/pane/preview?hostId=a&paneId=b&terminalId=c"))
     }
 
-    @Test fun approvalDecisionsAreSignedNeverRetriedAndNeedTheCapability() = Fixture.run {
-        val id = "0123456789abcdef0123456789abcdef"
+    private val approvalTarget = ApprovalTarget("local", "w1:p1", "01".repeat(16), 1_900_000_000_000L)
+    private val approvalToken = "ab".repeat(16)
+    private fun previewBody() = JSONObject().put("requestId", approvalTarget.requestId).put("tool", "bash")
+        .put("detail", "printf '%s' '한글'").put("expiresAtMs", approvalTarget.expiresAtMs).put("reviewToken", approvalToken)
+
+    @Test fun approvalReviewAndBothDecisionsAreSignedAndNeedTheNewCapability() = Fixture.run {
         val before = server.requestCount
-        assertEquals(ApprovalResult.Unsupported, gateway.decideApproval("local", "w1:p1", id, true))
+        assertEquals(ApprovalResult.Unsupported, gateway.previewApproval(approvalTarget))
         assertEquals(before, server.requestCount)
         nextSession("""["approval-actions"]""")
         gateway.refreshCapabilities()
-        assertNotNull(takeProtected())
-        next("""{"hostId":"local","paneId":"w1:p1","decision":"deny"}""")
-        assertEquals(ApprovalResult.Applied, gateway.decideApproval("local", "w1:p1", id, false))
-        val request = requireNotNull(takeProtected())
-        assertSignedJsonRequest(request, "/api/approval")
-        val payload = JSONObject(request.body.readUtf8())
-        assertEquals(setOf("hostId", "paneId", "requestId", "decision"), payload.keys().asSequence().toSet())
-        assertEquals(id, payload.getString("requestId"))
-        assertEquals("deny", payload.getString("decision"))
+        assertEquals("/api/session", takeProtected()?.path)
+        val oldGateway = server.requestCount
+        assertEquals(ApprovalResult.Unsupported, gateway.previewApproval(approvalTarget))
+        assertEquals(oldGateway, server.requestCount)
+        nextSession("""["approval-review"]""")
+        gateway.refreshCapabilities()
+        assertEquals("/api/session", takeProtected()?.path)
+
+        for (approve in listOf(true, false)) {
+            val previewStart = server.requestCount
+            next(previewBody().toString())
+            val preview = gateway.previewApproval(approvalTarget) as ApprovalPreview
+            val request = requireNotNull(takeProtected())
+            assertSignedJsonRequest(request, "/api/approval/preview")
+            val payload = JSONObject(request.body.readUtf8())
+            assertEquals(setOf("hostId", "paneId", "requestId"), payload.keys().asSequence().toSet())
+            assertEquals(approvalTarget.requestId, payload.getString("requestId"))
+            assertEquals("bash", preview.tool)
+            assertEquals("printf '%s' '한글'", preview.detail)
+            assertEquals(2, server.requestCount - previewStart) // Challenge and preview; no decision.
+
+            next("{}")
+            assertEquals(ApprovalResult.Applied, gateway.decideApproval(preview.decision, approve))
+            val decision = requireNotNull(takeProtected())
+            assertSignedJsonRequest(decision, "/api/approval")
+            val body = JSONObject(decision.body.readUtf8())
+            assertEquals(setOf("hostId", "paneId", "requestId", "decision", "reviewToken"), body.keys().asSequence().toSet())
+            assertEquals(approvalTarget.requestId, body.getString("requestId"))
+            assertEquals(approvalToken, body.getString("reviewToken"))
+            assertEquals(if (approve) "approve" else "deny", body.getString("decision"))
+        }
+        for (route in listOf("/api/approval", "/api/approval/preview")) {
+            assertTrue(runCatching { AppSignature.route("POST", "$route?hostId=a") }.isFailure)
+            assertEquals(route, AppSignature.route("POST", route).path)
+        }
+    }
+
+    @Test fun approvalRefusalsDoNotReplayOnEitherEndpoint() = Fixture.run {
+        nextSession("""["approval-review"]""")
+        gateway.refreshCapabilities()
+        takeProtected()
+        val reviewed = (ApprovalPreview.parse(approvalTarget, previewBody().toString().encodeToByteArray()) as ApprovalPreview).decision
         for ((status, code, expected) in listOf(
             Triple(409, "approval_stale", ApprovalResult.Stale),
             Triple(404, "approval_pane_not_found", ApprovalResult.Stale),
             Triple(409, "approval_input_held", ApprovalResult.InputHeld),
             Triple(409, "approval_unavailable", ApprovalResult.Unavailable),
+            Triple(409, "approval_unreviewable", ApprovalResult.Unreviewable),
         )) {
-            next("""{"error":{"code":"$code"}}""", status)
+            val response = """{"error":{"code":"$code"}}"""
+            next(response, status)
+            assertEquals(expected, gateway.previewApproval(approvalTarget))
+            assertEquals("/api/approval/preview", takeProtected()?.path)
+            next(response, status)
             val count = server.requestCount
-            assertEquals(expected, gateway.decideApproval("local", "w1:p1", id, true))
-            assertNotNull(takeProtected())
+            assertEquals(expected, gateway.decideApproval(reviewed, true))
+            assertEquals("/api/approval", takeProtected()?.path)
             assertEquals("No replay of a refused decision", 2, server.requestCount - count)
         }
-        next("""{"error":{"code":"approval_unknown"}}""", 500)
-        assertTrue(runCatching { gateway.decideApproval("local", "w1:p1", id, true) }.exceptionOrNull() is GatewayFailure)
-        assertTrue(runCatching { AppSignature.route("POST", "/api/approval?hostId=a") }.isFailure)
-        assertEquals("/api/approval", AppSignature.route("POST", "/api/approval").path)
+        server.enqueue(MockResponse().setResponseCode(401).addHeader("WWW-Authenticate", "Beardr")
+            .setBody("""{"error":{"code":"app_nonce_invalid"}}"""))
+        val count = server.requestCount
+        assertTrue(runCatching { gateway.decideApproval(reviewed, true) }.exceptionOrNull() is GatewayFailure)
+        assertEquals("/api/approval", takeProtected()?.path)
+        assertEquals(2, server.requestCount - count)
+    }
+
+    @Test fun malformedExpiredMismatchedOrOverLimitPreviewsHaveNoDecisionTarget() = Fixture.run {
+        nextSession("""["approval-review"]""")
+        gateway.refreshCapabilities()
+        takeProtected()
+        val invalid = listOf(previewBody().put("detail", "x".repeat(4096)), previewBody().put("requestId", "ef".repeat(16)),
+            previewBody().put("expiresAtMs", 0), previewBody().put("expiresAtMs", approvalTarget.expiresAtMs - 1),
+            previewBody().put("reviewToken", approvalToken.uppercase()), previewBody().put("reviewToken", "bad"),
+            previewBody().put("truncated", false), previewBody().put("detail", 3), previewBody().put("detail", ""),
+            previewBody().apply { remove("detail") }, previewBody().put("tool", "\u001bbash"))
+        for (data in invalid) {
+            next(data.toString())
+            assertEquals(ApprovalResult.Unreviewable, gateway.previewApproval(approvalTarget))
+            assertEquals("/api/approval/preview", takeProtected()?.path)
+        }
+        val loneSurrogate = previewBody().put("detail", "abc").toString().replace("abc", "\\uD800")
+        assertEquals(ApprovalResult.Unreviewable, ApprovalPreview.parse(approvalTarget, loneSurrogate.encodeToByteArray()))
+        assertEquals(ApprovalResult.Unreviewable, ApprovalPreview.parse(approvalTarget, byteArrayOf(0xc0.toByte(), 0xaf.toByte())))
+    }
+
+    @Test fun approvalPreviewRejectsAmbiguousEnvelopes() {
+        val valid = previewBody().toString()
+        for (wire in listOf(valid + "{}", valid.dropLast(1) + ",}",
+            valid.replace("\"detail\":", "\"detail\":\"duplicate\",\"detail\":"),
+            valid.replace("\"detail\":", "detail:"), valid.replace("\"tool\":\"bash\"", "\"tool\":'bash'"))) {
+            assertEquals(ApprovalResult.Unreviewable, ApprovalPreview.parse(approvalTarget, wire.encodeToByteArray()))
+        }
+        val exactlyFull = previewBody().put("detail", "x".repeat(4096 - previewBody().put("detail", "").toString().length)).toString()
+        assertEquals(4096, exactlyFull.encodeToByteArray().size)
+        assertTrue(ApprovalPreview.parse(approvalTarget, exactlyFull.encodeToByteArray()) is ApprovalPreview)
+    }
+
+    @Test fun approvalDecisionWithALostReplyIsNotResent() = Fixture.run {
+        nextSession("""["approval-review"]""")
+        gateway.refreshCapabilities()
+        takeProtected()
+        val reviewed = (ApprovalPreview.parse(approvalTarget, previewBody().toString().encodeToByteArray()) as ApprovalPreview).decision
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
+        val before = server.requestCount
+        assertTrue(runCatching { gateway.decideApproval(reviewed, false) }.exceptionOrNull() is IOException)
+        assertEquals("/api/approval", takeProtected()?.path)
+        assertEquals(2, server.requestCount - before) // One nonce, one decision, no retry.
+    }
+
+    @Test fun approvalGuardBlocksAtSendWithoutFallback() = Fixture.run {
+        val closed = GatewayFailure("approval_locked", "no")
+        val count = server.requestCount
+        var checked = false
+        val guard = ApprovalSendGuard { if (checked) throw closed else checked = true }
+        val failure = runCatching { gateway.refreshCapabilitiesIfReachable(guard) }.exceptionOrNull()
+        assertSame(closed, failure)
+        assertEquals(count, server.requestCount)
     }
 
     @Test fun anUnreachableRouteIsReportedBeforeAnythingIsSent() = Fixture.run {
@@ -2014,10 +2111,28 @@ class GatewayTest {
         assertFalse(gateway.refreshCapabilitiesIfReachable())
     }
 
-    @Test fun aReachableRouteRefreshesCapabilitiesForTheDecision() = Fixture.run {
-        nextSession("""["approval-actions"]""")
-        assertTrue(gateway.refreshCapabilitiesIfReachable())
-        assertTrue(gateway.supportsApprovalActions)
+    @Test fun aReachableRouteRestoresItsOwnAuthWithoutAPriorRestore() = Fixture.run {
+        fun freshAuth() = SignedGatewayAuth(host, store, keys::signer, elapsed = { 0 }, wallSeconds = { 1_700_000_000 },
+            challengeBudget = PaneChallengeBudget())
+        gatewayWith(freshAuth()).use { client ->
+            val count = server.requestCount
+            // The normal session call does not implicitly restore auth. This is the old approval path.
+            assertEquals("unauthenticated", (runCatching { client.refreshCapabilities() }.exceptionOrNull() as GatewayFailure).code)
+            assertEquals(count, server.requestCount)
+            nextSession("""["approval-review"]""")
+            assertTrue(client.refreshCapabilitiesIfReachable())
+            assertTrue(client.supportsApprovalReview)
+            val session = requireNotNull(takeProtected())
+            assertEquals("/api/session", session.path)
+            assertNotNull(session.getHeader("Signature"))
+            assertEquals("Beardr $TEST_TOKEN", session.getHeader("Authorization"))
+        }
+        store.credential = null
+        gatewayWith(freshAuth()).use { client ->
+            val count = server.requestCount
+            assertEquals("unauthenticated", (runCatching { client.refreshCapabilitiesIfReachable() }.exceptionOrNull() as GatewayFailure).code)
+            assertEquals(count, server.requestCount)
+        }
     }
 
     @Test fun aRefusalIsNotAReasonToTryAnotherRoute() = Fixture.run {
@@ -2030,7 +2145,7 @@ class GatewayTest {
     @Test fun aGatewayThatDiffersFromTheSavedOneIsNotAReasonToTryAnotherRoute() = Fixture.run {
         gatewayWith(auth, routeId = "a".repeat(64)).use { client ->
             next(JSONObject().put("role", "app_device").put("deviceId", TEST_DEVICE)
-                .put("capabilities", org.json.JSONArray("""["gateway-id","approval-actions"]"""))
+                .put("capabilities", org.json.JSONArray("""["gateway-id","approval-review"]"""))
                 .put("gatewayId", "b".repeat(64)).put("gatewayPath", "tailscale").toString())
             val failure = runCatching { client.refreshCapabilitiesIfReachable() }.exceptionOrNull()
             assertEquals("gateway_identity_changed", (failure as GatewayFailure).code)

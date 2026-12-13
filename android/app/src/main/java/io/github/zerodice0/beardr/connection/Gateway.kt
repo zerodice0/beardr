@@ -75,7 +75,88 @@ internal fun panePrefetchScope(dispatcher: CoroutineDispatcher = Dispatchers.IO,
 private const val PANE_LIMIT = 2L * 1024 * 1024
 private const val HOST_LIMIT = 256L * 1024
 
-internal enum class ApprovalResult { Applied, Stale, InputHeld, Unavailable, Unsupported }
+internal sealed interface ApprovalPreviewResult
+internal enum class ApprovalResult : ApprovalPreviewResult { Applied, Stale, InputHeld, Unavailable, Unsupported, Unreviewable }
+
+internal data class ApprovalTarget(val host: String, val pane: String, val requestId: String, val expiresAtMs: Long)
+// Keep the response and token out of generated toString() implementations.
+internal class ApprovalPreview private constructor(
+    val tool: String, val detail: String, val decision: DecisionTarget,
+) : ApprovalPreviewResult {
+    class DecisionTarget internal constructor(val target: ApprovalTarget, val reviewToken: String)
+    companion object {
+        // The complete socket reply is at most 4096 bytes; the gateway only renames/flattens its fields.
+        const val BODY_LIMIT = 4096L
+        fun parse(target: ApprovalTarget, bytes: ByteArray): ApprovalPreviewResult = runCatching {
+            require(bytes.size <= BODY_LIMIT)
+            val data = approvalPreviewFields(bytes.decodeToString(throwOnInvalidSequence = true))
+            require(data.keys == setOf("requestId", "tool", "detail", "expiresAtMs", "reviewToken"))
+            require(data["requestId"] == target.requestId && AppSignature.hex(target.requestId, 32))
+            val expires = data["expiresAtMs"] as Long
+            require(expires > 0 && expires == target.expiresAtMs)
+            val tool = data["tool"] as String
+            val detail = data["detail"] as String
+            val token = data["reviewToken"] as String
+            require(tool.isNotBlank() && tool.encodeToByteArray(throwOnInvalidSequence = true).size <= 64 &&
+                tool.none { it.isISOControl() })
+            require(detail.isNotEmpty())
+            detail.encodeToByteArray(throwOnInvalidSequence = true)
+            require(AppSignature.hex(token, 32))
+            ApprovalPreview(tool, detail, DecisionTarget(target, token))
+        }.getOrElse { ApprovalResult.Unreviewable }
+    }
+}
+
+/** Validates the flat JSON envelope before org.json can accept lenient syntax or duplicate keys. */
+private fun approvalPreviewFields(input: String): Map<String, Any> {
+    var index = 0
+    fun peek() = input.getOrNull(index)
+    fun ws() {
+        while (true) when (peek()) {
+            ' ', '\t', '\n', '\r' -> index++
+            else -> return
+        }
+    }
+    fun expect(ch: Char) { ws(); require(peek() == ch); index++ }
+    fun string(): String {
+        expect('"')
+        val start = index - 1
+        while (true) {
+            val ch = input[index++]
+            if (ch == '"') break
+            require(ch >= ' ')
+            if (ch == '\\') when (input[index++]) {
+                '"', '\\', '/', 'b', 'f', 'n', 'r', 't' -> Unit
+                'u' -> repeat(4) { require(input[index++].let { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) }
+                else -> error("Invalid JSON escape")
+            }
+        }
+        return org.json.JSONArray("[${input.substring(start, index)}]").getString(0)
+    }
+    fun number(): Long {
+        val start = index
+        while (peek()?.let { it in '0'..'9' } == true) index++
+        require(index > start && (index == start + 1 || input[start] != '0'))
+        return input.substring(start, index).toLong()
+    }
+    expect('{')
+    val fields = mutableMapOf<String, Any>()
+    repeat(5) { field ->
+        if (field > 0) expect(',')
+        val name = string()
+        expect(':')
+        ws()
+        val value = if (name == "expiresAtMs") number() else string()
+        require(fields.put(name, value) == null)
+    }
+    expect('}')
+    ws()
+    require(index == input.length)
+    return fields
+}
+
+/** Checked again at the network interceptor, including nonce requests, before any bytes leave. */
+internal fun interface ApprovalSendGuard { fun check() }
 
 class GatewayFailure(val code: String, val guidance: String, val httpStatus: Int? = null,
     val retryAfterSeconds: Long? = null) : IOException()
@@ -108,6 +189,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
         .retryOnConnectionFailure(false).authenticator(Authenticator.NONE).proxyAuthenticator(Authenticator.NONE)
         .cookieJar(CookieJar.NO_COOKIES).cache(null).callTimeout(GATEWAY_CALL_TIMEOUT_MS, TimeUnit.MILLISECONDS).pingInterval(15, TimeUnit.SECONDS)
         .addNetworkInterceptor { chain ->
+            chain.request().tag(ApprovalSendGuard::class.java)?.check()
             val response = chain.proceed(chain.request())
             // Surface the hold to the caller instead of letting OkHttp replay a signed GET on 503.
             if (response.code == 503 && response.header("Retry-After")?.toIntOrNull() == 0 &&
@@ -136,7 +218,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
     internal val supportsHerdrKeys get() = capabilities.value.herdrKeys
     internal val supportsPaneCatalog get() = supports("pane-catalog")
     internal val supportsPanePreview get() = supports(PANE_PREVIEW_CAPABILITY)
-    internal val supportsApprovalActions get() = supports("approval-actions")
+    internal val supportsApprovalReview get() = supports("approval-review")
     internal val supportsPaneClose get() = supports(PANE_CLOSE_CAPABILITY)
     internal val supportsOutputSearch get() = supports(OUTPUT_SEARCH_CAPABILITY)
     internal val supportsClosePreview get() = supportsPaneClose && supports(PANE_CLOSE_PROGRAMS_CAPABILITY)
@@ -190,7 +272,10 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                     val revoking = request.method == "DELETE" && request.url.encodedPath == AppSignature.DEVICE
                     if (revoking || request.url.encodedPath == AppSignature.PUSH) auth.restore()
                     auth.execute(request, { challenge ->
-                        send(checked, challenge).also { if (revoking) checkRevokeUnauthorized(it) }
+                        val guard = request.tag(ApprovalSendGuard::class.java)
+                        val guarded = if (guard == null) challenge else
+                            challenge.newBuilder().tag(ApprovalSendGuard::class.java, guard).build()
+                        send(checked, guarded).also { if (revoking) checkRevokeUnauthorized(it) }
                     }) { signed ->
                         if (closed.get()) throw IOException("Gateway closed")
                         upgrade?.signed?.complete(Unit)
@@ -221,11 +306,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                 else -> false
             }
             AppSignature.HERDR_KEYS -> code == 404 && gatewayError(this)?.opt("code") == "unknown_host"
-            AppSignature.APPROVAL -> when (gatewayError(this)?.opt("code")) {
-                "approval_stale", "approval_input_held", "approval_unavailable" -> code == 409
-                "approval_pane_not_found" -> code == 404
-                else -> false
-            }
+            AppSignature.APPROVAL, AppSignature.APPROVAL_PREVIEW -> approvalRefusal(this) != null
             AppSignature.CLOSE, AppSignature.CLOSE_PREVIEW -> when (gatewayError(this)?.opt("code")) {
                 "close_target_not_found", "unknown_host" -> code == 404
                 "close_target_changed" -> code == 409
@@ -331,10 +412,10 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
 
     internal suspend fun refreshCapabilities() = refreshCapabilities(http)
 
-    private suspend fun refreshCapabilities(client: OkHttpClient) {
+    private suspend fun refreshCapabilities(client: OkHttpClient, guard: ApprovalSendGuard? = null) {
         // A rollback can invalidate the capabilities read when entering the workbench.
         val next = suspendCancellableCoroutine { continuation ->
-            val call = client.newCall(builder("/api/session").authenticated())
+            val call = client.newCall(builder("/api/session").tag(ApprovalSendGuard::class.java, guard).authenticated())
             continuation.invokeOnCancellation { call.cancel() }
             if (closed.get()) call.cancel()
             call.enqueue(object : Callback {
@@ -352,7 +433,9 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
      * and the caller may try another route of the same gateway. Any later failure, a refusal and
      * a changed gateway identity are thrown, and so is a LAN key mismatch.
      */
-    internal suspend fun refreshCapabilitiesIfReachable(): Boolean {
+    internal suspend fun refreshCapabilitiesIfReachable(guard: ApprovalSendGuard? = null): Boolean {
+        // Approval starts with a new auth object on each route, not the workbench's restored one.
+        withContext(Dispatchers.IO) { guard?.check(); auth.restore() }
         val connected = AtomicBoolean()
         val monitor = object : EventListener() {
             override fun secureConnectEnd(call: Call, handshake: Handshake?) { if (handshake != null) connected.set(true) }
@@ -361,7 +444,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             override fun requestHeadersStart(call: Call) = connected.set(true)
         }
         return try {
-            refreshCapabilities(client(monitor))
+            refreshCapabilities(client(monitor), guard)
             true
         } catch (error: CancellationException) {
             throw error
@@ -506,31 +589,51 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
         }
     }
 
-    /**
-     * Answers an agent's approval request. The gateway forwards the decision to the process that
-     * raised the request, which accepts it only while that request is still waiting. Never retried:
-     * a repeat of an applied decision is refused as stale, so a lost reply cannot approve twice.
-     */
-    internal suspend fun decideApproval(host: String, pane: String, requestId: String, approve: Boolean): ApprovalResult =
+    private fun approvalRefusal(response: Response): ApprovalResult? = when (response.code) {
+        409 -> when (gatewayError(response)?.opt("code")) {
+            "approval_stale" -> ApprovalResult.Stale
+            "approval_input_held" -> ApprovalResult.InputHeld
+            "approval_unavailable" -> ApprovalResult.Unavailable
+            "approval_unreviewable" -> ApprovalResult.Unreviewable
+            "approval_host_unsupported" -> ApprovalResult.Unsupported
+            else -> null
+        }
+        404 -> ApprovalResult.Stale.takeIf { gatewayError(response)?.opt("code") == "approval_pane_not_found" }
+        else -> null
+    }
+
+    private fun approvalRequest(path: String, target: ApprovalTarget, guard: ApprovalSendGuard?,
+        vararg fields: Pair<String, Any>): Request {
+        require(target.host == "local" && target.pane.isNotBlank() && AppSignature.hex(target.requestId, 32))
+        val bytes = json("hostId" to target.host, "paneId" to target.pane, "requestId" to target.requestId,
+            *fields).toString().encodeUtf8()
+        return builder(path).post(SignedRequestBody(bytes, AppSignature.JSON))
+            .tag(AppPayload::class.java, AppPayload(bytes, AppSignature.JSON))
+            .tag(ApprovalSendGuard::class.java, guard).authenticated()
+    }
+
+    internal suspend fun previewApproval(target: ApprovalTarget, guard: ApprovalSendGuard? = null): ApprovalPreviewResult =
         withContext(Dispatchers.IO) {
-            if (!supportsApprovalActions) return@withContext ApprovalResult.Unsupported
-            val bytes = json("hostId" to host, "paneId" to pane, "requestId" to requestId,
-                "decision" to if (approve) "approve" else "deny").toString().encodeUtf8()
-            val request = builder(AppSignature.APPROVAL).post(SignedRequestBody(bytes, AppSignature.JSON))
-                .tag(AppPayload::class.java, AppPayload(bytes, AppSignature.JSON)).authenticated()
+            if (!supportsApprovalReview) return@withContext ApprovalResult.Unsupported
+            guard?.check()
+            send(http, approvalRequest(AppSignature.APPROVAL_PREVIEW, target, guard)).use { response ->
+                if (response.code != 200) return@use approvalRefusal(response) ?: throw responseFailure(response, Stage.HERDR)
+                val source = response.body?.source()
+                if (source == null || source.request(ApprovalPreview.BODY_LIMIT + 1)) ApprovalResult.Unreviewable
+                else ApprovalPreview.parse(target, source.readByteArray())
+            }
+        }
+
+    /** Answers the exact reviewed request once; a lost response never causes another POST. */
+    internal suspend fun decideApproval(review: ApprovalPreview.DecisionTarget, approve: Boolean, guard: ApprovalSendGuard? = null): ApprovalResult =
+        withContext(Dispatchers.IO) {
+            if (!supportsApprovalReview) return@withContext ApprovalResult.Unsupported
+            guard?.check()
+            val request = approvalRequest(AppSignature.APPROVAL, review.target, guard,
+                "decision" to if (approve) "approve" else "deny", "reviewToken" to review.reviewToken)
             send(http, request).use { response ->
-                when (response.code) {
-                    200 -> ApprovalResult.Applied
-                    409 -> when (gatewayError(response)?.optString("code")) {
-                        "approval_stale" -> ApprovalResult.Stale
-                        "approval_input_held" -> ApprovalResult.InputHeld
-                        "approval_unavailable" -> ApprovalResult.Unavailable
-                        else -> throw responseFailure(response, Stage.HERDR)
-                    }
-                    404 -> if (gatewayError(response)?.optString("code") == "approval_pane_not_found") ApprovalResult.Stale
-                        else throw responseFailure(response, Stage.HERDR)
-                    else -> throw responseFailure(response, Stage.HERDR)
-                }
+                if (response.code == 200) ApprovalResult.Applied
+                else approvalRefusal(response) ?: throw responseFailure(response, Stage.HERDR)
             }
         }
 

@@ -99,7 +99,7 @@ internal data class PushMessage(val title: String, val body: String, val tag: St
                 is Long -> value
                 else -> return null
             }
-            if (row.length() != 2 || id.length != 32 || !AppSignature.hex(id, 32) || expires <= 0) return null
+            if (row.length() != 3 || row.opt("v") != 2 || !AppSignature.hex(id, 32) || expires <= 0) return null
             ApprovalOffer(id, expires)
         }.getOrNull()
 
