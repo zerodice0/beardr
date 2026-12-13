@@ -53,7 +53,7 @@ internal fun PanePreview(pane: Pane, lines: Int, modifier: Modifier = Modifier) 
     val key = pane.host to pane.terminal
     var text by remember(key) { mutableStateOf(cache[key]) }
     var visible by remember(key) { mutableStateOf(false) }
-    LaunchedEffect(reader, key, visible) {
+    LaunchedEffect(reader, key, pane.id, visible) {
         if (!visible) return@LaunchedEffect
         var failures = 0
         while (true) {

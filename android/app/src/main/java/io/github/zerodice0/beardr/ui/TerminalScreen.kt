@@ -114,7 +114,7 @@ internal class TerminalScreen(private val activity: Activity, private val record
     })
 
     fun open(gateway: Gateway, pane: Pane, viewed: () -> Unit, initialFailure: ((String, String) -> Unit)?,
-        focus: Boolean, ticket: PaneChallenge? = null) {
+        focus: Boolean, ticket: PaneChallenge? = null, observerOnly: Boolean = false) {
         if (!::input.isInitialized) {
             surface = TerminalSurface(activity, { result, font, imeTargetReady ->
                 input.cellSize = result.copyOfRange(2, 4)
@@ -151,7 +151,7 @@ internal class TerminalScreen(private val activity: Activity, private val record
         connection.select(gateway, pane, {
             viewed()
             updateDisplayed(connection.canDisplaySnapshot)
-        }, initialFailure, focus, ticket)
+        }, initialFailure, focus, ticket, observerOnly)
         // The next AndroidView layout reports the grid before any first attach.
         if (input.isAttachedToWindow) connection.start()
     }

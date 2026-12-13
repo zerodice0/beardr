@@ -90,13 +90,13 @@ data class Pane(val host: String, val terminal: String, val label: String, val i
 
 class Gateway internal constructor(private val host: HostIdentity, private val auth: GatewayAuth,
     transport: OkHttpClient = OkHttpClient(), private val expectedGatewayId: String? = null,
-    private val observerOnly: Boolean = false) : AutoCloseable {
+    routeRestore: Boolean = false) : AutoCloseable {
     @Volatile internal var gatewayId: String? = null
         private set
     @Volatile internal var retryAnotherRoute = false
         private set
     // A switched route must stream a snapshot before it can switch again.
-    @Volatile internal var canSwitchSocket = !observerOnly
+    @Volatile internal var canSwitchSocket = !routeRestore
     internal val isLan get() = host.fingerprint != null
     @Volatile internal var pairingCompleted = false
         private set
@@ -667,7 +667,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
         takeOver: Boolean = false, focus: Boolean = true): Session = attach(pane, cols, rows, callbacks, takeOver, focus, null)
 
     internal fun attach(pane: Pane, cols: Int, rows: Int, callbacks: Session.Callbacks,
-        takeOver: Boolean, focus: Boolean, ticket: PaneChallenge?): Session {
+        takeOver: Boolean, focus: Boolean, ticket: PaneChallenge?, observerOnly: Boolean = false): Session {
         check(!closed.get())
         return Session(pane, cols, rows, callbacks, takeOver, host.fingerprint != null, focus, supports("attach-focus"), supports("input-pipeline"),
             supports(BINARY_OUTPUT_CAPABILITY), observerOnly && !takeOver)
@@ -967,7 +967,8 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             snapshotSeen = true
             received = offset
             require(!snapshot || !observerOnly || observer)
-            if (snapshot && observer) callbacks.status("WS_OBSERVER", "다른 곳에서 사용 중입니다. 이 화면에서는 볼 수만 있습니다.")
+            if (snapshot && observer) callbacks.status("WS_OBSERVER",
+                if (observerOnly) "연결 경로가 바뀌어 보기 전용으로 열었습니다." else "보기 중 · 입력권 대기")
             callbacks.output(bytes, snapshot) { ack(offset) }
         }
 

@@ -77,7 +77,8 @@ class GatewayTest {
             previousHost = previousHost, challengeBudget = PaneChallengeBudget())
         private val trusted = HandshakeCertificates.Builder().addTrustedCertificate(cert.certificate).build()
         fun gatewayWith(auth: GatewayAuth, target: HostIdentity = host,
-            dispatcher: okhttp3.Dispatcher = okhttp3.Dispatcher(), routeId: String? = null) = Gateway(target, auth, OkHttpClient.Builder()
+            dispatcher: okhttp3.Dispatcher = okhttp3.Dispatcher(), routeId: String? = null,
+            routeRestore: Boolean = false) = Gateway(target, auth, OkHttpClient.Builder()
             .dispatcher(dispatcher)
             .dns(object : Dns { override fun lookup(hostname: String) = listOf(InetAddress.getLoopbackAddress()) })
             .apply {
@@ -96,7 +97,7 @@ class GatewayTest {
                 })
             }
             .sslSocketFactory(trusted.sslSocketFactory(), trusted.trustManager).build(),
-            expectedGatewayId = routeId, observerOnly = routeId != null)
+            expectedGatewayId = routeId, routeRestore = routeRestore)
         val gateway = gatewayWith(auth)
         private val count = AtomicInteger()
         val challengeOverrides = LinkedBlockingQueue<MockResponse>()
@@ -1032,6 +1033,8 @@ class GatewayTest {
     private suspend fun Fixture.withOutput(
         capabilities: String?,
         client: Gateway = gateway,
+        observerOnly: Boolean = false,
+        onGuidance: (String) -> Unit = {},
         test: (Gateway.Session, JSONObject, WebSocket, LinkedBlockingQueue<Output>, LinkedBlockingQueue<Pair<String, String>>, LinkedBlockingQueue<String>, LinkedBlockingQueue<JSONObject>) -> Unit,
     ) {
         if (client === gateway) {
@@ -1050,15 +1053,18 @@ class GatewayTest {
         }))
         client.attach(Pane("host", "terminal", "test", "pane"), 80, 24, object : Gateway.Session.Callbacks {
             override fun output(bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) { outputs.add(Output(bytes, snapshot, consume)) }
-            override fun status(code: String, guidance: String) { statuses.add(code) }
+            override fun status(code: String, guidance: String) {
+                onGuidance(guidance)
+                statuses.add(code)
+            }
             override fun ended(code: String, guidance: String) { endings.add(code to guidance) }
-        }).use { session ->
+        }, takeOver = false, focus = true, ticket = null, observerOnly = observerOnly).use { session ->
             val socket = sockets.poll(2, SECONDS)!!
             test(session, frames.poll(2, SECONDS)!!, socket, outputs, endings, statuses, frames)
         }
     }
 
-    @Test fun switchedRouteChecksIdentityAndRejectsWriterSnapshot() = Fixture.run {
+    @Test fun verifiedInitialRouteAllowsInputButRestoringARouteRejectsWriterSnapshot() = Fixture.run {
         val id = "c".repeat(64)
         fun routeSession(value: String) = next("""{"role":"app_device","deviceId":"$TEST_DEVICE",
             "capabilities":["attach-focus","gateway-id","pty-binary"],"gatewayId":"$value","gatewayPath":"tailscale"}""")
@@ -1069,12 +1075,97 @@ class GatewayTest {
             assertFalse(client.retryAnotherRoute)
             routeSession(id)
             client.refreshCapabilities()
-            withOutput(null, client) { _, attach, socket, _, endings, _, _ ->
+            withOutput(null, client) { _, attach, socket, outputs, _, _, _ ->
+                assertEquals("attach", attach.getString("type"))
+                assertFalse(attach.has("observerOnly"))
+                assertFalse(attach.has("focus"))
+                assertTrue(socket.send(binaryFrame(1, 0)))
+                assertTrue(outputs.poll(2, SECONDS)!!.snapshot)
+            }
+        }
+        gatewayWith(auth, routeId = id, routeRestore = true).use { client ->
+            routeSession(id)
+            client.refreshCapabilities()
+            assertFalse(client.canSwitchSocket)
+            var message = ""
+            withOutput(null, client, observerOnly = true, onGuidance = { message = it }) { _, _, socket, _, _, statuses, _ ->
+                assertTrue(socket.send(binaryFrame(2, 0)))
+                assertEquals("WS_OBSERVER", statuses.poll(2, SECONDS))
+                assertTrue(message.contains("보기 전용"))
+                assertFalse(message.contains("다른 곳에서 사용 중"))
+            }
+            withOutput(null, client, observerOnly = true) { _, attach, socket, _, endings, _, _ ->
                 assertEquals("attach", attach.getString("type"))
                 assertTrue(attach.getBoolean("observerOnly"))
                 assertFalse(attach.getBoolean("focus"))
                 assertTrue(socket.send(binaryFrame(1, 0)))
                 assertNotNull(endings.poll(2, SECONDS))
+            }
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun onlyTheRestoredSelectionRemainsReadOnlyAcrossRetriesAndSplit() = Fixture.run {
+        val dispatcher = StandardTestDispatcher()
+        val frames = LinkedBlockingQueue<JSONObject>()
+        val peer = object : WebSocketListener() {
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                val frame = JSONObject(text)
+                if (frame.getString("type") in setOf("attach", "take-over")) frames.add(frame)
+            }
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
+        }
+        suspend fun open(refresh: Boolean = false, start: () -> Unit): JSONObject {
+            if (refresh) nextFocusSession(true)
+            server.enqueue(MockResponse().withWebSocketUpgrade(peer))
+            start()
+            return withTimeout(2_000) {
+                while (frames.isEmpty()) {
+                    dispatcher.scheduler.runCurrent()
+                    if (frames.isEmpty()) delay(10)
+                }
+                frames.remove()
+            }
+        }
+        gatewayWith(auth, routeRestore = true).use { client ->
+            nextFocusSession(true)
+            client.refreshCapabilities()
+            Dispatchers.setMain(dispatcher)
+            val primary = testTerminalConnection(mutableListOf())
+            val split = testTerminalConnection(mutableListOf())
+            try {
+                for (connection in listOf(primary, split)) {
+                    connection.resize(80, 24)
+                    connection.setRendererReady(true)
+                    connection.setForeground(true)
+                }
+                val restored = open {
+                    primary.select(client, Pane("local", "left", "left", "p1"), {}, null, observerOnly = true)
+                    primary.start()
+                }
+                assertTrue(restored.getBoolean("observerOnly"))
+                assertFalse(restored.getBoolean("focus"))
+                val other = open {
+                    split.select(client, Pane("local", "right", "right", "p2"), {}, null, focus = false)
+                    split.start()
+                }
+                assertFalse(other.has("observerOnly"))
+                assertFalse(other.getBoolean("focus"))
+                assertTrue(open(refresh = true) { primary.retry() }.getBoolean("observerOnly"))
+                val takeover = open(refresh = true) { primary.retry(takeOver = true) }
+                assertEquals("take-over", takeover.getString("type"))
+                assertFalse(takeover.has("observerOnly"))
+                val selected = open {
+                    primary.select(client, Pane("local", "next", "next", "p3"), {}, null)
+                    primary.start()
+                }
+                assertFalse(selected.has("observerOnly"))
+                assertFalse(selected.has("focus"))
+            } finally {
+                primary.destroy()
+                split.destroy()
+                dispatcher.scheduler.runCurrent()
+                Dispatchers.resetMain()
             }
         }
     }

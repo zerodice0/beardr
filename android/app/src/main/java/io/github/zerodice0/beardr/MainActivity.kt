@@ -662,7 +662,7 @@ class MainActivity : ComponentActivity() {
         previousHost: HostIdentity? = null, notification: LastPane? = null, selection: HostSelection? = null) {
         val attempts = if (input == null && previousHost == null) routes().attempts(host) else listOf(host)
         attemptConnection(attempts.first(), input, restore, previousHost, notification, selection,
-            alternative = attempts.getOrNull(1), switched = attempts.first() != host)
+            alternative = attempts.getOrNull(1), requireGatewayId = attempts.first() != host)
     }
 
     private fun routes() = GatewayRoutes(savedHosts, store::gatewayId)
@@ -673,16 +673,16 @@ class MainActivity : ComponentActivity() {
         val pane = selected ?: return false
         val alternative = routes().attempts(host).firstOrNull { it != host } ?: return false
         val restore = LastPane(CredentialCipher.id(host), pane.host, pane.id, exact = true)
-        attemptConnection(alternative, null, restore, null, null, null, alternative = null, switched = true)
+        attemptConnection(alternative, null, restore, null, null, null, alternative = null, requireGatewayId = true, routeRestore = true)
         return true
     }
 
     private fun attemptConnection(host: HostIdentity, input: PairingInput?, restore: LastPane?,
         previousHost: HostIdentity?, notification: LastPane?, selection: HostSelection?,
-        alternative: HostIdentity?, switched: Boolean) {
+        alternative: HostIdentity?, requireGatewayId: Boolean, routeRestore: Boolean = false) {
         if (removingHost || !requireLanSupport(host)) return
         val expected = if (input == null) store.gatewayId(host) else null
-        if (switched && expected == null) return
+        if (requireGatewayId && expected == null) return
         val startedAt = SystemClock.elapsedRealtime()
         val autoOpen = restore != null || notification != null
         endSetup()
@@ -693,7 +693,7 @@ class MainActivity : ComponentActivity() {
         steps.clear(); running = true; ready = false
         val client = connection.replace {
             Gateway(host, SignedGatewayAuth(host, store, previousHost = previousHost),
-                expectedGatewayId = expected, observerOnly = switched)
+                expectedGatewayId = expected, routeRestore = routeRestore)
         }
         currentHost = host
         fun active() = ticket == epoch && !isDestroyed && gateway === client
@@ -714,7 +714,7 @@ class MainActivity : ComponentActivity() {
             runOnUiThread {
                 if (!active()) return@runOnUiThread
                 if (result.isFailure && alternative != null && client.retryAnotherRoute) {
-                    attemptConnection(alternative, null, restore, null, notification, selection, null, switched = true)
+                    attemptConnection(alternative, null, restore, null, notification, selection, null, requireGatewayId = true)
                     return@runOnUiThread
                 }
                 running = false; ready = result.isSuccess
@@ -734,7 +734,7 @@ class MainActivity : ComponentActivity() {
                         fun local(target: LastPane?) = target?.takeIf { it.gateway(routes().group(host)) != null }
                             ?.copy(gatewayId = CredentialCipher.id(host))
                         val remembered = local(restore) ?: store.rememberedPane(host)
-                        enterWorkbench(remembered, local(notification), startedAt, restoring = true)
+                        enterWorkbench(remembered, local(notification), startedAt, restoring = true, routeRestore = routeRestore)
                     }
                     ready && selection?.openOnSuccess == true ->
                         enterWorkbench(store.rememberedPane(host), null, startedAt, restoring = false, showPanel = false)
@@ -753,7 +753,7 @@ class MainActivity : ComponentActivity() {
         restoring = false, showPanel = hostSelection?.fromSettings != true)
 
     private fun enterWorkbench(remembered: LastPane?, notification: LastPane?, startedAt: Long,
-        restoring: Boolean, showPanel: Boolean = !restoring) {
+        restoring: Boolean, showPanel: Boolean = !restoring, routeRestore: Boolean = false) {
         if (route != Route.DIAGNOSIS) return
         val client = gateway ?: return
         val host = currentHost ?: return
@@ -765,7 +765,8 @@ class MainActivity : ComponentActivity() {
         if (first == null) {
             navigate(Route.TERMINAL)
             drawer = true
-        } else showTerminal(first, restoring = restoring && restored != null, openPanel = showPanel || restored == null)
+        } else showTerminal(first, restoring = restoring && restored != null, openPanel = showPanel || restored == null,
+            observerOnly = routeRestore)
         if (route != Route.TERMINAL) return
 
         paneRefresh = PaneRefresh(work, catalog, client) { next, freshPanes ->
@@ -775,7 +776,7 @@ class MainActivity : ComponentActivity() {
             if (started) {
                 applyPendingPush()
                 deferredRestore?.take(if (freshPanes) next.panes else emptyList(), SystemClock.elapsedRealtime())
-                    ?.let { showTerminal(it, updatePanels = false, focus = false) }
+                    ?.let { showTerminal(it, updatePanels = false, focus = false, observerOnly = routeRestore) }
             }
         }.also { if (started) it.start(refreshNow = panePush.pending != null) }
         prefetchPaneChoice()
@@ -962,7 +963,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun showTerminal(pane: Pane, restoring: Boolean = false, openPanel: Boolean = false,
-        updatePanels: Boolean = true, focus: Boolean = true, explicitChoice: Boolean = false) {
+        updatePanels: Boolean = true, focus: Boolean = true, explicitChoice: Boolean = false,
+        observerOnly: Boolean = false) {
         val client = gateway ?: return
         val host = currentHost ?: return
         if (!pane.selectable) return
@@ -986,7 +988,7 @@ class MainActivity : ComponentActivity() {
             if (switching) {
                 selected = pane
                 terminal.open(client, pane, viewed = { if (selected?.identity == pane.identity) store.remember(host, pane.host, pane.id) },
-                    initialFailure = if (restoring) ::failure else null, focus = focus, ticket = ticket)
+                    initialFailure = if (restoring) ::failure else null, focus = focus, ticket = ticket, observerOnly = observerOnly)
             } else {
                 if (focus) terminal.focusPane()
                 if (updatePanels) syncViewing(revisit = true)

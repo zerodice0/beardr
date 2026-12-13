@@ -599,7 +599,6 @@ private fun ChipStrip(peers: List<Pane>, current: Pane, choose: (Pane) -> Unit, 
 private fun ConnectionBand(status: TerminalStatus, retry: () -> Unit, takeOver: () -> Unit) {
     if (status.code == "ws_ready") return
     val message = when (status.code) {
-        "ws_observer" -> "보기 중 · 입력권 대기"
         "attach_busy" -> "다른 클라이언트가 이 pane에 연결되어 있습니다."
         "ws_closed" -> "연결 종료"
         else -> status.guidance
