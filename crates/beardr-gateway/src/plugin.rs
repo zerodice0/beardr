@@ -817,6 +817,34 @@ async fn read_serve_config(local: &LocalApi) -> Result<(HeaderMap, Value)> {
     Ok((headers, previous))
 }
 
+// A subpath on the same origin could serve a different application, read the
+// one-use fragment, or receive cookies. Require a dedicated root handler on
+// each HTTPS port, from one consistent snapshot of Serve's configuration.
+pub(crate) async fn page_origins(
+    local: &LocalApi,
+    state: &Path,
+    terminal: &str,
+    page: &str,
+) -> bool {
+    let Ok((_, config)) = read_serve_config(local).await else {
+        return false;
+    };
+    [(terminal, "http.sock"), (page, "pages.sock")]
+        .into_iter()
+        .all(|(authority, socket)| {
+            let Ok(parsed) = authority.parse::<axum::http::uri::Authority>() else {
+                return false;
+            };
+            let port = parsed.port_u16().unwrap_or(443);
+            let key = format!("{}:{port}", parsed.host());
+            let Ok(target) = backend_target(&state.join(socket)) else {
+                return false;
+            };
+            has_serve_listener(&config, &key, port, &target, true).unwrap_or(false)
+                && config["Web"][&key]["Handlers"] == json!({"/":{"Proxy":target}})
+        })
+}
+
 pub async fn app_origin(local: &LocalApi, backend: &Path, authority: &str) -> bool {
     let Ok(parsed) = authority.parse::<axum::http::uri::Authority>() else {
         return false;

@@ -34,8 +34,32 @@ fn fake_local_with_status(
     path: &Path,
     status: impl Fn() -> Json<Value> + Clone + Send + Sync + 'static,
 ) -> JoinHandle<()> {
+    fake_local_routes(path, status, false)
+}
+
+fn fake_page_routes(path: &Path) -> JoinHandle<()> {
+    fake_local_routes(
+        path,
+        || {
+            Json(
+                json!({"BackendState":"Running","Self":{"ID":"self","UserID":1,"DNSName":"pc.tail.ts.net.","TailscaleIPs":["100.64.0.6"]}}),
+            )
+        },
+        true,
+    )
+}
+
+fn fake_local_routes(
+    path: &Path,
+    status: impl Fn() -> Json<Value> + Clone + Send + Sync + 'static,
+    pages: bool,
+) -> JoinHandle<()> {
     let listener = UnixListener::bind(path).unwrap();
-    let serve = json!({"TCP":{"443":{"HTTPS":true}},"Web":{"pc.tail.ts.net:443":{"Handlers":{"/":{"Proxy":format!("unix:{}", path.with_file_name("http.sock").display())}}}}});
+    let mut serve = json!({"TCP":{"443":{"HTTPS":true}},"Web":{"pc.tail.ts.net:443":{"Handlers":{"/":{"Proxy":format!("unix:{}", path.with_file_name("http.sock").display())}}}}});
+    if pages {
+        serve["TCP"]["8443"] = json!({"HTTPS":true});
+        serve["Web"]["pc.tail.ts.net:8443"] = json!({"Handlers":{"/":{"Proxy":format!("unix:{}",path.with_file_name("pages.sock").display())}}});
+    }
     let routes = Router::new()
         .route("/localapi/v0/serve-config", get(move || async { Json(serve) }))
         .route("/localapi/v0/status", get(move || { let status = status.clone(); async move { status() } }))
@@ -78,6 +102,7 @@ pub(crate) fn app_with_herdr_config(
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     let (stop, rx) = watch::channel(false);
     Arc::new(App {
+        pages: Default::default(),
         app_auth: Mutex::new(crate::app_auth::Apps::load(dir)),
         app_admission: Default::default(),
         lan_app_admission: Default::default(),
@@ -7473,6 +7498,30 @@ mod signed_app {
     }
 
     #[tokio::test]
+    async fn local_pages_signed_device_uses_its_own_tailscale_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = default_app(dir.path(), dir.path().join("herdr.sock"));
+        Arc::get_mut(&mut app).unwrap().pages =
+            pages::Pages::load(Some("5173:8443".into())).unwrap();
+        let local = fake_page_routes(&app.local.0);
+        let router = tailscale_test_router(app.clone());
+        let (client, _) = pair_by_code(&app, &router, 20).await;
+        let payload = br#"{"hostId":"local","port":5173}"#;
+        let request = client.request(
+            "POST",
+            "/api/local-page",
+            payload,
+            &nonce(&router, &client, 23).await,
+            "http",
+        );
+        let grant = json(router.oneshot(request).await.unwrap(), StatusCode::OK).await;
+        assert_eq!(grant["port"], 8443);
+        assert_eq!(grant["ticket"].as_str().unwrap().len(), 64);
+        local.abort();
+        let _ = local.await;
+    }
+
+    #[tokio::test]
     async fn web_admin_can_list_and_revoke_an_app_device() {
         let dir = tempfile::tempdir().unwrap();
         let app = app(dir.path(), dir.path().join("herdr.sock"));
@@ -8044,4 +8093,166 @@ mod signed_app {
         serve.abort();
         local.abort();
     }
+}
+
+#[test]
+fn local_pages_reject_ambiguous_or_empty_mappings() {
+    assert!(!pages::Pages::load(None).unwrap().enabled());
+    for bad in [
+        "",
+        "0:8443",
+        "80:0",
+        "3000:3000",
+        "3000:8443,3001:8443",
+        "3000:8443,8443:9443",
+        "3000:8443,3000:9443",
+    ] {
+        assert!(pages::Pages::load(Some(bad.into())).is_err());
+    }
+}
+
+#[tokio::test]
+async fn local_pages_require_a_one_use_ticket_and_never_forward_credentials() {
+    const PAGE: &str = "pc.tail.ts.net:8443";
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app(dir.path(), dir.path().join("no-herdr.sock"));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let dev = Router::new()
+        .route(
+            "/page",
+            get(|uri: Uri, headers: HeaderMap| async move {
+                assert_eq!(uri.query(), Some("test=1"));
+                assert!(headers
+                    .keys()
+                    .all(|name| matches!(name.as_str(), "host" | "accept")));
+                (
+                    [
+                        ("set-cookie", "__Host-beardr_device=evil"),
+                        ("access-control-allow-origin", "*"),
+                    ],
+                    "content",
+                )
+            }),
+        )
+        .route(
+            "/redirect",
+            get(|| async { (StatusCode::FOUND, [("location", "http://localhost:9999/")]) }),
+        );
+    let dev = tokio::spawn(axum::serve(listener, dev).into_future());
+    Arc::get_mut(&mut app).unwrap().pages =
+        pages::Pages::load(Some(format!("{port}:8443,443:9443").into())).unwrap();
+    let local = fake_page_routes(&app.local.0);
+    let gateway = tailscale_test_router(app.clone());
+    let pages = pages::router(app.clone());
+    let issue = |ip, host, port, origin| {
+        gateway.clone().oneshot(
+            req("POST", "/api/local-page", ip)
+                .header("content-type", "application/json")
+                .header("origin", origin)
+                .body(Body::from(json!({"hostId":host,"port":port}).to_string()))
+                .unwrap(),
+        )
+    };
+    for (ip, host, p, origin) in [
+        (GUEST, "local", port, ORIGIN),
+        (OWNER, "remote", port, ORIGIN),
+        (OWNER, "local", 443, ORIGIN),
+        (OWNER, "local", 80, ORIGIN),
+        (OWNER, "local", port, "https://pc.tail.ts.net:8443"),
+    ] {
+        assert!(issue(ip, host, p, origin)
+            .await
+            .unwrap()
+            .status()
+            .is_client_error());
+    }
+    let response = issue(OWNER, "local", port, ORIGIN).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let grant: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(grant["port"], 8443);
+    let ticket = grant["ticket"].as_str().unwrap();
+    let page = |method, path, ip| {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", PAGE)
+            .header("x-forwarded-host", PAGE)
+            .header("x-forwarded-for", ip)
+            .header("x-forwarded-proto", "https")
+    };
+    let redeem = |ip| {
+        pages.clone().oneshot(
+            page("POST", "/.beardr/open", ip)
+                .header("sec-fetch-site", "same-origin")
+                .header("origin", format!("https://{PAGE}"))
+                .body(Body::from(ticket.to_string()))
+                .unwrap(),
+        )
+    };
+    assert_eq!(redeem(GUEST).await.unwrap().status(), StatusCode::FORBIDDEN);
+    let response = redeem(OWNER).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(redeem(OWNER).await.unwrap().status(), StatusCode::FORBIDDEN);
+    let cookie = response.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let read = |path, site, ip, cookie| {
+        pages.clone().oneshot(
+            page("GET", path, ip)
+                .header("sec-fetch-site", site)
+                .header("cookie", format!("__Host-beardr_device=secret; {cookie}"))
+                .header("tailscale-user-login", "private")
+                .header("beardr-token", "none")
+                .body(body())
+                .unwrap(),
+        )
+    };
+    for (site, ip, token) in [
+        ("same-site", OWNER, cookie),
+        ("same-origin", GUEST, cookie),
+        ("same-origin", OWNER, "none"),
+    ] {
+        assert_eq!(
+            read("/page?test=1", site, ip, token)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let response = read("/page?test=1", "same-origin", OWNER, cookie)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!response.headers().contains_key("set-cookie"));
+    assert!(!response
+        .headers()
+        .contains_key("access-control-allow-origin"));
+    assert_eq!(
+        to_bytes(response.into_body(), 100).await.unwrap(),
+        "content"
+    );
+    assert_eq!(
+        read("/redirect", "same-origin", OWNER, cookie)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_GATEWAY
+    );
+    app.owner_auth.publish(false);
+    assert_eq!(
+        read("/page?test=1", "same-origin", OWNER, cookie)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    local.abort();
+    dev.abort();
+    let _ = tokio::join!(local, dev);
 }

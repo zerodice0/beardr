@@ -26,11 +26,22 @@
 | `BEARDR_TAILSCALED_UID` | `0`. 요청을 보낼 수 있는 Unix 소켓 피어의 UID. root 또는 게이트웨이 실행 계정이 아닌 데몬은 기본 소켓 권한으로 접속할 수 없다. 동일 UID 구성은 동일 사용자 프로세스를 신뢰한다. |
 | `BEARDR_HERDR_SOCKET` | 현재 herdr 플러그인이 넘긴 `HERDR_SOCKET_PATH`. 둘 중 하나는 대상 서버 소켓의 절대 경로를 제공해야 한다. `/tmp/herdr.sock`으로 대체하지 않는다. 심볼릭 링크를 거부하고 실제 Unix 소켓의 소유자와 RPC 연결 상대의 UID가 현재 계정인지 확인한다. |
 | `BEARDR_HERDR_BIN` | `HERDR_BIN_PATH`, 없으면 `herdr`. `terminal attach`에 쓸 실행 파일이다. |
+| `BEARDR_LOCAL_PAGES` | 기본값은 미설정(꺼짐)이다. 게이트웨이 PC에서 허용하는 HTTP 포트와 별도로 준비한 Tailscale Serve HTTPS 포트를 `5173:8443,3000:10000`처럼 짝지어 적는다. |
 | `BEARDR_ALLOWED_MACHINES` | 기본값은 빈 목록이다. 쉼표로 구분한 herdr 저장 머신의 프로필 ID만 웹에 공유한다. 아래 설정 절차를 참고한다. |
 | `BEARDR_HOST_LABEL` | 시스템 호스트 이름의 첫 `.` 앞부분. 호스트 이름을 읽지 못하면 `localhost`. pane 목록과 상단 바에 표시할 이 PC의 이름이다. 저장 머신은 herdr 머신 라벨을 쓴다. |
 | `BEARDR_STATE_DIR` | 설정하면 소켓과 기기 목록을 지정한 절대 경로에 모두 둔다. 디렉터리와 부모 경로는 아래의 소유권·권한 조건을 충족해야 한다. |
 | `BEARDR_DIST_DIR` | 설치한 실행 파일과 같은 묶음의 `frontend/dist`. 저장소에서 Cargo로 직접 빌드한 실행 파일은 플러그인 루트의 `frontend/dist`를 쓴다. |
 | `PI_CODING_AGENT_DIR` | `$HOME/.pi/agent`. |
+
+### 게이트웨이 PC에서 실행한 개발 페이지 열기
+
+1. Tailscale Serve가 Unix 소켓 `http.sock`으로 터미널을 제공하는지 확인한다. 예를 들어 터미널이 443을 사용하고 개발 서버가 `http://localhost:5173`에서 실행 중이면 `env`에 `BEARDR_LOCAL_PAGES=5173:8443`을 넣고 게이트웨이를 다시 시작한다. 개발 서버마다 사용하지 않는 HTTPS 포트를 하나씩 할당한다. 관리 도구나 GET 요청만으로 설정이 바뀌는 서비스는 허용하지 않는다.
+2. `tailscale serve status`에서 해당 포트가 비어 있는지 먼저 확인한다. 터미널용 `http.sock`과 같은 디렉터리의 `pages.sock`으로 별도 HTTPS 주소를 연결한다. 예: `tailscale serve --bg --https=8443 unix:/절대/상태/경로/pages.sock`. 두 주소 모두 `/` 핸들러 하나만 쓰고 Funnel은 켜지 않는다. 동일한 호스트 이름에서는 포트가 달라도 브라우저가 쿠키를 함께 보내므로 다른 서비스나 개발 서버를 이 주소에 직접 연결하지 않는다.
+3. 웹이나 Android에서 이 PC의 터미널에 표시된 `http://localhost:5173/…` 링크를 누르면 브라우저에서 별도 주소가 열린다. `127.0.0.1`과 `[::1]`도 지원한다. 다른 머신의 pane, LAN, 사용자 도메인, Serve CLI의 TCP 경로는 지원하지 않는다. 사용을 중단하려면 해당 Serve 매핑만 해제하고 환경 설정에서 항목을 지운 뒤 게이트웨이를 다시 시작한다.
+
+인증된 클라이언트가 `POST /api/local-page`에 `{"hostId":"local","port":5173}`을 보내면 게이트웨이가 두 Serve 설정과 허용 목록을 확인한 뒤 `port`와 30초짜리 일회용 `ticket`을 반환한다. 웹은 동일 출처, 앱은 JSON 본문 서명을 확인한다. 브라우저가 `/.beardr/open`에서 URL 프래그먼트를 지우고 티켓을 교환하면 같은 Tailscale 노드와 IP, 해당 HTTPS 주소에서만 쓸 수 있는 15분짜리 HttpOnly 쿠키를 받는다. 기존 권한을 취소하거나 게이트웨이를 재시작하면 이 쿠키로 접근할 수 없다.
+
+개발 서버로는 루프백 HTTP GET·HEAD 요청의 경로와 쿼리만 보낸다. 터미널이나 페이지의 쿠키, 인증 정보, 전달 헤더는 보내지 않는다. 응답은 상태, Content-Type과 최대 16 MiB의 본문만 전달한다. 리디렉션, WebSocket, 서비스 워커, 다른 출처의 리소스는 지원하지 않으므로 일부 앱은 실시간 갱신이나 로그인이 작동하지 않을 수 있다.
 
 ### Tailscale Serve CLI와 루프백 TCP
 

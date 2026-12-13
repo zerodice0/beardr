@@ -50,11 +50,13 @@ mod command;
 mod graphics_ws;
 mod preview;
 pub(crate) use preview::slots as preview_slots;
+pub(crate) mod pages;
 mod search;
 mod static_encoding;
 use app_dispatch::GatewayAccess;
 
 pub struct App {
+    pub(crate) pages: pages::Pages,
     pub app_auth: Mutex<Apps>,
     pub app_admission: IdentityLimit,
     pub lan_app_admission: LanAppAdmission,
@@ -641,6 +643,7 @@ fn forbidden() -> Response {
 pub fn router(app: Shared) -> Router {
     Router::new()
         .route("/api/session", get(session))
+        .route("/api/local-page", post(pages::issue))
         .route("/api/build", get(build))
         .route("/api/devices/pair", post(pair))
         .route("/api/devices", get(devices))

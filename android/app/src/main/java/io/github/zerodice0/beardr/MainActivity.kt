@@ -473,6 +473,28 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openTerminalUrl(url: String) {
+        val local = TerminalLinks.localPage(url)
+        if (local == null) { launchBrowser(url); return }
+        val client = gateway ?: return
+        val pane = selected
+        if (pane?.host != "local" || local.isHttps || local.username.isNotEmpty() || local.password.isNotEmpty()) {
+            setStatus("unsupported_local_page", "게이트웨이 PC의 HTTP 링크만 Tailscale 경로에서 열 수 있습니다.")
+            return
+        }
+        work.launch {
+            fun current() = resumed && route == Route.TERMINAL && gateway === client && selected == pane
+            try {
+                val target = client.localPage(local)
+                if (current()) launchBrowser(target)
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                if (current()) setStatus("local_page_unavailable", "호스트에서 허용한 포트와 Tailscale Serve 설정을 확인하세요.")
+            }
+        }
+    }
+
+    private fun launchBrowser(url: String) {
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE)
         try { startActivity(intent) }
         catch (_: ActivityNotFoundException) { /* No installed app handles web URLs. */ }

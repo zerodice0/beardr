@@ -54,6 +54,7 @@ struct Config {
     devices: PathBuf,
     serve: plugin::ServeAddressConfig,
     daemon_uid: u32,
+    local_pages: Option<std::ffi::OsString>,
     dist: PathBuf,
     executable: Option<PathBuf>,
     pi_dir: PathBuf,
@@ -178,6 +179,7 @@ impl Config {
             devices,
             serve,
             daemon_uid,
+            local_pages: get("BEARDR_LOCAL_PAGES"),
             dist,
             executable,
             pi_dir,
@@ -372,7 +374,7 @@ fn bind(path: PathBuf) -> Result<(UnixListener, BoundPath)> {
     Ok((listener, bound))
 }
 
-async fn check_bindings(bindings: [&BoundPath; 2]) -> Result<()> {
+async fn check_bindings(bindings: &[&BoundPath]) -> Result<()> {
     loop {
         for binding in bindings {
             ensure!(
@@ -563,6 +565,11 @@ async fn run(config: Config) -> Result<()> {
     let auth = Auth::load(config.devices)?;
     let (backend, backend_path) = bind(backend_path)?;
     let (ctl, control_path) = bind(control_path)?;
+    let pages = web::pages::Pages::load(config.local_pages)?;
+    let pages_socket = pages
+        .enabled()
+        .then(|| bind(config.state.join("pages.sock")))
+        .transpose()?;
     let listener = TrustedListener {
         listener: backend,
         uid: config.daemon_uid,
@@ -586,6 +593,7 @@ async fn run(config: Config) -> Result<()> {
         tokio::spawn(async move { machines.run(sharing, stop).await })
     };
     let app = Arc::new(App {
+        pages,
         app_auth: Mutex::new(app_auth::Apps::load(&config.state)),
         app_admission: Default::default(),
         lan_app_admission: Default::default(),
@@ -640,6 +648,25 @@ async fn run(config: Config) -> Result<()> {
     let router = web::router(app.clone()).into_make_service_with_connect_info::<web::Ingress>();
     let server = tokio::spawn(async move { axum::serve(listener, router).await });
     let mut server = server;
+    let mut bindings = vec![&backend_path, &control_path];
+    let (pages_listener, pages_path) = pages_socket.unzip();
+    if let Some(path) = &pages_path {
+        bindings.push(path);
+    }
+    let serve_pages = async {
+        if let Some(listener) = pages_listener {
+            axum::serve(
+                TrustedListener {
+                    listener,
+                    uid: config.daemon_uid,
+                },
+                web::pages::router(app.clone()),
+            )
+            .await
+        } else {
+            std::future::pending().await
+        }
+    };
     let monitor_app_clock = async {
         let mut observations = tokio::time::interval(app_auth::Apps::CLOCK_OBSERVE_INTERVAL);
         observations.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -657,7 +684,8 @@ async fn run(config: Config) -> Result<()> {
         _ = sigterm.recv() => Ok(()),
         _ = tokio::signal::ctrl_c() => Ok(()),
         _ = shutdown.changed() => Ok(()),
-        result = check_bindings([&backend_path, &control_path]) => result,
+        result = check_bindings(&bindings) => result,
+        result = serve_pages => result.context("serve localhost pages"),
     };
     request_stop.send_replace(true);
     lan::shutdown(&app).await;

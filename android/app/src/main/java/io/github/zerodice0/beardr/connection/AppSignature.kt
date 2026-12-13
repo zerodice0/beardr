@@ -12,6 +12,7 @@ internal object AppSignature {
     const val DEVICE = "/api/app/v1/device"
     const val PUSH = "/api/app/v1/push-registration"
     const val IMAGE = "/api/pane/image"
+    const val LOCAL_PAGE = "/api/local-page"
     const val HERDR_COMMAND = "/api/herdr/command"
     const val CATALOG = "/api/catalog"
     const val HERDR_KEYS = "/api/herdr/keys"
@@ -72,7 +73,8 @@ internal object AppSignature {
             "PUT" to PUSH -> "http" to JSON
             "GET" to PUSH, "DELETE" to PUSH -> "http" to null
             "POST" to IMAGE -> "http" to OCTETS
-            "POST" to HERDR_COMMAND, "POST" to CLOSE, "POST" to CLOSE_PREVIEW, "POST" to SEARCH -> "http" to JSON
+            "POST" to LOCAL_PAGE, "POST" to HERDR_COMMAND, "POST" to CLOSE, "POST" to CLOSE_PREVIEW, "POST" to SEARCH ->
+                "http" to JSON
             "GET" to "/api/ws", "GET" to "/api/graphics" -> "ws" to null
             "GET" to "/api/session", "GET" to "/api/build", "GET" to "/api/panes", "GET" to "/api/hosts",
             "GET" to CATALOG, "GET" to HERDR_KEYS, "GET" to PANE_PREVIEW, "GET" to "/api/keybindings", "DELETE" to DEVICE -> "http" to null

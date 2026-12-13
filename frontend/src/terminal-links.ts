@@ -281,7 +281,44 @@ export function terminalLinkHit(terminal: Terminal, canvas: HTMLCanvasElement) {
   };
 }
 
-export function openTerminalLink(link: string) {
-  const url = httpUrl(link);
-  if (url) window.open(url, '_blank', 'noopener,noreferrer');
+export function localPageAddress(origin: string, url: URL, port: number, ticket: string) {
+  const target = new URL(origin);
+  if (target.protocol !== 'https:' || !target.hostname.endsWith('.ts.net') ||
+    !Number.isInteger(port) || port < 1 || port > 65535 || !/^[0-9a-f]{64}$/.test(ticket)) return;
+  target.port = String(port);
+  if (target.origin === origin) return;
+  return `${target.origin}/.beardr/open#${ticket}${url.href.slice(url.origin.length)}`;
+}
+
+export function openTerminalLink(link: string, hostId: string, report: (message: string) => void) {
+  const url = parseHttpUrl(link);
+  if (!url) return;
+  if (!['localhost', 'localhost.', '127.0.0.1', '[::1]'].includes(url.hostname)) {
+    window.open(url.href, '_blank', 'noopener,noreferrer');
+    return;
+  }
+  if (hostId !== 'local' || !location.hostname.endsWith('.ts.net') || location.protocol !== 'https:' ||
+    url.protocol !== 'http:' || url.username || url.password) {
+    report('게이트웨이 PC의 HTTP 링크만 Tailscale 경로에서 열 수 있습니다.');
+    return;
+  }
+  // Reserve the new tab during the click, before awaiting the one-use ticket.
+  const tab = window.open('about:blank', '_blank');
+  if (!tab) { report('페이지를 열려면 브라우저에서 팝업을 허용하세요.'); return; }
+  tab.opener = null;
+  tab.document.title = '로컬 페이지';
+  tab.document.body.textContent = '호스트의 페이지를 여는 중입니다.';
+  void fetch('/api/local-page', {
+    method: 'POST', cache: 'no-store', credentials: 'same-origin', redirect: 'error',
+    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ hostId, port: Number(url.port || 80) }),
+  }).then(async response => {
+    if (!response.ok) throw Error();
+    const { port, ticket } = await response.json();
+    const address = localPageAddress(location.origin, url, port, ticket);
+    if (!address) throw Error();
+    if (!tab.closed) tab.location.replace(address);
+  }).catch(() => {
+    tab.close();
+    report('페이지를 열 수 없습니다. 호스트에서 허용한 포트와 Tailscale Serve 설정을 확인하세요.');
+  });
 }

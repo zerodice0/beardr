@@ -29,7 +29,7 @@ pub enum Route {
     Read,
     Socket,
     Image,
-    /// Signed JSON body that acts on a pane or tab (close, herdr commands).
+    /// Signed JSON body for a gateway action.
     Action,
 }
 
@@ -56,7 +56,8 @@ impl Route {
             ),
             (
                 "POST",
-                "/api/close" | "/api/close/preview" | "/api/herdr/command" | "/api/pane/search",
+                "/api/close" | "/api/close/preview" | "/api/herdr/command" | "/api/pane/search"
+                | "/api/local-page",
             ) => (Self::Action, &[], &[]),
             ("POST", "/api/pane/image") => (
                 Self::Image,

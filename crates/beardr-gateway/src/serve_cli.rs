@@ -449,6 +449,12 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    pub(crate) fn listens_on(&self, port: u16) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|r| r.setup.backend == port)
+    }
+
     pub fn restore(&mut self, app: &std::sync::Arc<App>) {
         if cfg!(target_os = "macos") {
             self.restore_with(app, Cli::select);

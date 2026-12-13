@@ -28,6 +28,7 @@ import okhttp3.Authenticator
 import okhttp3.CookieJar
 import okhttp3.EventListener
 import okhttp3.Handshake
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -418,6 +419,24 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                 throw failure
             }
             JSONObject(body(response, 16 * 1024)).optString("text", "")
+        }
+    }
+
+    internal suspend fun localPage(link: HttpUrl): String = withContext(Dispatchers.IO) {
+        require(base.isHttps && base.host.endsWith(".ts.net") && host.fingerprint == null)
+        require(!link.isHttps && link.username.isEmpty() && link.password.isEmpty())
+        val bytes = JSONObject().put("hostId", "local").put("port", link.port).toString().encodeUtf8()
+        val request = builder(AppSignature.LOCAL_PAGE).post(SignedRequestBody(bytes, AppSignature.JSON))
+            .tag(AppPayload::class.java, AppPayload(bytes, AppSignature.JSON)).authenticated()
+        send(http, request).use { response ->
+            require(response.code == 200)
+            val result = JSONObject(body(response, 4096))
+            val ticket = result.getString("ticket")
+            val port = result.getInt("port")
+            require(AppSignature.hex(ticket, 64) && port != base.port && port in 1..65535)
+            val target = base.newBuilder().port(port).encodedPath("/.beardr/open").build()
+            val path = link.toString().substringAfter("://").substringAfter('/')
+            "$target#$ticket/$path"
         }
     }
 

@@ -614,6 +614,12 @@ impl Runtime {
         self.0 = None;
     }
 
+    pub(crate) fn listens_on(&self, port: u16) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|r| r.setup.upstream == Upstream::Tcp { port })
+    }
+
     fn active(&self) -> Option<&Setup> {
         self.0
             .as_ref()

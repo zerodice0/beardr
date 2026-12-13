@@ -42,7 +42,7 @@ pub(super) async fn dispatch(State(app): State<Shared>, mut req: Request, next: 
         "/api/session" | "/api/panes" | "/api/hosts" | "/api/catalog" | "/api/keybindings"
         | "/api/herdr/keys" | "/api/pane/preview" => (true, false),
         "/api/ws" | "/api/graphics" | "/api/pane/image" | "/api/pane/search" | "/api/close"
-        | "/api/close/preview" | "/api/herdr/command" => (true, true),
+        | "/api/close/preview" | "/api/herdr/command" | "/api/local-page" => (true, true),
         _ => (false, false),
     };
     // Session also checks an explicitly marked web cookie when the owner
@@ -58,7 +58,7 @@ pub(super) async fn dispatch(State(app): State<Shared>, mut req: Request, next: 
             Ok(result) => result,
             Err(err) => return err.response(),
         };
-        if req.uri().path() == "/api/session" {
+        if matches!(req.uri().path(), "/api/session" | "/api/local-page") {
             if let Some(node) = node {
                 req.extensions_mut().insert(node);
             }
@@ -134,6 +134,7 @@ async fn signed(app: &App, req: Request, next: Next) -> Result<Response, Failure
     let ingress = parts
         .extensions
         .get::<RequestIngress>()
+        .cloned()
         .ok_or(Failure::Unauthorized)?;
     let origin = format!("https://{}", ingress.authority);
     if signed.origin != origin {
@@ -164,6 +165,7 @@ async fn signed(app: &App, req: Request, next: Next) -> Result<Response, Failure
                         IdentityError::Busy => Failure::IdentityLimited,
                         _ => Failure::Unauthorized,
                     })?;
+            parts.extensions.insert(node.clone());
             Binding::Tailscale {
                 origin: origin.clone(),
                 node,

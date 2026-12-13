@@ -1014,7 +1014,7 @@ export async function start(transport: Transport, options: {
           event.preventDefault();
           const link = pendingLink;
           closeLinkDialog();
-          if (link && event.submitter instanceof HTMLButtonElement && event.submitter.value === 'open') openTerminalLink(link);
+          if (link && event.submitter instanceof HTMLButtonElement && event.submitter.value === 'open') openTerminalLink(link, current.pane.host.id, showNotice);
         }, linkListeners);
         terminalLinkCopy.addEventListener('click', async () => {
           const link = pendingLink;
@@ -1045,7 +1045,7 @@ export async function start(transport: Transport, options: {
         }, { once: true });
         const openLink = (hit: LinkHit) => {
           if (terminalLinkDialog.open) return;
-          if (!hit.confirmHost) { openTerminalLink(hit.link); return; }
+          if (!hit.confirmHost) { openTerminalLink(hit.link, current.pane.host.id, showNotice); return; }
           pendingLink = hit.link;
           byId('terminal-link-host').textContent = hit.confirmHost;
           terminalLinkUrl.textContent = hit.link;

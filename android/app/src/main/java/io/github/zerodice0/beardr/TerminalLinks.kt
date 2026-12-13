@@ -172,6 +172,10 @@ internal object TerminalLinks {
         return (3 downTo 0).joinToString(".") { ((packed shr (it * 8)) and 255).toString() }
     }
 
+    fun localPage(uri: String) = uri.toHttpUrlOrNull()?.takeIf {
+        it.host in setOf("localhost", "localhost.", "127.0.0.1", "::1")
+    }
+
     private fun http(uri: String): String? = uri.takeIf { it.length <= maxLinkBytes }?.toHttpUrlOrNull()?.toString()
 
     private fun decodeExplicit(bytes: ByteArray): TerminalLink? {

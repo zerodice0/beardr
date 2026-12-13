@@ -29,6 +29,7 @@ fn phone_fixture(root: &Path) -> Config {
             local: LocalApi(root.join("local.sock")),
             port: None,
         },
+        local_pages: None,
         daemon_uid: nix::unistd::geteuid().as_raw(),
         dist: root.into(),
         executable: None,

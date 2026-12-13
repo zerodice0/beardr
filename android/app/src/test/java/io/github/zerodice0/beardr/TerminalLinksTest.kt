@@ -11,6 +11,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TerminalLinksTest {
+    @Test fun localhostRequiresAnExactHostMatch() {
+        for (host in listOf("localhost", "127.0.0.1", "[::1]")) {
+            assertEquals(5173, TerminalLinks.localPage("http://$host:5173/path?q#title")?.port)
+        }
+        assertNull(TerminalLinks.localPage("http://localhost.example:5173"))
+        assertNull(TerminalLinks.localPage("http://localhost@pc.example/"))
+    }
+
     private fun row(text: String, width: Int = 48, wrapped: Boolean = false, flags: Int = 0): TerminalLinks.Row =
         TerminalLinks.Row(text.padEnd(width).map { TerminalLinks.Cell(it.toString(), flags = flags) }, wrapped)
 
