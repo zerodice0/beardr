@@ -430,6 +430,7 @@ async fn connect_and_send_herdr_socket(path: &Path, request: &[u8]) -> Result<Un
         match socket.connect(&socket2::SockAddr::unix(path).context("connect to herdr")?) {
             Ok(()) => break socket,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                drop(socket);
                 tokio::time::sleep(pause).await;
                 pause = (pause * 2).min(Duration::from_millis(20));
             }
@@ -1277,14 +1278,7 @@ mod tests {
             stream.get_mut().write_all(reply.as_bytes()).await.unwrap();
             line
         });
-        let herdr = Herdr {
-            socket,
-            binary: "herdr".into(),
-            label: "test".into(),
-            remote: None,
-            tab_focus: Arc::new(tokio::sync::Mutex::new(())),
-        };
-        (dir, herdr, server)
+        (dir, herdr_at(socket), server)
     }
 
     #[tokio::test]
@@ -1343,13 +1337,7 @@ mod tests {
     #[tokio::test]
     async fn rpc_fails_when_the_socket_is_missing() {
         let dir = tempfile::tempdir().unwrap();
-        let herdr = Herdr {
-            socket: dir.path().join("missing.sock"),
-            binary: "herdr".into(),
-            label: "test".into(),
-            remote: None,
-            tab_focus: Arc::new(tokio::sync::Mutex::new(())),
-        };
+        let herdr = herdr_at(dir.path().join("missing.sock"));
         assert!(herdr
             .rpc("pane.get", json!({"pane_id":"p1"}))
             .await
@@ -1372,9 +1360,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     mod full_listen_queue {
         use super::*;
-
-        /// Longest any step of these tests may wait for a socket event.
-        const STEP: Duration = Duration::from_secs(5);
 
         /// Binds a non-blocking listener whose listen queue is already full
         /// and returns the clients that fill it. Never loops unboundedly: if
@@ -1414,42 +1399,31 @@ mod tests {
             let (listener, queued) = full_backlog_socket(&socket);
             let listener = tokio::net::UnixListener::from_std(listener).unwrap();
             let herdr = herdr_at(socket);
-            let call =
-                tokio::spawn(async move { herdr.rpc("pane.get", json!({"pane_id":"p1"})).await });
-
-            // Accepting the queued clients frees room. The rpc connection
-            // can only have entered the queue behind them, so the next
-            // accepted connection is the rpc's. A call that failed instead of
-            // waiting never connects, and this accept times out.
-            for _ in &queued {
-                timeout(STEP, listener.accept()).await.unwrap().unwrap();
-            }
-            let (stream, _) = timeout(STEP, listener.accept()).await.unwrap().unwrap();
-            let mut stream = BufReader::new(stream);
-            let mut line = String::new();
-            timeout(STEP, stream.read_line(&mut line))
-                .await
-                .unwrap()
-                .unwrap();
-            stream
-                .get_mut()
-                .write_all(b"{\"id\":\"beardr\",\"result\":{\"ok\":true}}\n")
-                .await
-                .unwrap();
-            let result = timeout(STEP, call).await.unwrap().unwrap().unwrap();
-            assert_eq!(result, json!({"ok":true}));
-            let request: Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(request["method"], "pane.get");
-            // The client closed after its reply, having sent nothing more.
-            line.clear();
-            assert_eq!(
-                timeout(STEP, stream.read_line(&mut line))
+            let call = herdr.rpc("pane.get", json!({"pane_id":"p1"}));
+            tokio::pin!(call);
+            // Poll once while the queue is still full, before any accept can free a slot.
+            assert!(futures_util::poll!(&mut call).is_pending());
+            let serve = async {
+                for _ in &queued {
+                    listener.accept().await.unwrap();
+                }
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request["method"], "pane.get");
+                stream
+                    .get_mut()
+                    .write_all(b"{\"id\":\"beardr\",\"result\":{\"ok\":true}}\n")
                     .await
-                    .unwrap()
-                    .unwrap(),
-                0
-            );
-            drop(queued);
+                    .unwrap();
+                assert_eq!(stream.read_line(&mut line).await.unwrap(), 0);
+            };
+            let (result, ()) = timeout(Duration::from_secs(5), async { tokio::join!(call, serve) })
+                .await
+                .unwrap();
+            assert_eq!(result.unwrap(), json!({"ok":true}));
         }
 
         #[tokio::test(start_paused = true)]
