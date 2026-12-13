@@ -76,6 +76,20 @@ export class GatewayError extends Error {
   }
 }
 
+function rejectedWrite({ code, status }: GatewayError, path: 'herdr/command' | 'close'): boolean {
+  // A proxy can fail after forwarding the POST. Only trust explicit rejections
+  // and the gateway's known pre-execution failures.
+  if (status === 408) return code === 'request_body_timeout';
+  if (status !== 502) return status !== undefined && status >= 400 && status < 500;
+  if (code.startsWith('machine_') && Object.hasOwn(errorText, code)) return true;
+  return path === 'close' ? code === 'close_snapshot_failed'
+    : code === 'command_snapshot_failed' || code === 'herdr_command_unsupported';
+}
+
+function jsonPost(body: object): RequestInit {
+  return { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
+}
+
 function retrySeconds(header: string | null): number | undefined {
   const value = Number(header);
   return Number.isFinite(value) && value > 0 ? value : undefined;
@@ -216,31 +230,36 @@ export class WebSocketTransport implements Transport {
     this.supportsGraphicsZlib = Array.isArray(capabilities) && capabilities.includes(graphicsZlibCapability);
     this.supportsGraphicsWindow = Array.isArray(capabilities) && capabilities.includes(graphicsWindowCapability);
     this.herdrCommand = Array.isArray(capabilities) && capabilities.includes('herdr-commands') ? async request => {
-      try {
-        const response = await this.request('herdr/command', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(request), signal: AbortSignal.timeout(15000), redirect: 'error' });
-        return await response.json();
-      } catch (error) {
-        if (error instanceof GatewayError) throw error;
-        throw new GatewayError('herdr_command_failed');
-      }
+      const response = await this.write('herdr/command', request);
+      const result = await response.json().catch(() => undefined);
+      const pane = result?.pane;
+      if (pane === null && ((request.command === 'pane-neighbor' && result.reason === 'no_neighbor') ||
+        (request.command === 'tab-step' && result.reason === 'single_tab'))) return result;
+      if (pane && ['workspaceId', 'tabId', 'paneId', 'terminalId'].every(id => typeof pane[id] === 'string' && pane[id])) return result;
+      throw new GatewayError('herdr_command_failed', response.status);
     } : undefined;
     this.readHerdrKeys = Array.isArray(capabilities) && capabilities.includes('herdr-keys') ? async hostId =>
       (await this.request(`herdr/keys?${new URLSearchParams({ hostId })}`, { signal: AbortSignal.timeout(10000) })).json() : undefined;
     this.closeTarget = Array.isArray(capabilities) && capabilities.includes('pane-close') ? async target => {
-      try { await this.requestClose('close', target); }
-      catch (error) {
-        if (error instanceof GatewayError) throw error;
-        throw new GatewayError('herdr_close_failed');
-      }
+      await this.write('close', target);
     } : undefined;
     this.closePrograms = this.closeTarget && capabilities?.includes('pane-close-programs') ? async target =>
-      (await (await this.requestClose('close/preview', target)).json()).programs : undefined;
+      (await (await this.request('close/preview', jsonPost(target))).json()).programs : undefined;
     this.onAccessChanged?.();
   }
 
-  private requestClose(path: string, target: CloseTarget) {
-    return this.request(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(target) });
+  private async write(path: 'close' | 'herdr/command', body: object) {
+    const unknownCode = path === 'close' ? 'herdr_close_failed' : 'herdr_command_failed';
+    let response: Response;
+    try {
+      response = await this.request(path, { ...jsonPost(body), signal: AbortSignal.timeout(15000), redirect: 'error' });
+    } catch (error) {
+      if (!(error instanceof GatewayError)) throw new GatewayError(unknownCode);
+      if (rejectedWrite(error, path)) throw error;
+      throw new GatewayError(unknownCode, error.status, undefined, error.retryAfter);
+    }
+    if (response.status !== (path === 'close' ? 204 : 200)) throw new GatewayError(unknownCode, response.status);
+    return response;
   }
 
   async listPanes(): Promise<PaneInfo[]> { return (await this.request('panes')).json(); }
