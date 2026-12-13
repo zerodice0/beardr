@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
+import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import type { HostStatus, PaneInfo } from '../src/transport.ts';
@@ -64,6 +65,10 @@ await withGateway(evidence, async ({ origin, root, herdr, rpc }) => {
         const row = (id: string) => page.locator(`button[data-pane-id="${id}"]`);
         const screenshot = (kind: string) => page.screenshot({ path: join(evidence, `${name}-${kind}.png`), animations: 'disabled' });
         const sheet = page.locator('.pane-close-sheet[open]');
+        const commands: string[] = [];
+        page.on('request', request => {
+          if (request.method() === 'POST' && new URL(request.url()).pathname === '/api/herdr/command') commands.push(request.postData() ?? '');
+        });
         async function longPress(id: string) {
           const touch = await page.context().newCDPSession(page);
           const box = (await row(id).boundingBox())!;
@@ -72,6 +77,8 @@ await withGateway(evidence, async ({ origin, root, herdr, rpc }) => {
             try { await sheet.waitFor(); }
             finally { await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] }); }
           } finally { await touch.detach(); }
+          assert.ok(await sheet.isVisible(), 'Releasing the long press must not activate a sheet button');
+          assert.deepEqual(commands, []);
         }
         await page.locator('#connection-indicator[data-ready="true"]').waitFor();
         if (phone) await page.locator('#pane-menu').click();
@@ -114,6 +121,8 @@ await withGateway(evidence, async ({ origin, root, herdr, rpc }) => {
           await longPress(parent.paneId);
           await sheet.getByRole('button', { name: /^pane 닫기/ }).waitFor();
           await sheet.getByRole('button', { name: '취소' }).tap();
+          assert.ok(!await sheet.isVisible());
+          assert.equal(JSON.parse(herdr('api', 'snapshot')).result.snapshot.panes.length, panes.length);
         }
         const second = panes.find(pane => pane.tab.label === '두 번째 탭')!;
         if (phone) await longPress(second.paneId);
@@ -149,6 +158,8 @@ await withGateway(evidence, async ({ origin, root, herdr, rpc }) => {
         await row(first.paneId).waitFor({ state: 'detached' });
         const successor = panes.find(pane => pane.tab.id === first.tab.id && pane.paneId !== first.paneId)!;
         await page.locator(`button[data-pane-id="${successor.paneId}"][aria-current="true"]`).waitFor();
+        // Leave time for identity lookups from the refresh and reattach after closing the pane.
+        await pause(1200);
         await row(second.paneId).press('Shift+F10');
         await sheet.getByRole('button', { name: /^탭 닫기/ }).click();
         const tabClosed = close();

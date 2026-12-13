@@ -235,6 +235,10 @@ export function bindPaneCloseGesture(row: HTMLButtonElement, open: () => boolean
       open();
     }
   });
+  // touchend still targets the pressed row, but its synthesized click can hit the new sheet.
+  row.addEventListener('touchend', event => {
+    if (suppress && event.cancelable) event.preventDefault();
+  }, { passive: false });
   row.addEventListener('click', event => {
     if (suppress && event.detail > 0) {
       event.stopImmediatePropagation();
