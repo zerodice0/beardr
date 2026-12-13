@@ -76,6 +76,8 @@ export type TerminalScroll = TerminalWheel & { action: 'wheel' } | { action: 'bo
 
 /** All operations address this exact attachment, never a replacement. */
 export interface Stream {
+  /** The socket closed before it could send a user-selected attach. */
+  readonly pendingInitialFocus?: boolean;
   /** Ordered output with cumulative byte offsets. Ends after the final chunk; use ended for the reason. */
   readonly output: AsyncIterable<OutputChunk>;
   /** Resolves true on the first input-ready event, or false if the stream ends first. */

@@ -1,5 +1,5 @@
 import type { StreamEnd } from './transport.ts';
-import { GatewayError } from './web-transport.ts';
+import { GatewayError, isAccessDenied } from './web-transport.ts';
 
 export const reconnectBaseMs = 500;
 export const reconnectMaxMs = 15000;
@@ -21,7 +21,7 @@ export function isTransientEnd(reason: StreamEnd): boolean {
     case 'flow-control': return true;
     case 'error': {
       const { error } = reason;
-      return !(error instanceof GatewayError && (error.status === 401 || permanentCodes.test(error.code)));
+      return !(error instanceof GatewayError && (isAccessDenied(error) || permanentCodes.test(error.code)));
     }
     default: return false;
   }

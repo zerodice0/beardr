@@ -149,6 +149,11 @@ export function createPaneClose({ getPanes, close, getPrograms, beforeOpen, rest
   }
   return {
     notice,
+    dismissUnsupported() {
+      if (sheet.open && ((!canAdd() && sheet.querySelector('.pane-add')) ||
+          (!canClose() && sheet.querySelector('.close-action')))) dismiss(sheet);
+      if (confirm.open && !canClose()) dismiss(confirm);
+    },
     open(pane: PaneInfo, source: HTMLElement, sheetFirst: boolean) {
       if (sheet.open || confirm.open || sending) return false;
       const current = fresh(pane);

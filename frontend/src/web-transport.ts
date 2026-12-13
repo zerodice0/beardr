@@ -76,6 +76,10 @@ export class GatewayError extends Error {
   }
 }
 
+export function isAccessDenied(error: unknown): boolean {
+  return error instanceof GatewayError && (error.status === 401 || error.status === 403);
+}
+
 function rejectedWrite({ code, status }: GatewayError, path: 'herdr/command' | 'close'): boolean {
   // A proxy can fail after forwarding the POST. Only trust explicit rejections
   // and the gateway's known pre-execution failures.
@@ -92,7 +96,9 @@ function jsonPost(body: object): RequestInit {
 
 function retrySeconds(header: string | null): number | undefined {
   const value = Number(header);
-  return Number.isFinite(value) && value > 0 ? value : undefined;
+  if (Number.isFinite(value)) return value > 0 ? value : undefined;
+  const seconds = header && Math.ceil((Date.parse(header) - Date.now()) / 1000);
+  return seconds && seconds > 0 ? seconds : undefined;
 }
 
 export async function apiRequest(path: string, init?: RequestInit): Promise<Response> {
@@ -105,6 +111,34 @@ export async function apiRequest(path: string, init?: RequestInit): Promise<Resp
       retrySeconds(response.headers.get('Retry-After')));
   }
   return response;
+}
+
+// Retry only selected GETs rejected before identity lookup. Never shorten a
+// server-requested pause to fit the budget, or apply this to writes or polling.
+export async function retryIdentityRead<T>(read: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  let remaining = 3000;
+  for (let attempt = 0; ; attempt++) {
+    signal?.throwIfAborted();
+    try { return await read(); }
+    catch (error) {
+      if (attempt >= 2 || !(error instanceof GatewayError) || error.status !== 429 || error.code !== 'identity_rate_limited') throw error;
+      const delay = Math.max(1, error.retryAfter ?? 1) * 1000;
+      if (delay > remaining) throw error;
+      remaining -= delay;
+      signal?.throwIfAborted();
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          signal?.removeEventListener('abort', abort);
+          resolve();
+        }, delay);
+        function abort() {
+          clearTimeout(timer);
+          reject(signal?.reason);
+        }
+        signal?.addEventListener('abort', abort, { once: true });
+      });
+    }
+  }
 }
 
 export function validateAttachment(file: File): 'image' | 'video' {
@@ -157,8 +191,9 @@ type CheckAccess = () => Promise<boolean>;
 export function readPaneCatalog(transport: Transport, checkAccess?: CheckAccess): Promise<{ panes: PaneInfo[]; hosts?: HostStatus[] }>;
 export function readPaneCatalog(transport: Transport, checkAccess: CheckAccess | undefined, refresh: true): Promise<Partial<PaneCatalog>>;
 export async function readPaneCatalog(transport: Transport, checkAccess?: CheckAccess, refresh = false): Promise<Partial<PaneCatalog>> {
+  const read = <T>(get: () => Promise<T>) => refresh ? get() : retryIdentityRead(get);
   if (transport.listCatalog) {
-    try { return await transport.listCatalog(); }
+    try { return await read(() => transport.listCatalog!()); }
     catch (error) {
       if (!(error instanceof GatewayError && error.status === 404 && error.code === 'unknown_endpoint')) {
         if (refresh) return {};
@@ -166,19 +201,22 @@ export async function readPaneCatalog(transport: Transport, checkAccess?: CheckA
       }
       // A rollback can happen after negotiation. Probe once, then use the
       // legacy endpoints for this read even if the session still advertises it.
-      if (await checkAccess?.().catch(() => undefined) === false) {
+      if (await checkAccess?.().catch(error => !isAccessDenied(error)) === false) {
         if (refresh) return {};
         throw error;
       }
     }
   }
-  const panes = await transport.listPanes().catch(error => {
+  const panes = await read(() => transport.listPanes()).catch(error => {
     if (error instanceof GatewayError && error.code === 'herdr_unavailable') return [];
     if (!refresh) throw error;
     return undefined;
   });
   // The legacy host status reflects the result of the preceding pane lookup.
-  const hosts = await transport.listHosts?.().catch(() => undefined);
+  const hosts = transport.listHosts ? await read(() => transport.listHosts!()).catch(error => {
+    if (!refresh && isAccessDenied(error)) throw error;
+    return undefined;
+  }) : undefined;
   return { panes, hosts };
 }
 
@@ -210,7 +248,9 @@ export class WebSocketTransport implements Transport {
       // A 403 can reject just the requested pi bindings path, not the session.
       if (error.status === 401 || (error.status === 403 && error.code === 'invalid_origin')) this.onAccessDenied?.();
       // A 404 may also mean a missing target. Preserve the original failure and never replay a write.
-      if (error.status === 404 && path.startsWith('herdr/')) await this.onHerdrNotFound?.().catch(() => {});
+      if ((error.status === 404 && path.startsWith('herdr/')) || (error.status === 405 && path === 'herdr/command')) {
+        await this.onHerdrNotFound?.().catch(() => {});
+      }
       throw error;
     }
   }
@@ -346,6 +386,7 @@ export function webSocketStream(socket: WebSocket, { focus, ...attach }: Attach,
   const uploads = new AbortController();
   let size = dimensions(attach.cols, attach.rows);
   let pendingFocus = false;
+  let attachSent = false;
   const send = (message: object) => socket.send(JSON.stringify(message));
   if (supportsBinaryOutput) socket.binaryType = 'arraybuffer';
   function focusPane() {
@@ -376,6 +417,7 @@ export function webSocketStream(socket: WebSocket, { focus, ...attach }: Attach,
     try {
       send({ ...attach, ...size, focus: supportsFocus ? focus : undefined, inputPipeline: supportsInputPipeline || undefined,
         binaryOutput: supportsBinaryOutput || undefined });
+      attachSent = true;
       if (pendingFocus) focusPane();
     } catch (error) { fail(error); }
   });
@@ -533,6 +575,7 @@ export function webSocketStream(socket: WebSocket, { focus, ...attach }: Attach,
       },
     },
     inputReady, ended, focusPane,
+    get pendingInitialFocus() { return !attachSent && attach.type === 'attach' && (focus !== false || pendingFocus); },
     write: data => input({ type: 'input', data }).then(() => {}),
     sendKeys: keys => input({ type: 'send-keys', keys: [...keys] }).then(() => {}),
     scroll: scroll => input({ type: 'scroll', scroll }),

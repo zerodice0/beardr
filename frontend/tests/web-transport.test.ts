@@ -1,9 +1,75 @@
+import { currentAccess } from '../src/web-access.ts';
 import { isTransientEnd } from '../src/reconnect.ts';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { fitsPaste, needsPasteConfirmation, sanitizePaste } from '../src/terminal-paste.ts';
 import { GatewayError, readPaneCatalog, WebSocketTransport, webSocketStream } from '../src/web-transport.ts';
+
+const limited = (delay = '1') => Response.json({ error: { code: 'identity_rate_limited' } },
+  { status: 429, headers: { 'Retry-After': delay } });
+
+test('startup retries only the identity-limited GET and observes Retry-After', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const calls: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    assert.equal(init.method ?? 'GET', 'GET');
+    calls.push(url);
+    if (calls.length % 2) return limited(url === '/api/session' ? '2' : '1');
+    if (url === '/api/session') return Response.json({ role: 'owner' });
+    return Response.json(url === '/api/catalog' ? { panes: [], hosts: [] } : []);
+  });
+  const access = currentAccess();
+  await setImmediate();
+  t.mock.timers.tick(1999);
+  assert.deepEqual(calls, ['/api/session']);
+  t.mock.timers.tick(1);
+  assert.deepEqual(await access, { role: 'owner' });
+  const catalog = readPaneCatalog(new WebSocketTransport(['pane-catalog']));
+  await setImmediate();
+  t.mock.timers.tick(1000);
+  assert.deepEqual(await catalog, { panes: [], hosts: [] });
+  const legacy = readPaneCatalog(new WebSocketTransport());
+  await setImmediate();
+  t.mock.timers.tick(1000);
+  await setImmediate();
+  t.mock.timers.tick(1000);
+  assert.deepEqual(await legacy, { panes: [], hosts: [] });
+  assert.deepEqual(calls, ['session', 'catalog', 'panes', 'hosts'].flatMap(path => [`/api/${path}`, `/api/${path}`]));
+});
+
+test('persistent limits are bounded; polls, other errors and a long Retry-After do not spin', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let calls = 0;
+  let reply = () => limited();
+  t.mock.method(globalThis, 'fetch', async () => { calls++; return reply(); });
+  const failed = assert.rejects(currentAccess(), { status: 429, code: 'identity_rate_limited' });
+  for (let i = 0; i < 2; i++) { await setImmediate(); t.mock.timers.tick(1000); }
+  await failed;
+  assert.equal(calls, 3);
+  assert.deepEqual(await readPaneCatalog(new WebSocketTransport(['pane-catalog']), undefined, true), {});
+  reply = () => limited('60');
+  await assert.rejects(currentAccess(), { retryAfter: 60 });
+  reply = () => Response.json({ error: { code: 'different_limit' } }, { status: 429 });
+  await assert.rejects(currentAccess(), { code: 'different_limit' });
+  reply = () => new Response(null, { status: 401 });
+  assert.equal(await currentAccess(), null);
+  reply = () => new Response(null, { status: 403 });
+  await assert.rejects(currentAccess(), { status: 403 });
+  assert.equal(calls, 8);
+});
+
+test('aborting a session probe cancels its queued identity retry', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const fetch = t.mock.method(globalThis, 'fetch', async () => limited());
+  const controller = new AbortController();
+  const access = currentAccess(controller.signal);
+  await setImmediate();
+  controller.abort();
+  await assert.rejects(access, { name: 'AbortError' });
+  t.mock.timers.tick(3000);
+  assert.equal(fetch.mock.callCount(), 1);
+});
 
 test('pane-catalog reads both arrays in one GET, including local failure with or without remote panes', async t => {
   const calls: string[] = [];
@@ -60,6 +126,10 @@ test('a rolled-back catalog probes the session once, then falls back without ret
   const offline = async () => { calls.push('check'); throw new TypeError('offline'); };
   assert.deepEqual(await readPaneCatalog(transport, offline, true), { panes: [], hosts: [] });
   assert.deepEqual(calls, ['/api/catalog', 'check', '/api/panes', '/api/hosts']);
+  calls.length = 0;
+  const denied = async () => { calls.push('check'); throw new GatewayError('invalid_origin', 403); };
+  assert.deepEqual(await readPaneCatalog(transport, denied, true), {});
+  assert.deepEqual(calls, ['/api/catalog', 'check']);
 });
 
 test('catalog failures reject startup and provide neither fresh panes nor host access on refresh', async t => {
@@ -401,6 +471,20 @@ test('upload drains the whole window and blocks later input until HTTP finishes'
   socket.receive({ type: 'input-accepted', id: 3 });
   await Promise.all([first, second, later]);
   stream.close();
+});
+
+test('only a rejected upgrade with an unsent user choice retains initial focus', async () => {
+  for (const [type, focus, opened, expected] of [
+    ['attach', undefined, false, true], ['attach', false, false, false],
+    ['take-over', undefined, false, false], ['attach', undefined, true, false],
+  ] as const) {
+    const { socket, stream } = attach(type, focus);
+    if (opened) socket.open();
+    socket.disconnect(1006);
+    assert.equal(isTransientEnd(await stream.ended), true);
+    assert.equal(stream.pendingInitialFocus, expected);
+    assert.equal(socket.sent.length, opened ? 1 : 0);
+  }
 });
 
 test('automatic reconnect opts out of focus; explicit open and takeover omit the field', () => {

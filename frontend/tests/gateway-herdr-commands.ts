@@ -241,6 +241,21 @@ async function checkBrowser(page: Page, fixture: Fixture, custom: boolean) {
     // route.fetch uses Node DNS, outside Chromium's loopback resolver rules.
     const legacy = capabilities.filter((name: string) => !['herdr-commands', 'herdr-keys'].includes(name));
     await page.route('**/api/session', route => route.fulfill({ json: { ...currentSession, capabilities: legacy } }));
+    // A pre-command gateway rejects an unknown POST before routing it to an API.
+    await page.route(`**${commandPath}`, route => route.fulfill({ status: 405, body: '' }));
+    await menu.tap();
+    await drawer.waitFor();
+    await plus.waitFor();
+    await Promise.all([page.waitForResponse('**/api/session'), plus.tap()]);
+    await plus.waitFor({ state: 'detached' });
+    await keybar.waitFor({ state: 'detached' });
+    await openSettings(page);
+    assert.ok(!await switchKeys.isVisible());
+    await closeSettings(page);
+    await enter();
+    await recorded('\x02q\x02');
+    assert.ok(!await guide.isVisible());
+    assert.deepEqual(posts, [request(first, { command: 'new-tab' })]);
     await pause(2000);
     await page.reload();
     await ready.waitFor();

@@ -58,8 +58,8 @@ async function boot() {
       void refreshAccess(refresh).catch(() => null)
         .then(next => { if (settingsRefresh === refresh) showDeviceAccess(next); });
     },
-    async checkAccess() {
-      const next = await refreshAccess();
+    async checkAccess(controller) {
+      const next = await refreshAccess(controller);
       if (next) return true;
       markAutomaticReload(history);
       location.reload();

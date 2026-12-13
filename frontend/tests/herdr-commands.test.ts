@@ -198,8 +198,30 @@ function setupControls(t: TestContext) {
   const controls = bindHerdrControls(transport, { pane: () => pane, bindings: () => new Map(), enabled: true,
     save() {}, ready: () => true, prepare() {}, focus() {}, showBar() {}, notice() {}, literal() {}, run() {} });
   transport.onAccessDenied = controls.invalidate;
-  return { pane, transport, controls, toggle: nodes.get('herdr-shortcuts')! };
+  return { pane, transport, controls, toggle: nodes.get('herdr-shortcuts')!, settings: nodes.get('herdr-settings')! };
 }
+
+test('an empty command 405 renegotiates once and disables the loaded shortcuts without replay', async t => {
+  const { pane, transport, controls, toggle, settings } = setupControls(t);
+  const calls: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    calls.push(url);
+    if (url === '/api/session') return Response.json({ role: 'owner', capabilities: [] });
+    if (url === '/api/herdr/command') return new Response(null, { status: 405 });
+    return Response.json(keys);
+  });
+  transport.onHerdrNotFound = async () => transport.updateCapabilities((await currentAccess())?.capabilities);
+  transport.onAccessChanged = () => { void controls.load(true); };
+  await controls.load();
+  assert.equal(toggle.disabled, false);
+  assert.equal(settings.hidden, false);
+  await assert.rejects(transport.herdrCommand!({ ...targetOf(pane), ...requests['new-tab'] }), { status: 405 });
+  assert.equal(transport.herdrCommand, undefined);
+  assert.equal(toggle.disabled, true);
+  assert.equal(settings.hidden, true);
+  assert.equal(controls.keydown(event('p', { ctrlKey: true }) as KeyboardEvent), false);
+  assert.deepEqual(calls, ['/api/herdr/keys?hostId=local', '/api/herdr/command', '/api/session']);
+});
 
 test('pi path errors preserve loaded and pending herdr shortcuts, but gateway access failures revoke them', async t => {
   const { pane, transport, controls, toggle } = setupControls(t);

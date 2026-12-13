@@ -28,7 +28,7 @@ import { createTerminalSelection } from './terminal-selection.ts';
 import { bindTerminalTouch, canReportTouch } from './terminal-touch.ts';
 import { bindTerminalViewport } from './terminal-viewport.ts';
 import { hostAllowsPane, type CloseTarget, type HostStatus, type NamedId, type PaneInfo, type Stream, type StreamEnd, type Transport } from './transport.ts';
-import { GatewayError, readPaneCatalog } from './web-transport.ts';
+import { GatewayError, isAccessDenied, readPaneCatalog } from './web-transport.ts';
 import { isTransientEnd, reconnectDelay } from './reconnect.ts';
 import { bindSidebar } from './sidebar.ts';
 import { bindPushSettings, listenForPushSelection, type PushSelection } from './push.ts';
@@ -152,7 +152,7 @@ function message(error: unknown): string {
 export async function start(transport: Transport, options: {
   demo?: boolean;
   automaticReload?: boolean;
-  checkAccess?: () => Promise<boolean>;
+  checkAccess?: (controller?: AbortController) => Promise<boolean>;
   onSettingsOpen?: () => void;
 } = {}) {
   const startedAt = performance.now();
@@ -251,10 +251,11 @@ export async function start(transport: Transport, options: {
     } catch { /* An unreachable gateway has no update status to report. */ }
   }
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
-  let waiting: { current: NonNullable<typeof session>; checking: boolean; immediate?: boolean } | undefined;
+  let waiting: { current: NonNullable<typeof session>; checking?: AbortController; immediate?: boolean } | undefined;
   function cancelReconnect() {
     clearTimeout(reconnectTimer);
     reconnectTimer = undefined;
+    waiting?.checking?.abort();
     waiting = undefined;
   }
   function reconnectNow() {
@@ -267,27 +268,30 @@ export async function start(transport: Transport, options: {
     cancelReconnect();
     if (session === current) {
       void checkBuild();
-      selectPane(current.pane, { attempt: current.attempt + 1, graphicsViewer: current.graphicsViewer, focus: false });
+      // An upgrade rejected before the first attach did not deliver the original choice.
+      const focus = current.stream?.pendingInitialFocus ? undefined : false;
+      selectPane(current.pane, { attempt: current.attempt + 1, graphicsViewer: current.graphicsViewer, focus });
     }
   }
   async function scheduleReconnect(current: NonNullable<typeof session>, reason: StreamEnd) {
     const checkAccess = reason.kind === 'error' ? options.checkAccess : undefined;
-    const retry: NonNullable<typeof waiting> = { current, checking: Boolean(checkAccess) };
+    const retry: NonNullable<typeof waiting> = { current, checking: checkAccess ? new AbortController() : undefined };
     waiting = retry;
     if (hidden && reason.kind === 'flow-control') setStatus(`출력 확인 지연으로 연결이 끊겼습니다. (${reason.code})`);
     else setStatus(reconnecting, false, current.attempt + 1);
     if (checkAccess) {
       // A WebSocket close cannot report a rejected upgrade's HTTP status. Check
       // before retrying, but keep retrying if the gateway itself is unreachable.
-      const allowed = await checkAccess().catch(() => true);
+      const allowed = await checkAccess(retry.checking).catch(error => !isAccessDenied(error));
       if (waiting !== retry) return;
       if (!allowed) {
         cancelReconnect();
+        herdr.invalidate();
         connectionAction.hidden = true;
         setStatus('이 기기를 다시 페어링하세요.');
         return;
       }
-      retry.checking = false;
+      retry.checking = undefined;
     }
     if (hidden) return;
     if (retry.immediate) reconnectNow();
@@ -564,6 +568,7 @@ export async function start(transport: Transport, options: {
   transport.onAccessDenied = herdr.invalidate;
   transport.onAccessChanged = () => {
     herdr.cancel(true);
+    paneClose?.dismissUnsupported();
     void herdr.load(true);
     renderBar();
     renderPanes();
@@ -805,7 +810,7 @@ export async function start(transport: Transport, options: {
           void scheduleReconnect(current, reason);
         } else {
           setStatus(message(reason.error));
-          if (reason.error instanceof GatewayError && (reason.error.code === 'unauthenticated' || reason.error.status === 401)) {
+          if (reason.error instanceof GatewayError && (reason.error.code === 'unauthenticated' || isAccessDenied(reason.error))) {
             herdr.invalidate();
             connectionAction.hidden = true;
             void options.checkAccess?.().catch(() => {});

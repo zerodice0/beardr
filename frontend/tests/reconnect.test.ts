@@ -24,5 +24,5 @@ test('do not retry normal ends, takeovers, exits, missing terminals, busy panes 
     'machine_unavailable', 'machine_auth_required', 'machine_incompatible', 'unauthenticated']) {
     assert.equal(isTransientEnd({ kind: 'error', error: new GatewayError(code) }), false, code);
   }
-  assert.equal(isTransientEnd({ kind: 'error', error: new GatewayError('error', 401) }), false);
+  for (const status of [401, 403]) assert.equal(isTransientEnd({ kind: 'error', error: new GatewayError('error', status) }), false);
 });
