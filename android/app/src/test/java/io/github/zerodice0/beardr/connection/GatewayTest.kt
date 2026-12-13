@@ -73,7 +73,8 @@ class GatewayTest {
         val previousHost = previousAddress?.let { host.lanAddress(it)!! }
         val keys = TestDeviceKeys()
         val store = TestCredentialStore(keys)
-        val auth = SignedGatewayAuth(host, store, keys::signer, elapsed = { 0 }, wallSeconds = { 1_700_000_000 }, previousHost = previousHost)
+        val auth = SignedGatewayAuth(host, store, keys::signer, elapsed = { 0 }, wallSeconds = { 1_700_000_000 },
+            previousHost = previousHost, challengeBudget = PaneChallengeBudget())
         private val trusted = HandshakeCertificates.Builder().addTrustedCertificate(cert.certificate).build()
         fun gatewayWith(auth: GatewayAuth, target: HostIdentity = host,
             dispatcher: okhttp3.Dispatcher = okhttp3.Dispatcher()) = Gateway(target, auth, OkHttpClient.Builder()
@@ -1734,6 +1735,76 @@ class GatewayTest {
         for (target in listOf("/api/herdr/keys", "/api/herdr/keys?hostId=a&path=b", "/api/herdr/keys?hostId=a&hostId=b")) {
             assertTrue(runCatching { AppSignature.route("GET", target) }.isFailure)
         }
+    }
+
+    private fun withPaneChallenge(block: suspend Fixture.(Gateway, Pane) -> Unit) = Fixture.run {
+        val fetched = CountDownLatch(1)
+        val observed = object : GatewayAuth by auth {
+            override fun fetchPaneChallenge(ticket: PaneChallenge, send: (Request) -> Response) {
+                auth.fetchPaneChallenge(ticket, send)
+                fetched.countDown()
+            }
+        }
+        gatewayWith(observed).use { client ->
+            nextSession("""["herdr-commands","herdr-keys","pane-close","pane-close-programs"]""")
+            client.refreshCapabilities()
+            assertEquals("/api/session", takeProtected()?.path)
+            assertNotNull(client.prefetchPaneChallenge())
+            assertTrue(fetched.await(5, SECONDS))
+            block(client, Pane("ssh:office", "t1", "shell", "w1:p1", workspaceId = "w1"))
+        }
+    }
+
+    @Test fun changedAndMissingCommandTargetsKeepThePaneChallengeWithoutReplay() {
+        for ((status, code) in listOf(409 to "command_target_changed", 404 to "command_target_not_found")) {
+            withPaneChallenge { client, pane ->
+                next("""{"error":{"code":"$code"}}""", status)
+                val before = server.requestCount
+                val error = runCatching { client.herdrCommand(pane, HerdrAction.NEW_TAB) }.exceptionOrNull() as GatewayFailure
+                assertEquals(code, error.code)
+                assertEquals(2, server.requestCount - before) // One nonce request, one signed command.
+                assertNotNull(client.selectPaneChallenge())
+            }
+        }
+    }
+
+    @Test fun missingKeysHostKeepsThePaneChallengeAfterCapabilityRefresh() = withPaneChallenge { client, pane ->
+        next("""{"error":{"code":"unknown_host"}}""", 404)
+        nextSession("""["herdr-commands","herdr-keys"]""")
+        assertTrue(runCatching { client.readHerdrKeys(pane.host) }.isFailure)
+        assertEquals("/api/herdr/keys", takeProtected()?.requestUrl?.encodedPath)
+        assertEquals("/api/session", takeProtected()?.path)
+        assertNotNull(client.selectPaneChallenge())
+    }
+
+    @Test fun closeRefusalAndStalePreviewKeepThePaneChallenge() = withPaneChallenge { client, pane ->
+        next("""{"error":{"code":"close_target_not_found"}}""", 404)
+        assertTrue(runCatching { client.previewClose(pane, null) }.isFailure)
+        next("""{"error":{"code":"close_confirmation_required"}}""", 409)
+        assertTrue(runCatching { client.closePane(pane) }.isFailure)
+        assertEquals("/api/close/preview", takeProtected()?.path)
+        assertEquals("/api/close", takeProtected()?.path)
+        assertNotNull(client.selectPaneChallenge())
+    }
+
+    @Test fun authServerAndUnrecognizedCommandErrorsDiscardThePaneChallenge() {
+        for ((status, code) in listOf(401 to "unauthenticated", 502 to "herdr_command_failed",
+            409 to "close_target_changed", 409 to "command_target_not_found")) {
+            withPaneChallenge { client, pane ->
+                server.enqueue(appError(status, code))
+                val error = runCatching { client.herdrCommand(pane, HerdrAction.NEW_TAB) }.exceptionOrNull() as GatewayFailure
+                assertEquals(status, error.httpStatus)
+                assertNull("$status $code", client.selectPaneChallenge())
+            }
+        }
+    }
+
+    @Test fun disconnectedCommandDiscardsThePaneChallengeWithoutReplay() = withPaneChallenge { client, pane ->
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
+        val before = server.requestCount
+        assertTrue(runCatching { client.herdrCommand(pane, HerdrAction.NEW_TAB) }.exceptionOrNull() is IOException)
+        assertEquals(2, server.requestCount - before)
+        assertNull(client.selectPaneChallenge())
     }
 
     @Test fun rolledBackHerdrRouteRefreshesCapabilitiesWithoutReplayingCommand() = Fixture.run {
