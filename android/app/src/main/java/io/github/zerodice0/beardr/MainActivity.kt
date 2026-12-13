@@ -1032,8 +1032,13 @@ class MainActivity : ComponentActivity() {
         var bindings by remember(client, bindingScope, pi) { mutableStateOf(PiBindings(loading = pi)) }
         LaunchedEffect(client, bindingScope, piAttach, refresh) {
             if (client == null || bindingHost == null || (piAttach == null && refresh == handledRefresh)) return@LaunchedEffect
+            val automatic = refresh == handledRefresh
             handledRefresh = refresh
             bindings = PiBindings(loading = true, status = "호스트의 pi 키 설정을 읽는 중입니다.")
+            if (automatic) {
+                terminal.awaitPaneSignature()
+                if (gateway !== client || terminal.attachAttempt !== piAttach || refresh != handledRefresh) return@LaunchedEffect
+            }
             bindings = try {
                 val contents = client.readKeybindings(bindingHost, bindingPath.ifBlank { null })
                 PiBindings(parsePiBindings(contents), status = if (contents == null) "호스트에 키 설정 파일이 없어 pi 기본값을 씁니다."

@@ -10,6 +10,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** Connection state runs on Main. The renderer acknowledges output after consuming it. */
 internal class TerminalConnection(private val listener: Listener) {
@@ -166,6 +167,17 @@ internal class TerminalConnection(private val listener: Listener) {
     }
 
     fun supportsVideo() = target?.gateway?.supports(Gateway.VIDEO_CAPABILITY) == true
+
+    // Without a ticket, the WS must sign a challenge first. Let it sign the upgrade
+    // too before the automatic pi read competes for the same key. Never wait for PTY.
+    suspend fun awaitPaneSignature() {
+        if (requestedOpen?.ticket != null || openingTicket != null) return
+        val attempt = generation
+        withTimeoutOrNull(GATEWAY_CALL_TIMEOUT_MS) {
+            attaching?.join()
+            if (attempt == generation) session?.awaitSignature()
+        }
+    }
 
     fun start(): Boolean {
         val recovery = snapshotRecovery

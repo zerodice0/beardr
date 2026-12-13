@@ -52,6 +52,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLException
 import kotlin.coroutines.resumeWithException
 
+internal const val GATEWAY_CALL_TIMEOUT_MS = 10_000L
 internal const val PANE_CLOSE_CAPABILITY = "pane-close"
 private const val PANE_CLOSE_PROGRAMS_CAPABILITY = "pane-close-programs"
 private const val CLOSE_OUTCOME_UNKNOWN = "닫기가 완료됐는지 확인하지 못했습니다. 목록에서 상태를 확인하세요."
@@ -92,7 +93,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
     private val policy = transport.newBuilder().apply { if (host.fingerprint != null) lanTls(host) }
         .followRedirects(false).followSslRedirects(false)
         .retryOnConnectionFailure(false).authenticator(Authenticator.NONE).proxyAuthenticator(Authenticator.NONE)
-        .cookieJar(CookieJar.NO_COOKIES).cache(null).callTimeout(10, TimeUnit.SECONDS).pingInterval(15, TimeUnit.SECONDS)
+        .cookieJar(CookieJar.NO_COOKIES).cache(null).callTimeout(GATEWAY_CALL_TIMEOUT_MS, TimeUnit.MILLISECONDS).pingInterval(15, TimeUnit.SECONDS)
         .addNetworkInterceptor { chain ->
             val response = chain.proceed(chain.request())
             // Surface the hold to the caller instead of letting OkHttp replay a signed GET on 503.
@@ -131,6 +132,13 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
     private val videoHttp = http.newBuilder().callTimeout(1850, TimeUnit.SECONDS)
         .readTimeout(910, TimeUnit.SECONDS).writeTimeout(35, TimeUnit.SECONDS).build()
 
+    // The interceptor can finish after a detached socket's replacement has selected a
+    // different ticket. Keep the lifetime and signing signal local to this upgrade.
+    private class PaneUpgrade {
+        val signed = CompletableDeferred<Unit>()
+        @Volatile var detached = false
+    }
+
     private fun client(listener: EventListener? = null): OkHttpClient {
         // The challenge uses a plain call with the same TLS and redirect policy as the outer call.
         val checked = policy.newBuilder().eventListener(object : EventListener() {
@@ -152,6 +160,13 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
         }).build()
         return checked.newBuilder().addInterceptor { chain ->
             val request = chain.request()
+            val upgrade = request.tag(PaneUpgrade::class.java)
+            fun discardAfterFailure() {
+                if (upgrade?.detached == true) {
+                    // A null argument means discard *all*, not "this request had no ticket".
+                    request.tag(PaneChallenge::class.java)?.let { discardPaneChallenge(it) }
+                } else discardPaneChallenge()
+            }
             try {
                 if (closed.get()) throw IOException("Gateway closed")
                 if (request.tag(SignedWrite::class.java) == null || request.header("Signature") != null) chain.proceed(request)
@@ -162,16 +177,17 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                         send(checked, challenge).also { if (revoking) checkRevokeUnauthorized(it) }
                     }) { signed ->
                         if (closed.get()) throw IOException("Gateway closed")
+                        upgrade?.signed?.complete(Unit)
                         chain.proceed(signed)
-                    }.also { if (it.code >= 400) discardPaneChallenge() }
+                    }.also { if (it.code >= 400) discardAfterFailure() }
                 }
             } catch (error: IOException) {
                 if (request.tag(PaneChallenge::class.java) == null || request.url.encodedPath != AppSignature.CHALLENGE) {
-                    discardPaneChallenge()
+                    discardAfterFailure()
                 }
                 throw error
             } catch (_: Exception) {
-                discardPaneChallenge()
+                discardAfterFailure()
                 // OkHttp rethrows non-I/O interceptor failures on its dispatcher. Do not include request data in the error.
                 throw GatewayFailure("invalid_app_request", "앱 인증 요청을 준비하지 못했습니다. 앱과 게이트웨이 버전을 확인하세요.")
             }
@@ -668,6 +684,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
         }
         private var socket: WebSocket? = null
         private var snapshotRelease: CompletableDeferred<Boolean>? = null
+        private val upgrade = PaneUpgrade()
         private var stopped = false
         private var open = false
         private var pendingFocus = false
@@ -701,7 +718,11 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             return task.result
         }
         @Synchronized fun isClosed(): Boolean = stopped
-        @Synchronized fun start(client: OkHttpClient, request: Request) { socket = client.newWebSocket(request, this) }
+        internal suspend fun awaitSignature() = upgrade.signed.await()
+
+        @Synchronized fun start(client: OkHttpClient, request: Request) {
+            socket = client.newWebSocket(request.newBuilder().tag(PaneUpgrade::class.java, upgrade).build(), this)
+        }
 
         @Synchronized override fun onOpen(webSocket: WebSocket, response: Response) {
             if (stopped) return
@@ -913,7 +934,10 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             drain()
         }
 
-        private fun clearInputs() {
+        private fun stop() {
+            upgrade.detached = true
+            stopped = true
+            upgrade.signed.complete(Unit)
             (queue.filterIsInstance<Input.Image>() + listOfNotNull(uploading)).forEach { task ->
                 task.call.cancel()
                 task.result.completeExceptionally(IOException("Terminal attachment ended"))
@@ -966,8 +990,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             }
             val released = CompletableDeferred<Boolean>()
             snapshotRelease = released
-            stopped = true
-            clearInputs()
+            stop()
             socket = null
             // Let the gateway initiate closing. A local close or I/O failure does not confirm release.
             if (previous.send(json("type" to "detach").toString())) {
@@ -979,8 +1002,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             return released
         }
         @Synchronized fun disconnect() {
-            stopped = true
-            clearInputs()
+            stop()
             val previous = socket ?: return
             socket = null
             // Release the pane at the gateway even if a bridge delays relaying TCP shutdown.
@@ -997,8 +1019,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
         }
         @Synchronized override fun close() {
             if (stopped) return
-            stopped = true
-            clearInputs()
+            stop()
             socket?.close(1000, null)
         }
     }

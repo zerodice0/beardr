@@ -75,7 +75,9 @@ class GatewayTest {
         val store = TestCredentialStore(keys)
         val auth = SignedGatewayAuth(host, store, keys::signer, elapsed = { 0 }, wallSeconds = { 1_700_000_000 }, previousHost = previousHost)
         private val trusted = HandshakeCertificates.Builder().addTrustedCertificate(cert.certificate).build()
-        fun gatewayWith(auth: GatewayAuth, target: HostIdentity = host) = Gateway(target, auth, OkHttpClient.Builder()
+        fun gatewayWith(auth: GatewayAuth, target: HostIdentity = host,
+            dispatcher: okhttp3.Dispatcher = okhttp3.Dispatcher()) = Gateway(target, auth, OkHttpClient.Builder()
+            .dispatcher(dispatcher)
             .dns(object : Dns { override fun lookup(hostname: String) = listOf(InetAddress.getLoopbackAddress()) })
             .apply {
                 if (host.fingerprint != null) socketFactory(object : SocketFactory() {
@@ -233,6 +235,138 @@ class GatewayTest {
         gatewayWith(aborted).use { client ->
             withTimeout(5_000) { checkNotNull(client.prefetchPaneChallenge()).join() }
             assertEquals(0, server.requestCount)
+        }
+    }
+
+    @Test fun cancelledUpgradeWithoutATicketCannotDiscardANewerSelection() = cancelledUpgrade(null)
+
+    @Test fun cancelledUpgradeWithAStaleTicketCannotDiscardANewerSelection() = cancelledUpgrade(PaneChallenge())
+
+    private fun cancelledUpgrade(oldTicket: PaneChallenge?) = Fixture.run {
+        val idle = CountDownLatch(1)
+        val dispatcher = okhttp3.Dispatcher().apply { idleCallback = Runnable { idle.countDown() } }
+        val fetched = CountDownLatch(1)
+        val cancelled = CountDownLatch(1)
+        val observed = object : GatewayAuth by auth {
+            override fun fetchPaneChallenge(ticket: PaneChallenge, send: (Request) -> Response) {
+                auth.fetchPaneChallenge(ticket, send)
+                fetched.countDown()
+            }
+
+            override fun execute(request: Request, send: (Request) -> Response, proceed: (Request) -> Response): Response {
+                try {
+                    return auth.execute(request, send, proceed)
+                } catch (error: IOException) {
+                    cancelled.countDown()
+                    throw error
+                }
+            }
+        }
+        gatewayWith(observed, dispatcher = dispatcher).use { client ->
+            server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+            val old = client.attach(Pane("local", "old", "old", "pane"), 80, 24, object : Gateway.Session.Callbacks {
+                override fun output(bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) = Unit
+                override fun status(code: String, guidance: String) = Unit
+            }, takeOver = false, focus = true, ticket = oldTicket)
+            assertEquals("/api/ws", takeProtected()?.path)
+            assertNotNull(client.prefetchPaneChallenge())
+            assertTrue(fetched.await(5, SECONDS))
+            val selected = checkNotNull(client.selectPaneChallenge())
+            old.disconnect()
+            assertTrue(cancelled.await(5, SECONDS))
+            assertTrue(idle.await(5, SECONDS))
+            assertTrue("the old upgrade cancelled the new ticket", selected.bind {})
+            selected.unbind()
+            val upgrade = Request.Builder().url(host.origin + "/api/ws").tag(PaneChallenge::class.java, selected).build()
+            auth.execute(upgrade, { error("the selected nonce should be usable") }) { signed ->
+                Response.Builder().request(signed).protocol(Protocol.HTTP_1_1).code(101).message("upgrade").body("".toResponseBody()).build()
+            }.close()
+            assertNotNull(auth.beginPaneChallenge())
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun whenBudgetIsHeldAutomaticBindingsYieldUntilSigningButNotTheUpgradeResponse() = Fixture.run {
+        val fetched = CountDownLatch(1)
+        val challenge = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val observed = object : GatewayAuth by auth {
+            override fun fetchPaneChallenge(ticket: PaneChallenge, send: (Request) -> Response) {
+                auth.fetchPaneChallenge(ticket, send)
+                fetched.countDown()
+            }
+
+            override fun execute(request: Request, send: (Request) -> Response, proceed: (Request) -> Response): Response =
+                auth.execute(request, { signed ->
+                    challenge.countDown()
+                    check(release.await(5, SECONDS))
+                    send(signed)
+                }, proceed)
+        }
+        val dispatcher = StandardTestDispatcher()
+        gatewayWith(observed).use { client ->
+            assertNotNull(client.prefetchPaneChallenge())
+            assertTrue(fetched.await(5, SECONDS))
+            client.discardPaneChallenge()
+            assertNull(client.prefetchPaneChallenge())
+            server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+            Dispatchers.setMain(dispatcher)
+            val connection = testTerminalConnection(mutableListOf())
+            try {
+                connection.select(client, Pane("local", "new", "pi", "pane", agent = "pi"), {}, null)
+                connection.setForeground(true)
+                connection.resize(80, 24)
+                connection.setRendererReady(true)
+                dispatcher.scheduler.runCurrent()
+                assertTrue(challenge.await(5, SECONDS))
+                coroutineScope {
+                    val cancelled = async(start = CoroutineStart.UNDISPATCHED) { connection.awaitPaneSignature() }
+                    assertFalse(cancelled.isCompleted)
+                    cancelled.cancel()
+                    val waiting = async(start = CoroutineStart.UNDISPATCHED) { connection.awaitPaneSignature() }
+                    assertFalse(waiting.isCompleted)
+                    release.countDown()
+                    withTimeout(5_000) { waiting.await() }
+                    assertEquals("/api/ws", takeProtected()?.path)
+                    next("""{"text":"{}"}""")
+                    assertEquals("{}", client.readKeybindings("local", null))
+                    assertEquals("/api/keybindings", takeProtected()?.requestUrl?.encodedPath)
+                    assertTrue(cancelled.isCancelled)
+                    assertNull(client.prefetchPaneChallenge())
+                }
+            } finally {
+                release.countDown()
+                connection.destroy()
+                dispatcher.scheduler.runCurrent()
+                Dispatchers.resetMain()
+            }
+        }
+    }
+
+    @Test fun failedHandshakeBeforeSigningReleasesWaitersAndInvalidatesTheActivePrefetch() = Fixture.run {
+        val release = CountDownLatch(1)
+        val failing = object : GatewayAuth by auth {
+            override fun execute(request: Request, send: (Request) -> Response, proceed: (Request) -> Response): Response {
+                check(release.await(5, SECONDS))
+                throw IOException("handshake failed")
+            }
+        }
+        gatewayWith(failing).use { client ->
+            val ticket = checkNotNull(auth.beginPaneChallenge())
+            val session = client.attach(Pane("local", "terminal", "pi", "pane"), 80, 24, object : Gateway.Session.Callbacks {
+                override fun output(bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) = Unit
+                override fun status(code: String, guidance: String) = Unit
+            })
+            session.use {
+                coroutineScope {
+                    val waiting = async(start = CoroutineStart.UNDISPATCHED) { session.awaitSignature() }
+                    assertFalse(waiting.isCompleted)
+                    release.countDown()
+                    withTimeout(5_000) { waiting.await() }
+                    assertTrue(session.isClosed())
+                    assertFalse(ticket.bind {})
+                }
+            }
         }
     }
 

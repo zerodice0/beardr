@@ -151,6 +151,7 @@ internal class TerminalScreen(private val activity: Activity, private val record
     fun graphicsEnabled(enabled: Boolean) = connection.graphicsEnabled(enabled)
     fun closeEditor() { if (open) input.closeEditor() }
     fun focusPane() = connection.focusPane()
+    suspend fun awaitPaneSignature() = connection.awaitPaneSignature()
 
     override fun retry() = connection.retry()
     override fun takeOver() = connection.retry(takeOver = true)
