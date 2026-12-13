@@ -406,6 +406,46 @@ pub async fn connect_herdr_socket(path: &Path) -> Result<UnixStream> {
     Ok(socket)
 }
 
+/// Connects like `connect_herdr_socket` and sends `request` with no await
+/// between the connect and the first write. tokio's own connect waits for a
+/// writable event first, which gives herdr time to find an empty connection
+/// and sleep before the request arrives. The owner and peer checks still run
+/// before any byte is written; a partial or blocked first write continues
+/// through tokio's `write_all`.
+async fn connect_and_send_herdr_socket(path: &Path, request: &[u8]) -> Result<UnixStream> {
+    check_herdr_socket(path)?;
+    let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)
+        .context("create herdr socket")?;
+    socket
+        .set_nonblocking(true)
+        .context("create herdr socket")?;
+    match socket.connect(&socket2::SockAddr::unix(path).context("connect to herdr")?) {
+        Ok(()) => {}
+        // The listen queue is full: use tokio's connect and wait for it.
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            let mut sock = connect_herdr_socket(path).await?;
+            sock.write_all(request).await?;
+            return Ok(sock);
+        }
+        Err(error) => return Err(anyhow::Error::new(error).context("connect to herdr")),
+    }
+    let mut sock = UnixStream::from_std(std::os::unix::net::UnixStream::from(socket))
+        .context("register herdr socket")?;
+    ensure!(
+        sock.peer_cred()?.uid() == nix::unistd::geteuid().as_raw(),
+        "untrusted herdr peer"
+    );
+    // tokio reports writable only after its reactor ran, so write once
+    // directly; the rest, if any, goes through the async path.
+    let sent = match nix::unistd::write(&sock, request) {
+        Ok(sent) => sent,
+        Err(nix::errno::Errno::EAGAIN | nix::errno::Errno::EINTR) => 0,
+        Err(errno) => return Err(io::Error::from(errno).into()),
+    };
+    sock.write_all(&request[sent..]).await?;
+    Ok(sock)
+}
+
 impl Herdr {
     pub async fn version_warning(&self) -> Option<String> {
         Self::binary_version_warning(&self.binary).await
@@ -464,8 +504,7 @@ impl Herdr {
             let mut request =
                 serde_json::to_vec(&json!({"id":"beardr", "method":method, "params":params}))?;
             request.push(b'\n');
-            let mut sock = connect_herdr_socket(&self.socket).await?;
-            sock.write_all(&request).await?;
+            let sock = connect_and_send_herdr_socket(&self.socket, &request).await?;
             let mut response = Vec::new();
             BufReader::new(sock)
                 .take(4 * 1024 * 1024)
@@ -1258,6 +1297,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rpc_sends_a_request_larger_than_the_socket_buffer_once_and_in_order() {
+        let (_dir, herdr, server) = fake_herdr("{\"id\":\"beardr\",\"result\":{}}\n").await;
+        let text = "한".repeat(1 << 20);
+        herdr
+            .rpc("pane.send_text", json!({"pane_id":"p1","text":text}))
+            .await
+            .unwrap();
+        let request: Value = serde_json::from_str(&server.await.unwrap()).unwrap();
+        assert_eq!(request["params"]["text"].as_str(), Some(text.as_str()));
+    }
+
+    #[tokio::test]
     async fn rpc_keeps_herdr_rejection_codes() {
         let (_dir, herdr, _server) = fake_herdr(
             "{\"id\":\"beardr\",\"error\":{\"code\":\"pane_not_found\",\"message\":\"x\"}}\n",
@@ -1271,6 +1322,15 @@ mod tests {
             error.downcast_ref::<HerdrRejected>().unwrap().code,
             "pane_not_found"
         );
+    }
+
+    #[tokio::test]
+    async fn rpc_fails_when_herdr_closes_without_a_reply() {
+        let (_dir, herdr, _server) = fake_herdr("").await;
+        assert!(herdr
+            .rpc("pane.get", json!({"pane_id":"p1"}))
+            .await
+            .is_err());
     }
 
     #[tokio::test]
