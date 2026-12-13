@@ -731,7 +731,9 @@ try {
     try {
       await recordDemoInput(dpadPhone, true, true);
       const preset = defaultEntries('pi').filter(item => item.type !== 'herdr');
-      const legacy = JSON.stringify([preset[0], preset.at(-1), ...preset.slice(1, -1)]);
+      // Keep the legacy pad second and overflow even when the strip gets the full phone width.
+      const extraKeys = ['F5', 'F6', 'F7', 'F8'].map(label => ({ id: label, type: 'key', value: label.toLowerCase(), label }));
+      const legacy = JSON.stringify([preset[0], preset.at(-1), ...preset.slice(1, -1), ...extraKeys]);
       await dpadPhone.addInitScript(([name, value]) => {
         if (!localStorage.getItem(name)) localStorage.setItem(name, value);
       }, [piStorage, legacy]);

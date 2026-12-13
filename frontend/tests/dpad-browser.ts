@@ -98,6 +98,7 @@ export async function checkDpad(page: Page) {
     await hold('Backspace', 'backspace', true);
     await hold('Enter', 'enter', false);
     await pad.tap();
+    assert.ok(await page.locator('#keybar').evaluate(el => el.scrollWidth > el.clientWidth));
     await page.getByRole('button', { name: '다음 키 보기' }).tap();
     const scrollBefore = await readScroll();
     assert.ok(scrollBefore > 0);
@@ -204,7 +205,7 @@ export async function checkDpad(page: Page) {
   assert.equal(await fixed.locator('[data-action="up"], [data-action="down"]').count(), 0);
   await dialog.getByRole('button', { name: '^C 위로', exact: true }).click();
   assert.deepEqual(await dialog.locator('#editor-items input').evaluateAll(fields =>
-    fields.map(field => (field as HTMLInputElement).value)), ['^C', 'Esc', '줄바꿈', 'Ctrl', 'Alt', 'Shift', '✥']);
+    fields.map(field => (field as HTMLInputElement).value)), ['^C', 'Esc', '줄바꿈', 'Ctrl', 'Alt', 'Shift', 'F5', 'F6', 'F7', 'F8', '✥']);
   assert.equal(await special.locator('optgroup[label="이동"] option[value="dpad"]').textContent(), '십자키');
   const settings = dialog.getByRole('group', { name: '십자키', exact: true });
   const corner = settings.getByRole('combobox', { name: '왼쪽 위', exact: true });
