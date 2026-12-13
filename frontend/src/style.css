@@ -275,13 +275,16 @@ button:not(:disabled):hover { border-color: rgba(255, 255, 255, .24); }
 .terminal-main:has(.key-strip[hidden]) .terminal-stage { padding-bottom: max(2px, env(safe-area-inset-bottom)); }
 .terminal-main:has(.key-strip[hidden]) #terminal-bottom { bottom: calc(env(safe-area-inset-bottom) + var(--touch) + 6px); }
 .key-deck:has(.key-strip[hidden]) .key-notice { position: absolute; inset: auto calc(var(--touch) + max(8px, env(safe-area-inset-right))) calc(env(safe-area-inset-bottom) + 8px) 8px; padding: 4px 8px; background: var(--bezel); }
+.key-deck:has(.key-strip:not([hidden])) .scroll-error,
 #image-status { position: absolute; inset: auto max(8px, env(safe-area-inset-right)) calc(100% + 6px) auto; max-width: min(32rem, calc(100% - 16px)); margin: 0; padding: 8px 12px; background: var(--bezel); border: 1px solid var(--seam-strong); border-radius: 6px; color: var(--amber); overflow-wrap: anywhere; font-size: var(--text-meta); pointer-events: none; }
 #image-status:empty { opacity: 0; }
 .key-notice { padding: 6px 12px 0; overflow-wrap: anywhere; color: var(--amber); font-size: var(--text-meta); }
-.key-controls { --key-edge: 4px; position: relative; display: flex; align-items: center; gap: 2px; padding: 0 max(var(--key-edge), env(safe-area-inset-right)) 0 max(var(--key-edge), env(safe-area-inset-left)); }
+.key-controls { --key-edge: 4px; position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 2px; padding: 0 max(var(--key-edge), env(safe-area-inset-right)) 0 max(var(--key-edge), env(safe-area-inset-left)); }
 .key-controls:has(.key-strip[hidden]) { position: static; height: 0; padding: 0; }
-.key-strip { display: flex; flex: 1; min-width: 0; align-items: center; gap: 2px; }
-.key-actions { display: flex; flex: none; align-items: center; border-inline-start: 1px solid var(--seam); padding-inline-start: 2px; }
+/* Keep room for both scroll arrows and a two-key-wide label. If the fixed
+   actions no longer fit beside them, give the strip the whole first row. */
+.key-strip { display: flex; flex: 1 1 calc(4 * var(--touch) + 12px); min-width: 0; align-items: center; gap: 2px; }
+.key-actions { display: flex; flex: none; margin-inline-start: auto; align-items: center; border-inline-start: 1px solid var(--seam); padding-inline-start: 2px; }
 .key-controls:has(.key-strip[hidden]) .key-actions { border: 0; padding: 0; }
 .key-actions .icon-button { color: var(--faint); background: transparent; }
 .key-actions .icon-button:not(:disabled):hover { color: var(--dim); background: transparent; }

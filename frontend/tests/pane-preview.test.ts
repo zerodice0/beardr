@@ -60,6 +60,24 @@ test('only visible rows are read, one at a time, and each row at its interval', 
   assert.equal(overlap, 1);
 });
 
+test('a rolling six-read budget serves all nine visible rows even when repeatedly woken', async () => {
+  const time = clock();
+  const calls: { id: string; time: number }[] = [];
+  const read: PreviewRead = async ({ terminalId }) => {
+    calls.push({ id: terminalId, time: time.now() });
+    return { text: terminalId };
+  };
+  const poller = createPreviewPoller({ read: () => read, ...time, active: () => true });
+  const ids = Array.from({ length: 9 }, (_, i) => String(i));
+  for (const id of ids) poller.watch({ target: target(id), visible: () => true, update() {} });
+  for (let i = 0; i < 600; i++) { poller.wake(); await time.advance(100); }
+  for (const id of ids) assert.ok(calls.filter(call => call.id === id).length > 1, id);
+  for (let i = 1; i < calls.length; i++) {
+    assert.ok(calls[i].time - calls[i - 1].time >= 300);
+    if (i >= 6) assert.ok(calls[i].time - calls[i - 6].time >= 3000);
+  }
+});
+
 test('a refused pane clears its preview and backs off; a missing reader reads nothing', async () => {
   const time = clock();
   let calls = 0;

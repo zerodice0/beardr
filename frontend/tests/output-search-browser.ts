@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { chromium, type Page } from 'playwright';
 import { createServer } from 'vite';
 
-declare global { interface Window { searches: unknown[]; scrolls: unknown[] } }
+declare global { interface Window { searches: unknown[]; scrolls: unknown[]; setSearchWriter(allowed: boolean): void } }
 const root = fileURLToPath(new URL('../', import.meta.url));
 const server = await createServer({ root, server: { host: '127.0.0.1', port: 0 }, logLevel: 'error' });
 
@@ -28,12 +28,17 @@ function demo(page: Page, writer: boolean) {
         { row: 12, text: 'old needle line', fromBottom: 987, offsetFromBottom: 90 },
       ] };
     };
-    if (${writer}) {
-      const attach = transport.attach.bind(transport);
-      transport.attach = (...args) => Object.assign(attach(...args), {
-        scroll: async request => { window.scrolls.push(request); return request.action === 'to' ? request.offsetFromBottom : 0; },
-      });
-    }
+    const attach = transport.attach.bind(transport);
+    transport.attach = (...args) => {
+      const stream = attach(...args);
+      const scroll = async request => { window.scrolls.push(request); return request.action === 'to' ? request.offsetFromBottom : 0; };
+      window.setSearchWriter = allowed => {
+        stream.scroll = allowed ? scroll : undefined;
+        transport.onAccessChanged?.();
+      };
+      if (${writer}) stream.scroll = scroll;
+      return stream;
+    };
     start(transport, { demo: true }).catch(showStartupError);` }));
 }
 
@@ -98,6 +103,16 @@ try {
     assert.match(await page.locator('#search-status').textContent() ?? '', /입력권이 없어 화면을 움직일 수 없습니다/);
     assert.deepEqual(await page.locator('.search-hit').evaluateAll(buttons => buttons.map(button => (button as HTMLButtonElement).disabled)), [true, true]);
     assert.equal(await page.evaluate(() => window.scrolls.length), 0);
+    await page.evaluate(() => window.setSearchWriter(true));
+    const first = page.locator('.search-hit').first();
+    assert.ok(await first.isEnabled());
+    assert.doesNotMatch(await page.locator('#search-status').innerText(), /입력권/);
+    await first.focus();
+    await page.evaluate(() => window.setSearchWriter(false));
+    assert.ok(await first.isDisabled());
+    assert.equal(await page.evaluate(() => document.activeElement?.id), 'search-input');
+    assert.match(await page.locator('#search-status').innerText(), /입력권/);
+    assert.equal(await page.evaluate(() => window.searches.length), 1);
     await page.close();
   }
   console.log('output search browser checks passed');

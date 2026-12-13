@@ -1,5 +1,5 @@
 //! Recognize pi's rendered rows only. Never query session files or send keys.
-use crate::host::Herdr;
+use crate::host::{Herdr, MAX_READ_LINES};
 use anyhow::Result;
 use serde_json::json;
 
@@ -12,6 +12,24 @@ impl std::fmt::Display for NotFound {
     }
 }
 impl std::error::Error for NotFound {}
+
+// herdr 0.9.5 uses separate revisions for pane.get and pane.read. Even within
+// pane.read the revision can stay at zero while the ANSI output changes.
+#[derive(serde::Deserialize, PartialEq)]
+struct AnsiRead {
+    revision: u64,
+    text: String,
+    truncated: bool,
+}
+
+async fn read_ansi(herdr: &Herdr, pane: &str, source: &str) -> Result<AnsiRead> {
+    let mut params = json!({"pane_id":pane, "format":"ansi", "source":source});
+    if source == "recent" {
+        params["lines"] = MAX_READ_LINES.into();
+    }
+    let mut response = herdr.rpc("pane.read", params).await?;
+    serde_json::from_value(response["read"].take()).map_err(|_| NotFound.into())
+}
 
 // None means the pane ID changed; the normal input path resolves it again.
 pub async fn jump(herdr: &Herdr, pane: &str, terminal: &str) -> Result<Option<u64>> {
@@ -27,56 +45,43 @@ pub async fn jump(herdr: &Herdr, pane: &str, terminal: &str) -> Result<Option<u6
         .filter(|v| *v > 0)
         .ok_or(NotFound)?;
     let max = scroll["max_offset_from_bottom"].as_u64().ok_or(NotFound)?;
-    let recent = herdr
-        .rpc(
-            "pane.read",
-            json!({
-                "pane_id":pane, "format":"ansi", "source":"recent", "lines":1000
-            }),
-        )
-        .await?;
-    let read = &recent["read"];
-    let revision = read["revision"].as_u64().ok_or(NotFound)?;
-    if before["revision"] != revision {
+    let revision = before["revision"].as_u64().ok_or(NotFound)?;
+    let offset = scroll["offset_from_bottom"].as_u64().ok_or(NotFound)?;
+    if offset > max {
         return Err(NotFound.into());
     }
-    let text = read["text"].as_str().ok_or(NotFound)?;
-    let (start, count) = reply(text, height).ok_or(NotFound)?;
+    let recent = read_ansi(herdr, pane, "recent").await?;
+    let (start, count) = reply(&recent.text, height).ok_or(NotFound)?;
     // herdr drops trailing empty rows. When older rows were dropped too,
     // only the live viewport supplies an unambiguous bottom reference.
-    let target = if read["truncated"].as_bool().ok_or(NotFound)? {
-        if scroll["offset_from_bottom"] != 0 {
+    let target = if recent.truncated {
+        if offset != 0 {
             return Err(NotFound.into());
         }
-        let visible = herdr
-            .rpc(
-                "pane.read",
-                json!({
-                    "pane_id":pane, "format":"ansi", "source":"visible"
-                }),
-            )
-            .await?;
-        let visible = &visible["read"];
-        if visible["revision"] != revision || visible["truncated"] != false {
+        let visible = read_ansi(herdr, pane, "visible").await?;
+        if visible.truncated || visible.revision != recent.revision {
             return Err(NotFound.into());
         }
-        let tail = visible["text"].as_str().ok_or(NotFound)?;
-        offset_from_visible(text, tail, count - start, height).ok_or(NotFound)?
+        let target = offset_from_visible(&recent.text, &visible.text, count - start, height)
+            .ok_or(NotFound)?;
+        if read_ansi(herdr, pane, "visible").await? != visible {
+            return Err(NotFound.into());
+        }
+        target
     } else {
         if count > max.saturating_add(height) {
             return Err(NotFound.into());
         }
         max.saturating_sub(start)
     };
-    // A resize, new output, or a change of foreground app invalidates our coordinates.
+    // Recheck both the bytes used to locate the reply and the pane that owns them.
+    if target > max || read_ansi(herdr, pane, "recent").await? != recent {
+        return Err(NotFound.into());
+    }
     let Some(after) = herdr.input_pane(pane, terminal).await? else {
         return Ok(None);
     };
-    if target > max
-        || after["agent"] != "pi"
-        || after["scroll"] != *scroll
-        || after["revision"] != revision
-    {
+    if after["agent"] != "pi" || after["scroll"] != *scroll || after["revision"] != revision {
         return Err(NotFound.into());
     }
     Ok(Some(herdr.scroll_to(pane, target).await?))
@@ -232,11 +237,16 @@ mod tests {
 
     #[tokio::test]
     async fn scrolls_only_for_a_stable_pi_pane_with_a_reply() {
-        for (agent, body, changed, expected) in [
-            ("pi", ANSWER, false, Some(4)),
-            ("pi", ANSWER, true, None),
-            ("pi", "", false, None),
-            ("shell", ANSWER, false, None),
+        for (agent, body, change, expected) in [
+            ("pi", ANSWER, "stable", Some(4)),
+            ("pi", ANSWER, "revision", None),
+            ("pi", ANSWER, "output", None),
+            ("pi", ANSWER, "position", None),
+            ("pi", ANSWER, "terminal", None),
+            ("pi", ANSWER, "agent", None),
+            ("pi", ANSWER, "truncation", None),
+            ("pi", "", "stable", None),
+            ("shell", ANSWER, "stable", None),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let socket = dir.path().join("rpc");
@@ -249,8 +259,8 @@ mod tests {
                 tab_focus: Default::default(),
             };
             let server = tokio::spawn(async move {
-                let mut info = json!({"pane":{"agent":agent,"terminal_id":"t","revision":3,"scroll":{"max_offset_from_bottom":10,"viewport_rows":10,"offset_from_bottom":2}}});
-                let mut read = false;
+                let mut info = json!({"pane":{"agent":agent,"terminal_id":"t","revision":1,"scroll":{"max_offset_from_bottom":10,"viewport_rows":10,"offset_from_bottom":2}}});
+                let mut reads = 0;
                 while let Ok((stream, _)) = listener.accept().await {
                     let mut stream = BufReader::new(stream);
                     let mut line = String::new();
@@ -261,14 +271,24 @@ mod tests {
                         "pane.read" => {
                             assert_eq!(agent, "pi");
                             assert_eq!(request["params"]["format"], "ansi");
-                            read = true;
-                            if changed {
-                                info["pane"]["revision"] = 4.into();
+                            assert_eq!(request["params"]["source"], "recent");
+                            reads += 1;
+                            let pane = &mut info["pane"];
+                            match change {
+                                "revision" => pane["revision"] = 2.into(),
+                                "position" => pane["scroll"]["offset_from_bottom"] = 1.into(),
+                                "terminal" => pane["terminal_id"] = "other".into(),
+                                "agent" => pane["agent"] = "shell".into(),
+                                _ => {}
                             }
-                            json!({"read":{"revision":3,"text":format!("{ASK}{body}{EDIT}"),"truncated":false}})
+                            let mut text = format!("{ASK}{body}{EDIT}");
+                            if reads > 1 && change == "output" {
+                                text = text.replace("내용", "추가");
+                            }
+                            json!({"read":{"revision":0,"text":text,"truncated":reads > 1 && change == "truncation"}})
                         }
                         "pane.scroll" => {
-                            assert!(read);
+                            assert_eq!(reads, 2);
                             assert_eq!(request["params"]["offset_from_bottom"], expected.unwrap());
                             json!({"pane":{"scroll":{"offset_from_bottom":4}}})
                         }

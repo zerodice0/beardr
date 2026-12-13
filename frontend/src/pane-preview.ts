@@ -21,7 +21,7 @@ const keyOf = (target: PreviewTarget) => JSON.stringify([target.hostId, target.p
 
 /**
  * Reads previews one at a time, for visible rows only, the longest-waiting row first.
- * Only `maxActive` rows are read at once so a long list cannot spend the gateway's request budget.
+ * Limit starts per rolling interval, not the set of rows that can ever be read.
  */
 export function createPreviewPoller(options: {
   read(): PreviewRead | undefined;
@@ -37,6 +37,8 @@ export function createPreviewPoller(options: {
   const interval = options.intervalMs ?? 3000;
   const gap = options.gapMs ?? 300;
   const maxActive = options.maxActive ?? 6;
+  const starts: number[] = [];
+  let nextRead = 0;
   const now = options.now ?? (() => Date.now());
   const setTimer = options.setTimer ?? ((run, ms) => setTimeout(run, ms));
   const clearTimer = options.clearTimer ?? (timer => clearTimeout(timer as ReturnType<typeof setTimeout>));
@@ -57,13 +59,17 @@ export function createPreviewPoller(options: {
     const read = options.read();
     if (!read) { cache.clear(); return; }
     if (!active()) return;
-    const candidates = [...entries].filter(entry => entry.visible()).slice(0, maxActive);
-    if (!candidates.length) return;
-    const due = candidates.filter(entry => entry.nextAt <= now()).sort((a, b) => a.nextAt - b.nextAt)[0];
-    if (!due) {
-      schedule(Math.min(...candidates.map(entry => entry.nextAt)) - now());
-      return;
+    let due: Entry | undefined;
+    for (const entry of entries) {
+      if ((!due || entry.nextAt < due.nextAt) && entry.visible()) due = entry;
     }
+    if (!due || !maxActive) return;
+    const time = now();
+    while (starts.length && starts[0] + interval <= time) starts.shift();
+    const budget = starts.length < maxActive ? time : starts[0] + interval;
+    const delay = Math.max(nextRead, due.nextAt, budget) - time;
+    if (delay > 0) { schedule(delay); return; }
+    starts.push(time);
     busy = true;
     try {
       const { text } = await read(due.target);
@@ -77,11 +83,12 @@ export function createPreviewPoller(options: {
       due.failures++;
       const status = (error as { status?: number })?.status;
       cache.delete(due.key);
-      if (status === 404 || status === 409) due.update(undefined);
+      if (!due.stopped && (status === 404 || status === 409)) due.update(undefined);
       // Back off: a refused, busy or unreachable pane should not be hammered.
       due.nextAt = now() + Math.min(60_000, interval * 2 ** Math.min(due.failures, 5));
     } finally {
       busy = false;
+      nextRead = now() + gap;
       schedule(gap);
     }
   }
@@ -92,10 +99,10 @@ export function createPreviewPoller(options: {
       entries.add(entry);
       const known = cache.get(entry.key);
       if (known !== undefined) entry.update(known);
-      if (timer === undefined && !busy) schedule(0);
+      if (!busy) schedule(0);
       return () => { entry.stopped = true; entries.delete(entry); };
     },
-    wake() { if (timer === undefined && !busy) schedule(0); },
+    wake() { if (!busy) schedule(0); },
   };
 }
 
@@ -133,7 +140,12 @@ export function createPreviewScope(poller: PreviewPoller, className = 'pane-prev
       observer.observe(row);
       const stop = poller.watch({
         target,
-        visible: () => inView && node.isConnected && !node.closest('[inert]'),
+        visible: () => {
+          if (!inView || !node.isConnected || node.closest('[inert]')) return false;
+          // showModal() makes the background inert without adding an inert attribute.
+          const modal = document.activeElement?.closest('dialog:modal') ?? document.querySelector('dialog:modal');
+          return !modal || modal.contains(node);
+        },
         update(text) {
           const shown = text === undefined ? '' : lastLines(text, lines);
           node.textContent = shown;

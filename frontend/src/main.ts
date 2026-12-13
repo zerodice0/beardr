@@ -394,6 +394,7 @@ export async function start(transport: Transport, options: {
   const previews = createPreviewPoller({ read: () => transport.readPanePreview?.bind(transport) });
   const treePreviews = createPreviewScope(previews, 'pane-preview');
   document.addEventListener('visibilitychange', previews.wake);
+  document.addEventListener('close', previews.wake, true);
   const keepCompositionFocused = (event: PointerEvent) => {
     // Do not let a pointer move focus before navigation can discard the preedit.
     if (event.isPrimary && event.button === 0 && session?.terminal.isComposing) event.preventDefault();
@@ -499,6 +500,7 @@ export async function start(transport: Transport, options: {
   }
 
   function showNotice(text = '') {
+    notice.classList.remove('scroll-error');
     notice.textContent = text;
     notice.hidden = !text;
   }
@@ -981,7 +983,11 @@ export async function start(transport: Transport, options: {
         grid,
         active: () => session === current && ready,
         pinching, send: stream.scroll, signal: current.events.signal,
-        reportError: error => showNotice(`터미널을 스크롤하지 못했습니다. ${message(error)}`),
+        reportError: error => {
+          showNotice(`터미널을 스크롤하지 못했습니다. ${message(error)}`);
+          // Revealing or clearing a scroll failure must not resize the grid on retry.
+          notice.classList.add('scroll-error');
+        },
         focusInput: () => terminal.focus(),
       });
       if (canvas && selection) {

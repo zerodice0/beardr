@@ -59,6 +59,7 @@ export interface OutputSearchOptions {
 export function bindOutputSearch(options: OutputSearchOptions) {
   let controller: AbortController | undefined;
   let generation = 0;
+  let resultSummary = '';
   const { dialog, input, status, list } = options;
 
   function clear() {
@@ -69,8 +70,19 @@ export function bindOutputSearch(options: OutputSearchOptions) {
     status.textContent = '';
   }
 
+  function updatePermission() {
+    const first = list.querySelector<HTMLButtonElement>('.search-hit');
+    if (!first) return;
+    const disabled = !options.jump();
+    if (first.disabled === disabled) return;
+    if (disabled && list.contains(document.activeElement)) input.focus({ preventScroll: true });
+    for (const button of list.querySelectorAll<HTMLButtonElement>('.search-hit')) button.disabled = disabled;
+    status.textContent = disabled ? `${resultSummary} ${viewOnlyNote}` : resultSummary;
+  }
+
   function refresh() {
     options.open.hidden = !options.search() || !options.target();
+    updatePermission();
     if (options.open.hidden && dialog.open) dialog.close();
   }
 
@@ -92,8 +104,8 @@ export function bindOutputSearch(options: OutputSearchOptions) {
   }
 
   function render(result: OutputSearchResult, token: number) {
-    const canJump = !!options.jump();
-    status.textContent = summary(result) + (result.matches.length && !canJump ? ` ${viewOnlyNote}` : '');
+    resultSummary = summary(result);
+    status.textContent = resultSummary;
     list.replaceChildren(...result.matches.map(match => {
       const item = document.createElement('li');
       const button = document.createElement('button');
@@ -106,11 +118,11 @@ export function bindOutputSearch(options: OutputSearchOptions) {
       text.className = 'search-text';
       text.textContent = match.text || '(빈 줄)';
       button.append(where, text);
-      button.disabled = !canJump;
       button.addEventListener('click', () => { void jumpTo(match, token); });
       item.append(button);
       return item;
     }));
+    updatePermission();
   }
 
   options.form.addEventListener('submit', event => {

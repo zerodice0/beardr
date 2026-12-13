@@ -108,12 +108,14 @@ async function checkKeybarControls(page: Page, ready: () => Promise<void>, grid:
   const stripBox = (await strip.boundingBox())!;
   const expandedDeck = (await deck.boundingBox())!;
   assert.ok(collapseBox.width >= 44 && collapseBox.height >= 44);
-  assert.ok(stripBox.x + stripBox.width <= collapseBox.x);
+  const wrapped = stripBox.y + stripBox.height <= collapseBox.y;
+  assert.ok(wrapped ? viewport.width === 390 : stripBox.x + stripBox.width <= collapseBox.x);
   assert.equal(await keyboard.isVisible(), touch);
   const keyboardBox = touch ? (await keyboard.boundingBox())! : undefined;
   if (keyboardBox) {
     assert.ok(keyboardBox.width >= 44 && keyboardBox.height >= 44);
-    assert.ok(stripBox.x + stripBox.width <= keyboardBox.x && keyboardBox.x + keyboardBox.width <= collapseBox.x);
+    assert.ok(wrapped || stripBox.x + stripBox.width <= keyboardBox.x);
+    assert.ok(keyboardBox.x + keyboardBox.width <= collapseBox.x);
     assert.equal(keyboardBox.y, collapseBox.y);
   }
   assert.equal(expandedDeck.y + expandedDeck.height, viewport.height);
@@ -159,7 +161,72 @@ async function checkKeybarControls(page: Page, ready: () => Promise<void>, grid:
   assert.deepEqual(await grid(), initialGrid);
 }
 
+export async function checkNarrowKeybar(browser: Browser, origin: string) {
+  await mkdir(keybarEvidence, { recursive: true });
+  for (const width of [320, 360, 390]) {
+    const page = await browser.newPage({ viewport: { width, height: 720 }, isMobile: true, hasTouch: true });
+    try {
+      await page.route('**/src/bootstrap.ts', route => route.fulfill({ contentType: 'application/javascript', body: `
+        import { FakeTransport } from '/src/fake-transport.ts';
+        import { start, showStartupError } from '/src/main.ts';
+        const transport = new FakeTransport(input => document.body.dataset.keys = input.keys?.join(','));
+        transport.supportsPiReply = true;
+        const attach = transport.attach.bind(transport);
+        transport.attach = (...args) => Object.assign(attach(...args), {
+          attachImage: async () => ({ usedFallback: false }),
+          scroll: async request => {
+            if (request.action === 'pi-reply') {
+              if (document.body.dataset.jump !== 'retry') throw new Error('no reply');
+              document.body.dataset.jump = 'reply';
+            }
+            return 0;
+          },
+        });
+        for (const id of ['workbench', 'pane-toggle', 'demo-badge']) document.getElementById(id).hidden = false;
+        document.getElementById('access-screen').hidden = true;
+        start(transport, { demo: true }).catch(showStartupError);` }));
+      await page.goto(origin);
+      await page.locator('#connection-indicator[data-ready="true"]').waitFor();
+      await page.locator('#attach-image').waitFor();
+      const bar = page.locator('#keybar');
+      const controls = page.locator('#key-actions');
+      const fixed = (await controls.boundingBox())!;
+      assert.ok(fixed.x >= 0 && fixed.x + fixed.width <= width);
+      const inside = async (button: string) => {
+        const key = bar.locator(button);
+        const box = (await key.boundingBox())!;
+        const visible = (await bar.boundingBox())!;
+        assert.ok(box.width >= 44 && box.height >= 44 && box.x >= visible.x && box.x + box.width <= visible.x + visible.width);
+        await key.tap();
+      };
+      await page.screenshot({ path: `${keybarEvidence}${width}-all-actions.png` });
+      await inside('button[title="Esc"]');
+      await page.locator('body[data-keys="esc"]').waitFor();
+      const next = page.locator('#next-keys');
+      for (let i = 0; i < 24 && await next.getAttribute('aria-disabled') !== 'true'; i++) {
+        await next.tap();
+        await settle(page);
+      }
+      const terminal = page.locator('#terminal');
+      const before = await terminal.boundingBox();
+      await inside('button[data-entry-id="pi-reply"]');
+      await page.locator('#key-notice').waitFor();
+      assert.deepEqual(await terminal.boundingBox(), before);
+      await page.evaluate(() => { document.body.dataset.jump = 'retry'; });
+      await inside('button[data-entry-id="pi-reply"]');
+      await page.locator('body[data-jump="reply"]').waitFor();
+      assert.deepEqual(await controls.boundingBox(), fixed);
+      await page.screenshot({ path: `${keybarEvidence}${width}-reply.png` });
+      await page.locator('#toggle-keybar').tap();
+      assert.ok(await bar.isHidden());
+      await page.locator('#toggle-keybar').tap();
+      assert.ok(await bar.isVisible());
+    } finally { await page.close(); }
+  }
+}
+
 export async function checkTerminalControls(browser: Browser, origin: string) {
+  await checkNarrowKeybar(browser, origin);
   await mkdir(evidence, { recursive: true });
   await mkdir(keybarEvidence, { recursive: true });
   for (const viewport of [{ width: 390, height: 844 }, { width: 882, height: 1104 }, { width: 1440, height: 900 }]) {
