@@ -10,6 +10,7 @@ import { checkDpad } from './dpad-browser.ts';
 import { checkHerdrControls } from './herdr-browser.ts';
 import { checkKeyboardViewport } from './keyboard-viewport-browser.ts';
 import { checkPaneShortcuts } from './pane-shortcuts-browser.ts';
+import { checkPushSelection } from './push-selection-browser.ts';
 import { checkSidebar, checkTerminalRows, closeSettings, openSettings } from './sidebar-browser.ts';
 import { checkTerminalControls } from './terminal-controls-browser.ts';
 import { checkDesktopLinks as checkKeyboardBranchDesktopLinks, checkKeyboardOpen, checkPiKeyboardOpen, checkTouchMouseMode } from './terminal-keyboard-browser.ts';
@@ -713,6 +714,7 @@ try {
     await phone.close();
     const refreshPage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     try { await checkPaneRefresh(refreshPage, origin); } finally { await refreshPage.close(); }
+    await checkPushSelection(browser, origin);
     await checkTerminalRows(browser, origin);
     await checkSidebar(browser, origin);
     await checkAgentPicker(browser, origin);

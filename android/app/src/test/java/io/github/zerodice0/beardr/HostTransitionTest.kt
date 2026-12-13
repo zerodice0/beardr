@@ -4,6 +4,7 @@ import io.github.zerodice0.beardr.connection.HostIdentity
 import io.github.zerodice0.beardr.connection.Pane
 import io.github.zerodice0.beardr.storage.CredentialCipher
 import io.github.zerodice0.beardr.storage.LastPane
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -93,5 +94,31 @@ class HostTransitionTest {
         val wrongGateway = notification.copy(gatewayId = CredentialCipher.id(current))
         assertNull(initialPane(other, remembered, wrongGateway, panes).notified)
         assertEquals(last, initialPane(other, remembered, wrongGateway, panes).restored)
+    }
+
+    @Test fun `choosing another pane before refresh discards a missing notification target`() {
+        val notification = LastPane(CredentialCipher.id(current), last.host, last.id, exact = true)
+        val push = PanePushSelection()
+        push.pending = notification
+        assertNull(notification.find(listOf(first)))
+        push.onExplicitChoice()
+        assertNull(push.take(panes))
+    }
+
+    @Test fun `refresh applies a pending notification once when no pane was chosen`() {
+        val push = PanePushSelection()
+        push.pending = LastPane(CredentialCipher.id(current), last.host, last.id, exact = true)
+        assertEquals(last, push.take(panes))
+        assertNull(push.take(panes))
+    }
+
+    @Test fun `a choice during tap lookup blocks that tap but not a later one`() = runTest {
+        val notification = LastPane(CredentialCipher.id(other), last.host, last.id, exact = true)
+        val push = PanePushSelection()
+        assertNull(push.resolveTap {
+            push.onExplicitChoice()
+            notification
+        })
+        assertEquals(notification, push.resolveTap { notification })
     }
 }

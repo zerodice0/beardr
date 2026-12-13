@@ -1408,6 +1408,7 @@ export async function start(transport: Transport, options: {
     const selected = panes.find(candidate => paneKey(candidate) === paneKey(pane));
     if (!selected) return;
     invalidateCommand();
+    pendingPush = undefined;
     deferred?.cancel();
     rememberPane(lastPaneStorage, selected);
     if (session && paneKey(session.pane) === paneKey(selected) && !session.finished) session.stream?.focusPane?.();

@@ -79,6 +79,99 @@ test('catalog failures reject startup and provide neither fresh panes nor host a
   assert.deepEqual(calls, Array(6).fill('/api/catalog'));
 });
 
+const closePane = { kind: 'pane', hostId: 'local', paneId: 'p', terminalId: 'a' } as const;
+const newTab = { command: 'new-tab', hostId: 'local', paneId: 'p', terminalId: 'a', workspaceId: 'w' } as const;
+
+test('only a 204 confirms a close; the program preview still reads JSON', async t => {
+  const transport = new WebSocketTransport(['pane-close', 'pane-close-programs']);
+  const tab = { kind: 'tab' as const, hostId: 'local', tabId: 't', terminalIds: ['a', 'b'] };
+  let status = 204;
+  const calls: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    calls.push(url);
+    if (url === '/api/close/preview') return Response.json({ programs: { a: 'bash' } });
+    assert.equal(init.method, 'POST');
+    assert.equal(init.redirect, 'error');
+    assert.deepEqual(JSON.parse(String(init.body)), status === 202 ? tab : closePane);
+    return new Response(status === 200 ? '<html>Sign in</html>' : null, { status });
+  });
+  assert.deepEqual(await transport.closePrograms!(closePane), { a: 'bash' });
+  await transport.closeTarget!(closePane);
+  for (status of [200, 202]) {
+    await assert.rejects(transport.closeTarget!(status === 202 ? tab : closePane), { code: 'herdr_close_failed', status });
+  }
+  assert.deepEqual(calls, ['/api/close/preview', '/api/close', '/api/close', '/api/close']);
+});
+
+test('a command needs both HTTP 200 and a valid result to confirm its outcome', async t => {
+  const transport = new WebSocketTransport(['herdr-commands']);
+  const pane = { workspaceId: 'w', tabId: 't', paneId: 'p2', terminalId: 'b' };
+  let response = Response.json({ pane });
+  const fetch = t.mock.method(globalThis, 'fetch', async () => response);
+  assert.deepEqual(await transport.herdrCommand!(newTab), { pane });
+  response = Response.json({ pane: null, reason: 'single_tab' });
+  assert.deepEqual(await transport.herdrCommand!({ ...newTab, command: 'tab-step', delta: 1 }), { pane: null, reason: 'single_tab' });
+  response = Response.json({ pane: null, reason: 'no_neighbor' });
+  assert.deepEqual(await transport.herdrCommand!({ ...newTab, command: 'pane-neighbor', direction: 'up' }),
+    { pane: null, reason: 'no_neighbor' });
+  const failures = [Response.json({ pane }, { status: 202 }), new Response('<html>Login</html>'),
+    Response.json({ pane: null, reason: 'single_tab' }), Response.json({ pane: { paneId: 'p2' } }),
+    Response.json({ error: { code: 'unexpected' } })];
+  for (response of failures) {
+    await assert.rejects(transport.herdrCommand!(newTab), { code: 'herdr_command_failed', status: response.status });
+  }
+  assert.equal(fetch.mock.callCount(), failures.length + 3);
+});
+
+test('close uses the command deadline and never replays an aborted POST', async t => {
+  const transport = new WebSocketTransport(['pane-close']);
+  const controller = new AbortController();
+  const timeout = t.mock.method(AbortSignal, 'timeout', () => controller.signal);
+  const fetch = t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    controller.abort(new DOMException('Timeout', 'TimeoutError'));
+    init.signal?.throwIfAborted();
+    return new Response(null, { status: 204 });
+  });
+  await assert.rejects(transport.closeTarget!(closePane), { code: 'herdr_close_failed' });
+  assert.deepEqual(timeout.mock.calls[0].arguments, [15000]);
+  assert.equal(fetch.mock.callCount(), 1);
+});
+
+test('proxy failures leave close and command outcomes unknown without replaying either POST', async t => {
+  const transport = new WebSocketTransport(['pane-close', 'herdr-commands']);
+  let response: Response;
+  const fetch = t.mock.method(globalThis, 'fetch', async () => response.clone());
+  const failures = [new Response('<html>Bad Gateway</html>', { status: 502 }),
+    new Response(null, { status: 504 }), Response.json({ error: { code: 'upstream_error' } }, { status: 503 }),
+    Response.json({ error: { code: 'machine_unknown' } }, { status: 502 }), new Response(null, { status: 408 })];
+  for (response of failures) {
+    const { status } = response;
+    await assert.rejects(transport.closeTarget!(closePane), { code: 'herdr_close_failed', status, message: /닫혔는지 확인하지 못했습니다.*목록/ });
+    await assert.rejects(transport.herdrCommand!(newTab), { code: 'herdr_command_failed', status, message: /명령 결과를 확인하지 못했습니다.*목록/ });
+  }
+  assert.equal(fetch.mock.callCount(), failures.length * 2);
+});
+
+test('explicit refusals, lost access and machine failures survive write error handling', async t => {
+  const transport = new WebSocketTransport(['pane-close', 'herdr-commands']);
+  let denials = 0;
+  transport.onAccessDenied = () => { denials++; };
+  let error: { status: number; code: string };
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ error: { code: error.code } }, { status: error.status }));
+  for (error of [{ status: 401, code: 'unauthenticated' }, { status: 403, code: 'invalid_origin' },
+    { status: 502, code: 'machine_host_key_error' }, { status: 404, code: 'unknown_host' },
+    { status: 408, code: 'request_body_timeout' }, { status: 429, code: 'identity_rate_limited' }]) {
+    await assert.rejects(transport.closeTarget!(closePane), error);
+    await assert.rejects(transport.herdrCommand!(newTab), error);
+  }
+  assert.equal(denials, 4);
+  for (error of [{ status: 409, code: 'close_target_changed' }, { status: 502, code: 'close_snapshot_failed' }]) {
+    await assert.rejects(transport.closeTarget!(closePane), error);
+  }
+  error = { status: 502, code: 'command_snapshot_failed' };
+  await assert.rejects(transport.herdrCommand!(newTab), error);
+});
+
 class TestSocket extends EventTarget {
   readyState = WebSocket.CONNECTING as number;
   binaryType: BinaryType = 'blob';

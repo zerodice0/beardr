@@ -51,3 +51,25 @@ internal fun initialPane(host: HostIdentity, remembered: LastPane?, notification
     val restored = pushed ?: target?.find(panes)
     return InitialPane(target, pushed, restored, restored ?: panes.firstOrNull { it.selectable })
 }
+
+/** Only an explicit pane choice supersedes a tap, not a restore or a lifecycle change. */
+internal class PanePushSelection {
+    private var choiceRevision = 0L
+    var pending: LastPane? = null
+
+    suspend fun resolveTap(read: suspend () -> LastPane?): LastPane? {
+        val revision = choiceRevision
+        return read()?.takeIf { revision == choiceRevision }
+    }
+
+    fun onExplicitChoice() {
+        choiceRevision++
+        pending = null
+    }
+
+    fun take(panes: List<Pane>): Pane? {
+        val target = pending ?: return null
+        pending = null
+        return target.find(panes)
+    }
+}

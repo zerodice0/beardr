@@ -1768,12 +1768,21 @@ class GatewayTest {
         }
     }
 
-    @Test fun missingKeysHostKeepsThePaneChallengeAfterCapabilityRefresh() = withPaneChallenge { client, pane ->
-        next("""{"error":{"code":"unknown_host"}}""", 404)
-        nextSession("""["herdr-commands","herdr-keys"]""")
-        assertTrue(runCatching { client.readHerdrKeys(pane.host) }.isFailure)
-        assertEquals("/api/herdr/keys", takeProtected()?.requestUrl?.encodedPath)
-        assertEquals("/api/session", takeProtected()?.path)
+    @Test fun missingHostKeepsThePaneChallengeWithoutRefreshingCapabilities() = withPaneChallenge { client, pane ->
+        suspend fun missingHost(path: String, request: suspend () -> Unit) {
+            next("""{"error":{"code":"unknown_host"}}""", 404)
+            val before = server.requestCount
+            val error = runCatching { request() }.exceptionOrNull() as GatewayFailure
+            assertEquals("unknown_host", error.code)
+            assertEquals(404, error.httpStatus)
+            assertEquals(streamErrorHelp[error.code], error.guidance)
+            assertEquals(path, takeProtected()?.requestUrl?.encodedPath)
+            assertEquals(2, server.requestCount - before) // No session refresh or replay.
+        }
+        missingHost("/api/herdr/keys") { client.readHerdrKeys(pane.host) }
+        missingHost("/api/herdr/command") { client.herdrCommand(pane, HerdrAction.NEW_TAB) }
+        missingHost("/api/close/preview") { client.previewClose(pane, null) }
+        missingHost("/api/close") { client.closePane(pane) }
         assertNotNull(client.selectPaneChallenge())
     }
 
@@ -1797,6 +1806,35 @@ class GatewayTest {
                 assertNull("$status $code", client.selectPaneChallenge())
             }
         }
+    }
+
+    @Test fun proxyErrorsLeaveCommandOutcomeUnknownAndDiscardThePaneChallengeWithoutReplay() {
+        for ((status, body) in listOf(502 to "<html>Bad Gateway</html>", 503 to "", 504 to """{"error":{"code":"proxy_timeout"}}""")) {
+            withPaneChallenge { client, pane ->
+                server.enqueue(MockResponse().setResponseCode(status).setHeader("Retry-After", "0").setBody(body))
+                val before = server.requestCount
+                val error = runCatching { client.herdrCommand(pane, HerdrAction.NEW_TAB) }.exceptionOrNull() as GatewayFailure
+                assertEquals("command_outcome_unknown", error.code)
+                assertEquals(status, error.httpStatus)
+                assertTrue(error.guidance.contains("목록을 먼저 확인"))
+                assertEquals("/api/herdr/command", takeProtected()?.path)
+                assertEquals(2, server.requestCount - before)
+                assertNull(client.selectPaneChallenge())
+            }
+        }
+    }
+
+    @Test fun failedKeyReadsAndChallengesAreNotUncertainWrites() = withPaneChallenge { client, pane ->
+        next("", 502)
+        val keys = runCatching { client.readHerdrKeys(pane.host) }.exceptionOrNull() as GatewayFailure
+        assertEquals("gateway_http_error", keys.code)
+        assertEquals("/api/herdr/keys", takeProtected()?.requestUrl?.encodedPath)
+        challengeOverrides.add(MockResponse().setResponseCode(502))
+        val before = server.requestCount
+        val auth = runCatching { client.herdrCommand(pane, HerdrAction.NEW_TAB) }.exceptionOrNull() as GatewayFailure
+        assertEquals("gateway_http_error", auth.code)
+        assertEquals(1, server.requestCount - before) // No signed command was sent.
+        assertEquals(AppSignature.CHALLENGE, server.takeRequest(2, SECONDS)?.path)
     }
 
     @Test fun disconnectedCommandDiscardsThePaneChallengeWithoutReplay() = withPaneChallenge { client, pane ->
@@ -1828,15 +1866,27 @@ class GatewayTest {
         val pane = Pane("local", "t1", "shell", "w1:p1", workspaceId = "w1")
         for ((status, code) in listOf(200 to "no_neighbor", 200 to "single_tab",
             409 to "command_target_changed", 502 to "command_snapshot_failed", 502 to "herdr_command_unsupported",
-            502 to "herdr_command_failed")) {
+            502 to "herdr_command_failed", 502 to "machine_auth_required", 503 to "app_auth_unavailable")) {
             next(if (status == 200) """{"pane":null,"reason":"$code"}""" else """{"error":{"code":"$code"}}""", status)
             val before = server.requestCount
             val failure = runCatching { gateway.herdrCommand(pane, HerdrAction.SPLIT_DOWN) }.exceptionOrNull() as GatewayFailure
             assertEquals(code, failure.code)
+            streamErrorHelp[code]?.let { assertEquals(it, failure.guidance) }
             // Only a proven refusal says nothing ran; an unreadable outcome must not claim that.
             assertEquals(code == "herdr_command_unsupported", failure.guidance.contains("아무것도 실행하지 않았"))
             assertEquals("/api/herdr/command", takeProtected()?.path)
             assertEquals(2, server.requestCount - before) // One challenge and one write.
+        }
+    }
+
+    @Test fun unexpectedSuccessResponsesDoNotConfirmACommand() = withPaneChallenge { client, pane ->
+        for ((status, body) in listOf(204 to "", 200 to "{}")) {
+            next(body, status)
+            val before = server.requestCount
+            val failure = runCatching { client.herdrCommand(pane, HerdrAction.SPLIT_RIGHT) }.exceptionOrNull() as GatewayFailure
+            assertEquals("command_outcome_unknown", failure.code)
+            assertEquals(status, failure.httpStatus)
+            assertEquals(2, server.requestCount - before)
         }
     }
 
