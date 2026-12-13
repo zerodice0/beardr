@@ -55,6 +55,7 @@ import kotlin.coroutines.resumeWithException
 internal const val GATEWAY_CALL_TIMEOUT_MS = 10_000L
 internal const val PANE_CLOSE_CAPABILITY = "pane-close"
 private const val PANE_CLOSE_PROGRAMS_CAPABILITY = "pane-close-programs"
+private const val COMMAND_OUTCOME_UNKNOWN = "명령 결과를 확인하지 못했습니다. 목록을 먼저 확인하세요."
 private const val CLOSE_OUTCOME_UNKNOWN = "닫기가 완료됐는지 확인하지 못했습니다. 목록에서 상태를 확인하세요."
 
 private val HEX = Regex("[a-f0-9]{64}")
@@ -365,10 +366,13 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
         try {
             expectResponse(response, Stage.HERDR)
         } catch (failure: GatewayFailure) {
-            if (response.code == 404 && failure.code == "gateway_http_error") {
+            if (failure.code != "gateway_http_error") throw failure
+            if (response.code == 404) {
                 // The gateway may have been rolled back. Only re-read capabilities, never repeat a command.
                 refreshCapabilities()
                 if (!supportsHerdrCommands) throw versionFailure()
+            } else if (response.code >= 500 && response.request.url.encodedPath == AppSignature.HERDR_COMMAND) {
+                throw commandOutcomeUnknown(response.code)
             }
             throw failure
         }
@@ -391,11 +395,12 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             .tag(AppPayload::class.java, AppPayload(bytes, AppSignature.JSON)).authenticated()
         send(http, request).use { response ->
             expectHerdrResponse(response)
+            if (response.code != 200) throw commandOutcomeUnknown(response.code)
             val result = JSONObject(body(response, 64 * 1024))
             val target = result.optJSONObject("pane") ?: throw when (val reason = result.optString("reason")) {
                 "single_tab" -> GatewayFailure(reason, "이 워크스페이스에는 탭이 하나뿐입니다.")
                 "no_neighbor" -> GatewayFailure(reason, "그 방향에 pane이 없습니다.")
-                else -> versionFailure()
+                else -> commandOutcomeUnknown(response.code)
             }
             HerdrTarget(target.getString("paneId"), target.getString("terminalId"),
                 target.getString("workspaceId"), target.getString("tabId"))
@@ -1063,6 +1068,8 @@ internal val streamErrorHelp = mapOf(
     "machine_incompatible" to "저장 머신의 herdr 버전 또는 설정이 호환되지 않습니다.",
 )
 
+private fun commandOutcomeUnknown(status: Int) = GatewayFailure("command_outcome_unknown", COMMAND_OUTCOME_UNKNOWN, status)
+
 internal fun versionFailure() = GatewayFailure("gateway_version_unsupported", "지원하는 beardr 게이트웨이인지 확인하세요.")
 
 internal fun appUnsupported(status: Int? = null) = GatewayFailure("app_auth_unsupported",
@@ -1102,6 +1109,10 @@ private fun responseFailure(response: Response, stage: Stage): GatewayFailure {
     val error = gatewayError(response)
     val code = error?.optString("code")
     fun failure(code: String, help: String) = GatewayFailure(code, help, response.code)
+    if (stage == Stage.HERDR && code != null &&
+        (response.code == 404 && code == "unknown_host" || response.code == 502 && code.startsWith("machine_"))) {
+        streamErrorHelp[code]?.let { return failure(code, it) }
+    }
     return when (code) {
         "invalid_qr_secret" -> failure(code, "QR이 만료되었거나 이미 사용되었습니다. 호스트에서 새 QR을 발급하세요.")
         "invalid_code" -> {
@@ -1126,7 +1137,7 @@ private fun responseFailure(response: Response, stage: Stage): GatewayFailure {
         "command_snapshot_failed" -> failure(code, "목록을 읽지 못해 herdr 명령을 보내지 않았습니다.")
         "invalid_command" -> failure(code, "명령이 올바르지 않습니다. 앱과 게이트웨이 버전을 확인하세요.")
         "herdr_command_unsupported" -> failure(code, "이 머신의 herdr가 이 명령을 지원하지 않아 아무것도 실행하지 않았습니다. herdr를 업데이트하세요.")
-        "herdr_command_failed" -> failure(code, "명령 결과를 확인하지 못했습니다. 목록을 먼저 확인하세요.")
+        "herdr_command_failed" -> failure(code, COMMAND_OUTCOME_UNKNOWN)
         "close_target_not_found", "close_target_changed" -> failure(code, "닫을 대상이 바뀌었습니다. 목록에서 대상을 다시 확인하세요.")
         "close_requires_herdr" -> failure(code, "이 대상은 다른 워크트리에도 영향을 줄 수 있습니다. PC의 herdr에서 직접 확인하세요.")
         "close_confirmation_required" -> failure(code, "herdr에서 별도로 확인해야 합니다. PC의 herdr에서 대상을 직접 확인하세요.")
