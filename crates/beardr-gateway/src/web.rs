@@ -50,6 +50,7 @@ mod command;
 mod graphics_ws;
 mod preview;
 pub(crate) use preview::slots as preview_slots;
+mod search;
 mod static_encoding;
 use app_dispatch::GatewayAccess;
 
@@ -661,6 +662,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/keybindings", get(bindings))
         .route("/api/pane/image", post(pane_image))
         .route("/api/pane/preview", get(preview::handle))
+        .route("/api/pane/search", post(search::handle))
         .route("/api/push/vapid-public-key", get(push_key))
         .route(
             "/api/push/subscribe",
@@ -848,6 +850,7 @@ const CAPABILITIES: &[&str] = &[
     "herdr-keys",
     "pane-catalog",
     "pane-preview",
+    "output-search",
     crate::graphics::ZLIB_CAPABILITY,
     graphics_ws::WINDOW_CAPABILITY,
     INPUT_PIPELINE,

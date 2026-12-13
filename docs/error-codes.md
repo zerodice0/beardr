@@ -64,6 +64,9 @@ CLI 모드는 macOS에서 기존 Unix LocalAPI 소켓이 없고 명시 소켓도
 | 409 `close_confirmation_required` | herdr에서 별도로 확인해야 합니다. PC의 herdr에서 대상을 직접 확인하세요. |
 | 502 `close_snapshot_failed` | herdr 목록을 읽지 못해 닫기 요청을 보내지 않았습니다. |
 | 502 `herdr_close_failed` | herdr에서 닫기가 완료됐는지 확인하지 못했습니다. 목록을 다시 읽고 상태를 확인하세요. |
+| 400 `invalid_search` | 검색어가 비어 있거나 200자를 넘거나 제어 문자를 포함합니다. 검색어를 고쳐 다시 시도하세요. |
+| 404 `search_pane_not_found` | 검색할 pane이 이미 사라졌습니다. 목록을 다시 읽으세요. |
+| 502 `search_failed` | herdr에서 출력을 읽지 못했습니다. 잠시 뒤 다시 시도하세요. |
 
 ## 웹 페어링
 

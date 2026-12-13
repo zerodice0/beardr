@@ -158,6 +158,7 @@ internal class TerminalScreen(private val activity: Activity, private val record
     fun imageTarget() = connection.imageTarget()
     fun supportsVideo() = connection.supportsVideo()
     override fun scrollBottom() = connection.scrollBottom()
+    override fun scrollTo(offset: Long) = connection.scrollTo(offset)
     fun foreground() { connection.setForeground(true) }
     fun background() { connection.setForeground(false) }
 

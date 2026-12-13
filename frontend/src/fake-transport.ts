@@ -1,6 +1,6 @@
 import fixture from '../fixtures/herdr-0.9.5.json' with { type: 'json' };
 import demo from '../fixtures/demo-panes.json' with { type: 'json' };
-import { orderedInput, type HostStatus, type PaneInfo, type Stream, type StreamEnd, type Transport } from './transport.ts';
+import { orderedInput, type HostStatus, type OutputSearchRequest, type OutputSearchResult, type PaneInfo, type Stream, type StreamEnd, type Transport } from './transport.ts';
 
 const panes = demo.panes as PaneInfo[];
 const bindings: Record<string, unknown> = demo.bindings;
@@ -16,6 +16,18 @@ export class FakeTransport implements Transport {
   #encoder = new TextEncoder();
   #record?: (input: DemoInput) => void | Promise<void>;
   constructor(record?: (input: DemoInput) => void | Promise<void>) { this.#record = record; }
+
+  /** Demo search over the recorded pane text; a demo has no shared viewport to move. */
+  async searchOutput(request: OutputSearchRequest): Promise<OutputSearchResult> {
+    const rows = fixture.paneText.split('\n');
+    const needle = request.query.trim().toLowerCase();
+    const hits = rows.flatMap((text, row) => text.toLowerCase().includes(needle) ? [{ row, text: text.trim() }] : []).reverse();
+    const viewport = Math.min(rows.length, 40);
+    const matches = hits.slice(0, 100).map(({ row, text }) => request.source === 'viewport' ? { row, text } : {
+      row, text, fromBottom: rows.length - 1 - row, offsetFromBottom: 0 });
+    return { source: request.source ?? 'scrollback', matches, total: hits.length, searchedRows: rows.length,
+      complete: true, maxRows: 1000, scroll: { offsetFromBottom: 0, maxOffsetFromBottom: 0, viewportRows: viewport } };
+  }
 
   async listPanes(): Promise<PaneInfo[]> {
     return structuredClone(panes);

@@ -1712,6 +1712,163 @@ async fn close_checks_origin_permissions_remote_route_and_snapshot() {
     local.abort();
 }
 
+fn search_get(offset: u64, max_offset: u64) -> Value {
+    json!({"result":{"pane":{"terminal_id":"t1","scroll":{
+        "offset_from_bottom":offset,"max_offset_from_bottom":max_offset,"viewport_rows":4}}}})
+}
+
+fn search_read(text: &str, truncated: bool) -> Value {
+    json!({"result":{"read":{"text":text,"truncated":truncated}}})
+}
+
+#[tokio::test]
+async fn output_search_reads_without_scrolling_and_reports_jump_offsets() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("herdr.sock");
+    let app = app(dir.path(), socket.clone());
+    let local = fake_local(&app.local.0).await;
+    let router = tailscale_test_router(app.clone());
+    let search = |ip: &str, origin: &str, body: Value| {
+        router.clone().oneshot(
+            req("POST", "/api/pane/search", ip)
+                .header("origin", origin)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+    };
+    let query = |text: &str| json!({"hostId":"local","terminalId":"t1","query":text});
+    let status = |response: Response| response.status();
+    assert_eq!(
+        status(search(GUEST, ORIGIN, query("a")).await.unwrap()),
+        401
+    );
+    assert_eq!(
+        status(
+            search(OWNER, "https://other.invalid", query("a"))
+                .await
+                .unwrap()
+        ),
+        403
+    );
+    assert_eq!(
+        status(search(OWNER, ORIGIN, query("   ")).await.unwrap()),
+        400
+    );
+    let extra = json!({"hostId":"local","terminalId":"t1","query":"a","paneId":"p1"});
+    assert_eq!(status(search(OWNER, ORIGIN, extra).await.unwrap()), 400);
+    assert_eq!(
+        status(
+            search(
+                OWNER,
+                ORIGIN,
+                json!({"hostId":"ssh:unshared","terminalId":"t1","query":"a"})
+            )
+            .await
+            .unwrap()
+        ),
+        404
+    );
+
+    let listener = UnixListener::bind(&socket).unwrap();
+    let rpc = tokio::spawn(async move {
+        let list = || rpc_expect(&listener, "pane.list", json!({}));
+        let get = || rpc_expect(&listener, "pane.get", json!({"pane_id":"p1"}));
+        // Everything fits: 7 rows of text, a 4-row viewport, 2 blank rows under the text.
+        rpc_reply(list().await, pane_list("p1", "w1")).await;
+        rpc_reply(get().await, search_get(0, 5)).await;
+        let read = rpc_expect(
+            &listener,
+            "pane.read",
+            json!({"pane_id":"p1","source":"recent","lines":1000}),
+        )
+        .await;
+        rpc_reply(
+            read,
+            search_read(
+                "one\nNeedle two\nthree\nfour\nfive\nsix needle\nseven\n",
+                false,
+            ),
+        )
+        .await;
+        // Truncated at the bottom: the visible rows reveal the blank tail.
+        rpc_reply(list().await, pane_list("p1", "w1")).await;
+        rpc_reply(get().await, search_get(0, 2000)).await;
+        let read = rpc_expect(
+            &listener,
+            "pane.read",
+            json!({"pane_id":"p1","source":"recent","lines":1000}),
+        )
+        .await;
+        rpc_reply(read, search_read("a\nneedle\nb\n", true)).await;
+        let visible = rpc_expect(
+            &listener,
+            "pane.read",
+            json!({"pane_id":"p1","source":"visible"}),
+        )
+        .await;
+        rpc_reply(visible, search_read("b\n", false)).await;
+        // Viewport confirmation reads the visible rows only.
+        rpc_reply(list().await, pane_list("p1", "w1")).await;
+        rpc_reply(get().await, search_get(3, 5)).await;
+        let read = rpc_expect(
+            &listener,
+            "pane.read",
+            json!({"pane_id":"p1","source":"visible"}),
+        )
+        .await;
+        rpc_reply(read, search_read("x\nNEEDLE\ny\n", false)).await;
+        // herdr no longer knows the pane.
+        rpc_reply(list().await, pane_list("p1", "w1")).await;
+        rpc_reply(get().await, json!({"error":{"code":"pane_not_found"}})).await;
+        assert!(
+            timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err(),
+            "a search must never send anything but reads"
+        );
+    });
+    let body = |response: Response| async move {
+        let status = response.status();
+        let json: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        (status, json)
+    };
+    let (code, first) = body(search(OWNER, ORIGIN, query("needle")).await.unwrap()).await;
+    assert_eq!(code, 200);
+    assert_eq!(first["total"], 2);
+    assert_eq!(first["complete"], true);
+    assert_eq!(first["searchedRows"], 7);
+    assert_eq!(
+        first["scroll"],
+        json!({"offsetFromBottom":0,"maxOffsetFromBottom":5,"viewportRows":4})
+    );
+    // 9 buffer rows in all (5 + 4): the 2 blank ones sit under "seven", so "six needle" is 3 up.
+    assert_eq!(
+        first["matches"],
+        json!([
+            {"row":5,"text":"six needle","fromBottom":3,"offsetFromBottom":2},
+            {"row":1,"text":"Needle two","fromBottom":7,"offsetFromBottom":5},
+        ])
+    );
+    let (code, second) = body(search(OWNER, ORIGIN, query("needle")).await.unwrap()).await;
+    assert_eq!(code, 200);
+    assert_eq!(second["complete"], false);
+    // The visible tail is 1 row of 4: three blank rows below "b", so "needle" is 4 up.
+    assert_eq!(second["matches"][0]["fromBottom"], 4);
+    let confirm = json!({"hostId":"local","terminalId":"t1","query":"needle","source":"viewport"});
+    let (code, third) = body(search(OWNER, ORIGIN, confirm).await.unwrap()).await;
+    assert_eq!(code, 200);
+    assert_eq!(third["source"], "viewport");
+    assert_eq!(third["matches"], json!([{"row":1,"text":"NEEDLE"}]));
+    let (code, missing) = body(search(OWNER, ORIGIN, query("needle")).await.unwrap()).await;
+    assert_eq!(code, 404);
+    assert_eq!(missing["error"]["code"], "search_pane_not_found");
+    rpc.await.unwrap();
+    local.abort();
+}
+
 /// A different address of the owner for each call, so many requests stay under the per-address limit.
 fn another_owner_address() -> String {
     use std::sync::atomic::{AtomicU8, Ordering};
@@ -3772,6 +3929,15 @@ async fn input_rpc_order_pty_exceptions_and_pane_move() {
                 json!({"pane_id":"p1","offset_from_bottom":0}),
                 empty.clone(),
             ),
+            // A search result jump: herdr clamps the target and the reply carries the real offset.
+            ("pane.get", json!({"pane_id":"p1"}), pane_get_result(0)),
+            (
+                "pane.scroll",
+                json!({"pane_id":"p1","offset_from_bottom":7}),
+                json!({"result":{"pane":{"terminal_id":"t1","scroll":{"offset_from_bottom":5}}}}),
+            ),
+            // Already there: read the position without moving the shared viewport.
+            ("pane.get", json!({"pane_id":"p1"}), pane_get_result(5)),
             ("pane.get", json!({"pane_id":"p1"}), pane_get_result(0)),
             (
                 "pane.send_text",
@@ -3902,6 +4068,16 @@ async fn input_rpc_order_pty_exceptions_and_pane_move() {
         read(&mut observer).await,
         json!({"type":"error","id":90,"code":"input_not_ready"})
     );
+    // An observer may not move the shared viewport, not even to a search result.
+    write(
+        &mut observer,
+        json!({"type":"scroll","id":97,"scroll":{"action":"to","offsetFromBottom":3}}),
+    )
+    .await;
+    assert_eq!(
+        read(&mut observer).await,
+        json!({"type":"error","id":97,"code":"input_not_ready"})
+    );
     drop(observer);
 
     async fn accept_output(browser: &mut Browser, id: u32, pty: &str) {
@@ -3940,6 +4116,26 @@ async fn input_rpc_order_pty_exceptions_and_pane_move() {
     assert_eq!(
         read(&mut browser).await,
         json!({"type":"input-accepted","id":93,"offsetFromBottom":0})
+    );
+    for (id, target, expected) in [(94, 7, json!(5)), (95, 5, json!(5))] {
+        write(
+            &mut browser,
+            json!({"type":"scroll","id":id,"scroll":{"action":"to","offsetFromBottom":target}}),
+        )
+        .await;
+        assert_eq!(
+            read(&mut browser).await,
+            json!({"type":"input-accepted","id":id,"offsetFromBottom":expected})
+        );
+    }
+    write(
+        &mut browser,
+        json!({"type":"scroll","id":96,"scroll":{"action":"to","offsetFromBottom":10_000_001u64}}),
+    )
+    .await;
+    assert_eq!(
+        read(&mut browser).await,
+        json!({"type":"error","id":96,"code":"input_not_ready"})
     );
 
     let raw = |id, text| json!({"type":"input","id":id,"data":text});

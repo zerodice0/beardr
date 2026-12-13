@@ -112,7 +112,7 @@ Serve·Proxy·LAN의 `PUT`, `GET`, `DELETE /api/app/v1/push-registration`에는 
 
 | 메서드·경로 | 요청과 성공 응답 |
 | --- | --- |
-| `GET /api/session` | `role`은 `owner`(자동 인증), `device`(페어링한 브라우저), `app_device`(서명 인증을 사용한 앱) 중 하나다. `device`와 `app_device`에는 `deviceId`가 포함된다. 웹 응답의 `ownerAutoAuth`와 `canManageDevices`는 각각 현재 설정과 기기 관리 권한을 나타내는 불리언 값이다. `canManageDevices`는 유효한 관리자 기기 쿠키가 있을 때만 `true`이며, `role`이 `owner`인 경우에도 같은 규칙을 적용한다. 인증에 성공한 모든 응답에는 지원 기능을 나타내는 최상위 문자열 배열 `capabilities`가 포함된다(예: `["attach-focus", "video-attach", "pane-close", "pane-close-programs", "herdr-commands", "herdr-keys", "pane-catalog", "pane-preview"]`). 배열이나 항목이 없으면 미지원으로 처리하고, 모르는 항목은 무시한다. 미인증은 401. |
+| `GET /api/session` | `role`은 `owner`(자동 인증), `device`(페어링한 브라우저), `app_device`(서명 인증을 사용한 앱) 중 하나다. `device`와 `app_device`에는 `deviceId`가 포함된다. 웹 응답의 `ownerAutoAuth`와 `canManageDevices`는 각각 현재 설정과 기기 관리 권한을 나타내는 불리언 값이다. `canManageDevices`는 유효한 관리자 기기 쿠키가 있을 때만 `true`이며, `role`이 `owner`인 경우에도 같은 규칙을 적용한다. 인증에 성공한 모든 응답에는 지원 기능을 나타내는 최상위 문자열 배열 `capabilities`가 포함된다(예: `["attach-focus", "video-attach", "pane-close", "pane-close-programs", "herdr-commands", "herdr-keys", "pane-catalog", "pane-preview", "output-search"]`). 배열이나 항목이 없으면 미지원으로 처리하고, 모르는 항목은 무시한다. 미인증은 401. |
 | `POST /api/devices/pair` | `{"secret":"<secret>","label":"Phone"}`(QR) 또는 `{"code":"012345","label":"Phone"}`(직접 입력). `label`은 선택이다. `secret`과 `code`를 모두 보내거나 둘 다 보내지 않으면 400 `invalid_pairing_credential`이다. 성공하면 204와 `Set-Cookie`를 반환한다. 무효인 QR 비밀은 401 `invalid_qr_secret`, 틀렸거나 만료된 직접 입력 코드는 401 `invalid_code`와 `error.attemptsRemaining`(0이면 새 코드 필요), 직접 입력 제한은 429 `rate_limited`와 `Retry-After`(초)로 응답한다. |
 | `GET /api/devices` | 관리자 표시가 있는 웹 기기만 사용한다. 소유자 자동 인증만으로는 목록이나 해지 API를 쓸 수 없다. `{"devices":[{"id":"…","label":"Phone","createdAt":1750000000,"admin":false,"kind":"app","path":"tailscale","lastUsedAt":1750000000}]}`. `kind`는 `web` 또는 `app`이며, 현재 `path`는 `tailscale`이다. 앱에는 관리자 표시를 붙일 수 없다. `createdAt`과 앱에만 있는 `lastUsedAt`은 Unix 초다. |
 | `DELETE /api/devices/{id}` | 목록과 같은 권한이 필요하다. 성공 204, 없는 기기 404. 호스트 CLI의 `devices list`와 `devices revoke <기기 ID>`로도 관리할 수 있다. |
@@ -188,6 +188,18 @@ Serve·Proxy·LAN의 `PUT`, `GET`, `DELETE /api/app/v1/push-registration`에는 
 
 그 밖의 인증, Origin, 머신 연결 오류는 기존 `POST /api/close`와 같은 코드를 쓴다. 알 수 없는 호스트는 404, 속도 제한은 429이다.
 
+#### 터미널 출력 검색: `POST /api/pane/search`
+
+`/api/session`의 `capabilities`에 `output-search`가 있을 때만 검색 UI를 표시하고 요청을 보낸다. 본문은 `Content-Type: application/json`이며 `{"hostId":"local","terminalId":"term-1","query":"error","source":"scrollback"}`처럼 보낸다. `source`는 생략할 수 있고 기본값은 `scrollback`이다. 알 수 없는 필드는 400으로 거부한다. 인증과 Origin 규칙은 `POST /api/close`와 같고, 앱은 `beardr-app-http-v1` 프로필로 경로와 JSON 본문을 서명한다(쿼리 없음).
+
+- 읽기 전용이다. 게이트웨이는 `pane.get`(스크롤 범위)과 `pane.read`만 호출하며 pane을 스크롤하거나 입력을 보내거나 입력권을 바꾸지 않는다. 그래서 관찰자 연결과 입력권이 없는 클라이언트도 결과를 볼 수 있다. 터미널에 attach하지 않아도 된다.
+- `scrollback`은 herdr `pane.read`의 `recent` 소스를 최대 1,000줄(herdr 0.9.5 상한) 읽는다. 이 소스는 현재 스크롤 위치의 영향을 받지 않는다. 화면 줄바꿈 단위의 표시 줄에서 대소문자를 구분하지 않는 부분 문자열로 찾고, 최신 줄부터 최대 100건을 반환한다. 검색어는 앞뒤 공백을 제거한 뒤 1–200자이며 제어 문자를 포함할 수 없다. 한 줄의 `text`는 240자로 줄인다.
+- `viewport`는 `visible` 소스로 지금 화면에 보이는 줄만 읽는다. 이동한 뒤 결과 줄이 화면에 보이는지 확인할 때 쓴다. 이 소스의 항목에는 `fromBottom`과 `offsetFromBottom`이 없다.
+- 응답 예: `{"source":"scrollback","matches":[{"row":990,"text":"build finished","fromBottom":9,"offsetFromBottom":0}],"total":1,"searchedRows":1000,"complete":false,"maxRows":1000,"scroll":{"offsetFromBottom":0,"maxOffsetFromBottom":90,"viewportRows":40}}`. `row`는 읽은 구간의 0부터 시작하는 줄 번호(오래된 줄이 앞)이고, `fromBottom`은 맨 아래 줄에서 떨어진 줄 수다. 출력이 계속 늘어도 하단 기준 값은 바뀌지 않는다. `offsetFromBottom`은 그 줄을 화면 가운데 근처에 두는 스크롤 값이며 `0..maxOffsetFromBottom`으로 보정한다. `total`은 100건 상한과 관계없는 전체 일치 수다.
+- `complete`가 `false`이면 herdr가 `maxRows`보다 오래된 줄을 잘라 읽은 것이므로 그보다 오래된 출력은 검색하지 못했다는 뜻이다. 클라이언트는 이를 사용자에게 알려야 한다. 화면 지우기(`ESC[2J`) 이전 줄은 herdr가 반환하지 않는다.
+- 이동은 검색과 별개다. 입력권이 있는 클라이언트만 위의 `scroll` `to` 메시지로 `offsetFromBottom`을 보낸다. 관찰자는 결과만 보고 이동하지 못한다. 이동 사이에 출력이 늘어나면 위치가 어긋날 수 있으므로 `viewport` 검색으로 확인할 수 있다.
+- 오류: 400 `invalid_search`(검색어·ID·본문 형식), 404 `search_pane_not_found`(pane이 이미 없음), 502 `search_failed`(herdr 읽기 실패). 그 밖의 인증, Origin, 머신 연결 오류는 `POST /api/close`와 같은 코드를 쓰며 알 수 없는 호스트는 404, 속도 제한은 429다. 검색은 자동으로 재시도하지 않는다.
+
 #### 단축키 설정: `GET /api/herdr/keys?hostId=…`
 
 `/api/session`의 `capabilities`에 `herdr-keys`가 있을 때만 호출한다. 앱은 `beardr-app-http-v1` 프로필로 `hostId` 쿼리를 포함해 서명하며, 허용하는 쿼리 필드는 `hostId`뿐이다(`GET /api/keybindings`와 비슷하지만 `path`는 없다). 소유자와 페어링한 브라우저는 쿠키로 인증한다. `hostId`는 하나만 허용하며, 다른 쿼리 필드나 `hostId`의 중복은 400 `invalid_herdr_keys_request`다. 클라이언트는 같은 호스트에서 성공한 응답을 다시 쓰고, 호스트를 바꾸거나 사용자가 직접 새로고침할 때, 그리고 이전 조회가 실패했을 때만 다시 조회한다. 실패한 결과는 저장하지 않는다. 호스트에서 herdr 설정을 고친 내용은 이 새로고침이나 호스트 변경 뒤에 반영된다.
@@ -246,6 +258,7 @@ Serve·Proxy·LAN의 `PUT`, `GET`, `DELETE /api/app/v1/push-registration`에는 
 | 브라우저 → 게이트웨이 | `{"type":"send-keys","id":2,"keys":["shift+enter"]}` | pane ID로 herdr의 `pane.send_keys`를 호출한다. |
 | 브라우저 → 게이트웨이 | `{"type":"scroll","id":3,"scroll":{"action":"wheel","steps":2,"column":10,"row":5,"modifiers":0}}` | 양수는 과거 출력 쪽, 음수는 최신 출력 쪽 휠 입력을 보낸다. `steps`는 ±1–32이며, 좌표는 0부터 시작하는 셀 번호다. `modifiers`의 Shift·Alt·Ctrl 비트는 각각 4·8·16이다. |
 | 브라우저 → 게이트웨이 | `{"type":"scroll","id":4,"scroll":{"action":"bottom"}}` 또는 `{"type":"scroll","id":4,"scroll":{"action":"position"}}` | `bottom`은 `pane.scroll`로 맨 아래로 이동하고, `position`은 `pane.get`으로 위치를 읽는다. 두 응답에는 `offsetFromBottom`(하단 기준 줄 수)이 포함된다. |
+| 브라우저 → 게이트웨이 | `{"type":"scroll","id":5,"scroll":{"action":"to","offsetFromBottom":120}}` | 출력 검색 결과로 이동한다. `pane.get`으로 현재 위치를 읽고 목표와 다를 때만 `pane.scroll`을 호출하며, 응답에는 herdr가 보정한 `offsetFromBottom`이 포함된다. `offsetFromBottom`은 0–10,000,000이고 범위를 벗어난 값은 잘못된 `scroll` 입력으로 보고 `input_not_ready` 오류로 거부한다. 다른 `scroll`과 같이 입력권이 있는 연결만 보낼 수 있다. |
 | 게이트웨이 → 브라우저 | `{"type":"input-accepted","id":2}` | herdr 소켓의 응답을 받았거나, attach 예외에서 PTY 로컬 쓰기가 끝났다. 빈 입력은 아무 작업 없이 성공한다. 어느 경로에서도 pane의 프로그램이 읽거나 처리했음을 보장하지 않는다. |
 | 브라우저 → 게이트웨이 | `{"type":"resize","cols":100,"rows":32}` | 입력권이 있는 연결만 크기를 바꾼다. |
 | 브라우저 → 게이트웨이 | `{"type":"focus-pane"}` | `attach-focus`를 지원할 때, 이미 연결한 pane을 다시 선택하면 보낸다. 관찰자도 보낼 수 있다. 같은 연결과 입력권을 유지한 채 연결된 pane의 탭에만 포커스를 맞춘다. 별도 응답은 없다. |

@@ -55,6 +55,7 @@ import kotlin.coroutines.resumeWithException
 internal const val GATEWAY_CALL_TIMEOUT_MS = 10_000L
 internal const val PANE_CLOSE_CAPABILITY = "pane-close"
 internal const val PANE_PREVIEW_CAPABILITY = "pane-preview"
+internal const val OUTPUT_SEARCH_CAPABILITY = "output-search"
 private const val PANE_CLOSE_PROGRAMS_CAPABILITY = "pane-close-programs"
 private const val COMMAND_OUTCOME_UNKNOWN = "명령 결과를 확인하지 못했습니다. 목록을 먼저 확인하세요."
 private const val CLOSE_OUTCOME_UNKNOWN = "닫기가 완료됐는지 확인하지 못했습니다. 목록에서 상태를 확인하세요."
@@ -126,6 +127,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
     internal val supportsPaneCatalog get() = supports("pane-catalog")
     internal val supportsPanePreview get() = supports(PANE_PREVIEW_CAPABILITY)
     internal val supportsPaneClose get() = supports(PANE_CLOSE_CAPABILITY)
+    internal val supportsOutputSearch get() = supports(OUTPUT_SEARCH_CAPABILITY)
     internal val supportsClosePreview get() = supportsPaneClose && supports(PANE_CLOSE_PROGRAMS_CAPABILITY)
     private val http = client()
     // Images have separate 90 s gateway receive and SSH budgets.
@@ -214,6 +216,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                 "close_requires_herdr", "close_confirmation_required" -> code == 409 && path == AppSignature.CLOSE
                 else -> false
             }
+            AppSignature.SEARCH -> code == 404 && gatewayError(this)?.opt("code") in setOf("search_pane_not_found", "unknown_host")
             else -> false
         }
     }
@@ -459,6 +462,20 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                 throw GatewayFailure("close_outcome_unknown", CLOSE_OUTCOME_UNKNOWN, response.code)
             }
             if (response.code != 204) throw GatewayFailure("close_outcome_unknown", CLOSE_OUTCOME_UNKNOWN, response.code)
+        }
+    }
+
+    /** Reads the pane's recent output without scrolling it or taking the input right. */
+    internal suspend fun searchOutput(pane: Pane, query: String): OutputSearchResult = withContext(Dispatchers.IO) {
+        if (!supportsOutputSearch) throw GatewayFailure("search_unsupported", "이 게이트웨이는 출력 검색을 지원하지 않습니다.")
+        val bytes = json("hostId" to pane.host, "terminalId" to pane.terminal, "query" to query.trim())
+            .toString().encodeUtf8()
+        val request = builder(AppSignature.SEARCH).post(SignedRequestBody(bytes, AppSignature.JSON))
+            .tag(AppPayload::class.java, AppPayload(bytes, AppSignature.JSON)).authenticated()
+        send(http, request).use { response ->
+            expectResponse(response, Stage.HERDR)
+            if (response.code != 200) throw versionFailure()
+            OutputSearchResult.parse(JSONObject(body(response, 512 * 1024)))
         }
     }
 
@@ -907,6 +924,8 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
         fun scroll(steps: Int, column: Int, row: Int) = input(json("type" to "scroll", "scroll" to
             json("action" to "wheel", "steps" to steps, "column" to column, "row" to row, "modifiers" to 0)), wheel = true)
         fun scrollBottom(revision: Long) = input(json("type" to "scroll", "scroll" to json("action" to "bottom")), ScrollRead("bottom", revision))
+        fun scrollTo(offset: Long, revision: Long) = input(json("type" to "scroll", "scroll" to
+            json("action" to "to", "offsetFromBottom" to offset)), ScrollRead("to", revision))
         fun scrollPosition(revision: Long) = input(json("type" to "scroll", "scroll" to json("action" to "position")), ScrollRead("position", revision))
         @Synchronized private fun input(frame: JSONObject, scroll: ScrollRead? = null, raw: String? = null, wheel: Boolean = false) {
             if (stopped || !ready) return
@@ -1175,6 +1194,9 @@ private fun responseFailure(response: Response, stage: Stage): GatewayFailure {
         "close_snapshot_failed" -> failure(code, "herdr 목록을 읽지 못해 닫기 요청을 보내지 않았습니다.")
         "herdr_close_failed" -> failure(code, CLOSE_OUTCOME_UNKNOWN)
         "invalid_close_target" -> failure(code, "닫지 못했습니다. 목록에서 대상을 다시 확인하세요.")
+        "invalid_search" -> failure(code, "검색어를 확인하세요. 비어 있거나 200자를 넘거나 제어 문자가 있으면 검색할 수 없습니다.")
+        "search_pane_not_found" -> failure(code, "검색할 pane이 바뀌었습니다. 목록에서 pane을 다시 확인하세요.")
+        "search_failed" -> failure(code, "herdr에서 출력을 읽지 못했습니다. 잠시 뒤 다시 시도하세요.")
         "image_too_large" -> failure(code, "이미지는 32 MiB 이하만 보낼 수 있습니다.")
         "invalid_image_format" -> failure(code, "지원하지 않는 이미지 형식입니다.")
         "video_too_large" -> failure(code, "영상은 200 MiB 이하만 보낼 수 있습니다.")

@@ -72,7 +72,24 @@ export interface OutputChunk {
 }
 
 export type TerminalWheel = { steps: number; column: number; row: number; modifiers: number };
-export type TerminalScroll = TerminalWheel & { action: 'wheel' } | { action: 'bottom' | 'position' };
+export type TerminalScroll = TerminalWheel & { action: 'wheel' } | { action: 'bottom' | 'position' }
+  /** Moves the shared viewport. Writer only; the reply is the offset herdr settled on. */
+  | { action: 'to'; offsetFromBottom: number };
+
+export type OutputSearchRequest = { hostId: string; terminalId: string; query: string; source?: 'scrollback' | 'viewport' };
+export type OutputMatch = { row: number; text: string; fromBottom?: number; offsetFromBottom?: number };
+export type OutputSearchResult = {
+  source: 'scrollback' | 'viewport';
+  /** Newest first, at most 100. */
+  matches: OutputMatch[];
+  /** All matches in the searched rows, including those beyond the cap. */
+  total: number;
+  searchedRows: number;
+  /** False when older output exists that herdr did not return. */
+  complete: boolean;
+  maxRows: number;
+  scroll: { offsetFromBottom: number; maxOffsetFromBottom: number; viewportRows: number };
+};
 
 /** All operations address this exact attachment, never a replacement. */
 export interface Stream {
@@ -146,6 +163,8 @@ export interface Transport {
   /** Defined only when the gateway advertises pane-close. No attachment is needed. */
   closeTarget?(target: CloseTarget): Promise<void>;
   closePrograms?(target: CloseTarget): Promise<Record<string, string>>;
+  /** Defined only when the gateway advertises output-search. Reads only; never scrolls or attaches. */
+  searchOutput?(request: OutputSearchRequest, signal?: AbortSignal): Promise<OutputSearchResult>;
   listCatalog?(): Promise<PaneCatalog>;
   listPanes(): Promise<PaneInfo[]>;
   listHosts?(): Promise<HostStatus[]>;

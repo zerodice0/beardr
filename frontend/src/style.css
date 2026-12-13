@@ -87,6 +87,13 @@ button:not(:disabled):hover { border-color: rgba(255, 255, 255, .24); }
 /* Dialogs */
 .access-dialog, #key-editor { max-height: 90dvh; padding: 16px; border: 1px solid var(--seam-strong); border-radius: 10px; background: var(--bezel); color: var(--glyph); }
 .access-dialog { width: min(28rem, calc(100vw - 24px)); }
+.search-form { display: flex; gap: 8px; margin-block: 10px; }
+.search-form input { flex: 1; min-width: 0; min-height: var(--touch); padding-inline: 10px; border: 1px solid var(--seam-strong); border-radius: 8px; background: transparent; color: var(--glyph); font: inherit; }
+.search-results { list-style: none; margin: 8px 0 0; padding: 0; max-height: 50dvh; overflow-y: auto; display: grid; gap: 4px; }
+.search-hit { display: grid; gap: 2px; width: 100%; min-height: var(--touch); padding: 6px 10px; text-align: left; }
+.search-where { color: var(--dim); font-size: var(--text-meta); }
+.search-text { font-family: var(--terminal-font, monospace); overflow-wrap: anywhere; }
+.search-hit:disabled { opacity: .75; }
 .access-dialog::backdrop, #key-editor::backdrop { background: rgba(5, 10, 13, .78); }
 .access-dialog h2 { font-size: 15px; font-weight: 650; }
 .access-dialog p:not(:empty) { margin-block: 8px; overflow-wrap: anywhere; }

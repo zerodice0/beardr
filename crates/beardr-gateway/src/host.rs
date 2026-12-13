@@ -700,6 +700,67 @@ impl Herdr {
         Ok(())
     }
 
+    /// Scrolls the pane's shared viewport and returns the offset herdr settled on.
+    pub async fn scroll_to(&self, pane: &str, offset: u64) -> Result<u64> {
+        let reply = self
+            .rpc(
+                "pane.scroll",
+                json!({"pane_id":pane,"offset_from_bottom":offset}),
+            )
+            .await?;
+        Self::scroll_offset(&reply["pane"])
+    }
+
+    /// Read-only view of the pane's output: no scrolling, no input.
+    pub async fn read_screen(&self, pane: &str, source: ReadSource) -> Result<ScreenRead> {
+        let info = self.rpc("pane.get", json!({"pane_id":pane})).await?;
+        let scroll = ScrollMetrics::parse(&info["pane"])?;
+        let params = match source {
+            ReadSource::Viewport => json!({"pane_id":pane,"source":"visible"}),
+            ReadSource::Scrollback => json!({
+                "pane_id":pane,"source":"recent","lines":MAX_READ_LINES,
+            }),
+        };
+        let reply = self.rpc("pane.read", params).await?;
+        let read = &reply["read"];
+        let text = read["text"].as_str().context("missing herdr pane text")?;
+        let mut rows: Vec<String> = text
+            .split('\n')
+            .map(|row| row.trim_end_matches('\r').to_owned())
+            .collect();
+        // The text ends with a newline, which is not a row of its own.
+        if rows.last().is_some_and(String::is_empty) {
+            rows.pop();
+        }
+        let truncated = read["truncated"].as_bool().unwrap_or(false);
+        // herdr drops blank rows below the last line of text. Count them so that rows can be
+        // measured from the bottom of the buffer, which stays put while output streams in.
+        let total = scroll.max_offset + scroll.viewport_rows;
+        let blank_below = match source {
+            ReadSource::Viewport => 0,
+            ReadSource::Scrollback if !truncated => total.saturating_sub(rows.len() as u64),
+            // The oldest rows are cut off, so the arithmetic above is unavailable. At the bottom
+            // of the buffer the visible rows reveal the blank tail; elsewhere assume none.
+            ReadSource::Scrollback if scroll.offset == 0 => {
+                let visible = self
+                    .rpc("pane.read", json!({"pane_id":pane,"source":"visible"}))
+                    .await?;
+                let text = visible["read"]["text"].as_str().unwrap_or_default();
+                let shown = text.trim_end_matches('\n').split('\n').count() as u64;
+                scroll
+                    .viewport_rows
+                    .saturating_sub(shown.min(scroll.viewport_rows))
+            }
+            ReadSource::Scrollback => 0,
+        };
+        Ok(ScreenRead {
+            rows,
+            truncated,
+            blank_below,
+            scroll,
+        })
+    }
+
     pub fn scroll_offset(info: &Value) -> Result<u64> {
         match info.get("scroll").filter(|scroll| !scroll.is_null()) {
             Some(scroll) => scroll["offset_from_bottom"]
@@ -1045,6 +1106,54 @@ pub(crate) mod full_queue_fixture {
         }
         panic!("the listen queue never reported full");
     }
+}
+
+/// herdr 0.9.5 returns at most this many rows from one `pane.read`, newest last.
+pub const MAX_READ_LINES: u64 = 1000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadSource {
+    /// Rows currently shown in the pane's viewport, wherever it is scrolled.
+    Viewport,
+    /// The most recent rows of the screen and scrollback, in display (wrapped) rows.
+    Scrollback,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScrollMetrics {
+    pub offset: u64,
+    pub max_offset: u64,
+    pub viewport_rows: u64,
+}
+
+impl ScrollMetrics {
+    fn parse(info: &Value) -> Result<Self> {
+        let scroll = info
+            .get("scroll")
+            .filter(|scroll| !scroll.is_null())
+            .context("missing herdr scroll metrics")?;
+        let field = |name: &str| {
+            scroll[name]
+                .as_u64()
+                .with_context(|| format!("invalid herdr scroll {name}"))
+        };
+        Ok(Self {
+            offset: field("offset_from_bottom")?,
+            max_offset: field("max_offset_from_bottom")?,
+            viewport_rows: field("viewport_rows")?.max(1),
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct ScreenRead {
+    /// Oldest first. Without trailing blank rows.
+    pub rows: Vec<String>,
+    /// `true` when older rows exist that this read did not return.
+    pub truncated: bool,
+    /// Blank rows between the last returned row and the bottom of the buffer.
+    pub blank_below: u64,
+    pub scroll: ScrollMetrics,
 }
 
 #[cfg(test)]

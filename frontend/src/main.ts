@@ -25,6 +25,7 @@ import { openTerminalLink, terminalLinkHit, type LinkHit } from './terminal-link
 import { bindTerminalPaste } from './terminal-paste.ts';
 import { bindTerminalPinch } from './terminal-pinch.ts';
 import { clampFontSize, loadTerminalPreferences, MAX_FONT_SIZE, MIN_FONT_SIZE, saveTerminalPreferences } from './terminal-preferences.ts';
+import { bindOutputSearch } from './output-search.ts';
 import { bindTerminalScroll } from './terminal-scroll.ts';
 import { createTerminalSelection } from './terminal-selection.ts';
 import { bindTerminalTouch, canReportTouch } from './terminal-touch.ts';
@@ -570,9 +571,24 @@ export async function start(transport: Transport, options: {
   });
   herdr.describe();
 
+  const outputSearch = bindOutputSearch({
+    dialog: byId<HTMLDialogElement>('search-dialog'), form: byId<HTMLFormElement>('search-form'),
+    input: byId<HTMLInputElement>('search-input'), status: byId('search-status'), list: byId('search-results'),
+    open: byId<HTMLButtonElement>('search-open'), close: byId<HTMLButtonElement>('search-close'),
+    search: () => transport.searchOutput && ((request, signal) => transport.searchOutput!(request, signal)),
+    target: () => session && !session.finished ? { hostId: session.pane.host.id, terminalId: session.pane.terminalId } : undefined,
+    // Only the writer may move the shared viewport; an observer can still read the results.
+    jump: () => {
+      const scroll = ready && session?.stream?.scroll;
+      return scroll ? offsetFromBottom => scroll({ action: 'to', offsetFromBottom }) : undefined;
+    },
+    notice: showNotice, errorMessage: message, moved: () => session?.scroll?.readPosition(),
+  });
+
   transport.onHerdrNotFound = async () => { await options.checkAccess?.(); };
   transport.onAccessDenied = herdr.invalidate;
   transport.onAccessChanged = () => {
+    outputSearch.refresh();
     herdr.cancel(true);
     paneClose?.dismissUnsupported();
     void herdr.load(true);
@@ -727,6 +743,8 @@ export async function start(transport: Transport, options: {
     const canRelease = ready && !current?.finished;
     session = undefined;
     ready = false;
+    outputSearch.clear();
+    outputSearch.refresh();
     openKeyboard.disabled = true;
     dpad.close();
     cancelGestures.forEach(cancel => cancel());
@@ -788,6 +806,7 @@ export async function start(transport: Transport, options: {
     current.finished = true;
     syncGraphics();
     ready = false;
+    outputSearch.refresh();
     current.scroll?.close();
     current.cancelPaste?.();
     imageAttachment.setTarget(current.stream);
@@ -888,6 +907,7 @@ export async function start(transport: Transport, options: {
     const fit = new FitAddon();
     const current: NonNullable<typeof session> = { pane, terminal, events: new AbortController(), attempt, graphicsViewer };
     session = current;
+    outputSearch.refresh();
     void herdr.load();
     agentPicker.update(panes, hosts, pane);
     attention.update(panes, hosts, pane);
@@ -1094,6 +1114,7 @@ export async function start(transport: Transport, options: {
       void stream.inputReady.then(allowed => {
         if (!allowed || session !== current || current.finished) return;
         ready = true;
+        outputSearch.refresh();
         current.scroll?.readPosition();
         current.attempt = 0;
         current.connected = true;

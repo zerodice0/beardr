@@ -25,6 +25,7 @@ internal interface WorkbenchTerminal {
     fun retry() {}
     fun takeOver() {}
     fun scrollBottom() {}
+    fun scrollTo(offset: Long) {}
 }
 
 internal interface WorkbenchKeys {

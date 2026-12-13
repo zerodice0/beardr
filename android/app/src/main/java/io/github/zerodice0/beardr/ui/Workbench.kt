@@ -166,7 +166,8 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
     bindings: PiBindings, covered: Boolean, images: ImageAttachment = NoImageAttachment, exitDemo: (() -> Unit)? = null,
     closePane: ((CloseTarget) -> Unit)? = null, closePreview: ClosePreview? = null, hostPicker: HostPicker? = null,
     manageHosts: (() -> Unit)? = null, imeViewport: ((Density) -> TerminalImeViewport)? = null,
-    command: ((Pane, HerdrAction) -> Unit)? = null, herdrKeys: HerdrKeys? = null, interceptHerdr: Boolean = false) {
+    command: ((Pane, HerdrAction) -> Unit)? = null, herdrKeys: HerdrKeys? = null, interceptHerdr: Boolean = false,
+    outputSearch: OutputSearch? = null) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val rail = maxWidth >= 840.dp
         val railWidth = 280.dp
@@ -262,7 +263,11 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
             }
         }
         val sendDpad: (String) -> Unit = { sendChord(it, false) }
+        // The panel belongs to one pane; switching panes or losing the connection hides it.
+        var searching by remember(current?.identity, outputSearch != null) { mutableStateOf(false) }
+        val searchAvailable = outputSearch != null && current != null && current in reachable
         androidx.activity.compose.BackHandler(menu) { menu = false }
+        androidx.activity.compose.BackHandler(searching && searchAvailable) { searching = false }
         DpadBackHandler(dpadOpen) { changeDpad(DpadMode::close) }
         var readout by remember { mutableStateOf(false) }
         var lastFont by remember { mutableIntStateOf(keys.font) }
@@ -283,7 +288,10 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
             }
             Column(Modifier.weight(1f).fillMaxHeight()) {
                 Header(current, recent.firstOrNull(), siblings, !rail, toggleDrawer, choose, exitDemo,
-                    waiting = waiting, returnPane = returnPane, jumpNext = jumpNext, jumpBack = jumpBack)
+                    waiting = waiting, returnPane = returnPane, jumpNext = jumpNext, jumpBack = jumpBack,
+                    openSearch = if (searchAvailable && !covered && !picking && (rail || !drawer)) {
+                        { terminal.input.closeEditor(); searching = true }
+                    } else null)
                 if (current != null && siblings.size > 1) {
                     ChipStrip(siblings, current, choose,
                         closePane?.let { { target ->
@@ -361,6 +369,9 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
                                 Copy(message, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, size = 12, color = Ink.dim)
                             }
                         }
+                    }
+                    if (searching && searchAvailable) {
+                        OutputSearchPanel(outputSearch, terminal.inputReady, terminal::scrollTo, { searching = false })
                     }
                     val preview = terminal.pinchFont
                     GridReadout(pane != null && (preview != null || readout && terminal.gridFont == keys.font), terminal.grid, preview ?: keys.font,
@@ -456,7 +467,7 @@ private fun GridReadout(visible: Boolean, grid: Pair<Int, Int>, font: Int, previ
 @Composable
 private fun Header(pane: Pane?, previous: Pane?, peers: List<Pane>, menu: Boolean, openMenu: () -> Unit,
     choose: (Pane) -> Unit, exitDemo: (() -> Unit)?, waiting: Int, returnPane: Pane?, jumpNext: () -> Unit,
-    jumpBack: () -> Unit) {
+    jumpBack: () -> Unit, openSearch: (() -> Unit)? = null) {
     val currentOpenMenu by rememberUpdatedState(openMenu)
     val currentChoose by rememberUpdatedState(choose)
     val lastPane = previous?.takeIf { it.selectable }
@@ -517,6 +528,7 @@ private fun Header(pane: Pane?, previous: Pane?, peers: List<Pane>, menu: Boolea
                     color = Ink.dim, size = 12, lines = 1)
             }
         }
+        if (openSearch != null) Action("검색", outline = true, takeFocus = false, label = "출력 검색", onClick = openSearch)
         if (returnPane != null) {
             Action("← 원래 pane", Modifier.padding(start = 4.dp), outline = true, takeFocus = false,
                 label = "원래 pane으로 복귀: ${returnPane.name}", onClick = jumpBack)

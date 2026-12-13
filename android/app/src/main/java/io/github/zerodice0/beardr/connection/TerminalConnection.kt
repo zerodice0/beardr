@@ -132,6 +132,14 @@ internal class TerminalConnection(private val listener: Listener) {
 
     fun scrollBottom() { session?.scrollBottom(scrollRevision) }
 
+    /** Moves the viewport to a searched row. Only the writer can scroll; an observer ignores this. */
+    fun scrollTo(offset: Long) {
+        val attached = session ?: return
+        atBottom = false
+        scrollRevision++
+        attached.scrollTo(offset, scrollRevision)
+    }
+
     private fun refreshScroll() {
         if (readingScroll?.isActive == true) return
         val attached = session ?: return

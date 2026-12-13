@@ -2015,6 +2015,51 @@ class GatewayTest {
         assertEquals("t1", reviewPane.getString("terminalId"))
     }
 
+    @Test fun outputSearchNeedsItsCapabilityAndSignsOneReadOnlyJsonRequest() = Fixture.run {
+        val pane = Pane("ssh:office", "t1", "review", "w1:p1")
+        val before = server.requestCount
+        val unsupported = runCatching { gateway.searchOutput(pane, "needle") }.exceptionOrNull() as GatewayFailure
+        assertEquals("search_unsupported", unsupported.code)
+        assertEquals(before, server.requestCount)
+        nextSession("""["output-search"]""")
+        gateway.refreshCapabilities()
+        assertNotNull(takeProtected())
+        assertTrue(gateway.supportsOutputSearch)
+        next("""{"source":"scrollback","total":2,"searchedRows":1000,"complete":false,"maxRows":1000,
+            |"scroll":{"offsetFromBottom":0,"maxOffsetFromBottom":90,"viewportRows":40},
+            |"matches":[{"row":990,"text":"needle one","fromBottom":9,"offsetFromBottom":0},
+            |{"row":12,"text":"needle two","fromBottom":987,"offsetFromBottom":90}]}""".trimMargin())
+        val result = gateway.searchOutput(pane, "  needle ")
+        assertEquals(listOf("needle one", "needle two"), result.matches.map { it.text })
+        assertEquals(listOf(0L, 90L), result.matches.map { it.offsetFromBottom })
+        assertEquals(2, result.total)
+        assertFalse(result.complete)
+        val request = requireNotNull(takeProtected())
+        assertSignedJsonRequest(request, "/api/pane/search")
+        val payload = JSONObject(request.body.readUtf8())
+        assertEquals(3, payload.length())
+        assertEquals("ssh:office", payload.getString("hostId"))
+        assertEquals("t1", payload.getString("terminalId"))
+        assertEquals("needle", payload.getString("query"))
+    }
+
+    @Test fun outputSearchReportsRefusalsWithoutRetryingOrDiscardingThePaneChallenge() = withPaneChallenge { client, pane ->
+        nextSession("""["output-search"]""")
+        client.refreshCapabilities()
+        assertNotNull(takeProtected())
+        for ((status, code) in listOf(400 to "invalid_search", 404 to "search_pane_not_found", 502 to "search_failed")) {
+            next("""{"error":{"code":"$code"}}""", status)
+            val before = server.requestCount
+            val failure = runCatching { client.searchOutput(pane, "needle") }.exceptionOrNull() as GatewayFailure
+            assertEquals(code, failure.code)
+            assertEquals(status, failure.httpStatus)
+            assertEquals("/api/pane/search", takeProtected()?.path)
+            assertEquals(2, server.requestCount - before) // One challenge and one request, no replay.
+        }
+        next("""{"matches":[{"text":"x","fromBottom":-1,"offsetFromBottom":0}],"total":1,"searchedRows":1,"complete":true,"maxRows":1000}""")
+        assertTrue(runCatching { client.searchOutput(pane, "x") }.isFailure)
+    }
+
     @Test fun closeDistinguishesNotSentFromUnknownOutcomeWithoutRetrying() = Fixture.run {
         nextSession("""["pane-close"]""")
         gateway.refreshCapabilities()

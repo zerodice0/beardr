@@ -1019,7 +1019,15 @@ pub enum Scroll {
     },
     Bottom,
     Position,
+    /// Moves the shared viewport to an absolute offset from the bottom (search results).
+    To {
+        #[serde(rename = "offsetFromBottom")]
+        offset_from_bottom: u64,
+    },
 }
+
+/// Farthest offset a client may ask for; herdr clamps to the real scrollback anyway.
+const MAX_SCROLL_TARGET: u64 = 10_000_000;
 
 impl Scroll {
     pub fn valid(&self) -> bool {
@@ -1027,6 +1035,7 @@ impl Scroll {
             Self::Wheel {
                 steps, modifiers, ..
             } => *steps != 0 && steps.unsigned_abs() <= 32 && modifiers & !28 == 0,
+            Self::To { offset_from_bottom } => *offset_from_bottom <= MAX_SCROLL_TARGET,
             _ => true,
         }
     }
@@ -1035,7 +1044,10 @@ impl Scroll {
 enum PaneInput<'a> {
     Text(&'a str, bool),
     Keys(&'a [String]),
-    ScrollPosition { reset: bool },
+    /// Reads the scroll position; with a target, first moves the viewport there.
+    ScrollPosition {
+        target: Option<u64>,
+    },
 }
 
 impl PaneInput<'_> {
@@ -1047,15 +1059,14 @@ impl PaneInput<'_> {
         state: &mut InputState,
         terminal: &str,
     ) -> Result<Option<Option<u64>>> {
-        if let Self::ScrollPosition { reset } = self {
+        if let Self::ScrollPosition { target } = self {
             let Some(info) = herdr.input_pane(&state.pane, terminal).await? else {
                 return Ok(None);
             };
             let mut offset = Herdr::scroll_offset(&info)?;
-            if *reset && offset != 0 {
-                herdr.scroll_to_bottom(&state.pane).await?;
+            if let Some(target) = target.filter(|target| *target != offset) {
+                offset = herdr.scroll_to(&state.pane, target).await?;
                 state.bottom_checked = None;
-                offset = 0;
             }
             return Ok(Some(Some(offset)));
         }
@@ -1534,7 +1545,11 @@ impl Subscription {
                     self.pane_input(
                         &mut state,
                         PaneInput::ScrollPosition {
-                            reset: matches!(scroll, Scroll::Bottom),
+                            target: match scroll {
+                                Scroll::Bottom => Some(0),
+                                Scroll::To { offset_from_bottom } => Some(offset_from_bottom),
+                                _ => None,
+                            },
                         },
                     )
                     .await

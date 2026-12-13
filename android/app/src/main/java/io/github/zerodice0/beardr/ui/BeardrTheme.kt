@@ -10,6 +10,7 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -178,14 +179,15 @@ internal fun Mark(muted: Boolean = false, size: Int = 14) = Row(horizontalArrang
 @Composable
 internal fun Field(label: String, value: String, change: (String) -> Unit, modifier: Modifier = Modifier,
     error: Boolean = false, mono: Boolean = false, keyboard: KeyboardOptions = KeyboardOptions.Default,
-    transform: VisualTransformation = VisualTransformation.None, fill: Color = Ink.screen, placeholder: String? = null) {
+    transform: VisualTransformation = VisualTransformation.None, fill: Color = Ink.screen, placeholder: String? = null,
+    keyboardActions: KeyboardActions = KeyboardActions.Default) {
     val source = remember { MutableInteractionSource() }
     val focused by source.collectIsFocusedAsState()
     val shape = RoundedCornerShape(6.dp)
     Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
         if (label.isNotEmpty()) Copy(label, size = 12, color = Ink.dim)
         BasicTextField(value, change, Modifier.fillMaxWidth().semantics { if (label.isNotEmpty()) contentDescription = label },
-            singleLine = true, keyboardOptions = keyboard, visualTransformation = transform,
+            singleLine = true, keyboardOptions = keyboard, keyboardActions = keyboardActions, visualTransformation = transform,
             textStyle = lettering(if (mono) 20 else 16, mono = mono).copy(color = Ink.glyph),
             cursorBrush = SolidColor(Ink.mint), interactionSource = source) { inner ->
             Box(Modifier.fillMaxWidth().heightIn(min = 48.dp).background(fill, shape)

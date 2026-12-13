@@ -1157,7 +1157,12 @@ class MainActivity : ComponentActivity() {
                         closePane = if (gateway?.supportsPaneClose == true) ::closePane else null,
                         closePreview = gateway?.takeIf { it.supportsClosePreview }?.let { it::previewClose },
                         hostPicker = HostPicker.forHosts(savedHosts, currentHost) { selectHost(it, fromSettings = false) },
-                        manageHosts = { drawer = false; showSettings() }, imeViewport = imeViewport.takeIf { trackIme }) }
+                        manageHosts = { drawer = false; showSettings() }, imeViewport = imeViewport.takeIf { trackIme },
+                        outputSearch = selected?.let { target ->
+                            gateway?.takeIf { it.supportsOutputSearch }?.let { source ->
+                                OutputSearch { query -> source.searchOutput(target, query) }
+                            }
+                        }) }
                 }
                 if (settings) Box(Modifier.fillMaxSize().background(Ink.bezel)) {
                     // Shield otherwise empty areas without consuming the page's own gestures.

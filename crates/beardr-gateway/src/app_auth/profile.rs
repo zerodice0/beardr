@@ -54,9 +54,10 @@ impl Route {
                 &["hostId", "paneId", "terminalId"],
                 &["hostId", "paneId", "terminalId"],
             ),
-            ("POST", "/api/close" | "/api/close/preview" | "/api/herdr/command") => {
-                (Self::Action, &[], &[])
-            }
+            (
+                "POST",
+                "/api/close" | "/api/close/preview" | "/api/herdr/command" | "/api/pane/search",
+            ) => (Self::Action, &[], &[]),
             ("POST", "/api/pane/image") => (
                 Self::Image,
                 &["hostId", "terminalId", "kind"],

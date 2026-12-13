@@ -1,6 +1,6 @@
 import { isUnsupportedVideoAttachment, isVideoAttachment } from './attachment-media.ts';
 import { graphicsWindowCapability, graphicsZlibCapability } from './terminal-graphics.ts';
-import { type CloseTarget, type HostStatus, type OutputChunk, type PaneCatalog, type PaneInfo, type Stream, type StreamEnd, type TerminalScroll, type Transport } from './transport.ts';
+import { type CloseTarget, type HostStatus, type OutputChunk, type OutputSearchResult, type PaneCatalog, type PaneInfo, type Stream, type StreamEnd, type TerminalScroll, type Transport } from './transport.ts';
 
 export const MAX_IMAGE_BYTES = 32 * 1024 * 1024;
 export const MAX_VIDEO_BYTES = 200 * 1024 * 1024;
@@ -47,6 +47,9 @@ const errorText: Record<string, string> = {
   machine_session_refused: 'SSH 서버가 새 세션을 거부했습니다. 세션 한도를 확인하세요.',
   machine_incompatible: '저장 머신의 herdr 버전 또는 설정이 호환되지 않습니다.',
   remote_keybindings_unsupported: '저장 머신의 키 설정 파일은 읽을 수 없습니다.',
+  invalid_search: '검색어를 확인하세요. 1~200자, 제어 문자 없이 입력해야 합니다.',
+  search_pane_not_found: '검색하려는 pane이 사라졌습니다. 목록을 다시 확인하세요.',
+  search_failed: 'herdr에서 출력을 읽지 못했습니다. 잠시 뒤 다시 시도하세요.',
   invalid_close_target: '닫을 대상을 확인하지 못했습니다.',
   close_target_not_found: '닫으려는 pane 또는 탭이 이미 사라졌습니다.',
   close_target_changed: '확인한 대상이 바뀌었습니다. 목록에서 다시 확인하세요.',
@@ -88,6 +91,16 @@ function rejectedWrite({ code, status }: GatewayError, path: 'herdr/command' | '
   if (code.startsWith('machine_') && Object.hasOwn(errorText, code)) return true;
   return path === 'close' ? code === 'close_snapshot_failed'
     : code === 'command_snapshot_failed' || code === 'herdr_command_unsupported';
+}
+
+function validSearchResult(result: unknown): result is OutputSearchResult {
+  const value = result as OutputSearchResult | undefined;
+  const count = (n: unknown) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
+  return !!value && (value.source === 'scrollback' || value.source === 'viewport') && Array.isArray(value.matches) &&
+    value.matches.every(match => count(match?.row) && typeof match.text === 'string' &&
+      (value.source === 'viewport' || (count(match.fromBottom) && count(match.offsetFromBottom)))) &&
+    count(value.total) && count(value.searchedRows) && typeof value.complete === 'boolean' && count(value.maxRows) &&
+    !!value.scroll && count(value.scroll.offsetFromBottom) && count(value.scroll.maxOffsetFromBottom) && count(value.scroll.viewportRows);
 }
 
 function jsonPost(body: object): RequestInit {
@@ -236,6 +249,7 @@ export class WebSocketTransport implements Transport {
   readPanePreview?: Transport['readPanePreview'];
   closeTarget?: (target: CloseTarget) => Promise<void>;
   closePrograms?: (target: CloseTarget) => Promise<Record<string, string>>;
+  searchOutput?: Transport['searchOutput'];
 
   constructor(capabilities?: readonly string[], identity?: string) {
     this.updateCapabilities(capabilities, identity);
@@ -292,6 +306,14 @@ export class WebSocketTransport implements Transport {
     } : undefined;
     this.closePrograms = this.closeTarget && capabilities?.includes('pane-close-programs') ? async target =>
       (await (await this.request('close/preview', jsonPost(target))).json()).programs : undefined;
+    this.searchOutput = Array.isArray(capabilities) && capabilities.includes('output-search') ? async (request, signal) => {
+      const timeout = AbortSignal.timeout(15000);
+      const result = await (await this.request('pane/search', {
+        ...jsonPost(request), signal: signal ? AbortSignal.any([signal, timeout]) : timeout, redirect: 'error',
+      })).json().catch(() => undefined);
+      if (!validSearchResult(result)) throw new GatewayError('search_failed');
+      return result;
+    } : undefined;
     this.onAccessChanged?.();
   }
 
