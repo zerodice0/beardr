@@ -938,7 +938,7 @@ async fn approval_controls_ride_only_a_single_blocked_alert_with_a_live_request(
         stream.read_line(&mut line).await.unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(&line).unwrap(),
-            json!({"v":1,"op":"pending"})
+            json!({"v":2,"op":"pending"})
         );
         let reply = format!(
             "{}\n",
@@ -953,6 +953,7 @@ async fn approval_controls_ride_only_a_single_blocked_alert_with_a_live_request(
     assert_eq!(
         approval,
         Approval {
+            v: 2,
             request_id: ID.into(),
             expires_at_ms: 1234
         }
@@ -971,7 +972,22 @@ async fn approval_controls_ride_only_a_single_blocked_alert_with_a_live_request(
     message.approval = Some(approval.clone());
     assert_eq!(
         serde_json::to_value(message.payload()).unwrap()["approval"],
-        json!({"request_id": ID, "expires_at_ms": 1234})
+        json!({"v": 2, "request_id": ID, "expires_at_ms": 1234})
+    );
+    // The alert never carries the request's content or a review token.
+    let alert = serde_json::to_string(&message.payload()).unwrap();
+    assert!(!alert.contains("detail") && !alert.contains("review") && !alert.contains("tool"));
+    assert_eq!(
+        serde_json::to_value(message.payload()).unwrap()["approval"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>(),
+        ["expires_at_ms", "request_id", "v"]
+            .map(String::from)
+            .into_iter()
+            .collect()
     );
     // A completion never carries approval controls, even if a request was resolved.
     event(&notifications, "p1", "Agent", State::Done, instant);

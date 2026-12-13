@@ -133,7 +133,8 @@ Serve·Proxy·LAN의 `PUT`, `GET`, `DELETE /api/app/v1/push-registration`에는 
 | `GET /api/herdr/keys?hostId=…` | herdr 단축키 설정을 읽어 지원하는 명령만 정규화해서 돌려준다. 자세한 형식은 아래 「herdr 명령」을 참고한다. `capabilities`에 `herdr-keys`가 있을 때만 호출한다. |
 | `GET /api/pane/preview?hostId=…&paneId=…&terminalId=…` | pane에 attach하지 않고 화면에 보이는 텍스트를 한 번 읽는다. `capabilities`에 `pane-preview`가 있을 때만 호출하며, pane 목록과 선택기에서 보이는 항목만 조회한다. 응답은 200 `{"text":"…"}`이다. `text`는 herdr `pane.read`의 `visible` 출력에서 ANSI와 제어 문자를 제거하고 끝의 12줄, 줄당 160자, 4 KiB 이내로 줄인 값이다. `paneId`와 `terminalId`가 herdr의 현재 대응과 다르면 409 `preview_target_changed`, pane이 없으면 404 `preview_target_not_found`다. 동시에 처리할 수 있는 조회는 6개이며 초과하면 429 `preview_busy`다. 이 요청은 입력권, 포커스, PTY 크기를 바꾸지 않고 pane을 볼 수 있는 모든 인증 기기가 사용할 수 있다. 앱은 `/api/pane/preview` 경로를 서명하고 쿼리는 위 세 항목만 허용한다. herdr의 `revision`은 화면이 바뀌어도 변하지 않는 경우가 있어 응답에 싣지 않는다. |
 | `POST /api/herdr/command` | pane 기준으로 새 탭, 분할, 탭 이동, 이웃 pane 조회를 실행한다. 자세한 형식은 아래 「herdr 명령」을 참고한다. `capabilities`에 `herdr-commands`가 있을 때만 호출한다. |
-| `POST /api/approval` | pi 확장이 띄운 승인 요청에 승인 또는 거부를 전달한다. 자세한 형식은 아래 「승인 동작」을 참고한다. `capabilities`에 `approval-actions`가 있을 때만 호출한다. |
+| `POST /api/approval/preview` | pi 확장이 띄운 승인 요청의 도구와 전체 실행 내용, 검토 토큰을 읽는다. 아래 「승인 동작」을 참고한다. `capabilities`에 `approval-review`가 있을 때만 호출한다. |
+| `POST /api/approval` | 내용을 읽은 요청에 승인 또는 거부를 전달한다. `reviewToken`이 필요하다. `capabilities`에 `approval-review`가 있을 때만 호출한다. |
 | `GET /api/keybindings?hostId=local[&path=…]` | `{"text":"{}"}` 또는 파일이 없으면 `{"text":null}`. 기본값은 pi 에이전트 디렉터리의 `keybindings.json`. 절대 경로 및 `~/` 경로도 이 디렉터리 아래에서만 허용한다. 상대 경로는 디렉터리를 기준으로 해석한다. 원격은 경로를 지정하지 않으면 `{"text":null}`을 반환하고 경로를 지정하면 403 `remote_keybindings_unsupported`를 반환한다. 로컬은 `keybindings.json` 이름만 허용한다. pi 에이전트 디렉터리 자체는 현재 사용자 소유의 심볼릭 링크여도 되지만, 상위 경로 이동과 그 아래의 심볼릭 링크는 거부한다. |
 | `POST /api/pane/image?hostId=…&terminalId=…` | `Content-Type: application/octet-stream`으로 원본 이미지(최대 32 MiB)를 보낸다. 영상(최대 200 MiB)을 보낼 때만 쿼리에 `&kind=video`를 붙인다. `X-Beardr-Image-Token`은 현재 입력권의 토큰이다. 성공하면 `{"path":"/…/.beardr/paste-20260101-000000-….png","usedFallback":false}`를 반환한다. |
 | `GET /api/ws` | 인증 및 Origin 검사를 통과하면 WebSocket으로 업그레이드한다. 한 연결은 한 번의 attach를 맡는다. |
@@ -247,22 +248,39 @@ Serve·Proxy·LAN의 `PUT`, `GET`, `DELETE /api/app/v1/push-registration`에는 
 
 에이전트(pi)가 도구 실행 전에 묻는 승인 요청을 앱 알림에서 처리하는 경로다. 요청이 아직 유효한지는 요청을 만든 pi 확장만 판단한다. 게이트웨이는 화면 내용, 차단 상태, 키 입력으로 승인 여부를 추정하지 않는다. 통합 방법과 설치 절차는 [승인 동작 연동](approval.ko.md)을 참고한다.
 
-`POST /api/approval`은 `Content-Type: application/json`, 본문 최대 4 KiB다. 인증과 Origin 규칙은 `POST /api/close`와 같고, 앱은 `beardr-app-http-v1` 프로필로 경로와 JSON 본문을 서명한다(쿼리 없음). 알 수 없는 필드는 거부한다.
+`POST /api/approval/preview`와 `POST /api/approval`은 `Content-Type: application/json`, 본문 최대 4 KiB다. 인증과 Origin 규칙은 `POST /api/close`와 같고, 앱은 `beardr-app-http-v1` 프로필로 경로와 JSON 본문을 서명한다(쿼리 없음). 서명은 경로마다 따로이므로 한 경로의 서명을 다른 경로에 쓸 수 없다. 알 수 없는 필드는 거부한다. 응답은 `Cache-Control: no-store`이고, 게이트웨이는 내용과 토큰을 기록하지 않는다.
+
+먼저 `preview`로 내용을 읽는다.
 
 ```json
-{"hostId":"local","paneId":"w1:p1","requestId":"<소문자 16진수 32자>","decision":"approve"}
+{"hostId":"local","paneId":"w1:p1","requestId":"<소문자 16진수 32자>"}
 ```
 
-`decision`은 `approve` 또는 `deny`다. `hostId`는 게이트웨이가 실행되는 머신(`local`)만 받는다. 저장 머신(`ssh:…`)은 409 `approval_host_unsupported`이고, 모르는 호스트는 기존 머신 오류(404 `unknown_host` 등)를 따른다.
+성공하면 200과 함께 아래를 돌려준다. `truncated` 같은 필드는 없다. `detail`은 bash면 실행할 명령, 다른 도구면 도구 입력의 JSON 전체이며 자르거나 고치지 않는다. `reviewToken`은 소문자 16진수 32자다.
+
+```json
+{"requestId":"…","tool":"bash","detail":"…","expiresAtMs":1800000000000,"reviewToken":"<소문자 16진수 32자>"}
+```
+
+내용이 확장의 소켓 응답 한도(줄바꿈 포함 4,096바이트)를 넘거나 문자열이 바뀌지 않고는 전달할 수 없으면 토큰 없이 409 `approval_unreviewable`이다. 이때는 승인도 거부도 보내지 않고 터미널에서 처리한다.
+
+그다음 `decision`을 보낸다. 본문에 `preview`가 준 `reviewToken`이 필수이며, 없거나 형식이 틀리면 400 `invalid_approval`이고 확장에는 아무것도 보내지 않는다.
+
+```json
+{"hostId":"local","paneId":"w1:p1","requestId":"<소문자 16진수 32자>","reviewToken":"<소문자 16진수 32자>","decision":"approve"}
+```
+
+`decision`은 `approve` 또는 `deny`다. `hostId`는 게이트웨이가 실행되는 머신(`local`)만 받는다. 저장 머신(`ssh:…`)은 409 `approval_host_unsupported`이고, 모르는 호스트는 기존 머신 오류(404 `unknown_host` 등)를 따른다. 두 경로의 오류 코드는 아래 표를 함께 쓴다. 토큰이 맞지 않으면 확장이 결정을 적용하지 않고 요청을 계속 대기시키며, 게이트웨이는 409 `approval_unavailable`로 답한다.
 
 | 상태 | `error.code` | 의미 |
 | --- | --- | --- |
-| 200 | 없음 | 확장이 그 요청을 아직 대기 중인 요청으로 확인하고 결정을 적용했다. `{"decision":"approve"}`처럼 보낸 결정을 반환한다. |
+| 200 | 없음 | `preview`: 내용과 토큰을 돌려준다. `approval`: 확장이 그 요청을 아직 대기 중인 요청으로 확인하고 결정을 적용했다. `{"decision":"approve"}`처럼 보낸 결정을 반환한다. |
 | 400 | `invalid_approval` | 형식이 맞지 않거나 알 수 없는 필드가 있다. 확장에는 아무것도 보내지 않는다. |
 | 404 | `approval_pane_not_found` | herdr 목록에 pane이 없다. |
 | 409 | `approval_stale` | 요청이 이미 끝났거나(로컬 답변·취소·만료·재사용) 다른 요청으로 바뀌었다. 아무것도 적용하지 않았다. |
 | 409 | `approval_input_held` | 다른 주체가 입력권을 갖고 있거나 누가 갖고 있는지 알 수 없다. 아무것도 보내지 않았다. |
-| 409 | `approval_unavailable` | 확장이 없거나 응답하지 않는다. 아무것도 적용하지 않았다. |
+| 409 | `approval_unreviewable` | `preview` 전용. 요청은 대기 중이지만 전체 내용을 자르거나 바꾸지 않고는 담을 수 없어 검토 토큰이 없다. 결정할 수 없다. |
+| 409 | `approval_unavailable` | 확장이 없거나 응답하지 않거나, 응답이 규약에 맞지 않거나 한도를 넘는다. 검토 토큰이 맞지 않는 경우도 같다. 아무것도 적용하지 않았다. |
 | 409 | `approval_host_unsupported` | 로컬이 아닌 머신이다. |
 | 502 | `approval_pane_unreadable` | herdr pane 목록을 읽지 못했다. 아무것도 보내지 않았다. |
 | 503 | `approval_unavailable` | 게이트웨이가 종료 중이다. |
@@ -272,7 +290,7 @@ Serve·Proxy·LAN의 `PUT`, `GET`, `DELETE /api/app/v1/push-registration`에는 
 - 확장과의 통신은 게이트웨이 계정 소유 `0700` 디렉터리 안의 `0600` Unix 소켓(pane마다 하나)으로 한다. 소유자나 권한이 맞지 않는 소켓과 디렉터리는 사용하지 않는다.
 - `/api/herdr/command`에는 키 입력 기능을 추가하지 않았다.
 
-푸시에서는 로컬 머신의 `blocked` 알림 한 건이 나갈 때만, 그 순간 확장에게 대기 중인 요청을 물어 있으면 암호화된 평문에 `"approval":{"request_id":"…","expires_at_ms":1800000000000}`을 넣는다. 요청 내용(명령, 도구 입력)은 포함하지 않는다. 여러 pane을 묶은 요약, 완료 알림, 다른 머신의 알림에는 넣지 않는다. 앱은 이 필드가 올바를 때만 알림에 승인·거부 버튼을 붙인다.
+푸시에서는 로컬 머신의 `blocked` 알림 한 건이 나갈 때만, 그 순간 확장에게 대기 중인 요청을 물어 있으면 암호화된 평문에 `"approval":{"v":2,"request_id":"…","expires_at_ms":1800000000000}`을 넣는다. 요청 내용(명령, 도구 입력)과 검토 토큰은 포함하지 않는다. 여러 pane을 묶은 요약, 완료 알림, 다른 머신의 알림에는 넣지 않는다. 앱은 `v`가 2인 세 필드가 올바를 때만 알림에 `내용 확인` 동작을 붙이고, 앱에서 `preview`로 내용을 읽은 뒤에만 승인·거부를 보낸다.
 
 ### 이미지·영상 첨부
 

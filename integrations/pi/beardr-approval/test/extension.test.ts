@@ -51,6 +51,13 @@ function ask(socketPath: string, message: object): Promise<any> {
   });
 }
 
+/** What the gateway does: read the content, then decide with the token that came with it. */
+async function decideAfterReview(socket: string, requestId: string, decision: string) {
+  const described = await ask(socket, { v: 2, op: "describe", request_id: requestId });
+  assert.equal(described.ok, true);
+  return ask(socket, { v: 2, op: "decide", request_id: requestId, review: described.request.review, decision });
+}
+
 const call = { toolName: "bash", toolCallId: "c1", input: { command: "ls" } };
 
 test("a gated tool call is approved from the gateway socket and the local prompt closes", async () => {
@@ -77,9 +84,9 @@ test("a gated tool call is approved from the gateway socket and the local prompt
   await handlers.get("session_start")!({}, ctx);
   const socket = path.join(directory, socketName("/tmp/herdr.sock", "w1:p1"));
   const result = handlers.get("tool_call")!(call, ctx);
-  const { pending } = await ask(socket, { v: 1, op: "pending" });
+  const { pending } = await ask(socket, { v: 2, op: "pending" });
   assert.equal(pending.tool, "bash");
-  const reply = await ask(socket, { v: 1, op: "decide", request_id: pending.request_id, decision: "approve" });
+  const reply = await decideAfterReview(socket, pending.request_id, "approve");
   assert.deepEqual(reply, { ok: true, result: "applied" });
   assert.equal(await result, undefined, "approved calls run");
   assert.equal(promptClosed, true);
@@ -94,8 +101,8 @@ test("denying from the gateway blocks the call with a reason", async () => {
   await handlers.get("session_start")!({}, ctx);
   const socket = path.join(directory, socketName("/s", "p"));
   const result = handlers.get("tool_call")!(call, ctx);
-  const { pending } = await ask(socket, { v: 1, op: "pending" });
-  await ask(socket, { v: 1, op: "decide", request_id: pending.request_id, decision: "deny" });
+  const { pending } = await ask(socket, { v: 2, op: "pending" });
+  await decideAfterReview(socket, pending.request_id, "deny");
   assert.deepEqual(await result, { block: true, reason: "Denied from the beardr app" });
   await handlers.get("session_shutdown")!({}, ctx);
 });
@@ -161,9 +168,9 @@ test("blocked is cleared when the gateway decides and when the run is cancelled"
   await handlers.get("session_start")!({}, ctx);
   const socket = path.join(directory, socketName("/b", "p"));
   const result = handlers.get("tool_call")!(call, ctx);
-  const { pending } = await ask(socket, { v: 1, op: "pending" });
+  const { pending } = await ask(socket, { v: 2, op: "pending" });
   assert.equal(blocked().length, 1);
-  await ask(socket, { v: 1, op: "decide", request_id: pending.request_id, decision: "approve" });
+  await decideAfterReview(socket, pending.request_id, "approve");
   await result;
   assert.deepEqual(blocked().map((e) => e.active), [true, false]);
 
@@ -213,13 +220,13 @@ test("concurrent requests are shown one at a time and every report is paired", a
   const second = handlers.get("tool_call")!({ ...call, toolCallId: "c2" }, ctx);
   await tick();
   assert.equal(blocked().length, 1, "the queued request has not opened a dialog");
-  const { pending } = await ask(socket, { v: 1, op: "pending" });
-  await ask(socket, { v: 1, op: "decide", request_id: pending.request_id, decision: "approve" });
+  const { pending } = await ask(socket, { v: 2, op: "pending" });
+  await decideAfterReview(socket, pending.request_id, "approve");
   await first;
   await tick();
-  const next = (await ask(socket, { v: 1, op: "pending" })).pending;
+  const next = (await ask(socket, { v: 2, op: "pending" })).pending;
   assert.notEqual(next.request_id, pending.request_id);
-  await ask(socket, { v: 1, op: "decide", request_id: next.request_id, decision: "deny" });
+  await decideAfterReview(socket, next.request_id, "deny");
   await second;
   await tick();
   let open = 0;
@@ -253,4 +260,46 @@ test("a call that is already cancelled never reports blocked", async () => {
   const ctx = { mode: "tui", signal: controller.signal, ui: { confirm: async () => true } };
   assert.deepEqual(await handlers.get("tool_call")!(call, ctx), { block: true, reason: "Approval was cancelled" });
   assert.deepEqual(blocked(), []);
+});
+
+test("the remote copy is the exact command or the whole tool input and is never offered in pending", async () => {
+  const directory = dir();
+  const handlers = await load({ HERDR_ENV: "1", HERDR_SOCKET_PATH: "/s2", HERDR_PANE_ID: "p", BEARDR_APPROVAL_DIR: directory, BEARDR_APPROVAL_TOOLS: "*" });
+  const shown: string[] = [];
+  const ctx = {
+    mode: "tui",
+    ui: { confirm: (_t: string, message: string, o: { signal: AbortSignal }) => (shown.push(message), new Promise<boolean>((r) => o.signal.addEventListener("abort", () => r(false)))) },
+  };
+  await handlers.get("session_start")!({}, ctx);
+  const socket = path.join(directory, socketName("/s2", "p"));
+  const long = `echo ${"x".repeat(900)}`;
+  const cases: [any, string | undefined][] = [
+    [{ toolName: "bash", input: { command: long, timeout: 5 } }, long],
+    [{ toolName: "write", input: { path: "/tmp/a", content: "hi" } }, '{"path":"/tmp/a","content":"hi"}'],
+    [{ toolName: "bash", input: { command: "echo \ud800" } }, undefined],
+    [{ toolName: "write", input: { content: "y".repeat(5000) } }, undefined],
+  ];
+  for (const [event, expected] of cases) {
+    const result = handlers.get("tool_call")!({ toolCallId: "c", ...event }, ctx);
+    const { pending } = await ask(socket, { v: 2, op: "pending" });
+    assert.deepEqual(Object.keys(pending).sort(), ["expires_at_ms", "request_id", "tool"]);
+    const described = await ask(socket, { v: 2, op: "describe", request_id: pending.request_id });
+    if (expected === undefined) {
+      assert.deepEqual(described, { ok: false, error: "unreviewable" });
+      await ask(socket, { v: 2, op: "decide", request_id: pending.request_id, review: "0".repeat(32), decision: "approve" });
+    } else {
+      assert.equal(described.request.detail, expected);
+      assert.equal((await decideAfterReview(socket, pending.request_id, "approve")).ok, true);
+      assert.equal(await result, undefined);
+      continue;
+    }
+    // Unreviewable requests stay open for the local prompt; abort it through shutdown below.
+    assert.equal((await ask(socket, { v: 2, op: "pending" })).pending.request_id, pending.request_id);
+    await handlers.get("session_shutdown")!({}, ctx);
+    assert.deepEqual(await result, { block: true, reason: "Approval was cancelled" });
+    await handlers.get("session_start")!({}, ctx);
+  }
+  // The local preview stays short; the exact content is only in the review reply.
+  assert.ok(shown[0].length < long.length);
+  await handlers.get("session_shutdown")!({}, ctx);
 });

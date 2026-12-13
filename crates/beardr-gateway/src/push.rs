@@ -433,9 +433,12 @@ struct Payload {
     approval: Option<Approval>,
 }
 
-/// What the app needs to answer one request. It carries no request content.
+/// What the app needs to ask for one request's content. It carries neither the content nor
+/// a review token. `v` marks the review flow: an app that expects only the identifier and the
+/// expiry rejects the row instead of offering decisions that skip the content.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 struct Approval {
+    v: u8,
     request_id: String,
     expires_at_ms: u64,
 }
@@ -535,6 +538,7 @@ impl Notifications {
         let path = crate::approval::socket_path(directory, &socket, pane);
         let pending = crate::approval::pending(&path).await?;
         Some(Approval {
+            v: 2,
             request_id: pending.request_id,
             expires_at_ms: pending.expires_at_ms,
         })

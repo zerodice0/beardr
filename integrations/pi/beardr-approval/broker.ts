@@ -4,8 +4,13 @@
 // The broker owns the lifetime of every approval request it raises. A decision that arrives
 // over the socket is applied only when it names the request that is pending right now, and a
 // request can be decided once. Everything else is answered "stale".
+//
+// A decision also has to carry the request's review token. The token is issued only when the
+// complete, unaltered content of the request fits in one socket reply, and it leaves the
+// process only inside that reply (`describe`). A decision that was not preceded by reading the
+// whole content therefore cannot be applied.
 
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
@@ -22,6 +27,19 @@ export interface Pending {
   expires_at_ms: number;
 }
 
+/** What `describe` returns: the whole content of the request and the token that decides it. */
+export interface Description {
+  request_id: string;
+  tool: string;
+  detail: string;
+  expires_at_ms: number;
+  review: string;
+}
+
+/** Largest socket reply, newline included. The gateway discards anything longer. */
+export const MAX_REPLY_BYTES = 4096;
+const REVIEW_PATTERN = /^[0-9a-f]{32}$/;
+
 export interface BrokerOptions {
   /** Directory that holds the per-pane sockets. Created 0700 when missing. */
   directory: string;
@@ -34,6 +52,11 @@ export interface BrokerOptions {
 
 export interface RequestInput {
   tool: string;
+  /**
+   * The complete content to review: the bash command, or the tool input as JSON. Leave it out
+   * when it cannot be shown exactly; the request is then never reviewable remotely.
+   */
+  detail?: string;
   /** Shows the local prompt. Must settle with the user's answer, or reject/resolve when aborted. */
   ask: (signal: AbortSignal) => Promise<boolean>;
   /** The agent run was aborted; the request is cancelled. */
@@ -44,6 +67,8 @@ interface Active {
   id: string;
   tool: string;
   expiresAt: number;
+  /** Present only when the whole content fits in one reply. */
+  description?: Description;
   settle: (outcome: Outcome) => void;
 }
 
@@ -67,6 +92,29 @@ export function defaultDirectory(env: NodeJS.ProcessEnv = process.env): string |
   if (env.XDG_RUNTIME_DIR) return path.join(env.XDG_RUNTIME_DIR, "beardr", "approval");
   if (env.HOME) return path.join(env.HOME, ".local", "state", "beardr", "approval");
   return undefined;
+}
+
+/**
+ * The content the gateway shows for review, or undefined when it cannot be shown exactly.
+ * Nothing is cut or rewritten: text with an unpaired surrogate would change when it is
+ * encoded, so it is refused, as is an input that has no JSON form.
+ */
+export function reviewDetail(tool: string, input: unknown): string | undefined {
+  let text: unknown;
+  try {
+    const command = (input as { command?: unknown } | null | undefined)?.command;
+    text = tool === "bash" ? command : JSON.stringify(input);
+  } catch {
+    return undefined;
+  }
+  if (typeof text !== "string" || text.length === 0 || !text.isWellFormed()) return undefined;
+  return text;
+}
+
+/** True when the `describe` reply for this request fits in `MAX_REPLY_BYTES`, newline included. */
+function describeFits(description: Description): boolean {
+  const line = JSON.stringify({ ok: true, request: description });
+  return Buffer.byteLength(line, "utf8") + 1 <= MAX_REPLY_BYTES;
 }
 
 export class ApprovalBroker {
@@ -175,6 +223,18 @@ export class ApprovalBroker {
     if (input.signal?.aborted) return Promise.resolve({ kind: "cancelled" });
     return new Promise<Outcome>((resolve) => {
       const id = randomBytes(16).toString("hex");
+      const expiresAt = this.options.now() + this.options.remoteWindowMs;
+      let description: Description | undefined;
+      if (typeof input.detail === "string" && input.detail.isWellFormed() && input.detail.length > 0 && input.tool.isWellFormed()) {
+        const candidate: Description = {
+          request_id: id,
+          tool: input.tool,
+          detail: input.detail,
+          expires_at_ms: expiresAt,
+          review: randomBytes(16).toString("hex"),
+        };
+        if (describeFits(candidate)) description = candidate;
+      }
       const dialog = new AbortController();
       let done = false;
       const settle = (outcome: Outcome) => {
@@ -194,7 +254,8 @@ export class ApprovalBroker {
       this.active = {
         id,
         tool: input.tool,
-        expiresAt: this.options.now() + this.options.remoteWindowMs,
+        expiresAt,
+        description,
         settle,
       };
       input.signal?.addEventListener("abort", onAbort, { once: true });
@@ -207,14 +268,40 @@ export class ApprovalBroker {
     });
   }
 
-  /** Applies a decision from the socket. Exposed for tests; the socket calls it. */
-  decide(requestId: unknown, decision: unknown): { ok: true; result: "applied" } | { ok: false; error: "stale" | "invalid" } {
+  /** The content of the request that is pending, for the gateway to show before a decision. */
+  describe(
+    requestId: unknown,
+  ): { ok: true; request: Description } | { ok: false; error: "stale" | "unreviewable" } {
+    const active = this.active;
+    if (typeof requestId !== "string" || !active || active.id !== requestId || this.options.now() >= active.expiresAt) {
+      return { ok: false, error: "stale" };
+    }
+    if (!active.description) return { ok: false, error: "unreviewable" };
+    return { ok: true, request: active.description };
+  }
+
+  /**
+   * Applies a decision from the socket. Exposed for tests; the socket calls it. A wrong or
+   * missing review token is "invalid" and leaves the request waiting.
+   */
+  decide(
+    requestId: unknown,
+    review: unknown,
+    decision: unknown,
+  ): { ok: true; result: "applied" } | { ok: false; error: "stale" | "invalid" } {
     if (decision !== "approve" && decision !== "deny") return { ok: false, error: "invalid" };
     const active = this.active;
     if (typeof requestId !== "string" || !active || active.id !== requestId) {
       return { ok: false, error: "stale" };
     }
     if (this.options.now() >= active.expiresAt) return { ok: false, error: "stale" };
+    const expected = active.description?.review;
+    if (!expected || typeof review !== "string" || !REVIEW_PATTERN.test(review)) {
+      return { ok: false, error: "invalid" };
+    }
+    if (!timingSafeEqual(Buffer.from(review, "utf8"), Buffer.from(expected, "utf8"))) {
+      return { ok: false, error: "invalid" };
+    }
     active.settle({ kind: decision === "approve" ? "approved" : "denied", source: "remote" });
     return { ok: true, result: "applied" };
   }
@@ -235,7 +322,13 @@ export class ApprovalBroker {
       const end = buffer.indexOf("\n");
       if (end < 0) return;
       handled = true;
-      socket.end(`${JSON.stringify(this.answer(buffer.slice(0, end)))}\n`);
+      let reply: unknown;
+      try {
+        reply = this.answer(buffer.slice(0, end));
+      } catch {
+        reply = { ok: false, error: "invalid" };
+      }
+      socket.end(`${JSON.stringify(reply)}\n`);
     });
   }
 
@@ -246,9 +339,11 @@ export class ApprovalBroker {
     } catch {
       return { ok: false, error: "invalid" };
     }
-    if (!message || message.v !== 1) return { ok: false, error: "invalid" };
+    // Version 1 had no review token; a v1 peer is never answered with a decision.
+    if (!message || message.v !== 2) return { ok: false, error: "invalid" };
     if (message.op === "pending") return { ok: true, pending: this.pending() ?? null };
-    if (message.op === "decide") return this.decide(message.request_id, message.decision);
+    if (message.op === "describe") return this.describe(message.request_id);
+    if (message.op === "decide") return this.decide(message.request_id, message.review, message.decision);
     return { ok: false, error: "invalid" };
   }
 }

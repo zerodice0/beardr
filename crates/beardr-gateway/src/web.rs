@@ -656,6 +656,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/close", post(close::handle))
         .route("/api/close/preview", post(close::handle))
         .route("/api/approval", post(approval::handle))
+        .route("/api/approval/preview", post(approval::preview))
         .route("/api/herdr/command", post(command::handle))
         .route("/api/herdr/keys", get(command::keys))
         .route("/api/hosts", get(hosts))
@@ -859,7 +860,7 @@ const CAPABILITIES: &[&str] = &[
     "pane-catalog",
     "pane-preview",
     "output-search",
-    "approval-actions",
+    "approval-review",
     crate::graphics::ZLIB_CAPABILITY,
     graphics_ws::WINDOW_CAPABILITY,
     INPUT_PIPELINE,

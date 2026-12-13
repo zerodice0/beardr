@@ -13,7 +13,7 @@
 //   BEARDR_APPROVAL_DIR       socket directory; must match the gateway's.
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { ApprovalBroker, defaultDirectory } from "./broker.ts";
+import { ApprovalBroker, defaultDirectory, reviewDetail } from "./broker.ts";
 
 const PREVIEW_LIMIT = 600;
 // herdr's pi integration listens for this event on pi.events. It keeps a count of active
@@ -100,6 +100,8 @@ export default function (pi: ExtensionAPI) {
     const current = await ensureBroker();
     const outcome = await current.request({
       tool: event.toolName,
+      // The remote copy is the exact content; the 600-character preview above is local only.
+      detail: reviewDetail(event.toolName, event.input),
       signal: ctx.signal,
       // Blocked is reported only while this confirm call is pending. The broker runs one
       // request at a time and aborts the signal on a remote decision, cancel or shutdown;

@@ -41,10 +41,16 @@ pub(super) async fn dispatch(State(app): State<Shared>, mut req: Request, next: 
     let (access_required, origin_required) = match req.uri().path() {
         "/api/session" | "/api/panes" | "/api/hosts" | "/api/catalog" | "/api/keybindings"
         | "/api/herdr/keys" | "/api/pane/preview" => (true, false),
-        "/api/ws" | "/api/graphics" | "/api/pane/image" | "/api/pane/search" | "/api/close"
-        | "/api/close/preview" | "/api/herdr/command" | "/api/local-page" | "/api/approval" => {
-            (true, true)
-        }
+        "/api/ws"
+        | "/api/graphics"
+        | "/api/pane/image"
+        | "/api/pane/search"
+        | "/api/close"
+        | "/api/close/preview"
+        | "/api/herdr/command"
+        | "/api/local-page"
+        | "/api/approval"
+        | "/api/approval/preview" => (true, true),
         _ => (false, false),
     };
     // Session also checks an explicitly marked web cookie when the owner

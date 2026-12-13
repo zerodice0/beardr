@@ -5,8 +5,14 @@
 //! a user's decision, hands the decision back together with the request identifier. A pane
 //! showing a blocked state or a similar prompt is never evidence of a live request.
 //!
-//! Wire format: one connection carries one JSON line from the gateway and one JSON line back.
-//! The socket lives in a private directory owned by the gateway's user; see [`directory`].
+//! A decision is only delivered together with the request's review token. The extension hands
+//! that token out only in a `describe` reply that holds the complete, unaltered content of the
+//! request, so a decision cannot be applied without that content having been shown. A reply
+//! is never longer than [`MAX_REPLY`] bytes; content that does not fit is not offered at all.
+//!
+//! Wire format (version 2): one connection carries one JSON line from the gateway and one
+//! JSON line back. The socket lives in a private directory owned by the gateway's user; see
+//! [`directory`].
 
 use std::{
     io,
@@ -25,12 +31,31 @@ use tokio::{
 };
 
 const IO_TIMEOUT: Duration = Duration::from_millis(1500);
-const MAX_REPLY: u64 = 4096;
+/// Largest reply the gateway reads, newline included. The extension keeps to the same limit.
+pub const MAX_REPLY: u64 = 4096;
 pub const REQUEST_ID_LEN: usize = 32;
+pub const REVIEW_TOKEN_LEN: usize = 32;
+const PROTOCOL_VERSION: u8 = 2;
+
+fn lower_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
 
 /// A request identifier is 128 random bits written as lowercase hex.
 pub fn valid_request_id(id: &str) -> bool {
-    id.len() == REQUEST_ID_LEN && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    lower_hex(id, REQUEST_ID_LEN)
+}
+
+/// A review token is 128 random bits written as lowercase hex.
+pub fn valid_review_token(token: &str) -> bool {
+    lower_hex(token, REVIEW_TOKEN_LEN)
+}
+
+fn valid_tool(tool: &str) -> bool {
+    !tool.is_empty() && tool.len() <= 64 && !tool.chars().any(char::is_control)
 }
 
 /// Directory that holds one socket per pane. `BEARDR_APPROVAL_DIR` overrides the default so a
@@ -88,6 +113,38 @@ pub struct Pending {
     pub expires_at_ms: u64,
 }
 
+/// The complete content of the pending request and the token that allows deciding it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Description {
+    pub request_id: String,
+    pub tool: String,
+    /// The bash command or the tool input as JSON, exactly as the extension sent it.
+    pub detail: String,
+    pub expires_at_ms: u64,
+    pub review_token: String,
+}
+
+// The content and the token must never reach a log, so they are not printed.
+impl std::fmt::Debug for Description {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Description")
+            .field("request_id", &self.request_id)
+            .field("tool", &self.tool)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Review {
+    Described(Description),
+    /// The request is not pending any more.
+    Stale,
+    /// The request is pending but its whole content cannot be shown, so it has no token.
+    Unreviewable,
+    /// No extension answers for this pane, or its answer was not understood.
+    Unavailable,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
     /// The extension resolved the pending request with this decision.
@@ -108,10 +165,22 @@ struct PendingRow {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RequestRow {
+    request_id: String,
+    tool: String,
+    detail: String,
+    expires_at_ms: u64,
+    review: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Reply {
     ok: bool,
     #[serde(default)]
     pending: Option<PendingRow>,
+    #[serde(default)]
+    request: Option<RequestRow>,
     #[serde(default)]
     result: Option<String>,
     #[serde(default)]
@@ -161,28 +230,78 @@ async fn exchange(path: &Path, request: &Value) -> Option<Reply> {
 /// Asks the extension which request is pending. `None` means there is none or the extension
 /// did not answer; callers must then send no approval controls.
 pub async fn pending(socket: &Path) -> Option<Pending> {
-    let reply = exchange(socket, &json!({"v": 1, "op": "pending"})).await?;
+    let reply = exchange(socket, &json!({"v": PROTOCOL_VERSION, "op": "pending"})).await?;
     let row = reply.pending.filter(|_| reply.ok)?;
-    (valid_request_id(&row.request_id)
-        && !row.tool.is_empty()
-        && row.tool.len() <= 64
-        && !row.tool.chars().any(char::is_control))
-    .then_some(Pending {
+    (valid_request_id(&row.request_id) && valid_tool(&row.tool)).then_some(Pending {
         request_id: row.request_id,
         tool: row.tool,
         expires_at_ms: row.expires_at_ms,
     })
 }
 
-/// Delivers a decision. Only an `applied` reply counts; every other answer leaves the request
-/// undecided from the gateway's point of view.
-pub async fn decide(socket: &Path, request_id: &str, decision: Decision) -> Outcome {
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+
+/// Asks the extension for the complete content of a request. A token comes back only when the
+/// whole content fits in one reply and the reply is about the request that was asked for;
+/// anything else, including an expired request, yields no token.
+pub async fn describe(socket: &Path, request_id: &str) -> Review {
+    describe_at(socket, request_id, now_ms()).await
+}
+
+async fn describe_at(socket: &Path, request_id: &str, now_ms: u64) -> Review {
+    let Some(reply) = exchange(
+        socket,
+        &json!({"v": PROTOCOL_VERSION, "op": "describe", "request_id": request_id}),
+    )
+    .await
+    else {
+        return Review::Unavailable;
+    };
+    match (reply.ok, reply.request, reply.error.as_deref()) {
+        (true, Some(row), _) => {
+            if row.request_id != request_id
+                || !valid_tool(&row.tool)
+                || row.detail.is_empty()
+                || !valid_review_token(&row.review)
+            {
+                return Review::Unavailable;
+            }
+            if row.expires_at_ms <= now_ms {
+                return Review::Stale;
+            }
+            Review::Described(Description {
+                request_id: row.request_id,
+                tool: row.tool,
+                detail: row.detail,
+                expires_at_ms: row.expires_at_ms,
+                review_token: row.review,
+            })
+        }
+        (false, None, Some("stale")) => Review::Stale,
+        (false, None, Some("unreviewable")) => Review::Unreviewable,
+        _ => Review::Unavailable,
+    }
+}
+
+/// Delivers a decision with the review token. Only an `applied` reply counts; every other
+/// answer leaves the request undecided from the gateway's point of view.
+pub async fn decide(
+    socket: &Path,
+    request_id: &str,
+    review_token: &str,
+    decision: Decision,
+) -> Outcome {
     let Some(reply) = exchange(
         socket,
         &json!({
-            "v": 1,
+            "v": PROTOCOL_VERSION,
             "op": "decide",
             "request_id": request_id,
+            "review": review_token,
             "decision": decision.wire(),
         }),
     )

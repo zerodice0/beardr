@@ -3050,11 +3050,15 @@ async fn herdr_keys_reports_the_hosts_bindings_and_never_guesses() {
     );
     // The capabilities are announced so older clients and newer gateways can tell each other apart.
     let (_, session) = read(get(OWNER, None, "/api/session").await.unwrap()).await;
+    assert!(!session["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("approval-actions")));
     for capability in [
         "herdr-commands",
         "herdr-keys",
         "pane-catalog",
-        "approval-actions",
+        "approval-review",
     ] {
         assert!(session["capabilities"]
             .as_array()
@@ -7599,6 +7603,206 @@ mod signed_app {
     }
 
     #[tokio::test]
+    async fn approval_requests_are_signed_per_path_and_leak_nothing_when_refused() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let _env = APPROVAL_ENV.lock().await;
+        const ID: &str = "0123456789abcdef0123456789abcdef";
+        const TOKEN: &str = "fedcba9876543210fedcba9876543210";
+        const DETAIL: &str = "git push --force origin main";
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("herdr.sock");
+        let approvals = dir.path().join("approvals");
+        std::fs::create_dir(&approvals).unwrap();
+        std::fs::set_permissions(&approvals, std::fs::Permissions::from_mode(0o700)).unwrap();
+        env::set_var("BEARDR_APPROVAL_DIR", &approvals);
+        let app = app(dir.path(), sock.clone());
+        let local = fake_local(&app.local.0).await;
+        let herdr_listener = UnixListener::bind(&sock).unwrap();
+        let herdr = tokio::spawn(async move {
+            loop {
+                let (mut conn, _) = herdr_listener.accept().await.unwrap();
+                let mut line = String::new();
+                BufReader::new(&mut conn)
+                    .read_line(&mut line)
+                    .await
+                    .unwrap();
+                rpc_reply(conn, pane_list("p1", "w1")).await;
+            }
+        });
+        let (extension, seen) = fake_approval_extension(
+            &crate::approval::socket_path(&approvals, &sock, "p1"),
+            vec![
+                r#"{"ok":true,"request":{"request_id":"0123456789abcdef0123456789abcdef","tool":"bash","detail":"git push --force origin main","expires_at_ms":4102444800000,"review":"fedcba9876543210fedcba9876543210"}}"#,
+                r#"{"ok":true,"result":"applied"}"#,
+            ],
+        );
+        let router = tailscale_test_router(app.clone());
+        let (client, _) = pair_by_code(&app, &router, 20).await;
+        let preview =
+            serde_json::to_vec(&json!({"hostId":"local","paneId":"p1","requestId":ID})).unwrap();
+        let decision = serde_json::to_vec(&json!({"hostId":"local","paneId":"p1","requestId":ID,"reviewToken":TOKEN,"decision":"approve"})).unwrap();
+        let secret = |text: &str| {
+            assert!(
+                !text.contains(TOKEN) && !text.contains(DETAIL) && !text.contains("reviewToken"),
+                "{text}"
+            );
+        };
+
+        // The capability tells the app this gateway shows the content before a decision.
+        let session = json(
+            router
+                .clone()
+                .oneshot(client.request(
+                    "GET",
+                    "/api/session",
+                    b"",
+                    &nonce(&router, &client, 30).await,
+                    "http",
+                ))
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        let capabilities = session["capabilities"].as_array().unwrap();
+        assert!(capabilities.contains(&json!("approval-review")));
+        assert!(!capabilities.contains(&json!("approval-actions")));
+
+        // Refusals: no signature, a signature for the other path, a signature over another
+        // body, a replayed nonce, a query string. None reaches the extension or shows content.
+        let unsigned = router
+            .clone()
+            .oneshot(
+                req("POST", "/api/approval/preview", OWNER)
+                    .header("origin", "https://other.example")
+                    .header("content-type", "application/json")
+                    .body(Body::from(preview.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(unsigned.status() == 401 || unsigned.status() == 403);
+        secret(&String::from_utf8_lossy(
+            &to_bytes(unsigned.into_body(), 4096).await.unwrap(),
+        ));
+        let other_path = {
+            let mut request = req("POST", "/api/approval/preview", OWNER)
+                .body(Body::from(preview.clone()))
+                .unwrap();
+            request.headers_mut().extend(client.headers(
+                "POST",
+                "/api/approval",
+                &preview,
+                &nonce(&router, &client, 31).await,
+                "http",
+                0,
+            ));
+            router.clone().oneshot(request).await.unwrap()
+        };
+        let other_path_status = other_path.status();
+        secret(&String::from_utf8_lossy(
+            &to_bytes(other_path.into_body(), 4096).await.unwrap(),
+        ));
+        assert!(
+            matches!(other_path_status.as_u16(), 400 | 401),
+            "{other_path_status}"
+        );
+        let other_body = {
+            let mut request = req("POST", "/api/approval/preview", OWNER)
+                .body(Body::from(decision.clone()))
+                .unwrap();
+            request.headers_mut().extend(client.headers(
+                "POST",
+                "/api/approval/preview",
+                &preview,
+                &nonce(&router, &client, 32).await,
+                "http",
+                0,
+            ));
+            router.clone().oneshot(request).await.unwrap()
+        };
+        assert!(matches!(other_body.status().as_u16(), 400 | 401));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let query = client.request(
+            "POST",
+            "/api/approval/preview?x=1",
+            &preview,
+            &nonce(&router, &client, 33).await,
+            "http",
+        );
+        assert_ne!(router.clone().oneshot(query).await.unwrap().status(), 200);
+        let replayed = nonce(&router, &client, 34).await;
+        let first = client.request("POST", "/api/approval/preview", &preview, &replayed, "http");
+        let replay = client.request("POST", "/api/approval/preview", &preview, &replayed, "http");
+        assert_eq!(
+            json(router.clone().oneshot(first).await.unwrap(), StatusCode::OK).await["detail"],
+            DETAIL
+        );
+        assert!(matches!(
+            router
+                .clone()
+                .oneshot(replay)
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            400 | 401
+        ));
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "only the one valid preview reached the extension"
+        );
+
+        // A signed decision without the token is refused before the extension is asked; with
+        // the token it is forwarded together with it.
+        let without = serde_json::to_vec(
+            &json!({"hostId":"local","paneId":"p1","requestId":ID,"decision":"approve"}),
+        )
+        .unwrap();
+        let refused = router
+            .clone()
+            .oneshot(client.request(
+                "POST",
+                "/api/approval",
+                &without,
+                &nonce(&router, &client, 35).await,
+                "http",
+            ))
+            .await
+            .unwrap();
+        let answer = json(refused, StatusCode::BAD_REQUEST).await;
+        assert_eq!(answer["error"]["code"], "invalid_approval");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        let applied = json(
+            router
+                .clone()
+                .oneshot(client.request(
+                    "POST",
+                    "/api/approval",
+                    &decision,
+                    &nonce(&router, &client, 36).await,
+                    "http",
+                ))
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(applied, json!({"decision":"approve"}));
+        assert_eq!(
+            seen.lock().unwrap()[1],
+            json!({"v":2,"op":"decide","request_id":ID,"review":TOKEN,"decision":"approve"})
+        );
+        extension.await.unwrap();
+        herdr.abort();
+        local.abort();
+        app.stop.send_replace(true);
+        app.terminals.wait_for_exit().await;
+        env::remove_var("BEARDR_APPROVAL_DIR");
+    }
+
+    #[tokio::test]
     async fn web_admin_can_list_and_revoke_an_app_device() {
         let dir = tempfile::tempdir().unwrap();
         let app = app(dir.path(), dir.path().join("herdr.sock"));
@@ -8340,6 +8544,9 @@ async fn local_pages_require_a_one_use_ticket_and_never_forward_credentials() {
     let _ = tokio::join!(local, dev);
 }
 
+/// The approval directory comes from the process environment, so tests that set it take turns.
+static APPROVAL_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Serves the pi extension's side of the approval socket: one canned reply per connection,
 /// recording each request line.
 fn fake_approval_extension(
@@ -8374,7 +8581,10 @@ fn fake_approval_extension(
 #[tokio::test]
 async fn approval_decisions_reach_only_a_live_request_and_respect_the_input_lease() {
     use tokio::io::{AsyncBufReadExt, BufReader};
+    let _env = APPROVAL_ENV.lock().await;
     const ID: &str = "0123456789abcdef0123456789abcdef";
+    const TOKEN: &str = "fedcba9876543210fedcba9876543210";
+    const DETAIL: &str = "rm -rf ./build && echo \"done\"";
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join("herdr.sock");
     let approvals = dir.path().join("approvals");
@@ -8410,6 +8620,10 @@ async fn approval_decisions_reach_only_a_live_request_and_respect_the_input_leas
     let (extension, seen) = fake_approval_extension(
         &crate::approval::socket_path(&approvals, &sock, "p1"),
         vec![
+            r#"{"ok":true,"request":{"request_id":"0123456789abcdef0123456789abcdef","tool":"bash","detail":"rm -rf ./build && echo \"done\"","expires_at_ms":4102444800000,"review":"fedcba9876543210fedcba9876543210"}}"#,
+            r#"{"ok":false,"error":"stale"}"#,
+            r#"{"ok":false,"error":"unreviewable"}"#,
+            r#"{"ok":true,"request":{"request_id":"ffffffffffffffffffffffffffffffff","tool":"bash","detail":"other","expires_at_ms":4102444800000,"review":"fedcba9876543210fedcba9876543210"}}"#,
             r#"{"ok":true,"result":"applied"}"#,
             r#"{"ok":true,"result":"applied"}"#,
             r#"{"ok":false,"error":"stale"}"#,
@@ -8421,10 +8635,13 @@ async fn approval_decisions_reach_only_a_live_request_and_respect_the_input_leas
     let addr = listener.local_addr().unwrap();
     let web = tokio::spawn(axum::serve(listener, router.clone()).into_future());
     let body = |pane: &str, id: &str, decision: &str| {
-        json!({"hostId":"local","paneId":pane,"requestId":id,"decision":decision}).to_string()
+        json!({"hostId":"local","paneId":pane,"requestId":id,"reviewToken":TOKEN,"decision":decision})
+            .to_string()
     };
-    let send = |ip: &str, origin: &str, cookie: Option<&str>, body: String| {
-        let mut request = req("POST", "/api/approval", ip)
+    let preview_body =
+        |pane: &str, id: &str| json!({"hostId":"local","paneId":pane,"requestId":id}).to_string();
+    let send_to = |path: &str, ip: &str, origin: &str, cookie: Option<&str>, body: String| {
+        let mut request = req("POST", path, ip)
             .header("origin", origin)
             .header("content-type", "application/json");
         if let Some(cookie) = cookie {
@@ -8433,6 +8650,12 @@ async fn approval_decisions_reach_only_a_live_request_and_respect_the_input_leas
         router
             .clone()
             .oneshot(request.body(Body::from(body)).unwrap())
+    };
+    let send = |ip: &str, origin: &str, cookie: Option<&str>, body: String| {
+        send_to("/api/approval", ip, origin, cookie, body)
+    };
+    let preview = |ip: &str, origin: &str, cookie: Option<&str>, body: String| {
+        send_to("/api/approval/preview", ip, origin, cookie, body)
     };
     async fn outcome(response: Response) -> (u16, Value) {
         let status = response.status().as_u16();
@@ -8478,8 +8701,14 @@ async fn approval_decisions_reach_only_a_live_request_and_respect_the_input_leas
         body("p1", "short", "approve"),
         body("p1", &ID.to_uppercase(), "approve"),
         body("bad pane", ID, "approve"),
-        json!({"hostId":"local","paneId":"p1","requestId":ID,"decision":"approve","key":"y"})
+        json!({"hostId":"local","paneId":"p1","requestId":ID,"reviewToken":TOKEN,"decision":"approve","key":"y"})
             .to_string(),
+        // A decision without the token, or with a malformed one, never reaches the extension.
+        json!({"hostId":"local","paneId":"p1","requestId":ID,"decision":"approve"}).to_string(),
+        json!({"hostId":"local","paneId":"p1","requestId":ID,"reviewToken":TOKEN.to_uppercase(),"decision":"approve"}).to_string(),
+        json!({"hostId":"local","paneId":"p1","requestId":ID,"reviewToken":"short","decision":"approve"}).to_string(),
+        json!({"hostId":"local","paneId":"p1","requestId":ID,"reviewToken":null,"decision":"approve"}).to_string(),
+        json!({"hostId":"local","paneId":"p1","requestId":ID,"reviewToken":ID,"decision":"approve","extra":1}).to_string(),
     ] {
         let (status, answer) = outcome(send(OWNER, ORIGIN, None, bad).await.unwrap()).await;
         assert_eq!((status, code(&answer).as_str()), (400, "invalid_approval"));
@@ -8496,11 +8725,67 @@ async fn approval_decisions_reach_only_a_live_request_and_respect_the_input_leas
         (404, "approval_pane_not_found")
     );
     // Another machine's pane cannot be answered through a local socket.
-    let remote = json!({"hostId":format!("ssh:{TEST_MACHINE_ID}"),"paneId":"p1","requestId":ID,"decision":"approve"});
+    let remote = json!({"hostId":format!("ssh:{TEST_MACHINE_ID}"),"paneId":"p1","requestId":ID,"reviewToken":TOKEN,"decision":"approve"});
     assert_eq!(
         outcome(send(OWNER, ORIGIN, None, remote.to_string()).await.unwrap())
             .await
             .0,
+        404
+    );
+    // The per-address budget refills while the earlier requests settle.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    // The content is private to authenticated, same-origin callers of a local pane.
+    assert_eq!(
+        outcome(
+            preview(GUEST, ORIGIN, None, preview_body("p1", ID))
+                .await
+                .unwrap()
+        )
+        .await
+        .0,
+        401
+    );
+    assert_eq!(
+        outcome(
+            preview(OWNER, "https://evil.example", None, preview_body("p1", ID))
+                .await
+                .unwrap()
+        )
+        .await
+        .0,
+        403
+    );
+    for bad in [
+        preview_body("bad pane", ID),
+        preview_body("p1", "short"),
+        preview_body("p1", &ID.to_uppercase()),
+        json!({"hostId":"local","paneId":"p1","requestId":ID,"reviewToken":TOKEN}).to_string(),
+        json!({"hostId":"local","paneId":"p1"}).to_string(),
+        "not json".to_owned(),
+    ] {
+        let (status, answer) = outcome(preview(OWNER, ORIGIN, None, bad).await.unwrap()).await;
+        assert_eq!((status, code(&answer).as_str()), (400, "invalid_approval"));
+    }
+    let (status, answer) = outcome(
+        preview(OWNER, ORIGIN, None, preview_body("p9", ID))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        (status, code(&answer).as_str()),
+        (404, "approval_pane_not_found")
+    );
+    let remote_preview =
+        json!({"hostId":format!("ssh:{TEST_MACHINE_ID}"),"paneId":"p1","requestId":ID});
+    assert_eq!(
+        outcome(
+            preview(OWNER, ORIGIN, None, remote_preview.to_string())
+                .await
+                .unwrap()
+        )
+        .await
+        .0,
         404
     );
     assert!(
@@ -8508,7 +8793,44 @@ async fn approval_decisions_reach_only_a_live_request_and_respect_the_input_leas
         "nothing reached the extension yet"
     );
 
+    // The owner reads the content once; the token comes only with a complete, matching reply.
+    let response = preview(OWNER, ORIGIN, None, preview_body("p1", ID))
+        .await
+        .unwrap();
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let (status, answer) = outcome(response).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        answer,
+        json!({"requestId":ID,"tool":"bash","detail":DETAIL,"expiresAtMs":4102444800000u64,"reviewToken":TOKEN})
+    );
+    assert_eq!(
+        seen.lock().unwrap()[0],
+        json!({"v":2,"op":"describe","request_id":ID})
+    );
+    // Every other answer carries neither the content nor a token.
+    for (expected_status, expected_code) in [
+        (409, "approval_stale"),
+        (409, "approval_unreviewable"),
+        (409, "approval_unavailable"),
+    ] {
+        let (status, answer) = outcome(
+            preview(OWNER, ORIGIN, None, preview_body("p1", ID))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            (status, code(&answer).as_str()),
+            (expected_status, expected_code)
+        );
+        let text = answer.to_string();
+        assert!(!text.contains(TOKEN) && !text.contains("reviewToken") && !text.contains("detail"));
+    }
+    assert_eq!(seen.lock().unwrap().len(), 4);
+
     // Nobody holds input: the decision is delivered, and no input lease is taken.
+    tokio::time::sleep(Duration::from_secs(2)).await;
     let (status, answer) = outcome(
         send(OWNER, ORIGIN, None, body("p1", ID, "approve"))
             .await
@@ -8520,8 +8842,8 @@ async fn approval_decisions_reach_only_a_live_request_and_respect_the_input_leas
         (200, Some("approve"))
     );
     assert_eq!(
-        seen.lock().unwrap()[0],
-        json!({"v":1,"op":"decide","request_id":ID,"decision":"approve"})
+        seen.lock().unwrap()[4],
+        json!({"v":2,"op":"decide","request_id":ID,"review":TOKEN,"decision":"approve"})
     );
     assert_eq!(
         app.terminals
@@ -8574,10 +8896,20 @@ async fn approval_decisions_reach_only_a_live_request_and_respect_the_input_leas
         (status, code(&answer).as_str()),
         (409, "approval_input_held")
     );
+    let (status, answer) = outcome(
+        preview(GUEST, ORIGIN, Some(&cookie), preview_body("p1", ID))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        (status, code(&answer).as_str()),
+        (409, "approval_input_held")
+    );
     assert_eq!(
         seen.lock().unwrap().len(),
-        2,
-        "the refused decision was not forwarded"
+        6,
+        "the refused decision and preview were not forwarded"
     );
 
     // The extension's own answers decide the outcome for the lease holder.
