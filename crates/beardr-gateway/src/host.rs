@@ -458,10 +458,13 @@ impl Herdr {
 
     async fn rpc_on_socket(&self, method: &str, params: Value) -> Result<Value> {
         timeout(API_TIMEOUT, async {
-            let mut sock = connect_herdr_socket(&self.socket).await?;
+            // Build the request before connecting: herdr 0.9.5 reads a new
+            // connection once and then sleeps 100 ms when nothing has arrived,
+            // so work between connect and write can cost a full poll interval.
             let mut request =
                 serde_json::to_vec(&json!({"id":"beardr", "method":method, "params":params}))?;
             request.push(b'\n');
+            let mut sock = connect_herdr_socket(&self.socket).await?;
             sock.write_all(&request).await?;
             let mut response = Vec::new();
             BufReader::new(sock)
@@ -1212,5 +1215,77 @@ mod tests {
                 io::ErrorKind::PermissionDenied
             );
         }
+    }
+
+    async fn fake_herdr(
+        reply: &'static str,
+    ) -> (tempfile::TempDir, Herdr, tokio::task::JoinHandle<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("herdr.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            stream.get_mut().write_all(reply.as_bytes()).await.unwrap();
+            line
+        });
+        let herdr = Herdr {
+            socket,
+            binary: "herdr".into(),
+            label: "test".into(),
+            remote: None,
+            tab_focus: Arc::new(tokio::sync::Mutex::new(())),
+        };
+        (dir, herdr, server)
+    }
+
+    #[tokio::test]
+    async fn rpc_sends_one_request_line_and_returns_the_result() {
+        let (_dir, herdr, server) =
+            fake_herdr("{\"id\":\"beardr\",\"result\":{\"ok\":true}}\n").await;
+        let result = herdr
+            .rpc("pane.get", json!({"pane_id":"p1"}))
+            .await
+            .unwrap();
+        assert_eq!(result, json!({"ok":true}));
+        let request: Value = serde_json::from_str(&server.await.unwrap()).unwrap();
+        assert_eq!(
+            request,
+            json!({"id":"beardr","method":"pane.get","params":{"pane_id":"p1"}})
+        );
+    }
+
+    #[tokio::test]
+    async fn rpc_keeps_herdr_rejection_codes() {
+        let (_dir, herdr, _server) = fake_herdr(
+            "{\"id\":\"beardr\",\"error\":{\"code\":\"pane_not_found\",\"message\":\"x\"}}\n",
+        )
+        .await;
+        let error = herdr
+            .rpc("pane.get", json!({"pane_id":"p1"}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<HerdrRejected>().unwrap().code,
+            "pane_not_found"
+        );
+    }
+
+    #[tokio::test]
+    async fn rpc_fails_when_the_socket_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let herdr = Herdr {
+            socket: dir.path().join("missing.sock"),
+            binary: "herdr".into(),
+            label: "test".into(),
+            remote: None,
+            tab_focus: Arc::new(tokio::sync::Mutex::new(())),
+        };
+        assert!(herdr
+            .rpc("pane.get", json!({"pane_id":"p1"}))
+            .await
+            .is_err());
     }
 }
