@@ -179,7 +179,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                         if (closed.get()) throw IOException("Gateway closed")
                         upgrade?.signed?.complete(Unit)
                         chain.proceed(signed)
-                    }.also { if (it.code >= 400) discardAfterFailure() }
+                    }.also { if (it.code >= 400 && !it.isTargetRefusal()) discardAfterFailure() }
                 }
             } catch (error: IOException) {
                 if (request.tag(PaneChallenge::class.java) == null || request.url.encodedPath != AppSignature.CHALLENGE) {
@@ -192,6 +192,27 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                 throw GatewayFailure("invalid_app_request", "앱 인증 요청을 준비하지 못했습니다. 앱과 게이트웨이 버전을 확인하세요.")
             }
         }.build()
+    }
+
+    // A stale target doesn't invalidate a separate pane challenge. Unknown errors still do.
+    private fun Response.isTargetRefusal(): Boolean {
+        if (code != 404 && code != 409) return false
+        val path = request.url.encodedPath
+        return when (path) {
+            AppSignature.HERDR_COMMAND -> when (gatewayError(this)?.opt("code")) {
+                "command_target_not_found", "unknown_host" -> code == 404
+                "command_target_changed" -> code == 409
+                else -> false
+            }
+            AppSignature.HERDR_KEYS -> code == 404 && gatewayError(this)?.opt("code") == "unknown_host"
+            AppSignature.CLOSE, AppSignature.CLOSE_PREVIEW -> when (gatewayError(this)?.opt("code")) {
+                "close_target_not_found", "unknown_host" -> code == 404
+                "close_target_changed" -> code == 409
+                "close_requires_herdr", "close_confirmation_required" -> code == 409 && path == AppSignature.CLOSE
+                else -> false
+            }
+            else -> false
+        }
     }
 
     private fun send(client: OkHttpClient, request: Request): Response = client.newCall(request).let { call ->
