@@ -394,55 +394,89 @@ fn check_herdr_socket(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub async fn connect_herdr_socket(path: &Path) -> Result<UnixStream> {
-    check_herdr_socket(path)?;
-    let socket = UnixStream::connect(path)
-        .await
-        .context("connect to herdr")?;
-    ensure!(
-        socket.peer_cred()?.uid() == nix::unistd::geteuid().as_raw(),
-        "untrusted herdr peer"
-    );
-    Ok(socket)
+/// What one non-blocking `connect()` attempt on the herdr socket means.
+#[derive(Debug, PartialEq, Eq)]
+enum ConnectOutcome {
+    Connected,
+    /// The connection is being set up; wait until the socket is writable.
+    /// Linux completes a unix connect at once, but mio also accepts
+    /// `EINPROGRESS` for unix sockets, so other systems may report it.
+    InProgress,
+    /// The listen queue is full (`EAGAIN` on Linux). No connection exists yet.
+    QueueFull,
+    Failed,
 }
 
-/// Connects like `connect_herdr_socket` and sends `request` with no await
-/// between the connect and the first write. tokio's own connect waits for a
-/// writable event first, which gives herdr time to find an empty connection
-/// and sleep before the request arrives. The owner and peer checks still run
-/// before any byte is written; a partial or blocked first write continues
-/// through tokio's `write_all`.
+fn classify_connect(result: &io::Result<()>) -> ConnectOutcome {
+    match result {
+        Ok(()) => ConnectOutcome::Connected,
+        Err(error) if error.raw_os_error() == Some(nix::errno::Errno::EINPROGRESS as i32) => {
+            ConnectOutcome::InProgress
+        }
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => ConnectOutcome::QueueFull,
+        Err(_) => ConnectOutcome::Failed,
+    }
+}
+
+/// Connects to herdr's socket after checking that the current user owns it,
+/// and returns the stream only if the peer runs as the current user.
 ///
 /// When herdr's listen queue is full, a non-blocking connect fails with
-/// `WouldBlock` (EAGAIN) and creates no connection. tokio's connect does not
-/// wait for that either, so retry with a short, growing pause. Nothing has
-/// been sent at that point, so a retry never repeats a request; the caller's
-/// timeout or cancellation ends the wait.
-async fn connect_and_send_herdr_socket(path: &Path, request: &[u8]) -> Result<UnixStream> {
+/// `WouldBlock` (EAGAIN) and creates no connection. tokio's own connect does
+/// not wait for that, so retry with a short, growing pause. The failed
+/// descriptor is closed before each pause and the owner check runs again, and
+/// nothing is sent while connecting, so a retry never repeats data. The
+/// caller's timeout or cancellation ends the wait.
+///
+/// There is no await between a successful connect and the return, so a caller
+/// can write its first bytes at once. tokio's own connect waits for a
+/// writable event first, which gives herdr time to find an empty connection
+/// and sleep before the request arrives.
+pub async fn connect_herdr_socket(path: &Path) -> Result<UnixStream> {
     let mut pause = Duration::from_millis(1);
-    let socket = loop {
+    let (socket, in_progress) = loop {
         check_herdr_socket(path)?;
         let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)
             .context("create herdr socket")?;
         socket
             .set_nonblocking(true)
             .context("create herdr socket")?;
-        match socket.connect(&socket2::SockAddr::unix(path).context("connect to herdr")?) {
-            Ok(()) => break socket,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+        let address = socket2::SockAddr::unix(path).context("connect to herdr")?;
+        let attempt = socket.connect(&address);
+        match classify_connect(&attempt) {
+            ConnectOutcome::Connected => break (socket, false),
+            ConnectOutcome::InProgress => break (socket, true),
+            ConnectOutcome::QueueFull => {
                 drop(socket);
                 tokio::time::sleep(pause).await;
                 pause = (pause * 2).min(Duration::from_millis(20));
             }
-            Err(error) => return Err(anyhow::Error::new(error).context("connect to herdr")),
+            ConnectOutcome::Failed => {
+                return Err(anyhow::Error::new(attempt.unwrap_err()).context("connect to herdr"))
+            }
         }
     };
-    let mut sock = UnixStream::from_std(std::os::unix::net::UnixStream::from(socket))
+    let sock = UnixStream::from_std(std::os::unix::net::UnixStream::from(socket))
         .context("register herdr socket")?;
+    if in_progress {
+        sock.writable().await.context("connect to herdr")?;
+        if let Some(error) = sock.take_error().context("connect to herdr")? {
+            return Err(anyhow::Error::new(error).context("connect to herdr"));
+        }
+    }
     ensure!(
         sock.peer_cred()?.uid() == nix::unistd::geteuid().as_raw(),
         "untrusted herdr peer"
     );
+    Ok(sock)
+}
+
+/// Connects like `connect_herdr_socket` and sends `request` with no await
+/// between the connect and the first write. The owner and peer checks still
+/// run before any byte is written; a partial or blocked first write continues
+/// through tokio's `write_all`.
+async fn connect_and_send_herdr_socket(path: &Path, request: &[u8]) -> Result<UnixStream> {
+    let mut sock = connect_herdr_socket(path).await?;
     // tokio reports writable only after its reactor ran, so write once
     // directly; the rest, if any, goes through the async path.
     let sent = match nix::unistd::write(&sock, request) {
@@ -964,6 +998,43 @@ pub fn keybindings(
     Ok(Some(text))
 }
 
+/// Test fixture shared by the tests of every module that connects to herdr.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod full_queue_fixture {
+    use std::io;
+    use std::path::Path;
+
+    /// Binds a non-blocking listener whose listen queue is already full
+    /// and returns the clients that fill it. Never loops unboundedly: if
+    /// the queue does not report `WouldBlock` quickly, it fails the test.
+    pub(crate) fn full_backlog_socket(
+        path: &Path,
+    ) -> (std::os::unix::net::UnixListener, Vec<socket2::Socket>) {
+        let listener =
+            socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
+        listener
+            .bind(&socket2::SockAddr::unix(path).unwrap())
+            .unwrap();
+        listener.listen(0).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut queued = Vec::new();
+        for _ in 0..64 {
+            let client =
+                socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
+            client.set_nonblocking(true).unwrap();
+            match client.connect(&socket2::SockAddr::unix(path).unwrap()) {
+                Ok(()) => queued.push(client),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(!queued.is_empty());
+                    return (std::os::unix::net::UnixListener::from(listener), queued);
+                }
+                Err(error) => panic!("unexpected error while filling the queue: {error}"),
+            }
+        }
+        panic!("the listen queue never reported full");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1344,6 +1415,29 @@ mod tests {
             .is_err());
     }
 
+    #[test]
+    fn connect_outcomes_distinguish_a_full_queue_from_a_pending_connect() {
+        use nix::errno::Errno;
+        let error = |errno: Errno| Err(io::Error::from_raw_os_error(errno as i32));
+        assert_eq!(classify_connect(&Ok(())), ConnectOutcome::Connected);
+        assert_eq!(
+            classify_connect(&error(Errno::EAGAIN)),
+            ConnectOutcome::QueueFull
+        );
+        assert_eq!(
+            classify_connect(&error(Errno::EINPROGRESS)),
+            ConnectOutcome::InProgress
+        );
+        assert_eq!(
+            classify_connect(&error(Errno::ECONNREFUSED)),
+            ConnectOutcome::Failed
+        );
+        assert_eq!(
+            classify_connect(&error(Errno::ENOENT)),
+            ConnectOutcome::Failed
+        );
+    }
+
     fn herdr_at(socket: PathBuf) -> Herdr {
         Herdr {
             socket,
@@ -1361,36 +1455,7 @@ mod tests {
     mod full_listen_queue {
         use super::*;
 
-        /// Binds a non-blocking listener whose listen queue is already full
-        /// and returns the clients that fill it. Never loops unboundedly: if
-        /// the queue does not report `WouldBlock` quickly, it fails the test.
-        fn full_backlog_socket(
-            path: &Path,
-        ) -> (std::os::unix::net::UnixListener, Vec<socket2::Socket>) {
-            let listener =
-                socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
-            listener
-                .bind(&socket2::SockAddr::unix(path).unwrap())
-                .unwrap();
-            listener.listen(0).unwrap();
-            listener.set_nonblocking(true).unwrap();
-            let mut queued = Vec::new();
-            for _ in 0..64 {
-                let client =
-                    socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)
-                        .unwrap();
-                client.set_nonblocking(true).unwrap();
-                match client.connect(&socket2::SockAddr::unix(path).unwrap()) {
-                    Ok(()) => queued.push(client),
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                        assert!(!queued.is_empty());
-                        return (std::os::unix::net::UnixListener::from(listener), queued);
-                    }
-                    Err(error) => panic!("unexpected error while filling the queue: {error}"),
-                }
-            }
-            panic!("the listen queue never reported full");
-        }
+        use super::super::full_queue_fixture::full_backlog_socket;
 
         #[tokio::test]
         async fn rpc_waits_for_a_full_listen_queue_and_sends_the_request_once() {
@@ -1424,6 +1489,50 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(result.unwrap(), json!({"ok":true}));
+        }
+
+        #[tokio::test]
+        async fn plain_connect_waits_for_a_full_listen_queue_and_cancels_cleanly() {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("herdr.sock");
+            let (listener, queued) = full_backlog_socket(&socket);
+            // A cancelled wait leaves nothing behind in the queue.
+            let cancelled = timeout(Duration::from_millis(50), connect_herdr_socket(&socket)).await;
+            assert!(cancelled.is_err());
+            let mut accepted = 0;
+            while listener.accept().is_ok() {
+                accepted += 1;
+            }
+            assert_eq!(accepted, queued.len());
+            // The queue has room again, so a new connect succeeds.
+            let (stream, _) = tokio::join!(connect_herdr_socket(&socket), async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            });
+            stream.unwrap();
+            assert!(listener.accept().is_ok());
+        }
+
+        #[tokio::test]
+        async fn plain_connect_succeeds_once_the_queue_drains() {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("herdr.sock");
+            let (listener, queued) = full_backlog_socket(&socket);
+            let listener = tokio::net::UnixListener::from_std(listener).unwrap();
+            let connect = connect_herdr_socket(&socket);
+            tokio::pin!(connect);
+            assert!(futures_util::poll!(&mut connect).is_pending());
+            let drain = async {
+                for _ in &queued {
+                    listener.accept().await.unwrap();
+                }
+                listener.accept().await.unwrap();
+            };
+            let (stream, ()) = timeout(Duration::from_secs(5), async {
+                tokio::join!(connect, drain)
+            })
+            .await
+            .unwrap();
+            stream.unwrap();
         }
 
         #[tokio::test(start_paused = true)]
