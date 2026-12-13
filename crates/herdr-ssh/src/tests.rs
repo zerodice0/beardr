@@ -319,7 +319,7 @@ struct LoopbackSsh(Arc<LoopbackStats>);
 impl russh::server::Handler for LoopbackSsh {
     type Error = russh::Error;
 
-    async fn auth_publickey(&mut self, _: &str, _: &PublicKey) -> Result<russh::server::Auth, Self::Error> {
+    async fn auth_publickey(&mut self, _: &str, _: russh::server::VerifiedPublicKey<'_>) -> Result<russh::server::Auth, Self::Error> {
         self.0.authentications.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(russh::server::Auth::Accept)
     }
