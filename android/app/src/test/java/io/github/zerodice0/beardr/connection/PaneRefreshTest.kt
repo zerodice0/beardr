@@ -15,6 +15,94 @@ class PaneRefreshTest {
     private val remote = PaneHost("ssh:box", "connecting", stale = true, platform = "")
     private val pane = Pane("local", "term", "First", "wk:p1", agent = "pi", agentStatus = "working")
 
+    @Test fun onlyMenuReadsWithSelectableCachedRowsYieldToSigning() = runTest {
+        var requests = 0
+        PaneRefresh(backgroundScope, PaneCatalog(), { requests++; listOf(pane) }, { listOf(local) }, { _, _ -> }).use {
+            it.start(refreshNow = false)
+            val signing = CompletableDeferred<Unit>()
+            it.refreshMenu(signing)
+            runCurrent()
+            assertEquals(1, requests)
+            it.refreshMenu(signing)
+            runCurrent()
+            assertEquals(1, requests)
+            signing.complete(Unit)
+            runCurrent()
+            assertEquals(2, requests)
+            it.refreshMenu(null)
+            runCurrent()
+            assertEquals(3, requests)
+            val aborted = CompletableDeferred<Unit>()
+            it.refreshMenu(aborted)
+            runCurrent()
+            aborted.cancel()
+            runCurrent()
+            assertEquals(4, requests)
+        }
+    }
+
+    @Test fun newMenusAndOrdinaryReadsSupersedeOnlyTheWait() = runTest {
+        var requests = 0
+        PaneRefresh(backgroundScope, PaneCatalog(listOf(pane)), { requests++; listOf(pane) },
+            { listOf(local) }, { _, _ -> }).use { refresh ->
+            refresh.start(refreshNow = false)
+            val old = CompletableDeferred<Unit>()
+            val next = CompletableDeferred<Unit>()
+            refresh.refreshMenu(old)
+            runCurrent()
+            refresh.refreshMenu(next)
+            old.complete(Unit)
+            runCurrent()
+            assertEquals(0, requests)
+            refresh.refresh()
+            runCurrent()
+            assertEquals(1, requests)
+            assertTrue(next.isActive)
+            next.complete(Unit)
+            runCurrent()
+            assertEquals(1, requests)
+            val stalled = CompletableDeferred<Unit>()
+            refresh.refreshMenu(stalled)
+            advanceTimeBy(10_000)
+            runCurrent()
+            assertEquals(2, requests)
+            stalled.complete(Unit)
+            runCurrent()
+            assertEquals(2, requests)
+        }
+    }
+
+    @Test fun verificationStopAndCloseDoNotLeaveDelayedMenuReads() = runTest {
+        var requests = 0
+        val refresh = PaneRefresh(backgroundScope, PaneCatalog(listOf(pane)), { requests++; listOf(pane) },
+            { listOf(local) }, { _, _ -> })
+        refresh.start(refreshNow = false)
+        val signing = CompletableDeferred<Unit>()
+        refresh.refreshMenu(signing)
+        runCurrent()
+        refresh.refreshAfterClose()
+        runCurrent()
+        refresh.refreshMenu(signing)
+        runCurrent()
+        assertNotNull(refresh.reloadAfterCommand())
+        refresh.refreshMenu(signing)
+        runCurrent()
+        refresh.stop()
+        refresh.start()
+        runCurrent()
+        assertEquals(3, requests)
+        signing.complete(Unit)
+        runCurrent()
+        assertEquals(3, requests)
+        val late = CompletableDeferred<Unit>()
+        refresh.refreshMenu(late)
+        runCurrent()
+        refresh.close()
+        late.complete(Unit)
+        runCurrent()
+        assertEquals(3, requests)
+    }
+
     @Test fun commandDiscardsPreCommandReadAndNeverReturnsCachedPanesOnFailure() = runTest {
         val prior = CompletableDeferred<List<Pane>>()
         var calls = 0

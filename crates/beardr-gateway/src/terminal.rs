@@ -8,12 +8,13 @@ use std::{
 };
 
 use anyhow::{bail, ensure, Context, Result};
+use serde_json::json;
 use subtle::ConstantTimeEq;
 use tokio::{
     io::AsyncReadExt,
     process::{Child, Command},
     sync::{watch, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore},
-    time::{sleep, timeout, timeout_at, Instant},
+    time::{sleep, sleep_until, timeout, timeout_at, Instant},
 };
 
 use crate::{
@@ -42,6 +43,14 @@ const FRAME: &[u8] = b"\x1b[?2026h";
 const HOST_PROBES: [&[u8]; 2] = [b"\x1b[?1016$p\x1b[c", b"\x1b[?1016$p\x1b[?u\x1b[c"];
 // Stop before herdr's 250 ms timeout so a late DA1 cannot become terminal input.
 const HOST_PROBE_WINDOW: Duration = Duration::from_millis(200);
+// herdr accepts a connected `terminal attach` client only when its event loop next
+// wakes, which is every 250 ms when nothing else happens. One cheap read-only API
+// request wakes it right after the probe reply. A request can itself wait up to
+// 100 ms for herdr's first read of the connection, so a couple of spaced follow-ups
+// run, but only while the first frame has still not arrived.
+const WAKE_METHOD: &str = "workspace.list";
+const WAKE_ATTEMPTS: u8 = 3;
+const WAKE_SPACING: Duration = Duration::from_millis(20);
 // DA1 ends either query. With no separate 1016 or keyboard flags reports,
 // herdr leaves pixel mouse and escape disambiguation disabled.
 const HOST_PROBE_REPLY: &[u8] = b"\x1b[?1;2c";
@@ -490,6 +499,9 @@ impl Session {
         let remote_attach = self.herdr.remote.is_some();
         let mut local_probe = LocalStartupProbe::default();
         let probe_deadline = spawned + HOST_PROBE_WINDOW;
+        let mut wake: Option<(Instant, u8)> = None;
+        // Dropping the set at the end of the attempt aborts requests still in flight.
+        let mut wake_requests = tokio::task::JoinSet::new();
         let forced = loop {
             if *stop.borrow() {
                 break Some(End::Normal);
@@ -519,6 +531,16 @@ impl Session {
                 _ = stop.changed() => {},
                 _ = tick.tick() => {},
                 _ = changed.changed() => {},
+                _ = async { sleep_until(wake.map_or_else(Instant::now, |(at, _)| at)).await }, if wake.is_some() && !ready => {
+                    let (_, left) = wake.take().unwrap();
+                    let herdr = self.herdr.clone();
+                    wake_requests.spawn(async move {
+                        let _ = herdr.rpc(WAKE_METHOD, json!({})).await;
+                    });
+                    if left > 1 {
+                        wake = Some((Instant::now() + WAKE_SPACING, left - 1));
+                    }
+                },
                 result = pty.read(&mut bytes[..budget]), if budget > 0 => match result {
                     Ok(0) => break None,
                     Ok(count) => {
@@ -532,6 +554,7 @@ impl Session {
                             if *reply && now < probe_deadline {
                                 let deadline = probe_deadline.min(now + Duration::from_millis(50));
                                 let _ = timeout_at(deadline, pty.write(HOST_PROBE_REPLY)).await;
+                                wake = Some((Instant::now(), WAKE_ATTEMPTS));
                             }
                         }
                         if data.is_empty() {
@@ -1879,5 +1902,130 @@ printf 'truncated\033[?1016$p\033[?u\033['
         assert_eq!(out.writer, Some(third));
         assert_eq!(*second_end.borrow(), Some(End::Takeover));
         assert!(!out.clients.contains_key(&first));
+    }
+
+    #[tokio::test]
+    async fn local_probe_reply_wakes_herdr_with_bounded_read_only_requests() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::{io::AsyncBufReadExt, net::UnixListener};
+
+        // Returns the API methods requested while an attach whose fake client
+        // answers the probe and then prints its first frame after `frame_delay`.
+        async fn run(
+            frame_delay: &str,
+            remote: bool,
+            past_deadline: bool,
+            reply_to_requests: bool,
+        ) -> Vec<String> {
+            let script = format!(
+                "#!/bin/sh\nset -eu\nstty raw -echo min 0 time 3\n\
+                 printf '\\033[?1016$p\\033[?u\\033[c'\n\
+                 dd bs=1 count=7 >/dev/null 2>&1\n\
+                 sleep {frame_delay}\nprintf '\\033[?2026h'\n"
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("herdr-test");
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let (remote, _retire) = if remote {
+                let (remote, retire) = crate::machines::Remote::test_attach(path.clone().into());
+                (Some(remote), Some(retire))
+            } else {
+                (None, None)
+            };
+            let socket = dir.path().join("herdr.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let methods = Arc::new(Mutex::new(Vec::new()));
+            let seen = methods.clone();
+            let server = tokio::spawn(async move {
+                loop {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let seen = seen.clone();
+                    tokio::spawn(async move {
+                        let mut stream = tokio::io::BufReader::new(stream);
+                        let mut line = String::new();
+                        if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        seen.lock()
+                            .unwrap()
+                            .push(request["method"].as_str().unwrap().into());
+                        if reply_to_requests {
+                            use tokio::io::AsyncWriteExt;
+                            let _ = stream
+                                .get_mut()
+                                .write_all(b"{\"id\":\"beardr\",\"result\":{}}\n")
+                                .await;
+                        }
+                    });
+                }
+            });
+            let herdr = Herdr {
+                binary: path.into_os_string(),
+                socket,
+                label: "Test".into(),
+                remote,
+                tab_focus: Default::default(),
+            };
+            let cmd = attach_command(&herdr, "term_abc", false).unwrap();
+            let spawned = Instant::now()
+                - if past_deadline {
+                    HOST_PROBE_WINDOW
+                } else {
+                    Duration::ZERO
+                };
+            let (pty, child) = Pty::spawn(cmd, 80, 24).unwrap();
+            let pty = Arc::new(pty);
+            let (signal, _) = watch::channel(0);
+            let session = Session {
+                pty: Mutex::new(TerminalPty {
+                    pty: pty.clone(),
+                    cols: 80,
+                    rows: 24,
+                }),
+                terminal: "term_abc".into(),
+                herdr,
+                out: Mutex::new(Output::new()),
+                signal,
+                serial_input: AsyncMutex::new(InputState {
+                    pane: "pane_test".into(),
+                    last_writer: None,
+                    bottom_checked: None,
+                    prefix: false,
+                }),
+            };
+            let (_stop, mut stop) = watch::channel(false);
+            timeout(
+                Duration::from_secs(3),
+                session.run_attempt(&pty, child, spawned, &mut stop),
+            )
+            .await
+            .unwrap();
+            sleep(Duration::from_millis(100)).await;
+            server.abort();
+            let methods = methods.lock().unwrap().clone();
+            methods
+        }
+
+        // The fake client answers the probe at once and prints its frame 10 ms later:
+        // a prompt first frame needs one request at most, and only read-only ones.
+        let quick = run("0.01", false, false, true).await;
+        assert!(
+            !quick.is_empty() && quick.len() <= WAKE_ATTEMPTS as usize,
+            "{quick:?}"
+        );
+        assert!(
+            quick.iter().all(|method| method == WAKE_METHOD),
+            "{quick:?}"
+        );
+        // A slow first frame gets the spaced follow-ups, never more than the bound,
+        // even when herdr never answers any of them.
+        let slow = run("0.3", false, false, false).await;
+        assert_eq!(slow.len(), WAKE_ATTEMPTS as usize, "{slow:?}");
+        assert!(slow.iter().all(|method| method == WAKE_METHOD), "{slow:?}");
+        // A probe past its window is not answered, so nothing is woken; SSH never is.
+        assert!(run("0.3", false, true, true).await.is_empty());
+        assert!(run("0.3", true, false, true).await.is_empty());
     }
 }

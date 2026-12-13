@@ -52,7 +52,7 @@ internal class PaneRefresh(
     private val listPanes: suspend () -> List<Pane>,
     private val listHosts: suspend () -> List<PaneHost>,
     private val update: (PaneCatalog, freshPanes: Boolean) -> Unit,
-    private val listCatalog: suspend () -> PaneCatalog? = { null },
+    private val listCatalog: suspend (Job?) -> PaneCatalog? = { it?.join(); null },
 ) : AutoCloseable {
     constructor(scope: CoroutineScope, initial: PaneCatalog, gateway: Gateway, update: (PaneCatalog, Boolean) -> Unit) :
         this(scope, initial, gateway::listPanes, gateway::listHosts, update, gateway::listCatalog)
@@ -63,6 +63,7 @@ internal class PaneRefresh(
     private var interval = 0L
     private var timer: Job? = null
     private var reading: Job? = null
+    private var menuWait: Job? = null
 
     fun start(refreshNow: Boolean = true) {
         if (closed || visible) return
@@ -73,17 +74,29 @@ internal class PaneRefresh(
 
     fun stop() {
         visible = false
+        cancelMenuWait()
         // Like the web client, stop scheduling but let a read already in progress finish.
         schedule()
     }
 
     fun refresh() = refresh(force = false)
 
+    // Only a menu with usable cached rows can yield. The next regular poll (or any
+    // explicit refresh) supersedes the wait even if the signer never responds.
+    fun refreshMenu(signing: Job?) = refresh(force = false,
+        signing = signing?.takeIf { catalog.visiblePanes.any { pane -> pane.selectable } })
+
+    private fun cancelMenuWait() {
+        if (menuWait?.isCompleted == false) reading?.cancel()
+        menuWait = null
+    }
+
     // A pre-close read may have captured a pane that was just closed. Discard it before reloading.
     fun refreshAfterClose() = refresh(force = true)
 
     suspend fun reloadAfterCommand(): PaneCatalog? {
         if (closed) return null
+        cancelMenuWait()
         reading?.cancel()
         // Keep the poller out until verification finishes, and cancel with this host.
         val fresh = scope.async(start = CoroutineStart.LAZY) { reload(afterCommand = true) }
@@ -96,17 +109,19 @@ internal class PaneRefresh(
         return catalog
     }
 
-    private fun refresh(force: Boolean) {
-        if (closed || (!force && (!visible || reading?.isActive == true))) return
-        if (force) reading?.cancel()
-        reading = scope.launch(start = CoroutineStart.LAZY) { reload(afterCommand = false) }
+    private fun refresh(force: Boolean, signing: Job? = null) {
+        if (closed || (!force && !visible)) return
+        cancelMenuWait()
+        if (force) reading?.cancel() else if (reading?.isActive == true) return
+        menuWait = signing
+        reading = scope.launch(start = CoroutineStart.LAZY) { reload(afterCommand = false, signing) }
         reading?.start()
     }
 
-    private suspend fun reload(afterCommand: Boolean): PaneCatalog? {
+    private suspend fun reload(afterCommand: Boolean, signing: Job? = null): PaneCatalog? {
         var fresh = true
         val next = read {
-            listCatalog() ?: run {
+            listCatalog(signing) ?: run {
                 val panes = read(listPanes)
                 fresh = panes != null
                 if (afterCommand && !fresh) return@read null
