@@ -207,7 +207,8 @@ Serve·Proxy·LAN의 `PUT`, `GET`, `DELETE /api/app/v1/push-registration`에는 
 - `command`는 `new-tab`, `split-right`, `split-down`, `tab-prev`, `tab-next`, `pane-left`, `pane-down`, `pane-up`, `pane-right`, `goto`다. 이 가운데 `goto`는 에이전트 선택기로 연결하는 명령이며 `/api/herdr/command`로 실행하지 않는다. 같은 명령에 설정이 여러 개이면 항목이 여러 개 나온다. 호스트 설정에 한글 대체 키가 있으면 별도 항목으로 반환한다. 지원하지 않는 herdr 동작은 목록에 넣지 않으며, `unsupported`는 항상 빈 배열이다. 클라이언트는 모르는 `command`를 무시해야 한다.
 - `prefix`가 `true`이면 접두 키를 누른 뒤 `mods`와 `key`를 입력한다. `false`이면 접두 키 없이 누르는 직접 단축키다. `mods`는 `ctrl`, `alt`, `shift`, `super` 중에서 이 순서로 중복 없이 나오고, `key`는 소문자 한 글자나 herdr 표기(`left`, `right`, `up`, `down`, `minus`, `tab`, `enter` 등)다.
 - 비활성(빈 문자열이나 빈 배열)인 동작은 나오지 않는다. 충돌하거나 중복되어 herdr가 실행하지 않는 키도 나오지 않는다. 설정 파일에 키가 하나도 없으면 herdr 기본값을 쓴다.
-- 읽는 위치는 herdr와 같다. `HERDR_CONFIG_PATH`(빈 값이면 기본값), `$XDG_CONFIG_HOME/herdr/config.toml`, `$HOME/.config/herdr/config.toml` 순이다. 읽는 파일은 현재 사용자 소유의 일반 파일이며 256 KiB 이하의 UTF-8이어야 한다. 읽을 수 없거나, TOML이 틀렸거나, 접두 키가 하나로 정해지지 않으면 추측하지 않고 `unavailable`을 반환한다. 경로, 설정 전문, 사용자 지정 명령(`[[keys.command]]`)의 내용은 응답에 포함하지 않는다.
+- 게이트웨이는 시작할 때 **게이트웨이 프로세스의 환경 변수**를 기준으로 설정 경로를 정한다. herdr 서버를 다른 환경에서 실행했다면 응답에 담긴 접두키와 실제 접두키가 다를 수 있다. `HERDR_CONFIG_PATH`가 있으면 해당 경로를 쓰고, 값이 비어 있으면 다른 파일을 찾지 않고 기본 키를 쓴다. 이 변수가 없으면 `$XDG_CONFIG_HOME/herdr/config.toml`을 쓰고, `XDG_CONFIG_HOME`도 없으면 `$HOME/.config/herdr/config.toml`을 쓴다. 상대 경로는 `unavailable`로 처리한다.
+- 읽는 파일은 현재 사용자 소유의 일반 파일이며 256 KiB 이하의 UTF-8이어야 한다. 읽을 수 없거나, TOML이 틀렸거나, 접두 키가 하나로 정해지지 않으면 추측하지 않고 `unavailable`을 반환한다. 경로, 설정 전문, 사용자 지정 명령(`[[keys.command]]`)의 내용은 응답에 포함하지 않는다.
 - 이 값은 게이트웨이가 실행 중인 호스트의 설정이다. `ssh:<profile-id>`처럼 원격에서 설정을 읽을 수 없는 호스트는 추측하지 않고 `unavailable`을 반환한다. 명령 API는 원격 호스트에서도 정상적으로 동작한다. 알 수 없는 호스트는 404 `unknown_host`다. 설정이 바뀐 뒤에는 클라이언트가 다시 요청해야 반영된다. 게이트웨이는 응답을 캐시하지 않는다.
 
 #### 호환성
