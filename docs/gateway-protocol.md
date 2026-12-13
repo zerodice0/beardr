@@ -171,7 +171,7 @@ Serve·Proxy·LAN의 `PUT`, `GET`, `DELETE /api/app/v1/push-registration`에는 
 - 모든 명령은 `focus:false`이거나 포커스를 바꾸지 않는 호출이다. herdr 서버의 전역 포커스는 바뀌지 않으므로, 새 pane으로 화면을 옮기는 일은 클라이언트가 응답의 `paneId`와 `terminalId`로 attach해서 처리한다.
 - `tab-step`은 `tab.list` 배열 순서(`number` 값이 아니다)에서 요청한 pane의 탭 앞뒤로 이동하고, 양 끝에서는 반대쪽 끝으로 순환한다. 같은 워크스페이스의 탭만 대상이며 탭이 하나뿐이면 `single_tab`이다. 도착한 탭에서는 그 탭 자신의 `focused_pane_id`를 쓴다.
 - 게이트웨이는 실행 전에 대상 호스트의 최신 `session.snapshot`에서 `paneId`가 존재하고, 그 `terminalId`와 `workspaceId`가 요청과 같은지 대조한다. 워크스페이스는 클라이언트의 값이 아니라 스냅샷의 실제 값으로 `tab.create`에 전달한다. herdr 0.9.5는 조건부 RPC를 제공하지 않으므로, 대조와 실행 사이에 생긴 변화는 원자적으로 막을 수 없다.
-- `new-tab`과 `split`처럼 상태를 바꾸는 명령은 자동으로 재시도하지 않는다. 응답을 받지 못했거나 502이면 결과를 알 수 없으므로, 클라이언트는 `/api/panes`를 다시 읽고 확인한 뒤에 사용자가 다시 요청하게 해야 한다. 같은 호스트에서는 모든 명령을 한 번에 하나씩 실행한다. 원격은 명령 뒤에 pane 목록을 한 번 더 읽어 `/api/panes`가 바로 새 pane을 보여 주게 한다.
+- `new-tab`과 `split`처럼 상태를 바꾸는 명령은 자동으로 재시도하지 않는다. 응답을 받지 못했거나 `herdr_command_failed`(502)이면 결과를 알 수 없으므로, 클라이언트는 `/api/panes`를 다시 읽고 확인한 뒤에 사용자가 다시 요청하게 해야 한다. 같은 호스트에서는 모든 명령을 한 번에 하나씩 실행한다. 원격은 명령 뒤에 pane 목록을 한 번 더 읽어 `/api/panes`가 바로 새 pane을 보여 주게 한다.
 - 원격 호스트는 대조 뒤 연결 경로가 바뀌었는지 다시 확인한다. 바뀌었으면 명령을 보내지 않고 409 `command_target_changed`를 반환한다.
 
 오류는 `{"error":{"code":"…"}}`이다.
@@ -182,7 +182,8 @@ Serve·Proxy·LAN의 `PUT`, `GET`, `DELETE /api/app/v1/push-registration`에는 
 | 404 | `command_target_not_found` | pane이 스냅샷에 없거나 herdr가 `pane_not_found`로 답했다. |
 | 409 | `command_target_changed` | `terminalId`나 `workspaceId`가 달라졌다. 탭이나 이웃 pane이 실행 중에 바뀐 경우, 원격 경로가 교체된 경우도 포함한다. |
 | 502 | `command_snapshot_failed` | 스냅샷을 읽거나 해석하지 못해 아무것도 보내지 않았다. |
-| 502 | `herdr_command_failed` | herdr가 거부했거나 응답을 해석할 수 없다. 명령이 실행됐는지 알 수 없다. |
+| 502 | `herdr_command_unsupported` | herdr가 요청의 메서드 이름을 해석하지 못해 아무것도 실행하지 않았다. herdr 0.9.5는 모르는 메서드에 `invalid_request` 코드와 ``invalid request: unknown variant `<메서드>`, expected one of …`` 메시지로 답하며, 게이트웨이는 이 메시지가 방금 보낸 메서드 이름을 가리킬 때만 이 코드로 바꾼다. 더 오래된 herdr 버전이 실제로 어떻게 답하는지는 확인하지 않았다. 클라이언트는 herdr 업데이트를 안내하고 명령을 다시 보내지 않는다. |
+| 502 | `herdr_command_failed` | 그 밖의 거부(`invalid_request`만 있거나 다른 메시지 포함)나 응답을 해석할 수 없는 경우다. 명령이 실행됐는지 알 수 없으므로 자동으로 다시 보내지 않는다. |
 
 그 밖의 인증, Origin, 머신 연결 오류는 기존 `POST /api/close`와 같은 코드를 쓴다. 알 수 없는 호스트는 404, 속도 제한은 429이다.
 

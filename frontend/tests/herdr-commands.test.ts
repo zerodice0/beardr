@@ -144,6 +144,20 @@ test('target errors survive a failed 404 refresh; other errors never cause refre
   assert.equal(checks, 1);
 });
 
+test('an unsupported herdr command is told apart from an unknown outcome and is never resent', async t => {
+  const transport = new WebSocketTransport(['herdr-commands']);
+  const request = { ...requests['new-tab'], hostId: 'local', paneId: 'p', workspaceId: 'w', terminalId: 'a' };
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    calls++;
+    return Response.json({ error: { code: 'herdr_command_unsupported' } }, { status: 502 });
+  });
+  await assert.rejects(transport.herdrCommand!(request), (error: unknown) => error instanceof GatewayError &&
+    error.code === 'herdr_command_unsupported' && error.status === 502 && /지원하지 않아 아무것도 실행하지 않았/.test(error.message) &&
+    !/확인하지 못했/.test(error.message));
+  assert.equal(calls, 1);
+});
+
 test('another request while busy repeats the status instead of running or queuing the action', async () => {
   const messages: string[] = [];
   let calls = 0;

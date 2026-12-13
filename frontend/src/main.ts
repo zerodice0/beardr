@@ -585,7 +585,7 @@ export async function start(transport: Transport, options: {
       if (!result?.pane) {
         const reason = result?.reason;
         paneClose?.notice(reason === 'no_neighbor' ? '그 방향에 패널이 없습니다.' : reason === 'single_tab' ? '탭이 하나뿐입니다.' :
-          reason === 'tab_edge' ? '더 이동할 탭이 없습니다.' : '명령 결과를 확인하지 못했습니다. 패널 목록을 확인하세요.');
+          '명령 결과를 확인하지 못했습니다. 패널 목록을 확인하세요.');
         return;
       }
       // A remote snapshot may lag creation. Only the read is safe to repeat.

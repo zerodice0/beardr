@@ -115,7 +115,7 @@ export type HerdrCommand = { command: 'new-tab' }
   | { command: 'pane-neighbor'; direction: 'left' | 'right' | 'up' | 'down' };
 export type HerdrTarget = { hostId: string; workspaceId: string; paneId: string; terminalId: string };
 export type HerdrResult = { pane: Omit<HerdrTarget, 'hostId'> & { tabId: string } }
-  | { pane: null; reason: 'no_neighbor' | 'single_tab' | 'tab_edge' };
+  | { pane: null; reason: 'no_neighbor' | 'single_tab' };
 export type HerdrAction = 'new-tab' | 'split-right' | 'split-down' | 'tab-prev' | 'tab-next'
   | 'pane-left' | 'pane-right' | 'pane-up' | 'pane-down' | 'goto';
 export type HerdrKeys = {
