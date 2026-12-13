@@ -42,7 +42,9 @@ pub(super) async fn dispatch(State(app): State<Shared>, mut req: Request, next: 
         "/api/session" | "/api/panes" | "/api/hosts" | "/api/catalog" | "/api/keybindings"
         | "/api/herdr/keys" | "/api/pane/preview" => (true, false),
         "/api/ws" | "/api/graphics" | "/api/pane/image" | "/api/pane/search" | "/api/close"
-        | "/api/close/preview" | "/api/herdr/command" | "/api/local-page" => (true, true),
+        | "/api/close/preview" | "/api/herdr/command" | "/api/local-page" | "/api/approval" => {
+            (true, true)
+        }
         _ => (false, false),
     };
     // Session also checks an explicitly marked web cookie when the owner

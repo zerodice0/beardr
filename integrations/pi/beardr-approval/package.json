@@ -1,0 +1,14 @@
+{
+  "name": "beardr-approval",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "pi extension that raises approval requests the beardr gateway can answer",
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test test/"
+  },
+  "pi": {
+    "extensions": ["./index.ts"]
+  }
+}

@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
+import android.app.KeyguardManager
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.job.JobInfo
@@ -19,7 +20,9 @@ import android.os.Build
 import io.github.zerodice0.beardr.BuildConfig
 import io.github.zerodice0.beardr.MainActivity
 import io.github.zerodice0.beardr.R
+import io.github.zerodice0.beardr.connection.ApprovalResult
 import io.github.zerodice0.beardr.connection.Gateway
+import io.github.zerodice0.beardr.connection.GatewayFailure
 import io.github.zerodice0.beardr.connection.GatewayRoutes
 import io.github.zerodice0.beardr.connection.HostIdentity
 import io.github.zerodice0.beardr.connection.Pane
@@ -282,7 +285,7 @@ internal class AndroidPush private constructor(private val context: Context) {
         val publicVersion = Notification.Builder(context, CHANNEL).setSmallIcon(R.drawable.ic_push)
             .setContentTitle("beardr · 알림").setContentIntent(pending).setAutoCancel(true)
             .setVisibility(Notification.VISIBILITY_PUBLIC).build()
-        val notification = Notification.Builder(context, CHANNEL).setSmallIcon(R.drawable.ic_push)
+        val builder = Notification.Builder(context, CHANNEL).setSmallIcon(R.drawable.ic_push)
             .setContentTitle(message.title).setContentText(message.body).setSubText(hostLabel)
             .setContentIntent(pending).setAutoCancel(true).setPublicVersion(publicVersion)
             .setVisibility(Notification.VISIBILITY_PRIVATE)
@@ -290,12 +293,79 @@ internal class AndroidPush private constructor(private val context: Context) {
                 if (Build.VERSION.SDK_INT >= 36 && message.state == "working") {
                     liveUpdate(requireNotNull(message.changedUs) / 1000)
                 }
-            }.build()
+            }
+        message.approval?.takeIf { message.machine != null && message.pane != null && it.active(System.currentTimeMillis()) }?.let { offer ->
+            // The actions stay in the private version only, and a request that expires takes its buttons with it.
+            builder.setTimeoutAfter((offer.expiresAtMs - System.currentTimeMillis()).coerceAtLeast(1))
+            for (approve in listOf(true, false)) builder.addAction(approvalAction(tag, target, offer, approve))
+        }
+        val notification = builder.build()
         // Serialize posting with the view transition so a racing delivery cannot outlive its cancellation.
         synchronized(notificationLock) {
             if (viewedTags.any { it.suppresses(tag) }) return
             if (Build.VERSION.SDK_INT < 33 || context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
                 PackageManager.PERMISSION_GRANTED) notifications.notify(tag, NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun approvalAction(tag: String, target: JSONObject, offer: ApprovalOffer, approve: Boolean): Notification.Action {
+        val decision = if (approve) "approve" else "deny"
+        val sealed = disk.seal("approval", JSONObject(target.toString()).put("requestId", offer.requestId)
+            .put("expiresAtMs", offer.expiresAtMs).put("decision", decision).put("tag", tag)).toString()
+        val launch = Intent(context, ApprovalActivity::class.java).setAction(APPROVAL)
+            .setData(Uri.parse("beardr-approval:$tag/$decision")).putExtra("target", sealed)
+        val pending = PendingIntent.getActivity(context, 0, launch, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        return Notification.Action.Builder(null, if (approve) "승인" else "거부", pending).apply {
+            // An activity action already asks a locked device to unlock first; API 31 lets the system insist on it.
+            if (Build.VERSION.SDK_INT >= 31) setAuthenticationRequired(true)
+        }.build()
+    }
+
+    /**
+     * Applies an approval action. Nothing is sent while the device is locked or after the offer
+     * expired, and the gateway still refuses a request that is no longer the live one.
+     */
+    suspend fun decide(intent: Intent): ApprovalOutcome {
+        if (!available || intent.action != APPROVAL) return ApprovalOutcome.Invalid
+        val data = runCatching {
+            val raw = intent.getStringExtra("target")?.takeIf { it.length <= 8192 } ?: return ApprovalOutcome.Invalid
+            disk.open("approval", JSONObject(raw))
+        }.getOrNull() ?: return ApprovalOutcome.Invalid
+        val keyguard = context.getSystemService(KeyguardManager::class.java)
+        when (approvalGate(!keyguard.isKeyguardLocked && !keyguard.isDeviceLocked, System.currentTimeMillis(), data.optLong("expiresAtMs"))) {
+            ApprovalGate.Locked -> return ApprovalOutcome.Locked
+            ApprovalGate.Expired -> return ApprovalOutcome.Expired
+            ApprovalGate.Go -> Unit
+        }
+        return try {
+            val localId = data.getString("localId")
+            val slot = state.snapshot().slots[localId]?.takeIf { it.linked && it.epoch == data.getString("epoch") &&
+                it.registration?.relay?.id == data.getString("id") } ?: return ApprovalOutcome.Invalid
+            val host = identity.hosts().firstOrNull { CredentialCipher.id(it) == localId } ?: return ApprovalOutcome.Invalid
+            if ((identity.load(host) as? StoredCredential.App)?.hostId != slot.hostId) return ApprovalOutcome.Invalid
+            val approve = when (data.getString("decision")) { "approve" -> true; "deny" -> false; else -> return ApprovalOutcome.Invalid }
+            val result = Gateway(host, SignedGatewayAuth(host, identity)).use { client ->
+                client.refreshCapabilities()
+                client.decideApproval(data.getString("machine"), data.getString("pane"), data.getString("requestId"), approve)
+            }
+            when (result) {
+                ApprovalResult.Applied -> {
+                    notifications.cancel(data.getString("tag"), NOTIFICATION_ID)
+                    if (approve) ApprovalOutcome.Approved else ApprovalOutcome.Denied
+                }
+                ApprovalResult.Stale -> ApprovalOutcome.Stale
+                ApprovalResult.InputHeld -> ApprovalOutcome.InputHeld
+                ApprovalResult.Unavailable -> ApprovalOutcome.Unavailable
+                ApprovalResult.Unsupported -> ApprovalOutcome.Unsupported
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: GatewayFailure) {
+            ApprovalOutcome.Failed
+        } catch (_: IOException) {
+            ApprovalOutcome.Failed
+        } catch (_: Exception) {
+            ApprovalOutcome.Invalid
         }
     }
 
@@ -322,6 +392,7 @@ internal class AndroidPush private constructor(private val context: Context) {
         private const val NOTIFICATION_ID = 1
         private const val JOB = 0x626561
         internal const val TAP = "io.github.zerodice0.beardr.PUSH_TAP"
+        internal const val APPROVAL = "io.github.zerodice0.beardr.PUSH_APPROVAL"
         private fun now() = System.currentTimeMillis() / 1000
         @SuppressLint("StaticFieldLeak") // Holds the application context, not an activity.
         @Volatile private var instance: AndroidPush? = null

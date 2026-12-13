@@ -75,6 +75,8 @@ internal fun panePrefetchScope(dispatcher: CoroutineDispatcher = Dispatchers.IO,
 private const val PANE_LIMIT = 2L * 1024 * 1024
 private const val HOST_LIMIT = 256L * 1024
 
+internal enum class ApprovalResult { Applied, Stale, InputHeld, Unavailable, Unsupported }
+
 class GatewayFailure(val code: String, val guidance: String, val httpStatus: Int? = null,
     val retryAfterSeconds: Long? = null) : IOException()
 data class EmptyWorkspace(val id: String, val label: String)
@@ -134,6 +136,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
     internal val supportsHerdrKeys get() = capabilities.value.herdrKeys
     internal val supportsPaneCatalog get() = supports("pane-catalog")
     internal val supportsPanePreview get() = supports(PANE_PREVIEW_CAPABILITY)
+    internal val supportsApprovalActions get() = supports("approval-actions")
     internal val supportsPaneClose get() = supports(PANE_CLOSE_CAPABILITY)
     internal val supportsOutputSearch get() = supports(OUTPUT_SEARCH_CAPABILITY)
     internal val supportsClosePreview get() = supportsPaneClose && supports(PANE_CLOSE_PROGRAMS_CAPABILITY)
@@ -218,6 +221,11 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                 else -> false
             }
             AppSignature.HERDR_KEYS -> code == 404 && gatewayError(this)?.opt("code") == "unknown_host"
+            AppSignature.APPROVAL -> when (gatewayError(this)?.opt("code")) {
+                "approval_stale", "approval_input_held", "approval_unavailable" -> code == 409
+                "approval_pane_not_found" -> code == 404
+                else -> false
+            }
             AppSignature.CLOSE, AppSignature.CLOSE_PREVIEW -> when (gatewayError(this)?.opt("code")) {
                 "close_target_not_found", "unknown_host" -> code == 404
                 "close_target_changed" -> code == 409
@@ -471,6 +479,34 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                 target.getString("workspaceId"), target.getString("tabId"))
         }
     }
+
+    /**
+     * Answers an agent's approval request. The gateway forwards the decision to the process that
+     * raised the request, which accepts it only while that request is still waiting. Never retried:
+     * a repeat of an applied decision is refused as stale, so a lost reply cannot approve twice.
+     */
+    internal suspend fun decideApproval(host: String, pane: String, requestId: String, approve: Boolean): ApprovalResult =
+        withContext(Dispatchers.IO) {
+            if (!supportsApprovalActions) return@withContext ApprovalResult.Unsupported
+            val bytes = json("hostId" to host, "paneId" to pane, "requestId" to requestId,
+                "decision" to if (approve) "approve" else "deny").toString().encodeUtf8()
+            val request = builder(AppSignature.APPROVAL).post(SignedRequestBody(bytes, AppSignature.JSON))
+                .tag(AppPayload::class.java, AppPayload(bytes, AppSignature.JSON)).authenticated()
+            send(http, request).use { response ->
+                when (response.code) {
+                    200 -> ApprovalResult.Applied
+                    409 -> when (gatewayError(response)?.optString("code")) {
+                        "approval_stale" -> ApprovalResult.Stale
+                        "approval_input_held" -> ApprovalResult.InputHeld
+                        "approval_unavailable" -> ApprovalResult.Unavailable
+                        else -> throw responseFailure(response, Stage.HERDR)
+                    }
+                    404 -> if (gatewayError(response)?.optString("code") == "approval_pane_not_found") ApprovalResult.Stale
+                        else throw responseFailure(response, Stage.HERDR)
+                    else -> throw responseFailure(response, Stage.HERDR)
+                }
+            }
+        }
 
     private fun closeRequest(path: String, pane: Pane, terminalIds: List<String>?): Request {
         val target = if (terminalIds == null) json("kind" to "pane", "hostId" to pane.host,

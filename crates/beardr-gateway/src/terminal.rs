@@ -148,6 +148,8 @@ struct Client {
     blocking_since: Option<Instant>,
     end: watch::Sender<Option<End>>,
     image_token: Option<(String, Access)>,
+    /// The authenticated client behind this attach, once the caller has bound it.
+    principal: Option<Access>,
 }
 
 struct Output {
@@ -271,6 +273,7 @@ impl Output {
                 blocking_since: None,
                 end,
                 image_token: None,
+                principal: None,
             },
         );
         if (self.writer.is_none() && mode != AttachMode::Observe) || takeover {
@@ -702,6 +705,17 @@ fn session_key(host: &str, terminal: &str, herdr: &Herdr) -> SessionKey {
     )
 }
 
+/// Who holds the input lease of one terminal, for decisions that must not override it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum InputHolder {
+    /// No attached client currently holds input.
+    Free,
+    /// An attached client bound to this principal holds input.
+    By(Access),
+    /// A client holds input but was never bound to a principal.
+    Unknown,
+}
+
 pub struct Terminals {
     sessions: AsyncMutex<HashMap<SessionKey, Arc<Session>>>,
     slots: Arc<Semaphore>,
@@ -744,6 +758,25 @@ impl Terminals {
             writer,
             end,
         })
+    }
+
+    /// Reports the current input holder without attaching or taking input.
+    pub async fn input_holder(&self, (host, herdr): (&str, &Herdr), terminal: &str) -> InputHolder {
+        let key = session_key(host, terminal, herdr);
+        let Some(session) = self.sessions.lock().await.get(&key).cloned() else {
+            return InputHolder::Free;
+        };
+        let out = session.out.lock().unwrap();
+        if out.exit.is_some() || out.detached {
+            return InputHolder::Free;
+        }
+        match out.writer.and_then(|id| out.clients.get(&id)) {
+            None => InputHolder::Free,
+            Some(client) => client
+                .principal
+                .clone()
+                .map_or(InputHolder::Unknown, InputHolder::By),
+        }
     }
 
     pub async fn wait_for_exit(&self) {
@@ -1376,6 +1409,14 @@ impl Subscription {
                 _ = session.remote_closed() => {},
                 _ = view => {},
             }
+        }
+    }
+
+    /// Records which authenticated client owns this attach.
+    pub fn bind_principal(&self, access: &Access) {
+        let mut out = self.session.out.lock().unwrap();
+        if let Some(client) = out.clients.get_mut(&self.id) {
+            client.principal = Some(access.clone());
         }
     }
 

@@ -185,6 +185,7 @@ async fn subscribe(herdr: &Herdr, panes: &[Pane]) -> Result<BufReader<UnixStream
 }
 
 pub async fn watch_local(herdr: &Herdr, notifications: &Notifications) {
+    notifications.set_local_socket(&herdr.socket);
     let mut last_known = HashMap::new();
     let mut recovering = false;
     loop {

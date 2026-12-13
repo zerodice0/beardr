@@ -292,6 +292,7 @@ impl Push {
                 tag: "beardr-test".into(),
                 machine_id: None,
                 pane_id: None,
+                approval: None,
             },
             active,
         )
@@ -427,6 +428,16 @@ struct Payload {
     tag: String,
     machine_id: Option<String>,
     pane_id: Option<String>,
+    /// Present only when the pane's agent reported a live approval request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approval: Option<Approval>,
+}
+
+/// What the app needs to answer one request. It carries no request content.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct Approval {
+    request_id: String,
+    expires_at_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -470,6 +481,8 @@ struct Waiting {
 
 #[derive(Default)]
 struct Observation {
+    /// herdr socket of the gateway's own host; keys the approval sockets of its panes.
+    local_socket: Option<PathBuf>,
     waiting: Vec<Waiting>,
     viewers: HashMap<TerminalKey, usize>,
     app: relay::Events,
@@ -497,6 +510,36 @@ impl Drop for Viewing<'_> {
 }
 
 impl Notifications {
+    pub(crate) fn set_local_socket(&self, socket: &Path) {
+        self.0.lock().unwrap().local_socket = Some(socket.to_owned());
+    }
+
+    /// The request the pi extension of a local pane is waiting on, asked at send time.
+    async fn pending_approval(&self, machine: &str, pane: &str) -> Option<Approval> {
+        let directory = crate::approval::directory()?;
+        self.pending_approval_in(&directory, machine, pane).await
+    }
+
+    async fn pending_approval_in(
+        &self,
+        directory: &Path,
+        machine: &str,
+        pane: &str,
+    ) -> Option<Approval> {
+        let socket = {
+            let state = self.0.lock().unwrap();
+            (machine == "local")
+                .then(|| state.local_socket.clone())
+                .flatten()?
+        };
+        let path = crate::approval::socket_path(directory, &socket, pane);
+        let pending = crate::approval::pending(&path).await?;
+        Some(Approval {
+            request_id: pending.request_id,
+            expires_at_ms: pending.expires_at_ms,
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn is_viewing(&self, machine: &str, terminal: &str) -> bool {
         self.0.lock().unwrap().viewers.contains_key(&TerminalKey {
@@ -614,6 +657,7 @@ impl Notifications {
                 tag: format!("{machine}/{pane}"),
                 machine_id: Some(machine.clone()),
                 pane_id: Some(pane.clone()),
+                approval: None,
             });
             false
         });

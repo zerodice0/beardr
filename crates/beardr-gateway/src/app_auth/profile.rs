@@ -57,7 +57,7 @@ impl Route {
             (
                 "POST",
                 "/api/close" | "/api/close/preview" | "/api/herdr/command" | "/api/pane/search"
-                | "/api/local-page",
+                | "/api/local-page" | "/api/approval",
             ) => (Self::Action, &[], &[]),
             ("POST", "/api/pane/image") => (
                 Self::Image,

@@ -81,9 +81,28 @@ internal object PushEncryption {
     }
 }
 
+/** A live request the agent raised. It names the request but carries none of its content. */
+internal data class ApprovalOffer(val requestId: String, val expiresAtMs: Long) {
+    fun active(nowMs: Long) = nowMs < expiresAtMs
+}
+
 internal data class PushMessage(val title: String, val body: String, val tag: String, val machine: String?, val pane: String?, val nonce: String,
-    val state: String? = null, val changedUs: Long? = null) {
+    val state: String? = null, val changedUs: Long? = null, val approval: ApprovalOffer? = null) {
     companion object {
+        // A malformed or unusable offer only removes the buttons; the alert itself still shows.
+        private fun offer(data: JSONObject, machine: String?, pane: String?): ApprovalOffer? = runCatching {
+            if (data.isNull("approval") || machine == null || pane == null) return null
+            val row = data.getJSONObject("approval")
+            val id = row.get("request_id") as String
+            val expires = when (val value = row.get("expires_at_ms")) {
+                is Int -> value.toLong()
+                is Long -> value
+                else -> return null
+            }
+            if (row.length() != 2 || id.length != 32 || !AppSignature.hex(id, 32) || expires <= 0) return null
+            ApprovalOffer(id, expires)
+        }.getOrNull()
+
         fun parse(bytes: ByteArray, hostId: String, now: Long): PushMessage {
             val data = JSONObject(bytes.decodeToString(throwOnInvalidSequence = true))
             require(data.get("host_id") == hostId)
@@ -109,7 +128,8 @@ internal data class PushMessage(val title: String, val body: String, val tag: St
                 require(time / 1_000_000 in timestamp - 360..timestamp)
                 time
             } else null
-            return PushMessage(required("title"), required("body"), tag, machine, pane, nonce, state, changedUs)
+            return PushMessage(required("title"), required("body"), tag, machine, pane, nonce, state, changedUs,
+                offer(data, machine, pane))
         }
     }
 }

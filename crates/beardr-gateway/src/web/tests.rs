@@ -2998,7 +2998,12 @@ async fn herdr_keys_reports_the_hosts_bindings_and_never_guesses() {
     );
     // The capabilities are announced so older clients and newer gateways can tell each other apart.
     let (_, session) = read(get(OWNER, None, "/api/session").await.unwrap()).await;
-    for capability in ["herdr-commands", "herdr-keys", "pane-catalog"] {
+    for capability in [
+        "herdr-commands",
+        "herdr-keys",
+        "pane-catalog",
+        "approval-actions",
+    ] {
         assert!(session["capabilities"]
             .as_array()
             .unwrap()
@@ -8281,4 +8286,284 @@ async fn local_pages_require_a_one_use_ticket_and_never_forward_credentials() {
     local.abort();
     dev.abort();
     let _ = tokio::join!(local, dev);
+}
+
+/// Serves the pi extension's side of the approval socket: one canned reply per connection,
+/// recording each request line.
+fn fake_approval_extension(
+    path: &Path,
+    replies: Vec<&'static str>,
+) -> (JoinHandle<()>, std::sync::Arc<Mutex<Vec<Value>>>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = UnixListener::bind(path).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let record = seen.clone();
+    let task = tokio::spawn(async move {
+        for reply in replies {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            record
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(&line).unwrap());
+            stream
+                .get_mut()
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+    (task, seen)
+}
+
+#[tokio::test]
+async fn approval_decisions_reach_only_a_live_request_and_respect_the_input_lease() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    const ID: &str = "0123456789abcdef0123456789abcdef";
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("herdr.sock");
+    let approvals = dir.path().join("approvals");
+    std::fs::create_dir(&approvals).unwrap();
+    std::fs::set_permissions(&approvals, std::fs::Permissions::from_mode(0o700)).unwrap();
+    env::set_var("BEARDR_APPROVAL_DIR", &approvals);
+    let mut app = app(dir.path(), sock.clone());
+    let script = dir.path().join("attach");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nstty raw -echo\nprintf '\\033[?2026h'\nexec cat\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    Arc::get_mut(&mut app).unwrap().herdr.binary = script.into();
+    let _local = fake_local(&app.local.0).await;
+    let listener = UnixListener::bind(&sock).unwrap();
+    let herdr = tokio::spawn(async move {
+        loop {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut conn)
+                .read_line(&mut line)
+                .await
+                .unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            match req["method"].as_str().unwrap() {
+                "pane.list" => rpc_reply(conn, pane_list("p1", "w1")).await,
+                method => panic!("unexpected request: {method}"),
+            }
+        }
+    });
+    let (extension, seen) = fake_approval_extension(
+        &crate::approval::socket_path(&approvals, &sock, "p1"),
+        vec![
+            r#"{"ok":true,"result":"applied"}"#,
+            r#"{"ok":true,"result":"applied"}"#,
+            r#"{"ok":false,"error":"stale"}"#,
+            r#"{"ok":false,"error":"invalid"}"#,
+        ],
+    );
+    let router = tailscale_test_router(app.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let web = tokio::spawn(axum::serve(listener, router.clone()).into_future());
+    let body = |pane: &str, id: &str, decision: &str| {
+        json!({"hostId":"local","paneId":pane,"requestId":id,"decision":decision}).to_string()
+    };
+    let send = |ip: &str, origin: &str, cookie: Option<&str>, body: String| {
+        let mut request = req("POST", "/api/approval", ip)
+            .header("origin", origin)
+            .header("content-type", "application/json");
+        if let Some(cookie) = cookie {
+            request = request.header("cookie", cookie);
+        }
+        router
+            .clone()
+            .oneshot(request.body(Body::from(body)).unwrap())
+    };
+    async fn outcome(response: Response) -> (u16, Value) {
+        let status = response.status().as_u16();
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+    }
+    let code = |value: &Value| {
+        value["error"]["code"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+
+    // Unauthenticated and cross-origin callers never reach the extension.
+    assert_eq!(
+        outcome(
+            send(GUEST, ORIGIN, None, body("p1", ID, "approve"))
+                .await
+                .unwrap()
+        )
+        .await
+        .0,
+        401
+    );
+    assert_eq!(
+        outcome(
+            send(
+                OWNER,
+                "https://evil.example",
+                None,
+                body("p1", ID, "approve")
+            )
+            .await
+            .unwrap()
+        )
+        .await
+        .0,
+        403
+    );
+    // Malformed requests are refused before any lookup.
+    for bad in [
+        body("p1", ID, "maybe"),
+        body("p1", "short", "approve"),
+        body("p1", &ID.to_uppercase(), "approve"),
+        body("bad pane", ID, "approve"),
+        json!({"hostId":"local","paneId":"p1","requestId":ID,"decision":"approve","key":"y"})
+            .to_string(),
+    ] {
+        let (status, answer) = outcome(send(OWNER, ORIGIN, None, bad).await.unwrap()).await;
+        assert_eq!((status, code(&answer).as_str()), (400, "invalid_approval"));
+    }
+    // A request for a pane that no longer exists is not forwarded.
+    let (status, answer) = outcome(
+        send(OWNER, ORIGIN, None, body("p9", ID, "approve"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        (status, code(&answer).as_str()),
+        (404, "approval_pane_not_found")
+    );
+    // Another machine's pane cannot be answered through a local socket.
+    let remote = json!({"hostId":format!("ssh:{TEST_MACHINE_ID}"),"paneId":"p1","requestId":ID,"decision":"approve"});
+    assert_eq!(
+        outcome(send(OWNER, ORIGIN, None, remote.to_string()).await.unwrap())
+            .await
+            .0,
+        404
+    );
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "nothing reached the extension yet"
+    );
+
+    // Nobody holds input: the decision is delivered, and no input lease is taken.
+    let (status, answer) = outcome(
+        send(OWNER, ORIGIN, None, body("p1", ID, "approve"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        (status, answer["decision"].as_str()),
+        (200, Some("approve"))
+    );
+    assert_eq!(
+        seen.lock().unwrap()[0],
+        json!({"v":1,"op":"decide","request_id":ID,"decision":"approve"})
+    );
+    assert_eq!(
+        app.terminals
+            .input_holder(("local", &app.herdr), "t1")
+            .await,
+        crate::terminal::InputHolder::Free
+    );
+
+    // The owner attaches and holds input; it may still decide, another device may not.
+    let (mut writer, _) = tokio_tungstenite::connect_async(ws_request(addr, ORIGIN))
+        .await
+        .unwrap();
+    write(&mut writer, json!({"type":"attach","hostId":"local","terminalId":"t1","cols":80,"rows":24,"focus":false})).await;
+    ready(&mut writer).await;
+    let (status, _) = outcome(
+        send(OWNER, ORIGIN, None, body("p1", ID, "deny"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let pair = router
+        .clone()
+        .oneshot(
+            req("POST", "/api/devices/pair", GUEST)
+                .header("origin", ORIGIN)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"code":app.auth.lock().unwrap().issue(Instant::now())}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pair.status(), StatusCode::NO_CONTENT);
+    let cookie = pair.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let (status, answer) = outcome(
+        send(GUEST, ORIGIN, Some(&cookie), body("p1", ID, "approve"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        (status, code(&answer).as_str()),
+        (409, "approval_input_held")
+    );
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        2,
+        "the refused decision was not forwarded"
+    );
+
+    // The extension's own answers decide the outcome for the lease holder.
+    let (status, answer) = outcome(
+        send(OWNER, ORIGIN, None, body("p1", ID, "approve"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!((status, code(&answer).as_str()), (409, "approval_stale"));
+    let (status, answer) = outcome(
+        send(OWNER, ORIGIN, None, body("p1", ID, "approve"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        (status, code(&answer).as_str()),
+        (409, "approval_unavailable")
+    );
+    // With no extension listening at all, the gateway reports the same.
+    extension.await.unwrap();
+    std::fs::remove_file(crate::approval::socket_path(&approvals, &sock, "p1")).unwrap();
+    let (status, answer) = outcome(
+        send(OWNER, ORIGIN, None, body("p1", ID, "approve"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        (status, code(&answer).as_str()),
+        (409, "approval_unavailable")
+    );
+
+    drop(writer);
+    app.stop.send_replace(true);
+    app.terminals.wait_for_exit().await;
+    web.abort();
+    herdr.abort();
+    env::remove_var("BEARDR_APPROVAL_DIR");
 }

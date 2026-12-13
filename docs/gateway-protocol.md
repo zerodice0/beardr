@@ -133,6 +133,7 @@ Serve·Proxy·LAN의 `PUT`, `GET`, `DELETE /api/app/v1/push-registration`에는 
 | `GET /api/herdr/keys?hostId=…` | herdr 단축키 설정을 읽어 지원하는 명령만 정규화해서 돌려준다. 자세한 형식은 아래 「herdr 명령」을 참고한다. `capabilities`에 `herdr-keys`가 있을 때만 호출한다. |
 | `GET /api/pane/preview?hostId=…&paneId=…&terminalId=…` | pane에 attach하지 않고 화면에 보이는 텍스트를 한 번 읽는다. `capabilities`에 `pane-preview`가 있을 때만 호출하며, pane 목록과 선택기에서 보이는 항목만 조회한다. 응답은 200 `{"text":"…"}`이다. `text`는 herdr `pane.read`의 `visible` 출력에서 ANSI와 제어 문자를 제거하고 끝의 12줄, 줄당 160자, 4 KiB 이내로 줄인 값이다. `paneId`와 `terminalId`가 herdr의 현재 대응과 다르면 409 `preview_target_changed`, pane이 없으면 404 `preview_target_not_found`다. 동시에 처리할 수 있는 조회는 6개이며 초과하면 429 `preview_busy`다. 이 요청은 입력권, 포커스, PTY 크기를 바꾸지 않고 pane을 볼 수 있는 모든 인증 기기가 사용할 수 있다. 앱은 `/api/pane/preview` 경로를 서명하고 쿼리는 위 세 항목만 허용한다. herdr의 `revision`은 화면이 바뀌어도 변하지 않는 경우가 있어 응답에 싣지 않는다. |
 | `POST /api/herdr/command` | pane 기준으로 새 탭, 분할, 탭 이동, 이웃 pane 조회를 실행한다. 자세한 형식은 아래 「herdr 명령」을 참고한다. `capabilities`에 `herdr-commands`가 있을 때만 호출한다. |
+| `POST /api/approval` | pi 확장이 띄운 승인 요청에 승인 또는 거부를 전달한다. 자세한 형식은 아래 「승인 동작」을 참고한다. `capabilities`에 `approval-actions`가 있을 때만 호출한다. |
 | `GET /api/keybindings?hostId=local[&path=…]` | `{"text":"{}"}` 또는 파일이 없으면 `{"text":null}`. 기본값은 pi 에이전트 디렉터리의 `keybindings.json`. 절대 경로 및 `~/` 경로도 이 디렉터리 아래에서만 허용한다. 상대 경로는 디렉터리를 기준으로 해석한다. 원격은 경로를 지정하지 않으면 `{"text":null}`을 반환하고 경로를 지정하면 403 `remote_keybindings_unsupported`를 반환한다. 로컬은 `keybindings.json` 이름만 허용한다. pi 에이전트 디렉터리 자체는 현재 사용자 소유의 심볼릭 링크여도 되지만, 상위 경로 이동과 그 아래의 심볼릭 링크는 거부한다. |
 | `POST /api/pane/image?hostId=…&terminalId=…` | `Content-Type: application/octet-stream`으로 원본 이미지(최대 32 MiB)를 보낸다. 영상(최대 200 MiB)을 보낼 때만 쿼리에 `&kind=video`를 붙인다. `X-Beardr-Image-Token`은 현재 입력권의 토큰이다. 성공하면 `{"path":"/…/.beardr/paste-20260101-000000-….png","usedFallback":false}`를 반환한다. |
 | `GET /api/ws` | 인증 및 Origin 검사를 통과하면 WebSocket으로 업그레이드한다. 한 연결은 한 번의 attach를 맡는다. |
@@ -241,6 +242,37 @@ Serve·Proxy·LAN의 `PUT`, `GET`, `DELETE /api/app/v1/push-registration`에는 
 - `herdr-commands`가 없으면 명령 API를 호출하지 않고 탭·분할 메뉴를 숨긴다. `herdr-keys`가 없으면 키 설정을 조회하지 않고 물리 키 입력을 터미널에 그대로 보낸다. `herdr-commands`만 지원하거나 키 설정을 읽지 못해도 터치 명령은 사용할 수 있다.
 - 새 게이트웨이에 이전 클라이언트가 연결해도 기존 API는 바뀌지 않는다. 앱 서명 프로필에서 `/api/close` 등은 그대로이며 새 경로 두 개만 추가됐다.
 - 게이트웨이를 이전 버전으로 되돌린 뒤 클라이언트가 종전의 `capabilities`를 보고 요청하면 웹의 `GET /api/herdr/keys`에는 404, `POST /api/herdr/command`에는 405가 돌아온다. 앱에서는 서명 프로필에 없는 두 경로에 400 `invalid_app_request`가 돌아온다. 클라이언트는 `/api/session`을 다시 읽어 더 이상 지원하지 않는 기능을 끈다. 웹은 명령 요청에 404가 돌아와도 세션을 확인한다. 대상이 사라진 경우에도 404가 올 수 있으므로 응답 코드만으로 기능을 끄지 않는다. 명령은 자동으로 다시 보내지 않는다.
+
+### 승인 동작
+
+에이전트(pi)가 도구 실행 전에 묻는 승인 요청을 앱 알림에서 처리하는 경로다. 요청이 아직 유효한지는 요청을 만든 pi 확장만 판단한다. 게이트웨이는 화면 내용, 차단 상태, 키 입력으로 승인 여부를 추정하지 않는다. 통합 방법과 설치 절차는 [승인 동작 연동](approval.ko.md)을 참고한다.
+
+`POST /api/approval`은 `Content-Type: application/json`, 본문 최대 4 KiB다. 인증과 Origin 규칙은 `POST /api/close`와 같고, 앱은 `beardr-app-http-v1` 프로필로 경로와 JSON 본문을 서명한다(쿼리 없음). 알 수 없는 필드는 거부한다.
+
+```json
+{"hostId":"local","paneId":"w1:p1","requestId":"<소문자 16진수 32자>","decision":"approve"}
+```
+
+`decision`은 `approve` 또는 `deny`다. `hostId`는 게이트웨이가 실행되는 머신(`local`)만 받는다. 저장 머신(`ssh:…`)은 409 `approval_host_unsupported`이고, 모르는 호스트는 기존 머신 오류(404 `unknown_host` 등)를 따른다.
+
+| 상태 | `error.code` | 의미 |
+| --- | --- | --- |
+| 200 | 없음 | 확장이 그 요청을 아직 대기 중인 요청으로 확인하고 결정을 적용했다. `{"decision":"approve"}`처럼 보낸 결정을 반환한다. |
+| 400 | `invalid_approval` | 형식이 맞지 않거나 알 수 없는 필드가 있다. 확장에는 아무것도 보내지 않는다. |
+| 404 | `approval_pane_not_found` | herdr 목록에 pane이 없다. |
+| 409 | `approval_stale` | 요청이 이미 끝났거나(로컬 답변·취소·만료·재사용) 다른 요청으로 바뀌었다. 아무것도 적용하지 않았다. |
+| 409 | `approval_input_held` | 다른 주체가 입력권을 갖고 있거나 누가 갖고 있는지 알 수 없다. 아무것도 보내지 않았다. |
+| 409 | `approval_unavailable` | 확장이 없거나 응답하지 않는다. 아무것도 적용하지 않았다. |
+| 409 | `approval_host_unsupported` | 로컬이 아닌 머신이다. |
+| 502 | `approval_pane_unreadable` | herdr pane 목록을 읽지 못했다. 아무것도 보내지 않았다. |
+| 503 | `approval_unavailable` | 게이트웨이가 종료 중이다. |
+
+- 이 경로는 입력권을 얻지 않고 터미널에 키나 텍스트를 보내지 않는다. 입력권은 기존 규칙대로 유지한다. 같은 주체가 입력권을 갖고 있거나 아무도 갖고 있지 않을 때만 결정을 전달한다. 다른 기기가 입력권을 가졌으면 관찰자와 마찬가지로 거부한다.
+- 한 요청에는 한 번만 결정할 수 있다. 응답을 받지 못한 채 다시 보내면 `approval_stale`이 돌아올 수 있다. 앱은 자동으로 다시 보내지 않는다.
+- 확장과의 통신은 게이트웨이 계정 소유 `0700` 디렉터리 안의 `0600` Unix 소켓(pane마다 하나)으로 한다. 소유자나 권한이 맞지 않는 소켓과 디렉터리는 사용하지 않는다.
+- `/api/herdr/command`에는 키 입력 기능을 추가하지 않았다.
+
+푸시에서는 로컬 머신의 `blocked` 알림 한 건이 나갈 때만, 그 순간 확장에게 대기 중인 요청을 물어 있으면 암호화된 평문에 `"approval":{"request_id":"…","expires_at_ms":1800000000000}`을 넣는다. 요청 내용(명령, 도구 입력)은 포함하지 않는다. 여러 pane을 묶은 요약, 완료 알림, 다른 머신의 알림에는 넣지 않는다. 앱은 이 필드가 올바를 때만 알림에 승인·거부 버튼을 붙인다.
 
 ### 이미지·영상 첨부
 

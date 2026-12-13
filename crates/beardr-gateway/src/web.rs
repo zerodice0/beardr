@@ -47,6 +47,7 @@ use crate::{
 };
 
 mod app_dispatch;
+mod approval;
 mod close;
 mod command;
 mod graphics_ws;
@@ -654,6 +655,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/catalog", get(catalog))
         .route("/api/close", post(close::handle))
         .route("/api/close/preview", post(close::handle))
+        .route("/api/approval", post(approval::handle))
         .route("/api/herdr/command", post(command::handle))
         .route("/api/herdr/keys", get(command::keys))
         .route("/api/hosts", get(hosts))
@@ -857,6 +859,7 @@ const CAPABILITIES: &[&str] = &[
     "pane-catalog",
     "pane-preview",
     "output-search",
+    "approval-actions",
     crate::graphics::ZLIB_CAPABILITY,
     graphics_ws::WINDOW_CAPABILITY,
     INPUT_PIPELINE,
@@ -2064,6 +2067,7 @@ async fn socket(ws: &mut WebSocket, app: &Shared, access: &Access) -> Result<End
             End::Error
         }
     })?;
+    sub.bind_principal(access);
     if let Some(end) = sub.stopped() {
         return Err(end);
     }

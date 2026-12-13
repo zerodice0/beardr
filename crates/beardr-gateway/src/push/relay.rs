@@ -2,7 +2,7 @@
 use super::{
     relay_http::{Outcome, Relay},
     relay_store::Store,
-    Notifications, PaneKey, Payload, State, TerminalKey,
+    Approval, Notifications, PaneKey, Payload, State, TerminalKey,
 };
 use crate::app_auth::{profile::hex_form, Apps, Failure};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
@@ -311,6 +311,13 @@ impl PushRelay {
                                 return (device, link, Some((message, None)));
                             }
                             if message.ciphertext.is_empty() {
+                                if let [event] = &message.events[..] {
+                                    if event.state == State::Blocked {
+                                        message.approval = notifications
+                                            .pending_approval(&event.pane.machine, &event.pane.pane)
+                                            .await;
+                                    }
+                                }
                                 let Ok(content) = message.encrypt(&link, now) else {
                                     eprintln!("App push encryption failed");
                                     return (device, link, None);
@@ -637,6 +644,7 @@ impl Queue {
         };
         (!events.is_empty()).then_some(Message {
             events,
+            approval: None,
             ciphertext: String::new(),
             attempts: 0,
             not_before: 0,
@@ -646,6 +654,7 @@ impl Queue {
 
 struct Message {
     events: Vec<Event>,
+    approval: Option<Approval>,
     ciphertext: String,
     attempts: u8,
     not_before: u64,
@@ -675,6 +684,11 @@ impl Message {
                 tag: format!("{machine}/{pane}"),
                 machine_id: Some(machine.clone()),
                 pane_id: Some(pane.clone()),
+                approval: if blocked > 0 {
+                    self.approval.clone()
+                } else {
+                    None
+                },
             }
         } else {
             Payload {
@@ -694,6 +708,7 @@ impl Message {
                 tag: "beardr-summary".into(),
                 machine_id: None,
                 pane_id: None,
+                approval: None,
             }
         }
     }

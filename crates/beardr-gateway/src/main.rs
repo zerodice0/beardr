@@ -1,4 +1,5 @@
 mod app_auth;
+mod approval;
 mod auth;
 mod diagnostic;
 mod graphics;

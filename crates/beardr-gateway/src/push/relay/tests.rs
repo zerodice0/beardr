@@ -63,6 +63,7 @@ fn vector_plaintext(host: String, time: u64, index: usize, summary: bool) -> Pla
             tag: "local/test".into(),
             machine_id: Some("local".into()),
             pane_id: Some("test".into()),
+            approval: None,
         }
     };
     Plaintext {
@@ -896,4 +897,99 @@ fn focused_idle_finish_completes_a_live_turn_without_legacy_alert() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].state, State::Other);
     assert!(notifications.0.lock().unwrap().app.due(now).is_empty());
+}
+
+#[tokio::test]
+async fn approval_controls_ride_only_a_single_blocked_alert_with_a_live_request() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    const ID: &str = "0123456789abcdef0123456789abcdef";
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let herdr = dir.path().join("herdr.sock");
+    let notifications = Notifications::default();
+    // Without a local herdr socket or for another machine, nothing is asked.
+    assert_eq!(
+        notifications
+            .pending_approval_in(dir.path(), "local", "p1")
+            .await,
+        None
+    );
+    notifications.set_local_socket(&herdr);
+    assert_eq!(
+        notifications
+            .pending_approval_in(dir.path(), "ssh:x", "p1")
+            .await,
+        None
+    );
+    assert_eq!(
+        notifications
+            .pending_approval_in(dir.path(), "local", "p1")
+            .await,
+        None
+    );
+
+    let socket = crate::approval::socket_path(dir.path(), &herdr, "p1");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&line).unwrap(),
+            json!({"v":1,"op":"pending"})
+        );
+        let reply = format!(
+            "{}\n",
+            json!({"ok":true,"pending":{"request_id":ID,"tool":"bash","expires_at_ms":1234}})
+        );
+        stream.get_mut().write_all(reply.as_bytes()).await.unwrap();
+    });
+    let approval = notifications
+        .pending_approval_in(dir.path(), "local", "p1")
+        .await
+        .unwrap();
+    assert_eq!(
+        approval,
+        Approval {
+            request_id: ID.into(),
+            expires_at_ms: 1234
+        }
+    );
+
+    let instant = Instant::now();
+    event(&notifications, "p1", "Agent", State::Blocked, instant);
+    let mut queue = queue();
+    queue.add(&notifications.0.lock().unwrap().app.due(instant), instant);
+    let mut message = queue.take(instant, NOW).unwrap();
+    // The request id is not part of the alert until the send path resolved it.
+    assert!(serde_json::to_value(message.payload())
+        .unwrap()
+        .get("approval")
+        .is_none());
+    message.approval = Some(approval.clone());
+    assert_eq!(
+        serde_json::to_value(message.payload()).unwrap()["approval"],
+        json!({"request_id": ID, "expires_at_ms": 1234})
+    );
+    // A completion never carries approval controls, even if a request was resolved.
+    event(&notifications, "p1", "Agent", State::Done, instant);
+    queue.add(&notifications.0.lock().unwrap().app.due(instant), instant);
+    let mut done = queue.take(instant, NOW).unwrap();
+    done.approval = Some(approval.clone());
+    assert!(serde_json::to_value(done.payload())
+        .unwrap()
+        .get("approval")
+        .is_none());
+    // Neither does a summary of several panes.
+    event(&notifications, "p1", "One", State::Blocked, instant);
+    event(&notifications, "p2", "Two", State::Blocked, instant);
+    queue.add(&notifications.0.lock().unwrap().app.due(instant), instant);
+    let mut summary = queue.take(instant, NOW).unwrap();
+    summary.approval = Some(approval);
+    assert!(serde_json::to_value(summary.payload())
+        .unwrap()
+        .get("approval")
+        .is_none());
 }

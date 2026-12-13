@@ -1856,6 +1856,40 @@ class GatewayTest {
         assertNotNull(AppSignature.route("GET", "/api/pane/preview?hostId=a&paneId=b&terminalId=c"))
     }
 
+    @Test fun approvalDecisionsAreSignedNeverRetriedAndNeedTheCapability() = Fixture.run {
+        val id = "0123456789abcdef0123456789abcdef"
+        val before = server.requestCount
+        assertEquals(ApprovalResult.Unsupported, gateway.decideApproval("local", "w1:p1", id, true))
+        assertEquals(before, server.requestCount)
+        nextSession("""["approval-actions"]""")
+        gateway.refreshCapabilities()
+        assertNotNull(takeProtected())
+        next("""{"hostId":"local","paneId":"w1:p1","decision":"deny"}""")
+        assertEquals(ApprovalResult.Applied, gateway.decideApproval("local", "w1:p1", id, false))
+        val request = requireNotNull(takeProtected())
+        assertSignedJsonRequest(request, "/api/approval")
+        val payload = JSONObject(request.body.readUtf8())
+        assertEquals(setOf("hostId", "paneId", "requestId", "decision"), payload.keys().asSequence().toSet())
+        assertEquals(id, payload.getString("requestId"))
+        assertEquals("deny", payload.getString("decision"))
+        for ((status, code, expected) in listOf(
+            Triple(409, "approval_stale", ApprovalResult.Stale),
+            Triple(404, "approval_pane_not_found", ApprovalResult.Stale),
+            Triple(409, "approval_input_held", ApprovalResult.InputHeld),
+            Triple(409, "approval_unavailable", ApprovalResult.Unavailable),
+        )) {
+            next("""{"error":{"code":"$code"}}""", status)
+            val count = server.requestCount
+            assertEquals(expected, gateway.decideApproval("local", "w1:p1", id, true))
+            assertNotNull(takeProtected())
+            assertEquals("No replay of a refused decision", 2, server.requestCount - count)
+        }
+        next("""{"error":{"code":"approval_unknown"}}""", 500)
+        assertTrue(runCatching { gateway.decideApproval("local", "w1:p1", id, true) }.exceptionOrNull() is GatewayFailure)
+        assertTrue(runCatching { AppSignature.route("POST", "/api/approval?hostId=a") }.isFailure)
+        assertEquals("/api/approval", AppSignature.route("POST", "/api/approval").path)
+    }
+
     private fun withPaneChallenge(block: suspend Fixture.(Gateway, Pane) -> Unit) = Fixture.run {
         val fetched = CountDownLatch(1)
         val observed = object : GatewayAuth by auth {
