@@ -178,6 +178,64 @@ class GatewayTest {
         }
     }
 
+    @Test fun menuCanRefreshAfterSigningWithoutWaitingForTheChallengeResponse() = Fixture.run {
+        val sign = CountDownLatch(1)
+        val finish = CountDownLatch(1)
+        val finished = CountDownLatch(1)
+        val delayed = object : GatewayAuth by auth {
+            override fun fetchPaneChallenge(ticket: PaneChallenge, send: (Request) -> Response) {
+                try {
+                    if (sign.await(5, SECONDS)) auth.fetchPaneChallenge(ticket, send)
+                } finally { finished.countDown() }
+            }
+        }
+        server.dispatcher = object : QueueDispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                finish.await(5, SECONDS)
+                return MockResponse().setResponseCode(503)
+            }
+        }
+        gatewayWith(delayed).use { client ->
+            try {
+                val signing = checkNotNull(client.prefetchPaneChallenge())
+                assertTrue(signing.isActive)
+                assertNull(client.prefetchPaneChallenge())
+                sign.countDown()
+                assertEquals(AppSignature.CHALLENGE, server.takeRequest(5, SECONDS)?.path)
+                assertTrue(signing.isCompleted)
+                assertEquals(1L, finished.count)
+            } finally {
+                sign.countDown()
+                finish.countDown()
+                assertTrue(finished.await(5, SECONDS))
+            }
+        }
+    }
+
+    @Test fun catalogWaitsForSigningEvenBeforeFallingBackToLegacyReads() = Fixture.run {
+        coroutineScope {
+            val signing = async(start = CoroutineStart.LAZY) { Unit }
+            try {
+                assertNull(gateway.listCatalog(signing))
+                assertTrue(signing.isCompleted)
+                assertEquals(0, server.requestCount)
+            } finally { signing.cancel() }
+        }
+    }
+
+    @Test fun discardedPrefetchBeforeSigningDoesNotStrandMenuRefresh() = Fixture.run {
+        val aborted = object : GatewayAuth by auth {
+            override fun fetchPaneChallenge(ticket: PaneChallenge, send: (Request) -> Response) {
+                auth.discardPaneChallenge(ticket)
+                auth.fetchPaneChallenge(ticket, send)
+            }
+        }
+        gatewayWith(aborted).use { client ->
+            withTimeout(5_000) { checkNotNull(client.prefetchPaneChallenge()).join() }
+            assertEquals(0, server.requestCount)
+        }
+    }
+
     @Test fun sameLanKeyWorksAfterCertificateRenewalAndAddressChange() {
         val original = HeldCertificate.Builder().commonName("original").build()
         val renewed = HeldCertificate.Builder().commonName("renewed").keyPair(original.keyPair).build()

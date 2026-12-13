@@ -786,10 +786,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun prefetchPaneChoice() {
+    private fun prefetchPaneChoice(): Job? {
         if (started && resumed && visibleRoute == Route.TERMINAL && !settings && (drawer || agentPicker)) {
-            gateway?.prefetchPaneChallenge()
+            return gateway?.prefetchPaneChallenge()
         }
+        return null
     }
 
     private fun closePaneChoice(closeDrawer: Boolean) {
@@ -1102,13 +1103,11 @@ class MainActivity : ComponentActivity() {
                             if (drawer) closePaneChoice(closeDrawer = true) else {
                                 choiceRevision++
                                 drawer = true
-                                prefetchPaneChoice()
-                                refreshPanes()
+                                paneRefresh?.refreshMenu(prefetchPaneChoice())
                             }
                         }, closeDrawer = { closePaneChoice(closeDrawer = true) }, openAgents = {
                             choiceRevision++; terminal.closeEditor(); agentPicker = true
-                            prefetchPaneChoice()
-                            refreshPanes()
+                            paneRefresh?.refreshMenu(prefetchPaneChoice())
                         }, closeAgents = { closePaneChoice(closeDrawer = false) }, choose = ::choosePane,
                         settings = ::showSettings, notice = showNotice,
                         bindings = bindings, covered = settings || covering || dialog != null, images = rememberImageAttachment(terminal, selected),

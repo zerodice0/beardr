@@ -12,6 +12,7 @@ import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -280,7 +281,9 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
     }
 
     // Null requests the two legacy reads. Any other failure must not trigger extra requests.
-    internal suspend fun listCatalog(): PaneCatalog? = withContext(Dispatchers.IO) {
+    internal suspend fun listCatalog(signing: Job? = null): PaneCatalog? = withContext(Dispatchers.IO) {
+        // Resume on IO: a busy drawer layout must not postpone the next signature.
+        signing?.join()
         listCatalog { path -> send(http, builder(path).authenticated()) }
     }
 
@@ -472,13 +475,17 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
         }
     }
 
-    internal fun prefetchPaneChallenge() {
-        if (closed.get()) return
-        val ticket = auth.beginPaneChallenge() ?: return
+    // The menu read shares the device signer. It only needs to yield until this signature
+    // is ready, not until the server replies. No nonce or ticket escapes to the caller.
+    internal fun prefetchPaneChallenge(): Job? {
+        if (closed.get()) return null
+        val ticket = auth.beginPaneChallenge() ?: return null
+        val signing = CompletableDeferred<Unit>()
         cleanup.schedule({ auth.discardPaneChallenge(ticket) }, PaneChallenge.MAX_AGE_MS, TimeUnit.MILLISECONDS)
         prefetchWorkers.launch {
             try {
                 auth.fetchPaneChallenge(ticket) { signed ->
+                    signing.complete(Unit)
                     val call = http.newCall(signed.newBuilder().tag(PaneChallenge::class.java, ticket).build())
                     if (closed.get() || !ticket.bind { cleanup.execute { call.cancel() } }) {
                         throw IOException("Pane challenge was discarded")
@@ -487,8 +494,10 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                 }
             } finally {
                 ticket.unbind()
+                signing.complete(Unit)
             }
         }
+        return signing
     }
 
     internal fun selectPaneChallenge(): PaneChallenge? = auth.selectPaneChallenge()
