@@ -412,23 +412,30 @@ pub async fn connect_herdr_socket(path: &Path) -> Result<UnixStream> {
 /// and sleep before the request arrives. The owner and peer checks still run
 /// before any byte is written; a partial or blocked first write continues
 /// through tokio's `write_all`.
+///
+/// When herdr's listen queue is full, a non-blocking connect fails with
+/// `WouldBlock` (EAGAIN) and creates no connection. tokio's connect does not
+/// wait for that either, so retry with a short, growing pause. Nothing has
+/// been sent at that point, so a retry never repeats a request; the caller's
+/// timeout or cancellation ends the wait.
 async fn connect_and_send_herdr_socket(path: &Path, request: &[u8]) -> Result<UnixStream> {
-    check_herdr_socket(path)?;
-    let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)
-        .context("create herdr socket")?;
-    socket
-        .set_nonblocking(true)
-        .context("create herdr socket")?;
-    match socket.connect(&socket2::SockAddr::unix(path).context("connect to herdr")?) {
-        Ok(()) => {}
-        // The listen queue is full: use tokio's connect and wait for it.
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-            let mut sock = connect_herdr_socket(path).await?;
-            sock.write_all(request).await?;
-            return Ok(sock);
+    let mut pause = Duration::from_millis(1);
+    let socket = loop {
+        check_herdr_socket(path)?;
+        let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)
+            .context("create herdr socket")?;
+        socket
+            .set_nonblocking(true)
+            .context("create herdr socket")?;
+        match socket.connect(&socket2::SockAddr::unix(path).context("connect to herdr")?) {
+            Ok(()) => break socket,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(Duration::from_millis(20));
+            }
+            Err(error) => return Err(anyhow::Error::new(error).context("connect to herdr")),
         }
-        Err(error) => return Err(anyhow::Error::new(error).context("connect to herdr")),
-    }
+    };
     let mut sock = UnixStream::from_std(std::os::unix::net::UnixStream::from(socket))
         .context("register herdr socket")?;
     ensure!(
@@ -1347,5 +1354,151 @@ mod tests {
             .rpc("pane.get", json!({"pane_id":"p1"}))
             .await
             .is_err());
+    }
+
+    fn herdr_at(socket: PathBuf) -> Herdr {
+        Herdr {
+            socket,
+            binary: "herdr".into(),
+            label: "test".into(),
+            remote: None,
+            tab_focus: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    // A full listen queue makes a non-blocking unix connect fail with EAGAIN
+    // on Linux. Other systems report it differently (for example
+    // ECONNREFUSED), so these tests only run where that behaviour is known.
+    #[cfg(target_os = "linux")]
+    mod full_listen_queue {
+        use super::*;
+
+        /// Longest any step of these tests may wait for a socket event.
+        const STEP: Duration = Duration::from_secs(5);
+
+        /// Binds a non-blocking listener whose listen queue is already full
+        /// and returns the clients that fill it. Never loops unboundedly: if
+        /// the queue does not report `WouldBlock` quickly, it fails the test.
+        fn full_backlog_socket(
+            path: &Path,
+        ) -> (std::os::unix::net::UnixListener, Vec<socket2::Socket>) {
+            let listener =
+                socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
+            listener
+                .bind(&socket2::SockAddr::unix(path).unwrap())
+                .unwrap();
+            listener.listen(0).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let mut queued = Vec::new();
+            for _ in 0..64 {
+                let client =
+                    socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)
+                        .unwrap();
+                client.set_nonblocking(true).unwrap();
+                match client.connect(&socket2::SockAddr::unix(path).unwrap()) {
+                    Ok(()) => queued.push(client),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        assert!(!queued.is_empty());
+                        return (std::os::unix::net::UnixListener::from(listener), queued);
+                    }
+                    Err(error) => panic!("unexpected error while filling the queue: {error}"),
+                }
+            }
+            panic!("the listen queue never reported full");
+        }
+
+        #[tokio::test]
+        async fn rpc_waits_for_a_full_listen_queue_and_sends_the_request_once() {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("herdr.sock");
+            let (listener, queued) = full_backlog_socket(&socket);
+            let listener = tokio::net::UnixListener::from_std(listener).unwrap();
+            let herdr = herdr_at(socket);
+            let call =
+                tokio::spawn(async move { herdr.rpc("pane.get", json!({"pane_id":"p1"})).await });
+
+            // Accepting the queued clients frees room. The rpc connection
+            // can only have entered the queue behind them, so the next
+            // accepted connection is the rpc's. A call that failed instead of
+            // waiting never connects, and this accept times out.
+            for _ in &queued {
+                timeout(STEP, listener.accept()).await.unwrap().unwrap();
+            }
+            let (stream, _) = timeout(STEP, listener.accept()).await.unwrap().unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            timeout(STEP, stream.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            stream
+                .get_mut()
+                .write_all(b"{\"id\":\"beardr\",\"result\":{\"ok\":true}}\n")
+                .await
+                .unwrap();
+            let result = timeout(STEP, call).await.unwrap().unwrap().unwrap();
+            assert_eq!(result, json!({"ok":true}));
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["method"], "pane.get");
+            // The client closed after its reply, having sent nothing more.
+            line.clear();
+            assert_eq!(
+                timeout(STEP, stream.read_line(&mut line))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
+            drop(queued);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn rpc_gives_up_at_the_api_timeout_when_the_listen_queue_stays_full() {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("herdr.sock");
+            let (listener, queued) = full_backlog_socket(&socket);
+            let herdr = herdr_at(socket);
+            let started = tokio::time::Instant::now();
+            let error = herdr
+                .rpc("pane.get", json!({"pane_id":"p1"}))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("herdr API timeout"), "{error:#}");
+            assert!(started.elapsed() >= API_TIMEOUT);
+            // Nothing but the queued clients ever connected. The listener is
+            // non-blocking, so draining it cannot hang.
+            let count = queued.len();
+            let mut accepted = 0;
+            while listener.accept().is_ok() {
+                accepted += 1;
+            }
+            assert_eq!(accepted, count);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn rpc_cancelled_while_the_listen_queue_is_full_sends_nothing() {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("herdr.sock");
+            let (listener, queued) = full_backlog_socket(&socket);
+            let herdr = herdr_at(socket);
+            let cancelled = timeout(
+                Duration::from_millis(100),
+                herdr.rpc("pane.get", json!({"pane_id":"p1"})),
+            )
+            .await;
+            assert!(cancelled.is_err());
+            // Every accept and read below is non-blocking, so none can hang.
+            for _ in &queued {
+                let (stream, _) = listener.accept().unwrap();
+                stream.set_nonblocking(true).unwrap();
+                let mut buffer = [0u8; 1];
+                let read = io::Read::read(&mut &stream, &mut buffer);
+                assert!(matches!(&read, Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+            }
+            assert!(
+                listener.accept().is_err(),
+                "the cancelled rpc must not stay queued"
+            );
+        }
     }
 }
