@@ -16,6 +16,12 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { ApprovalBroker, defaultDirectory } from "./broker.ts";
 
 const PREVIEW_LIMIT = 600;
+// herdr's pi integration listens for this event on pi.events. It keeps a count of active
+// prompts and reports the pane as "blocked" while the count is above zero, which is the state
+// the gateway turns into a notification. The label stays generic: what the prompt asks about is
+// not copied into the pane state.
+const BLOCKED_EVENT = "herdr:blocked";
+const BLOCKED_LABEL = "Approval needed";
 
 function gatedTools(env: NodeJS.ProcessEnv): "all" | Set<string> {
   const raw = env.BEARDR_APPROVAL_TOOLS ?? "bash";
@@ -35,6 +41,25 @@ function preview(input: unknown): string {
 }
 
 export default function (pi: ExtensionAPI) {
+  // Marks the pane as blocked until the returned function runs. The function is idempotent, so
+  // each active:true is matched by exactly one active:false, however the prompt ends.
+  const markBlocked = (): (() => void) => {
+    const emit = (active: boolean) => {
+      try {
+        pi.events?.emit(BLOCKED_EVENT, active ? { active, label: BLOCKED_LABEL } : { active });
+      } catch {
+        // A failing listener must not change the approval outcome.
+      }
+    };
+    let open = true;
+    emit(true);
+    return () => {
+      if (!open) return;
+      open = false;
+      emit(false);
+    };
+  };
+
   const env = process.env;
   const gated = gatedTools(env);
   if (gated !== "all" && gated.size === 0) return;
@@ -76,8 +101,18 @@ export default function (pi: ExtensionAPI) {
     const outcome = await current.request({
       tool: event.toolName,
       signal: ctx.signal,
-      ask: (signal) =>
-        ctx.ui.confirm(`Allow ${event.toolName}?`, preview(event.input), { signal }),
+      // Blocked is reported only while this confirm call is pending. The broker runs one
+      // request at a time and aborts the signal on a remote decision, cancel or shutdown;
+      // the dialog then settles and the finally below clears the state. Queued requests have
+      // not reached this function yet, so they never add to the count.
+      ask: async (signal) => {
+        const release = markBlocked();
+        try {
+          return await ctx.ui.confirm(`Allow ${event.toolName}?`, preview(event.input), { signal });
+        } finally {
+          release();
+        }
+      },
     });
     if (outcome.kind === "approved") return undefined;
     if (outcome.kind === "cancelled") return { block: true, reason: "Approval was cancelled" };

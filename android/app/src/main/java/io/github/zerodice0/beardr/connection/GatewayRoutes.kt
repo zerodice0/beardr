@@ -2,6 +2,7 @@ package io.github.zerodice0.beardr.connection
 
 import io.github.zerodice0.beardr.diagnostics.Stage
 import io.github.zerodice0.beardr.storage.CredentialCipher
+import java.io.IOException
 import org.json.JSONObject
 
 // The path comes from the authenticated device binding, never from a domain suffix.
@@ -18,6 +19,16 @@ internal fun routeMismatch() = GatewayFailure("gateway_identity_changed",
 
 internal fun retryRoute(stage: Stage, code: String) = stage in setOf(Stage.DNS, Stage.TCP, Stage.TLS) &&
     code in setOf("dns_failed", "tcp_failed", "lan_connection_failed", "lan_tls_failed", "tls_failed")
+
+/**
+ * True when a request failed before any answer came back, so another route of the same gateway
+ * may be tried. A refusal from the gateway, a changed identity and a LAN key mismatch are not
+ * connectivity problems: they end the attempt.
+ */
+internal fun routeUnreachable(error: Throwable, lan: Boolean): Boolean {
+    if (error !is IOException || error is GatewayFailure) return false
+    return !(lan && lanTransportFailure(error)?.code == "tls_pin_mismatch")
+}
 
 internal class GatewayRoutes(private val hosts: List<HostIdentity>, private val id: (HostIdentity) -> String?) {
     fun group(host: HostIdentity): List<HostIdentity> {

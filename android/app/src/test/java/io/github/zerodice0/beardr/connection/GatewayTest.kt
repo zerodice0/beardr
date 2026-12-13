@@ -1981,6 +1981,46 @@ class GatewayTest {
         assertEquals("/api/approval", AppSignature.route("POST", "/api/approval").path)
     }
 
+    @Test fun anUnreachableRouteIsReportedBeforeAnythingIsSent() = Fixture.run {
+        server.shutdown()
+        assertFalse(gateway.refreshCapabilitiesIfReachable())
+    }
+
+    @Test fun aReachableRouteRefreshesCapabilitiesForTheDecision() = Fixture.run {
+        nextSession("""["approval-actions"]""")
+        assertTrue(gateway.refreshCapabilitiesIfReachable())
+        assertTrue(gateway.supportsApprovalActions)
+    }
+
+    @Test fun aRefusalIsNotAReasonToTryAnotherRoute() = Fixture.run {
+        challengeOverrides.add(MockResponse().setResponseCode(401).addHeader("WWW-Authenticate", "Beardr")
+            .setBody("""{"error":{"code":"unauthenticated"}}"""))
+        val failure = runCatching { gateway.refreshCapabilitiesIfReachable() }.exceptionOrNull()
+        assertEquals("unauthenticated", (failure as GatewayFailure).code)
+    }
+
+    @Test fun aGatewayThatDiffersFromTheSavedOneIsNotAReasonToTryAnotherRoute() = Fixture.run {
+        gatewayWith(auth, routeId = "a".repeat(64)).use { client ->
+            next(JSONObject().put("role", "app_device").put("deviceId", TEST_DEVICE)
+                .put("capabilities", org.json.JSONArray("""["gateway-id","approval-actions"]"""))
+                .put("gatewayId", "b".repeat(64)).put("gatewayPath", "tailscale").toString())
+            val failure = runCatching { client.refreshCapabilitiesIfReachable() }.exceptionOrNull()
+            assertEquals("gateway_identity_changed", (failure as GatewayFailure).code)
+        }
+    }
+
+    @Test fun aFailureAfterTheRequestWasSentIsNotAReasonToTryAnotherRoute() = Fixture.run {
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
+        val failure = runCatching { gateway.refreshCapabilitiesIfReachable() }.exceptionOrNull()
+        assertTrue(failure is IOException)
+    }
+
+    @Test fun aWrongLanKeyIsNotAReasonToTryAnotherRoute() = Fixture.run(pin = "ab".repeat(32)) {
+        val failure = runCatching { gateway.refreshCapabilitiesIfReachable() }.exceptionOrNull()
+        assertTrue(failure is IOException)
+        assertEquals("tls_pin_mismatch", lanTransportFailure(failure!!)?.code)
+    }
+
     private fun withPaneChallenge(block: suspend Fixture.(Gateway, Pane) -> Unit) = Fixture.run {
         val fetched = CountDownLatch(1)
         val observed = object : GatewayAuth by auth {

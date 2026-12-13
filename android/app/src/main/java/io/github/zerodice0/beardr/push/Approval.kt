@@ -6,7 +6,10 @@ import android.widget.Toast
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import io.github.zerodice0.beardr.connection.GatewayFailure
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -17,6 +20,20 @@ internal fun approvalGate(unlocked: Boolean, nowMs: Long, expiresAtMs: Long): Ap
     !unlocked -> ApprovalGate.Locked
     nowMs >= expiresAtMs -> ApprovalGate.Expired
     else -> ApprovalGate.Go
+}
+
+/**
+ * Runs [attempt] on each route in order and returns the first answer. An attempt returns null only
+ * when its route could not be reached before anything was sent, so the next route may take over.
+ * An answer, or a thrown failure such as a refusal or an unclear delivery, ends the loop: a
+ * decision that may already have left the phone is never sent a second time.
+ */
+internal suspend fun <R, T : Any> firstReachableAnswer(routes: List<R>, attempt: suspend (R) -> T?): T {
+    for (route in routes) {
+        currentCoroutineContext().ensureActive()
+        attempt(route)?.let { return it }
+    }
+    throw GatewayFailure("approval_route_unreachable", "같은 게이트웨이의 어느 경로로도 연결하지 못했습니다.")
 }
 
 internal enum class ApprovalOutcome(val message: String) {

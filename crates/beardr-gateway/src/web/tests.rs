@@ -1894,6 +1894,58 @@ async fn output_search_reads_without_scrolling_and_reports_jump_offsets() {
     local.abort();
 }
 
+#[tokio::test]
+async fn output_search_returns_nothing_when_the_pane_id_now_names_another_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("herdr.sock");
+    let app = app(dir.path(), socket.clone());
+    let local = fake_local(&app.local.0).await;
+    let router = tailscale_test_router(app.clone());
+    let listener = UnixListener::bind(&socket).unwrap();
+    let rpc = tokio::spawn(async move {
+        rpc_reply(
+            rpc_expect(&listener, "pane.list", json!({})).await,
+            pane_list("p1", "w1"),
+        )
+        .await;
+        // The pane ID was reused between the lookup and the read.
+        let mut reused = search_get(0, 5);
+        reused["result"]["pane"]["terminal_id"] = json!("t2");
+        rpc_reply(
+            rpc_expect(&listener, "pane.get", json!({"pane_id":"p1"})).await,
+            reused,
+        )
+        .await;
+        let read = rpc_expect(
+            &listener,
+            "pane.read",
+            json!({"pane_id":"p1","source":"recent","lines":1000}),
+        )
+        .await;
+        rpc_reply(read, search_read("secret needle\n", false)).await;
+    });
+    let response = router
+        .clone()
+        .oneshot(
+            req("POST", "/api/pane/search", OWNER)
+                .header("origin", ORIGIN)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"hostId":"local","terminalId":"t1","query":"needle"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 404);
+    let body = to_bytes(response.into_body(), 1 << 16).await.unwrap();
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["error"]["code"], "search_pane_not_found");
+    assert!(!String::from_utf8_lossy(&body).contains("secret"));
+    rpc.await.unwrap();
+    local.abort();
+}
+
 /// A different address of the owner for each call, so many requests stay under the per-address limit.
 fn another_owner_address() -> String {
     use std::sync::atomic::{AtomicU8, Ordering};

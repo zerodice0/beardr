@@ -715,6 +715,7 @@ impl Herdr {
     pub async fn read_screen(&self, pane: &str, source: ReadSource) -> Result<ScreenRead> {
         let info = self.rpc("pane.get", json!({"pane_id":pane})).await?;
         let scroll = ScrollMetrics::parse(&info["pane"])?;
+        let terminal_id = info["pane"]["terminal_id"].as_str().map(str::to_owned);
         let params = match source {
             ReadSource::Viewport => json!({"pane_id":pane,"source":"visible"}),
             ReadSource::Scrollback => json!({
@@ -754,6 +755,7 @@ impl Herdr {
             ReadSource::Scrollback => 0,
         };
         Ok(ScreenRead {
+            terminal_id,
             rows,
             truncated,
             blank_below,
@@ -1147,6 +1149,8 @@ impl ScrollMetrics {
 
 #[derive(Debug)]
 pub struct ScreenRead {
+    /// The terminal herdr reported for the pane when the read began.
+    pub terminal_id: Option<String>,
     /// Oldest first. Without trailing blank rows.
     pub rows: Vec<String>,
     /// `true` when older rows exist that this read did not return.

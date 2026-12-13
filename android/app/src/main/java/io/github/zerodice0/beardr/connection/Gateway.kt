@@ -329,10 +329,12 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
         return flags
     }
 
-    internal suspend fun refreshCapabilities() {
+    internal suspend fun refreshCapabilities() = refreshCapabilities(http)
+
+    private suspend fun refreshCapabilities(client: OkHttpClient) {
         // A rollback can invalidate the capabilities read when entering the workbench.
         val next = suspendCancellableCoroutine { continuation ->
-            val call = http.newCall(builder("/api/session").authenticated())
+            val call = client.newCall(builder("/api/session").authenticated())
             continuation.invokeOnCancellation { call.cancel() }
             if (closed.get()) call.cancel()
             call.enqueue(object : Callback {
@@ -342,6 +344,30 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             })
         }
         publishCapabilities(next)
+    }
+
+    /**
+     * Reads the capabilities before a decision is sent. False means this route could not be reached:
+     * the connection failed before the TLS handshake finished, so no request of any kind was sent
+     * and the caller may try another route of the same gateway. Any later failure, a refusal and
+     * a changed gateway identity are thrown, and so is a LAN key mismatch.
+     */
+    internal suspend fun refreshCapabilitiesIfReachable(): Boolean {
+        val connected = AtomicBoolean()
+        val monitor = object : EventListener() {
+            override fun secureConnectEnd(call: Call, handshake: Handshake?) { if (handshake != null) connected.set(true) }
+            override fun connectEnd(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy, protocol: Protocol?) =
+                connected.set(true)
+            override fun requestHeadersStart(call: Call) = connected.set(true)
+        }
+        return try {
+            refreshCapabilities(client(monitor))
+            true
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: IOException) {
+            if (!connected.get() && routeUnreachable(error, isLan)) false else throw error
+        }
     }
 
     // Null requests the two legacy reads. Any other failure must not trigger extra requests.

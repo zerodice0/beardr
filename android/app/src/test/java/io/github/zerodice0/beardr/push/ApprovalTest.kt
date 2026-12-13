@@ -1,6 +1,11 @@
 package io.github.zerodice0.beardr.push
 
+import io.github.zerodice0.beardr.connection.GatewayFailure
+import java.io.IOException
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 internal class ApprovalTest {
@@ -18,5 +23,37 @@ internal class ApprovalTest {
 
     @Test fun everyOutcomeHasAUserMessage() {
         assertEquals(ApprovalOutcome.entries.size, ApprovalOutcome.entries.map { it.message }.toSet().size)
+    }
+
+    @Test fun anAnswerFromTheFirstRouteNeverReachesTheSecond() = runBlocking {
+        val tried = mutableListOf<String>()
+        val answer = firstReachableAnswer(listOf("lan", "tailscale")) { tried += it; "applied" }
+        assertEquals("applied", answer)
+        assertEquals(listOf("lan"), tried)
+    }
+
+    @Test fun anUnreachableRouteHandsOverToTheNextOne() = runBlocking {
+        val tried = mutableListOf<String>()
+        val answer = firstReachableAnswer(listOf("lan", "tailscale")) { tried += it; if (it == "lan") null else "applied" }
+        assertEquals("applied", answer)
+        assertEquals(listOf("lan", "tailscale"), tried)
+    }
+
+    @Test fun aFailureAfterTheRouteWasReachedEndsTheAttemptWithoutTryingAnotherRoute() = runBlocking {
+        val tried = mutableListOf<String>()
+        val failure = GatewayFailure("unauthenticated", "no")
+        for (error in listOf<Throwable>(failure, IOException("reply lost"))) {
+            tried.clear()
+            val thrown = runCatching { firstReachableAnswer(listOf("lan", "tailscale")) { tried += it; throw error } }.exceptionOrNull()
+            assertSame(error, thrown)
+            assertEquals(listOf("lan"), tried)
+        }
+    }
+
+    @Test fun whenNoRouteIsReachableTheAttemptFailsAfterOneTryEach() = runBlocking {
+        val tried = mutableListOf<String>()
+        val thrown = runCatching { firstReachableAnswer(listOf("lan", "tailscale")) { tried += it; null as String? } }.exceptionOrNull()
+        assertTrue(thrown is GatewayFailure)
+        assertEquals(listOf("lan", "tailscale"), tried)
     }
 }

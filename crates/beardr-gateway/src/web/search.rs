@@ -134,6 +134,20 @@ pub(super) async fn handle(
         }
         Err(_) => return error(StatusCode::BAD_GATEWAY, "search_failed"),
     };
+    // Pane IDs are reused, and a machine can reconnect while herdr answers. The rows are
+    // returned only if they still come from the terminal and the connection the client asked for.
+    match read.terminal_id.as_deref() {
+        Some(terminal) if terminal == request.terminal_id => {}
+        Some(_) => return error(StatusCode::NOT_FOUND, "search_pane_not_found"),
+        None => return error(StatusCode::BAD_GATEWAY, "search_failed"),
+    }
+    if host != "local" {
+        match app.machines.route(host) {
+            Ok(current) if current.socket == herdr.socket => {}
+            Ok(_) => return error(StatusCode::NOT_FOUND, "search_pane_not_found"),
+            Err(err) => return machine_error(err),
+        }
+    }
     if let Err(failure) = app.check_access(&access) {
         return failure.response();
     }

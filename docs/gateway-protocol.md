@@ -210,7 +210,7 @@ Serve·Proxy·LAN의 `PUT`, `GET`, `DELETE /api/app/v1/push-registration`에는 
 - 응답 예: `{"source":"scrollback","matches":[{"row":990,"text":"build finished","fromBottom":9,"offsetFromBottom":0}],"total":1,"searchedRows":1000,"complete":false,"maxRows":1000,"scroll":{"offsetFromBottom":0,"maxOffsetFromBottom":90,"viewportRows":40}}`. `row`는 읽은 구간의 0부터 시작하는 줄 번호(오래된 줄이 앞)이고, `fromBottom`은 맨 아래 줄에서 떨어진 줄 수다. 출력이 계속 늘어도 하단 기준 값은 바뀌지 않는다. `offsetFromBottom`은 그 줄을 화면 가운데 근처에 두는 스크롤 값이며 `0..maxOffsetFromBottom`으로 보정한다. `total`은 100건 상한과 관계없는 전체 일치 수다.
 - `complete`가 `false`이면 herdr가 `maxRows`보다 오래된 줄을 잘라 읽은 것이므로 그보다 오래된 출력은 검색하지 못했다는 뜻이다. 클라이언트는 이를 사용자에게 알려야 한다. 화면 지우기(`ESC[2J`) 이전 줄은 herdr가 반환하지 않는다.
 - 이동은 검색과 별개다. 입력권이 있는 클라이언트만 위의 `scroll` `to` 메시지로 `offsetFromBottom`을 보낸다. 관찰자는 결과만 보고 이동하지 못한다. 이동 사이에 출력이 늘어나면 위치가 어긋날 수 있으므로 `viewport` 검색으로 확인할 수 있다.
-- 오류: 400 `invalid_search`(검색어·ID·본문 형식), 404 `search_pane_not_found`(pane이 이미 없음), 502 `search_failed`(herdr 읽기 실패). 그 밖의 인증, Origin, 머신 연결 오류는 `POST /api/close`와 같은 코드를 쓰며 알 수 없는 호스트는 404, 속도 제한은 429다. 검색은 자동으로 재시도하지 않는다.
+- 오류: 400 `invalid_search`(검색어·ID·본문 형식), 404 `search_pane_not_found`(pane이 이미 없거나 읽는 도중 다른 터미널·연결로 바뀜), 502 `search_failed`(herdr 읽기 실패). 그 밖의 인증, Origin, 머신 연결 오류는 `POST /api/close`와 같은 코드를 쓰며 알 수 없는 호스트는 404, 속도 제한은 429다. 검색은 자동으로 재시도하지 않는다.
 
 #### 단축키 설정: `GET /api/herdr/keys?hostId=…`
 

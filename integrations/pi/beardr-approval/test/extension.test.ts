@@ -8,14 +8,21 @@ import { socketName } from "../broker.ts";
 
 type Handler = (event: any, ctx: any) => Promise<any> | any;
 
+// Everything the extension put on pi.events, in order. Reset by each load().
+let emitted: { channel: string; data: any }[] = [];
+
 async function load(env: Record<string, string | undefined>) {
+  emitted = [];
   const saved = { ...process.env };
   for (const key of Object.keys(process.env)) if (key.startsWith("BEARDR_") || key.startsWith("HERDR_")) delete process.env[key];
   Object.assign(process.env, env);
   const handlers = new Map<string, Handler>();
   try {
     const { default: extension } = await import(`../index.ts?${Math.random()}`);
-    extension({ on: (name: string, handler: Handler) => handlers.set(name, handler) });
+    extension({
+      on: (name: string, handler: Handler) => handlers.set(name, handler),
+      events: { emit: (channel: string, data: any) => emitted.push({ channel, data }) },
+    });
   } finally {
     for (const key of Object.keys(process.env)) delete process.env[key];
     Object.assign(process.env, saved);
@@ -109,4 +116,141 @@ test("headless sessions run gated tools unless configured to deny", async () => 
 
 test("an empty tool list disables the extension", async () => {
   assert.equal((await load({ BEARDR_APPROVAL_TOOLS: "" })).size, 0);
+});
+
+// herdr's pi integration counts these events: active:true adds a blocked prompt and
+// active:false removes one, so they have to pair up exactly.
+const blocked = () => emitted.filter((e) => e.channel === "herdr:blocked").map((e) => e.data);
+const hung = () => ({
+  mode: "tui",
+  ui: {
+    confirm: (_t: string, _m: string, o: { signal: AbortSignal }) =>
+      new Promise<boolean>((resolve) => o.signal.addEventListener("abort", () => resolve(false))),
+  },
+});
+const remoteEnv = (directory: string) => ({ HERDR_ENV: "1", HERDR_SOCKET_PATH: "/b", HERDR_PANE_ID: "p", BEARDR_APPROVAL_DIR: directory });
+const tick = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+test("blocked is reported only while the dialog is open and cleared after a local answer", async () => {
+  const handlers = await load({});
+  let answer!: (approved: boolean) => void;
+  let opened = false;
+  const ctx = {
+    mode: "tui",
+    ui: {
+      confirm: () => {
+        assert.deepEqual(blocked(), [{ active: true, label: "Approval needed" }], "reported before the dialog opens");
+        opened = true;
+        return new Promise<boolean>((resolve) => (answer = resolve));
+      },
+    },
+  };
+  const result = handlers.get("tool_call")!(call, ctx);
+  await tick();
+  assert.equal(opened, true);
+  assert.equal(blocked().length, 1);
+  answer(true);
+  assert.equal(await result, undefined);
+  assert.deepEqual(blocked(), [{ active: true, label: "Approval needed" }, { active: false }]);
+});
+
+test("blocked is cleared when the gateway decides and when the run is cancelled", async () => {
+  const directory = dir();
+  const handlers = await load(remoteEnv(directory));
+  const ctx = hung();
+  await handlers.get("session_start")!({}, ctx);
+  const socket = path.join(directory, socketName("/b", "p"));
+  const result = handlers.get("tool_call")!(call, ctx);
+  const { pending } = await ask(socket, { v: 1, op: "pending" });
+  assert.equal(blocked().length, 1);
+  await ask(socket, { v: 1, op: "decide", request_id: pending.request_id, decision: "approve" });
+  await result;
+  assert.deepEqual(blocked().map((e) => e.active), [true, false]);
+
+  const controller = new AbortController();
+  const cancelled = handlers.get("tool_call")!(call, { ...ctx, signal: controller.signal });
+  await tick();
+  assert.equal(blocked().length, 3);
+  controller.abort();
+  assert.deepEqual(await cancelled, { block: true, reason: "Approval was cancelled" });
+  await tick();
+  assert.deepEqual(blocked().map((e) => e.active), [true, false, true, false]);
+  await handlers.get("session_shutdown")!({}, ctx);
+});
+
+test("blocked is cleared when the dialog fails to open or rejects", async () => {
+  const handlers = await load({});
+  const throwing = { mode: "tui", ui: { confirm: () => { throw new Error("no ui"); } } };
+  assert.deepEqual(await handlers.get("tool_call")!(call, throwing), { block: true, reason: "Denied by user" });
+  const rejecting = { mode: "tui", ui: { confirm: () => Promise.reject(new Error("closed")) } };
+  assert.deepEqual(await handlers.get("tool_call")!(call, rejecting), { block: true, reason: "Denied by user" });
+  assert.deepEqual(blocked().map((e) => e.active), [true, false, true, false]);
+});
+
+test("a throwing event bus does not change the approval outcome", async () => {
+  const saved = { ...process.env };
+  const handlers = new Map<string, Handler>();
+  try {
+    for (const key of Object.keys(process.env)) if (key.startsWith("BEARDR_") || key.startsWith("HERDR_")) delete process.env[key];
+    const { default: extension } = await import(`../index.ts?${Math.random()}`);
+    extension({
+      on: (name: string, handler: Handler) => handlers.set(name, handler),
+      events: { emit: () => { throw new Error("listener failed"); } },
+    });
+  } finally {
+    Object.assign(process.env, saved);
+  }
+  assert.equal(await handlers.get("tool_call")!(call, { mode: "tui", ui: { confirm: async () => true } }), undefined);
+});
+
+test("concurrent requests are shown one at a time and every report is paired", async () => {
+  const directory = dir();
+  const handlers = await load(remoteEnv(directory));
+  const ctx = hung();
+  await handlers.get("session_start")!({}, ctx);
+  const socket = path.join(directory, socketName("/b", "p"));
+  const first = handlers.get("tool_call")!(call, ctx);
+  const second = handlers.get("tool_call")!({ ...call, toolCallId: "c2" }, ctx);
+  await tick();
+  assert.equal(blocked().length, 1, "the queued request has not opened a dialog");
+  const { pending } = await ask(socket, { v: 1, op: "pending" });
+  await ask(socket, { v: 1, op: "decide", request_id: pending.request_id, decision: "approve" });
+  await first;
+  await tick();
+  const next = (await ask(socket, { v: 1, op: "pending" })).pending;
+  assert.notEqual(next.request_id, pending.request_id);
+  await ask(socket, { v: 1, op: "decide", request_id: next.request_id, decision: "deny" });
+  await second;
+  await tick();
+  let open = 0;
+  for (const event of blocked()) {
+    open += event.active ? 1 : -1;
+    assert.ok(open >= 0 && open <= 2, "never negative");
+  }
+  assert.equal(open, 0);
+  assert.equal(blocked().length, 4);
+  await handlers.get("session_shutdown")!({}, ctx);
+});
+
+test("shutting down while the dialog is open clears blocked", async () => {
+  const directory = dir();
+  const handlers = await load(remoteEnv(directory));
+  const ctx = hung();
+  await handlers.get("session_start")!({}, ctx);
+  const result = handlers.get("tool_call")!(call, ctx);
+  await tick();
+  assert.equal(blocked().length, 1);
+  await handlers.get("session_shutdown")!({}, ctx);
+  assert.deepEqual(await result, { block: true, reason: "Approval was cancelled" });
+  await tick();
+  assert.deepEqual(blocked().map((e) => e.active), [true, false]);
+});
+
+test("a call that is already cancelled never reports blocked", async () => {
+  const handlers = await load({});
+  const controller = new AbortController();
+  controller.abort();
+  const ctx = { mode: "tui", signal: controller.signal, ui: { confirm: async () => true } };
+  assert.deepEqual(await handlers.get("tool_call")!(call, ctx), { block: true, reason: "Approval was cancelled" });
+  assert.deepEqual(blocked(), []);
 });

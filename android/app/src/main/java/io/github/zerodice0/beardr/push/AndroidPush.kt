@@ -344,9 +344,21 @@ internal class AndroidPush private constructor(private val context: Context) {
             val host = identity.hosts().firstOrNull { CredentialCipher.id(it) == localId } ?: return ApprovalOutcome.Invalid
             if ((identity.load(host) as? StoredCredential.App)?.hostId != slot.hostId) return ApprovalOutcome.Invalid
             val approve = when (data.getString("decision")) { "approve" -> true; "deny" -> false; else -> return ApprovalOutcome.Invalid }
-            val result = Gateway(host, SignedGatewayAuth(host, identity)).use { client ->
-                client.refreshCapabilities()
-                client.decideApproval(data.getString("machine"), data.getString("pane"), data.getString("requestId"), approve)
+            val machine = data.getString("machine")
+            val pane = data.getString("pane")
+            val requestId = data.getString("requestId")
+            // The notification's own route first, then the other paired route of the same gateway.
+            // Each route signs with its own credential. Only a route that could not be reached at
+            // all hands over; anything else ends the attempt, so a decision is never sent twice.
+            val routes = GatewayRoutes(identity.hosts(), identity::gatewayId).attempts(host)
+            val ordered = listOf(host) + routes.filter { it != host }
+            val result = firstReachableAnswer(ordered) { route ->
+                val owner = route == host
+                val expected = if (owner) null else identity.gatewayId(route) ?: return@firstReachableAnswer null
+                if (!owner && runCatching { identity.load(route) }.getOrNull() !is StoredCredential.App) return@firstReachableAnswer null
+                Gateway(route, SignedGatewayAuth(route, identity), expectedGatewayId = expected).use { client ->
+                    if (client.refreshCapabilitiesIfReachable()) client.decideApproval(machine, pane, requestId, approve) else null
+                }
             }
             when (result) {
                 ApprovalResult.Applied -> {
