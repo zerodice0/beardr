@@ -875,7 +875,9 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                             }
                             // A failed PTY write or paste need not have consumed the prefix.
                             if (first.barrier) prefixMayBePending = true
-                            if (scroll?.action != "position") {
+                            if (scroll?.action == "pi-reply" && code == "pi_reply_not_found") {
+                                callbacks.status("PI_REPLY_NOT_FOUND", "마지막 답변의 시작을 찾지 못했습니다.")
+                            } else if (scroll?.action != "position") {
                                 val input = if (supportsInputPipeline) "입력 ${id}번이" else "입력이"
                                 callbacks.status("WS_INPUT_REJECTED", "$input 거부되었습니다. 다시 보내지 않았습니다.")
                             }
@@ -924,6 +926,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
         fun keys(vararg keys: String) { input(json("type" to "send-keys", "keys" to JSONArray(keys.toList()))) }
         fun scroll(steps: Int, column: Int, row: Int) = input(json("type" to "scroll", "scroll" to
             json("action" to "wheel", "steps" to steps, "column" to column, "row" to row, "modifiers" to 0)), wheel = true)
+        fun scrollPiReply(revision: Long) = input(json("type" to "scroll", "scroll" to json("action" to "pi-reply")), ScrollRead("pi-reply", revision))
         fun scrollBottom(revision: Long) = input(json("type" to "scroll", "scroll" to json("action" to "bottom")), ScrollRead("bottom", revision))
         fun scrollTo(offset: Long, revision: Long) = input(json("type" to "scroll", "scroll" to
             json("action" to "to", "offsetFromBottom" to offset)), ScrollRead("to", revision))

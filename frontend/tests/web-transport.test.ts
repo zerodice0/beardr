@@ -519,6 +519,25 @@ test('older gateways receive neither the focus flag nor focus-pane', () => {
   stream.close();
 });
 
+test('pi reply jump requires input ownership and a miss does not close the stream', async () => {
+  const { socket, stream } = attach();
+  const jump = () => stream.scroll!({ action: 'pi-reply' });
+  socket.open();
+  socket.receive({ ...snapshot, role: 'observer' });
+  await assert.rejects(jump());
+  socket.receive(ready);
+  const miss = jump();
+  await setImmediate();
+  assert.deepEqual(socket.sent.at(-1), { type: 'scroll', id: 1, scroll: { action: 'pi-reply' } });
+  socket.receive({ type: 'error', id: 1, code: 'pi_reply_not_found' });
+  await assert.rejects(miss, /마지막 답변의 시작/);
+  const found = jump();
+  await setImmediate();
+  socket.receive({ type: 'input-accepted', id: 2, offsetFromBottom: 9 });
+  assert.equal(await found, 9);
+  stream.close();
+});
+
 test('scroll requests share the input FIFO, and bottom/position return the acknowledged offset', async () => {
   const { socket, stream } = attach();
   const scroll = stream.scroll!;

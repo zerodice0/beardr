@@ -1157,6 +1157,7 @@ class GatewayTest {
     @Test fun scrollPositionAndBottomReportAuthoritativeOffsetsInOrder() = Fixture.run {
         val frames = LinkedBlockingQueue<JSONObject>()
         val sockets = LinkedBlockingQueue<WebSocket>()
+        val statuses = LinkedBlockingQueue<String>()
         val offsets = LinkedBlockingQueue<Pair<Long, Long>>()
         server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) { sockets.add(webSocket) }
@@ -1165,7 +1166,7 @@ class GatewayTest {
         }))
         gateway.attach(Pane("local", "terminal", "test", "pane"), 80, 24, object : Gateway.Session.Callbacks {
             override fun output(bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) = consume()
-            override fun status(code: String, guidance: String) = Unit
+            override fun status(code: String, guidance: String) { statuses.add(code) }
             override fun scrollOffset(offset: Long, revision: Long) { offsets.add(offset to revision) }
         }).use { session ->
             fun frame() = frames.poll(2, SECONDS) ?: error("No client frame")
@@ -1193,6 +1194,16 @@ class GatewayTest {
                 socket.send("""{"type":"input-accepted","id":${request.getLong("id")},"offsetFromBottom":$offset}""")
                 assertEquals(offset to 1L, offsets.poll(2, SECONDS))
             }
+            statuses.clear()
+            session.scrollPiReply(2)
+            val miss = frame()
+            assertEquals("pi-reply", miss.getJSONObject("scroll").getString("action"))
+            socket.send("""{"type":"error","id":${miss.getLong("id")},"code":"pi_reply_not_found"}""")
+            assertEquals("PI_REPLY_NOT_FOUND", statuses.poll(2, SECONDS))
+            session.scrollPiReply(3)
+            val found = frame()
+            socket.send("""{"type":"input-accepted","id":${found.getLong("id")},"offsetFromBottom":16}""")
+            assertEquals(16L to 3L, offsets.poll(2, SECONDS))
             assertNull(frames.poll(100, TimeUnit.MILLISECONDS))
         }
     }

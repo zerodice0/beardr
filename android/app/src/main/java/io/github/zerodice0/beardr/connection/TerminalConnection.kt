@@ -130,6 +130,15 @@ internal class TerminalConnection(private val listener: Listener) {
         refreshScroll()
     }
 
+    fun supportsPiReply() = target?.gateway?.supports("pi-reply") == true
+    fun scrollPiReply() {
+        val attached = session ?: return
+        if (!supportsPiReply()) return
+        atBottom = false
+        attached.scrollPiReply(++scrollRevision)
+        refreshScroll()
+    }
+
     fun scrollBottom() { session?.scrollBottom(scrollRevision) }
 
     /** Moves the viewport to a searched row. Only the writer can scroll; an observer ignores this. */

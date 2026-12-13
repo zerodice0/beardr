@@ -651,7 +651,8 @@ export async function start(transport: Transport, options: {
     dpadAction.replaceChildren();
     dpadAction.hidden = true;
     const visible = entries.filter(item => item.type !== 'herdr' || !!transport.herdrCommand);
-    if (!visible.length) {
+    const piReply = transport.supportsPiReply && paneProfile(session?.pane.agent) === 'pi' && session?.scroll;
+    if (!visible.length && !piReply) {
       const empty = document.createElement('li');
       empty.textContent = '표시할 키가 없습니다.';
       bar.append(empty);
@@ -728,6 +729,26 @@ export async function start(transport: Transport, options: {
         bar.append(li);
       }
       if (item.id === pendingFocus) restoreFocus = button;
+    }
+    if (piReply) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'keycap';
+      button.dataset.entryId = 'pi-reply';
+      button.textContent = '답변 시작';
+      button.title = '마지막 답변 시작으로 이동';
+      button.setAttribute('aria-label', button.title);
+      refreshButtons.push(() => { button.disabled = !ready; });
+      cancelGestures.push(bindKeyGesture(button, () => {
+        if (ready && session?.scroll === piReply) {
+          showNotice();
+          piReply.jumpToReply();
+        }
+      }, () => false));
+      const li = document.createElement('li');
+      li.append(button);
+      bar.append(li);
+      if (button.dataset.entryId === pendingFocus) restoreFocus = button;
     }
     refreshButtons.forEach(refresh => refresh());
     updateOverflow();

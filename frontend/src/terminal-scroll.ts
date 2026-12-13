@@ -207,6 +207,22 @@ export function bindTerminalScroll(element: HTMLElement, button: HTMLButtonEleme
     finger = undefined;
     stopMotion();
   };
+  const jumpToReply = () => {
+    if (!active()) return;
+    reset();
+    const version = ++statusVersion;
+    atBottom = false;
+    void options.send({ action: 'pi-reply' }).then(offset => {
+      if (!active() || statusVersion !== version) return;
+      atBottom = offset === 0;
+      button.hidden = !offset;
+    }, error => {
+      if (active()) {
+        options.reportError(error);
+        readPosition();
+      }
+    });
+  };
   const close = () => {
     reset();
     window.clearTimeout(timer);
@@ -215,6 +231,6 @@ export function bindTerminalScroll(element: HTMLElement, button: HTMLButtonEleme
   };
   options.signal.addEventListener('abort', close, { once: true });
   // An unconfirmed host viewport may show scrollback even if Ghostty has a VT cursor.
-  return { reset, close, readPosition, atBottom: () => atBottom && !sending,
+  return { reset, close, readPosition, jumpToReply, atBottom: () => atBottom && !sending,
     rendered: () => { if (!atBottom || !button.hidden) readPosition(); } };
 }

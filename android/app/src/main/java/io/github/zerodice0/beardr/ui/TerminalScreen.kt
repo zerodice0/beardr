@@ -65,6 +65,10 @@ internal class TerminalScreen(private val activity: Activity, private val record
             surface.receive(generation, bytes, snapshot, consume)
 
         override fun status(code: String, guidance: String, retry: Boolean) {
+            if (code == "PI_REPLY_NOT_FOUND") {
+                input.keyNotice(guidance)
+                return
+            }
             if (retry || code in setOf("unauthenticated", "device_key_unavailable")) {
                 inputReady = false; canAttachImage = false
                 input.setImeReady(false)
@@ -157,6 +161,11 @@ internal class TerminalScreen(private val activity: Activity, private val record
     override fun takeOver() = connection.retry(takeOver = true)
     fun imageTarget() = connection.imageTarget()
     fun supportsVideo() = connection.supportsVideo()
+    override fun supportsPiReply() = connection.supportsPiReply()
+    override fun scrollPiReply() {
+        input.keyNotice(null)
+        connection.scrollPiReply()
+    }
     override fun scrollBottom() = connection.scrollBottom()
     override fun scrollTo(offset: Long) = connection.scrollTo(offset)
     fun foreground() { connection.setForeground(true) }

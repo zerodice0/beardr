@@ -72,7 +72,7 @@ export interface OutputChunk {
 }
 
 export type TerminalWheel = { steps: number; column: number; row: number; modifiers: number };
-export type TerminalScroll = TerminalWheel & { action: 'wheel' } | { action: 'bottom' | 'position' }
+export type TerminalScroll = TerminalWheel & { action: 'wheel' } | { action: 'bottom' | 'position' | 'pi-reply' }
   /** Moves the shared viewport. Writer only; the reply is the offset herdr settled on. */
   | { action: 'to'; offsetFromBottom: number };
 
@@ -112,7 +112,7 @@ export interface Stream {
    */
   write(data: string): Promise<void>;
   sendKeys(keys: readonly string[]): Promise<void>;
-  /** Shares the input FIFO. Only position/bottom requests return an offset. */
+  /** Shares the input FIFO. Only position/bottom/pi-reply requests return an offset. */
   scroll?(request: TerminalScroll): Promise<number | undefined>;
   /** Local web panes only. Saves an image and inserts its path, without submitting. */
   attachImage?(file: File, onProgress?: (loaded: number, total: number) => void): Promise<{ usedFallback: boolean }>;
@@ -151,6 +151,7 @@ export type PanePreview = { text: string };
 export type PaneCatalog = { panes: PaneInfo[]; hosts: HostStatus[] };
 
 export interface Transport {
+  supportsPiReply?: boolean;
   onHerdrNotFound?: () => Promise<void>;
   onAccessChanged?: () => void;
   onAccessDenied?: () => void;

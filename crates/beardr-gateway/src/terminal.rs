@@ -1024,6 +1024,7 @@ pub enum Scroll {
         #[serde(rename = "offsetFromBottom")]
         offset_from_bottom: u64,
     },
+    PiReply,
 }
 
 /// Farthest offset a client may ask for; herdr clamps to the real scrollback anyway.
@@ -1048,6 +1049,7 @@ enum PaneInput<'a> {
     ScrollPosition {
         target: Option<u64>,
     },
+    PiReply,
 }
 
 impl PaneInput<'_> {
@@ -1059,6 +1061,12 @@ impl PaneInput<'_> {
         state: &mut InputState,
         terminal: &str,
     ) -> Result<Option<Option<u64>>> {
+        if let Self::PiReply = self {
+            state.bottom_checked = None;
+            return crate::pi_reply::jump(herdr, &state.pane, terminal)
+                .await
+                .map(|result| result.map(Some));
+        }
         if let Self::ScrollPosition { target } = self {
             let Some(info) = herdr.input_pane(&state.pane, terminal).await? else {
                 return Ok(None);
@@ -1088,7 +1096,7 @@ impl PaneInput<'_> {
         match self {
             Self::Text(text, paste) => herdr.text(&state.pane, text, *paste).await?,
             Self::Keys(keys) => herdr.keys(&state.pane, keys).await?,
-            Self::ScrollPosition { .. } => unreachable!(),
+            Self::ScrollPosition { .. } | Self::PiReply => unreachable!(),
         }
         Ok(Some(None))
     }
@@ -1540,6 +1548,9 @@ impl Subscription {
                         .await?;
                     state.prefix = false;
                     Ok(None)
+                }
+                Input::Scroll(Scroll::PiReply) => {
+                    self.pane_input(&mut state, PaneInput::PiReply).await
                 }
                 Input::Scroll(scroll) => {
                     self.pane_input(

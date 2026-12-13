@@ -24,6 +24,8 @@ internal interface WorkbenchTerminal {
     fun font(size: Int)
     fun retry() {}
     fun takeOver() {}
+    fun supportsPiReply() = false
+    fun scrollPiReply() {}
     fun scrollBottom() {}
     fun scrollTo(offset: Long) {}
 }

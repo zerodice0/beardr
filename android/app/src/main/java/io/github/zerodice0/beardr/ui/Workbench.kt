@@ -648,7 +648,8 @@ private fun TerminalBar(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: 
                 Row(Modifier.fillMaxWidth().horizontalScroll(scroll).padding(horizontal = 2.dp),
                     horizontalArrangement = Arrangement.spacedBy(if (wide) 4.dp else 2.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    if (caps.isEmpty()) Copy("표시할 키가 없습니다.", Modifier.padding(horizontal = 8.dp), color = Ink.faint, size = 12)
+                    val piReply = KeyProfile.forPane(pane) == KeyProfile.PI && terminal.supportsPiReply()
+                    if (caps.isEmpty() && !piReply) Copy("표시할 키가 없습니다.", Modifier.padding(horizontal = 8.dp), color = Ink.faint, size = 12)
                     scrollCaps.forEach { cap ->
                         val latched = cap.value in held && cap.latch
                         val chord = if (cap.action) bindings.chord(cap.value, pane?.hostPlatform.orEmpty()) else cap.value
@@ -674,6 +675,12 @@ private fun TerminalBar(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: 
                                 }
                             }
                             KeyFace(cap.name, wide, keyEnabled, pressed, latched)
+                        }
+                    }
+                    if (piReply) {
+                        Tap(enabled = enabled, label = "마지막 답변 시작으로 이동", takeFocus = false,
+                            onClick = terminal::scrollPiReply) { pressed ->
+                            KeyFace("답변 시작", wide, enabled, pressed, false)
                         }
                     }
                 }

@@ -9,6 +9,7 @@ mod lan;
 mod machine_cli;
 mod machines;
 mod owner_auth;
+mod pi_reply;
 mod plugin;
 mod proxy;
 mod pty;

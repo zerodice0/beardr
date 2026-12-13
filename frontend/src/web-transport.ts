@@ -28,6 +28,7 @@ const errorText: Record<string, string> = {
   attach_busy: '다른 클라이언트가 이 pane에 연결되어 있습니다.',
   input_too_large: '입력이 너무 큽니다. 더 작은 단위로 나눠 보내세요.',
   identity_rate_limited: '게이트웨이에 요청이 몰렸습니다. 잠시 뒤 다시 시도하세요.',
+  pi_reply_not_found: '마지막 답변의 시작을 찾지 못했습니다.',
   input_failed: '호스트에서 입력을 처리하지 못했습니다.',
   pane_send_failed: 'herdr가 입력을 받지 못했습니다. 자동으로 다시 보내지 않았습니다.',
   pane_not_found: '연결한 pane을 찾지 못해 스트림을 닫았습니다. pane 목록을 새로고침하세요.',
@@ -244,6 +245,7 @@ export class WebSocketTransport implements Transport {
   onAccessChanged?: Transport['onAccessChanged'];
   onAccessDenied?: Transport['onAccessDenied'];
   private accessKey?: string;
+  supportsPiReply = false;
   herdrCommand?: Transport['herdrCommand'];
   readHerdrKeys?: Transport['readHerdrKeys'];
   readPanePreview?: Transport['readPanePreview'];
@@ -279,6 +281,7 @@ export class WebSocketTransport implements Transport {
       if (!Array.isArray(result?.panes) || !Array.isArray(result?.hosts)) throw new GatewayError('error');
       return result;
     } : undefined;
+    this.supportsPiReply = Array.isArray(capabilities) && capabilities.includes('pi-reply');
     this.supportsFocus = Array.isArray(capabilities) && capabilities.includes('attach-focus');
     this.supportsInputPipeline = Array.isArray(capabilities) && capabilities.includes('input-pipeline');
     this.supportsBinaryOutput = Array.isArray(capabilities) && capabilities.includes('pty-binary');

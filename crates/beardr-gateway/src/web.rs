@@ -843,6 +843,7 @@ const BINARY_PTY_DATA: u8 = 3;
 
 const CAPABILITIES: &[&str] = &[
     "attach-focus",
+    "pi-reply",
     "video-attach",
     "pane-close",
     "pane-close-programs",
@@ -1939,6 +1940,9 @@ async fn serve_socket(mut ws: WebSocket, app: Shared, access: Access) {
 }
 
 fn input_error_code(error: &anyhow::Error) -> &'static str {
+    if error.is::<crate::pi_reply::NotFound>() {
+        return "pi_reply_not_found";
+    }
     if error
         .downcast_ref::<crate::host::HerdrRejected>()
         .is_some_and(|reply| reply.code == "pane_send_failed")
