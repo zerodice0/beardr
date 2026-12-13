@@ -404,17 +404,16 @@ enum ConnectOutcome {
     InProgress,
     /// The listen queue is full (`EAGAIN` on Linux). No connection exists yet.
     QueueFull,
-    Failed,
 }
 
-fn classify_connect(result: &io::Result<()>) -> ConnectOutcome {
+fn classify_connect(result: io::Result<()>) -> io::Result<ConnectOutcome> {
     match result {
-        Ok(()) => ConnectOutcome::Connected,
+        Ok(()) => Ok(ConnectOutcome::Connected),
         Err(error) if error.raw_os_error() == Some(nix::errno::Errno::EINPROGRESS as i32) => {
-            ConnectOutcome::InProgress
+            Ok(ConnectOutcome::InProgress)
         }
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => ConnectOutcome::QueueFull,
-        Err(_) => ConnectOutcome::Failed,
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(ConnectOutcome::QueueFull),
+        Err(error) => Err(error),
     }
 }
 
@@ -442,17 +441,13 @@ pub async fn connect_herdr_socket(path: &Path) -> Result<UnixStream> {
             .set_nonblocking(true)
             .context("create herdr socket")?;
         let address = socket2::SockAddr::unix(path).context("connect to herdr")?;
-        let attempt = socket.connect(&address);
-        match classify_connect(&attempt) {
+        match classify_connect(socket.connect(&address)).context("connect to herdr")? {
             ConnectOutcome::Connected => break (socket, false),
             ConnectOutcome::InProgress => break (socket, true),
             ConnectOutcome::QueueFull => {
                 drop(socket);
                 tokio::time::sleep(pause).await;
                 pause = (pause * 2).min(Duration::from_millis(20));
-            }
-            ConnectOutcome::Failed => {
-                return Err(anyhow::Error::new(attempt.unwrap_err()).context("connect to herdr"))
             }
         }
     };
@@ -1419,23 +1414,21 @@ mod tests {
     fn connect_outcomes_distinguish_a_full_queue_from_a_pending_connect() {
         use nix::errno::Errno;
         let error = |errno: Errno| Err(io::Error::from_raw_os_error(errno as i32));
-        assert_eq!(classify_connect(&Ok(())), ConnectOutcome::Connected);
+        assert_eq!(classify_connect(Ok(())).unwrap(), ConnectOutcome::Connected);
         assert_eq!(
-            classify_connect(&error(Errno::EAGAIN)),
+            classify_connect(error(Errno::EAGAIN)).unwrap(),
             ConnectOutcome::QueueFull
         );
         assert_eq!(
-            classify_connect(&error(Errno::EINPROGRESS)),
+            classify_connect(error(Errno::EINPROGRESS)).unwrap(),
             ConnectOutcome::InProgress
         );
-        assert_eq!(
-            classify_connect(&error(Errno::ECONNREFUSED)),
-            ConnectOutcome::Failed
-        );
-        assert_eq!(
-            classify_connect(&error(Errno::ENOENT)),
-            ConnectOutcome::Failed
-        );
+        for errno in [Errno::ECONNREFUSED, Errno::ENOENT] {
+            assert_eq!(
+                classify_connect(error(errno)).unwrap_err().raw_os_error(),
+                Some(errno as i32)
+            );
+        }
     }
 
     fn herdr_at(socket: PathBuf) -> Herdr {

@@ -55,14 +55,13 @@ impl Fixture {
         if custom_state {
             cmd.env("BEARDR_STATE_DIR", self.path("sockets"));
         }
-        let mut child = cmd.stderr(Stdio::piped()).spawn().unwrap();
+        let child = cmd.stderr(Stdio::piped()).spawn().unwrap();
         let dir = if custom_state {
             self.path("sockets")
         } else {
             self.default_path()
         };
-        wait_until_bound(&mut child, &dir.join("ctl.sock")).await;
-        child
+        wait_until_bound(child, &dir.join("ctl.sock")).await
     }
 
     fn default_path(&self) -> PathBuf {
@@ -72,17 +71,12 @@ impl Fixture {
     }
 }
 
-/// Upper bounds for test waits. They only guard against hangs: every wait returns as soon as
-/// its condition holds, so a generous value does not slow passing runs. Debug startup of the
-/// gateway can take several seconds on a loaded host.
+// Only startup needs extra headroom for debug builds on a loaded host.
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
-const EXIT_TIMEOUT: Duration = Duration::from_secs(30);
-/// A second gateway on a stopped holder's state must fail instead of hanging on its lock.
-const DUPLICATE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Waits for the gateway's control socket. A gateway that exits early or never binds fails the
 /// test with its exit status and stderr instead of a bare timeout panic.
-async fn wait_until_bound(child: &mut Child, socket: &Path) {
+async fn wait_until_bound(mut child: Child, socket: &Path) -> Child {
     let outcome = tokio::time::timeout(READY_TIMEOUT, async {
         while !socket.exists() {
             if let Some(status) = child.try_wait().unwrap() {
@@ -94,7 +88,7 @@ async fn wait_until_bound(child: &mut Child, socket: &Path) {
     })
     .await;
     let problem = match outcome {
-        Ok(Ok(())) => return,
+        Ok(Ok(())) => return child,
         Ok(Err(problem)) => problem,
         Err(_) => format!(
             "gateway did not bind {} within {READY_TIMEOUT:?}",
@@ -102,19 +96,17 @@ async fn wait_until_bound(child: &mut Child, socket: &Path) {
         ),
     };
     let _ = child.start_kill();
-    let mut stderr = String::new();
-    if let Some(mut pipe) = child.stderr.take() {
-        let _ = tokio::time::timeout(
-            Duration::from_secs(5),
-            tokio::io::AsyncReadExt::read_to_string(&mut pipe, &mut stderr),
-        )
-        .await;
-    }
+    let output = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output()).await;
+    let stderr = match output {
+        Ok(Ok(output)) => String::from_utf8_lossy(&output.stderr).into_owned(),
+        Ok(Err(err)) => format!("could not collect gateway output: {err}"),
+        Err(_) => "timed out collecting gateway output".to_owned(),
+    };
     panic!("{problem}\ngateway stderr:\n{stderr}");
 }
 
 async fn finish(child: Child) -> std::process::Output {
-    tokio::time::timeout(EXIT_TIMEOUT, child.wait_with_output())
+    tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
         .await
         .expect("gateway did not exit in time")
         .unwrap()
@@ -494,7 +486,7 @@ async fn gateway_exits_if_socket_names_are_removed_or_replaced() {
     );
     fs::remove_dir_all(&state).unwrap();
     let duplicate = tokio::time::timeout(
-        DUPLICATE_TIMEOUT,
+        Duration::from_secs(3),
         fixture
             .command("run")
             .env("BEARDR_STATE_DIR", &state)
