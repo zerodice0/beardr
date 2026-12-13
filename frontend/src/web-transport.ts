@@ -233,6 +233,7 @@ export class WebSocketTransport implements Transport {
   private accessKey?: string;
   herdrCommand?: Transport['herdrCommand'];
   readHerdrKeys?: Transport['readHerdrKeys'];
+  readPanePreview?: Transport['readPanePreview'];
   closeTarget?: (target: CloseTarget) => Promise<void>;
   closePrograms?: (target: CloseTarget) => Promise<Record<string, string>>;
 
@@ -280,6 +281,12 @@ export class WebSocketTransport implements Transport {
     } : undefined;
     this.readHerdrKeys = Array.isArray(capabilities) && capabilities.includes('herdr-keys') ? async hostId =>
       (await this.request(`herdr/keys?${new URLSearchParams({ hostId })}`, { signal: AbortSignal.timeout(10000) })).json() : undefined;
+    this.readPanePreview = Array.isArray(capabilities) && capabilities.includes('pane-preview') ? async target => {
+      const query = new URLSearchParams({ hostId: target.hostId, paneId: target.paneId, terminalId: target.terminalId });
+      const result = await (await this.request(`pane/preview?${query}`, { signal: AbortSignal.timeout(8000) })).json();
+      if (typeof result?.text !== 'string') throw new GatewayError('error');
+      return { text: result.text };
+    } : undefined;
     this.closeTarget = Array.isArray(capabilities) && capabilities.includes('pane-close') ? async target => {
       await this.write('close', target);
     } : undefined;

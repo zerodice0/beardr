@@ -43,6 +43,7 @@ import io.github.zerodice0.beardr.connection.Gateway
 import io.github.zerodice0.beardr.connection.GatewayFailure
 import io.github.zerodice0.beardr.connection.HostIdentity
 import io.github.zerodice0.beardr.connection.HostRemoval
+import io.github.zerodice0.beardr.connection.PANE_PREVIEW_CAPABILITY
 import io.github.zerodice0.beardr.connection.Pane
 import io.github.zerodice0.beardr.connection.PaneCatalog
 import io.github.zerodice0.beardr.connection.PaneRefresh
@@ -1044,6 +1045,10 @@ class MainActivity : ComponentActivity() {
         // An attach starts before its capability refresh finishes. Observe the result independently.
         val capabilities = key(client) { client?.capabilities?.collectAsState()?.value }
         val herdrAvailable = capabilities?.herdrCommands == true
+        // Previews are read only in the foreground, and only when this gateway offers them.
+        val previewReader = remember(client, capabilities?.flags?.contains(PANE_PREVIEW_CAPABILITY) == true, resumed) {
+            client?.takeIf { resumed && it.supportsPanePreview }?.let { gateway -> PanePreviewReader { gateway.readPanePreview(it) } }
+        }
         val canReadHerdr = capabilities?.herdrKeys == true
         var herdrRefresh by remember(bindingScope) { mutableIntStateOf(0) }
         val herdr = remember(client, bindingScope, capabilities?.keyGeneration, herdrRefresh) { HerdrKeyCache() }
@@ -1132,7 +1137,7 @@ class MainActivity : ComponentActivity() {
                             },
                             backLabel = if (selection?.fromSettings == true) "설정" else "호스트 목록")
                     }
-                    Route.TERMINAL -> Workbench(terminal, keys, selected, recent.visible(selected, catalog.visiblePanes),
+                    Route.TERMINAL -> CompositionLocalProvider(LocalPanePreview provides previewReader) { Workbench(terminal, keys, selected, recent.visible(selected, catalog.visiblePanes),
                         catalog.visiblePanes, drawer && !settings && !covering, agentPicker && !settings && !covering,
                         toggleDrawer = {
                             terminal.closeEditor()
@@ -1152,7 +1157,7 @@ class MainActivity : ComponentActivity() {
                         closePane = if (gateway?.supportsPaneClose == true) ::closePane else null,
                         closePreview = gateway?.takeIf { it.supportsClosePreview }?.let { it::previewClose },
                         hostPicker = HostPicker.forHosts(savedHosts, currentHost) { selectHost(it, fromSettings = false) },
-                        manageHosts = { drawer = false; showSettings() }, imeViewport = imeViewport.takeIf { trackIme })
+                        manageHosts = { drawer = false; showSettings() }, imeViewport = imeViewport.takeIf { trackIme }) }
                 }
                 if (settings) Box(Modifier.fillMaxSize().background(Ink.bezel)) {
                     // Shield otherwise empty areas without consuming the page's own gestures.

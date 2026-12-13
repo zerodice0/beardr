@@ -48,6 +48,8 @@ mod app_dispatch;
 mod close;
 mod command;
 mod graphics_ws;
+mod preview;
+pub(crate) use preview::slots as preview_slots;
 mod static_encoding;
 use app_dispatch::GatewayAccess;
 
@@ -73,6 +75,8 @@ pub struct App {
     pub home: PathBuf,
     pub pi_dir: PathBuf,
     pub herdr_config: crate::herdr_keys::Location,
+    /// Pane previews being read, so polling clients cannot pile up herdr calls.
+    pub preview_slots: tokio::sync::Semaphore,
     pub dist: PathBuf,
     pub state_dir: PathBuf,
     pub image_uploads: image::Uploads,
@@ -656,6 +660,7 @@ pub fn router(app: Shared) -> Router {
         )
         .route("/api/keybindings", get(bindings))
         .route("/api/pane/image", post(pane_image))
+        .route("/api/pane/preview", get(preview::handle))
         .route("/api/push/vapid-public-key", get(push_key))
         .route(
             "/api/push/subscribe",
@@ -842,6 +847,7 @@ const CAPABILITIES: &[&str] = &[
     "herdr-commands",
     "herdr-keys",
     "pane-catalog",
+    "pane-preview",
     crate::graphics::ZLIB_CAPABILITY,
     graphics_ws::WINDOW_CAPABILITY,
     INPUT_PIPELINE,

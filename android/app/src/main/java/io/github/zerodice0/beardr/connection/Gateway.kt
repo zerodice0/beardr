@@ -54,6 +54,7 @@ import kotlin.coroutines.resumeWithException
 
 internal const val GATEWAY_CALL_TIMEOUT_MS = 10_000L
 internal const val PANE_CLOSE_CAPABILITY = "pane-close"
+internal const val PANE_PREVIEW_CAPABILITY = "pane-preview"
 private const val PANE_CLOSE_PROGRAMS_CAPABILITY = "pane-close-programs"
 private const val COMMAND_OUTCOME_UNKNOWN = "명령 결과를 확인하지 못했습니다. 목록을 먼저 확인하세요."
 private const val CLOSE_OUTCOME_UNKNOWN = "닫기가 완료됐는지 확인하지 못했습니다. 목록에서 상태를 확인하세요."
@@ -123,6 +124,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
     internal val supportsHerdrCommands get() = capabilities.value.herdrCommands
     internal val supportsHerdrKeys get() = capabilities.value.herdrKeys
     internal val supportsPaneCatalog get() = supports("pane-catalog")
+    internal val supportsPanePreview get() = supports(PANE_PREVIEW_CAPABILITY)
     internal val supportsPaneClose get() = supports(PANE_CLOSE_CAPABILITY)
     internal val supportsClosePreview get() = supportsPaneClose && supports(PANE_CLOSE_PROGRAMS_CAPABILITY)
     private val http = client()
@@ -390,6 +392,29 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
         send(http, Request.Builder().url(url).authenticated()).use { response ->
             expectHerdrResponse(response)
             HerdrKeys.parse(JSONObject(body(response, 256 * 1024)))
+        }
+    }
+
+    /**
+     * The visible screen of [pane] as text, read without attaching, taking input or resizing.
+     * Null when this gateway has no preview or the pane can no longer be read.
+     */
+    internal suspend fun readPanePreview(pane: Pane): String? = withContext(Dispatchers.IO) {
+        if (!supportsPanePreview) return@withContext null
+        val url = base.resolve(AppSignature.PANE_PREVIEW)!!.newBuilder().addQueryParameter("hostId", pane.host)
+            .addQueryParameter("paneId", pane.id).addQueryParameter("terminalId", pane.terminal).build()
+        send(http, Request.Builder().url(url).authenticated()).use { response ->
+            if (response.code == 404 || response.code == 409) return@use null
+            try {
+                expectResponse(response, Stage.HERDR)
+            } catch (failure: GatewayFailure) {
+                if (response.code == 400 && failure.code == "invalid_app_request") {
+                    // A rolled-back gateway rejects the unknown signed route. Re-read the capabilities, never replay.
+                    try { refreshCapabilities() } catch (_: IOException) { throw failure }
+                }
+                throw failure
+            }
+            JSONObject(body(response, 16 * 1024)).optString("text", "")
         }
     }
 

@@ -49,6 +49,11 @@ impl Route {
             ) => (Self::Read, &[], &[]),
             ("GET", "/api/keybindings") => (Self::Read, &["hostId", "path"], &["hostId"]),
             ("GET", "/api/herdr/keys") => (Self::Read, &["hostId"], &["hostId"]),
+            ("GET", "/api/pane/preview") => (
+                Self::Read,
+                &["hostId", "paneId", "terminalId"],
+                &["hostId", "paneId", "terminalId"],
+            ),
             ("POST", "/api/close" | "/api/close/preview" | "/api/herdr/command") => {
                 (Self::Action, &[], &[])
             }

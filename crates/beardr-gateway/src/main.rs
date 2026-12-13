@@ -606,6 +606,7 @@ async fn run(config: Config) -> Result<()> {
         home: config.home,
         pi_dir: config.pi_dir,
         herdr_config: config.herdr_config,
+        preview_slots: web::preview_slots(),
         dist: config.dist,
         app_push: push::relay::PushRelay::load(&config.state),
         state_dir: config.state,

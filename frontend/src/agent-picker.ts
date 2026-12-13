@@ -1,5 +1,6 @@
 import { agentPickerKey, agentPickerRows, filterAgents, pickerStates, type AgentPickerFilters,
   type AgentPickerRow, type PickerState } from './agent-picker-model.ts';
+import { createPreviewScope, type PreviewPoller } from './pane-preview.ts';
 import type { HostStatus, PaneInfo } from './transport.ts';
 import './agent-picker.css';
 
@@ -11,6 +12,8 @@ export function createAgentPicker(trigger: HTMLButtonElement, options: {
   choose(pane: PaneInfo): void;
   beforeOpen(): void;
   refresh(): void;
+  /** Live screen of each listed agent. Rows outside the viewport or the open dialog are not read. */
+  previews?: PreviewPoller;
 }) {
   const dialog = document.createElement('dialog');
   dialog.id = 'agent-picker';
@@ -55,6 +58,7 @@ export function createAgentPicker(trigger: HTMLButtonElement, options: {
   let active = '';
   let version = '';
   let buttons = new Map<string, HTMLButtonElement>();
+  const previews = options.previews && createPreviewScope(options.previews, 'agent-picker-preview');
 
   function render() {
     if (!dialog.open) return;
@@ -78,6 +82,7 @@ export function createAgentPicker(trigger: HTMLButtonElement, options: {
     version = rendered;
     const focused = [...buttons].find(([, button]) => button === document.activeElement)?.[0];
     buttons = new Map();
+    previews?.clear();
     list.replaceChildren(...visible.map(row => {
       const item = document.createElement('li');
       const key = agentPickerKey(row.pane);
@@ -94,6 +99,10 @@ export function createAgentPicker(trigger: HTMLButtonElement, options: {
       place.append(span('', row.machine), document.createTextNode(' / '), span('', row.workspace));
       if (!row.available) place.append(document.createTextNode(' (연결할 수 없음)'));
       button.append(line, place, span('agent-picker-summary', row.summary || '작업 요약 없음'));
+      // The pane being viewed already has its terminal on screen.
+      if (row.available && active !== key) {
+        previews?.add(button, { hostId: row.pane.host.id, paneId: row.pane.paneId, terminalId: row.pane.terminalId }, 3);
+      }
       button.onclick = () => {
         // Resolve against the latest projection, not the row shown before a refresh.
         const current = rows.find(row => row.available && agentPickerKey(row.pane) === key);

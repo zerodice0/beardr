@@ -127,6 +127,10 @@ export type HerdrKeys = {
   unsupported: (Chord & { prefix: boolean })[];
 };
 
+/** A pane's current screen, read without attaching. */
+export type PreviewTarget = { hostId: string; paneId: string; terminalId: string };
+export type PanePreview = { text: string };
+
 export type PaneCatalog = { panes: PaneInfo[]; hosts: HostStatus[] };
 
 export interface Transport {
@@ -135,6 +139,8 @@ export interface Transport {
   onAccessDenied?: () => void;
   herdrCommand?(request: HerdrTarget & HerdrCommand): Promise<HerdrResult>;
   readHerdrKeys?(hostId: string): Promise<HerdrKeys>;
+  /** Defined only when the gateway advertises pane-preview. Never attaches, takes input or resizes. */
+  readPanePreview?(target: PreviewTarget): Promise<PanePreview>;
   readonly supportsGraphicsZlib?: boolean;
   readonly supportsGraphicsWindow?: boolean;
   /** Defined only when the gateway advertises pane-close. No attachment is needed. */

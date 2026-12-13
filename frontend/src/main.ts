@@ -17,6 +17,7 @@ import { bindPaneCloseGesture, createPaneClose, replacementPane } from './pane-c
 import { agentStatus, displayText, headingStateNames, paneHeading, statusNames, tabName, terminalRowName, workspaceName } from './pane-display.ts';
 import { createAttentionReturn } from './attention-return.ts';
 import { bindPaneHeadingGesture } from './pane-heading-gesture.ts';
+import { createPreviewPoller, createPreviewScope } from './pane-preview.ts';
 import { createPaneShortcuts, paneKey } from './pane-shortcuts.ts';
 import './pane-shortcuts.css';
 import { bindTerminalKeyboard, keyboardTargetHit } from './terminal-keyboard.ts';
@@ -388,6 +389,10 @@ export async function start(transport: Transport, options: {
   });
   terminalBottom.addEventListener('click', () => dpad.close());
   const paneButtons = new Map<string, HTMLButtonElement>();
+  // Reads a pane's screen only for rows that are on screen; never attaches or takes input.
+  const previews = createPreviewPoller({ read: () => transport.readPanePreview?.bind(transport) });
+  const treePreviews = createPreviewScope(previews, 'pane-preview');
+  document.addEventListener('visibilitychange', previews.wake);
   const keepCompositionFocused = (event: PointerEvent) => {
     // Do not let a pointer move focus before navigation can discard the preedit.
     if (event.isPrimary && event.button === 0 && session?.terminal.isComposing) event.preventDefault();
@@ -1192,6 +1197,10 @@ export async function start(transport: Transport, options: {
     }
     if (descriptionIds.length) button.setAttribute('aria-describedby', descriptionIds.join(' '));
     button.addEventListener('click', () => choosePane(pane));
+    // The attached pane is already on screen; an unavailable host cannot be read.
+    if (transport.readPanePreview && !button.disabled && selected !== key) {
+      treePreviews.add(button, { hostId: pane.host.id, paneId: pane.paneId, terminalId: pane.terminalId }, 2);
+    }
     paneButtons.set(key, button);
     li.append(button);
     return li;
@@ -1204,7 +1213,7 @@ export async function start(transport: Transport, options: {
   let paneIds = 0;
   function renderPanes() {
     // Ignore refresh timestamps so an unchanged tree retains focus and scroll.
-    const version = JSON.stringify([Boolean(transport.closeTarget), Boolean(transport.herdrCommand), panes, hosts?.map(({ id, label, status, stale }) => [id, label, status, stale])]);
+    const version = JSON.stringify([Boolean(transport.closeTarget), Boolean(transport.herdrCommand), Boolean(transport.readPanePreview), panes, hosts?.map(({ id, label, status, stale }) => [id, label, status, stale])]);
     if (version === treeVersion) return;
     treeVersion = version;
     const focused = [...paneButtons].find(([, button]) => button === document.activeElement)?.[0];
@@ -1218,6 +1227,7 @@ export async function start(transport: Transport, options: {
     paneHostNotice.hidden = !transport.listHosts || hosts !== undefined;
     paneHostNotice.textContent = paneHostNotice.hidden ? '' : '머신 목록을 확인하지 못해 원격 pane을 표시하지 않습니다.';
     paneButtons.clear();
+    treePreviews.clear();
     for (const machine of entries) {
       const section = document.createElement('li');
       section.className = 'host';
@@ -1493,6 +1503,7 @@ export async function start(transport: Transport, options: {
     choose: choosePane,
     beforeOpen: () => { invalidateCommand(); discardComposition(); },
     refresh: () => { void refreshPanes(); },
+    previews,
   });
   const attentionNext = byId<HTMLButtonElement>('attention-next');
   const attentionBack = byId<HTMLButtonElement>('attention-back');

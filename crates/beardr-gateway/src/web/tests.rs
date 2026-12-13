@@ -110,6 +110,7 @@ pub(crate) fn app_with_herdr_config(
         home: dir.into(),
         pi_dir: dir.into(),
         herdr_config,
+        preview_slots: super::preview_slots(),
         dist: dir.into(),
         state_dir: dir.into(),
         image_uploads: Default::default(),
@@ -2831,6 +2832,169 @@ async fn herdr_keys_reports_the_hosts_bindings_and_never_guesses() {
         crate::herdr_keys::load(&missing.herdr_config)["source"],
         "defaults"
     );
+    local.abort();
+}
+
+#[tokio::test]
+async fn pane_preview_reads_the_verified_screen_without_attaching() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("herdr.sock");
+    let app = app(dir.path(), socket.clone());
+    let local = fake_local(&app.local.0).await;
+    let router = tailscale_test_router(app.clone());
+    let listener = UnixListener::bind(&socket).unwrap();
+    let get = |ip: String, path: String| {
+        router
+            .clone()
+            .oneshot(req("GET", &path, &ip).body(Body::empty()).unwrap())
+    };
+    let read = |response: Response| async move {
+        let status = response.status().as_u16();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 16 * 1024).await.unwrap())
+                .unwrap();
+        (status, body)
+    };
+    let target = "hostId=local&paneId=w1:p1&terminalId=t1";
+    // Only `pane.get` and `pane.read` may reach herdr: no attach, input, focus or resize.
+    let rpc = tokio::spawn(async move {
+        let reply = |value: Value| json!({"result": value});
+        let found = json!({"pane":{"pane_id":"w1:p1","terminal_id":"t1"}});
+        let read_params =
+            json!({"pane_id":"w1:p1","source":"visible","format":"text","strip_ansi":true});
+        for (terminal, revision) in [("t1", 7), ("t1", 8), ("other", 0), ("t1", 0)] {
+            let mut pane = found.clone();
+            pane["pane"]["terminal_id"] = json!(terminal);
+            rpc_reply(
+                rpc_expect(&listener, "pane.get", json!({"pane_id":"w1:p1"})).await,
+                reply(pane),
+            )
+            .await;
+            if terminal == "other" {
+                continue;
+            }
+            let body = if revision == 7 {
+                reply(
+                    json!({"type":"pane_read","read":{"revision":7,"text":"\n$ cargo test\n  Compiling \u{7}app\nfinished\n\n\n"}}),
+                )
+            } else if revision == 8 {
+                reply(json!({"type":"pane_read","read":{"revision":0,"text":"next\n"}}))
+            } else {
+                json!({"error":{"code":"pane_not_found"}})
+            };
+            rpc_reply(
+                rpc_expect(&listener, "pane.read", read_params.clone()).await,
+                body,
+            )
+            .await;
+        }
+    });
+    let (status, body) = read(
+        get(
+            another_owner_address(),
+            format!("/api/pane/preview?{target}"),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        body,
+        json!({"text":"$ cargo test\n  Compiling app\nfinished"})
+    );
+    // Every read asks herdr again: its revision number does not follow the screen.
+    let (status, body) = read(
+        get(
+            another_owner_address(),
+            format!("/api/pane/preview?{target}"),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!((status, body), (200, json!({"text":"next"})));
+    // A reused pane ID names another terminal: nothing is read.
+    let (status, body) = read(
+        get(
+            another_owner_address(),
+            format!("/api/pane/preview?{target}"),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        (status, body),
+        (409, json!({"error":{"code":"preview_target_changed"}}))
+    );
+    let (status, body) = read(
+        get(
+            another_owner_address(),
+            format!("/api/pane/preview?{target}"),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        (status, body),
+        (404, json!({"error":{"code":"preview_target_not_found"}}))
+    );
+    rpc.await.unwrap();
+    // Refused before herdr is contacted: no listener answers any more.
+    for (path, expected) in [
+        ("/api/pane/preview", 400),
+        ("/api/pane/preview?hostId=local&paneId=w1:p1", 400),
+        ("/api/pane/preview?hostId=local&paneId=w1:p1&terminalId=t1&lines=999", 400),
+        ("/api/pane/preview?hostId=local&paneId=w1:p1&terminalId=t1&since=7", 400),
+        ("/api/pane/preview?hostId=local&hostId=local&paneId=w1:p1&terminalId=t1", 400),
+        ("/api/pane/preview?hostId=local&paneId=w1%20p1&terminalId=t1", 400),
+        ("/api/pane/preview?hostId=ssh:ffffffffffffffffffffffffffffffff&paneId=w1:p1&terminalId=t1", 404),
+    ] {
+        assert_eq!(
+            get(another_owner_address(), path.into()).await.unwrap().status(),
+            expected,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        get(GUEST.into(), format!("/api/pane/preview?{target}"))
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    // Every slot taken: the request is refused without a herdr call.
+    let permits = app
+        .preview_slots
+        .acquire_many(super::preview::CONCURRENT_READS as u32)
+        .await
+        .unwrap();
+    let (status, body) = read(
+        get(
+            another_owner_address(),
+            format!("/api/pane/preview?{target}"),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        (status, body),
+        (429, json!({"error":{"code":"preview_busy"}}))
+    );
+    drop(permits);
+    let (_, session) = read(
+        get(another_owner_address(), "/api/session".into())
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(session["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("pane-preview")));
     local.abort();
 }
 
@@ -6745,6 +6909,67 @@ mod signed_app {
             .unwrap()
             .status()
             .is_client_error());
+    }
+
+    #[tokio::test]
+    async fn signed_preview_is_a_read_with_three_required_query_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("herdr.sock");
+        let app = app(dir.path(), socket.clone());
+        let router = proxy_test_router(app.clone());
+        let (client, _) = pair_proxy(&app, &router, 80).await;
+        let listener = UnixListener::bind(&socket).unwrap();
+        let rpc = tokio::spawn(async move {
+            let get = rpc_expect(&listener, "pane.get", json!({"pane_id":"w1:p1"})).await;
+            rpc_reply(get, json!({"result":{"pane":{"terminal_id":"t1"}}})).await;
+            let read = rpc_expect(
+                &listener,
+                "pane.read",
+                json!({"pane_id":"w1:p1","source":"visible","format":"text","strip_ansi":true}),
+            )
+            .await;
+            rpc_reply(
+                read,
+                json!({"result":{"type":"pane_read","read":{"revision":3,"text":"ready\n"}}}),
+            )
+            .await;
+        });
+        let send = |target: &str, index: u8| {
+            let router = router.clone();
+            let client = &client;
+            let target = target.to_owned();
+            async move {
+                let nonce = nonce(&router, client, index).await;
+                router
+                    .oneshot(client.request("GET", &target, b"", &nonce, "http"))
+                    .await
+                    .unwrap()
+            }
+        };
+        let answer = json(
+            send(
+                "/api/pane/preview?hostId=local&paneId=w1:p1&terminalId=t1",
+                81,
+            )
+            .await,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(answer, json!({"text":"ready"}));
+        rpc.await.unwrap();
+        for (target, index) in [
+            ("/api/pane/preview", 82),
+            ("/api/pane/preview?hostId=local&paneId=w1:p1", 83),
+            (
+                "/api/pane/preview?hostId=local&paneId=w1:p1&terminalId=t1&x=1",
+                84,
+            ),
+        ] {
+            assert!(
+                send(target, index).await.status().is_client_error(),
+                "{target}"
+            );
+        }
     }
 
     #[tokio::test]

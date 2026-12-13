@@ -15,6 +15,7 @@ internal object AppSignature {
     const val HERDR_COMMAND = "/api/herdr/command"
     const val CATALOG = "/api/catalog"
     const val HERDR_KEYS = "/api/herdr/keys"
+    const val PANE_PREVIEW = "/api/pane/preview"
     const val CLOSE = "/api/close"
     const val CLOSE_PREVIEW = "/api/close/preview"
     const val IMAGE_TOKEN = "x-beardr-image-token"
@@ -49,6 +50,7 @@ internal object AppSignature {
         val required = when {
             path == "/api/keybindings" || path == HERDR_KEYS -> setOf("hostId")
             path == IMAGE -> setOf("hostId", "terminalId")
+            path == PANE_PREVIEW -> setOf("hostId", "paneId", "terminalId")
             else -> emptySet()
         }
         val allowed = when (path) {
@@ -72,7 +74,7 @@ internal object AppSignature {
             "POST" to HERDR_COMMAND, "POST" to CLOSE, "POST" to CLOSE_PREVIEW -> "http" to JSON
             "GET" to "/api/ws", "GET" to "/api/graphics" -> "ws" to null
             "GET" to "/api/session", "GET" to "/api/build", "GET" to "/api/panes", "GET" to "/api/hosts",
-            "GET" to CATALOG, "GET" to HERDR_KEYS, "GET" to "/api/keybindings", "DELETE" to DEVICE -> "http" to null
+            "GET" to CATALOG, "GET" to HERDR_KEYS, "GET" to PANE_PREVIEW, "GET" to "/api/keybindings", "DELETE" to DEVICE -> "http" to null
             else -> throw IllegalArgumentException("Unsupported signature target")
         }
         return Route(path, query, "beardr-app-$tag-v1", type)

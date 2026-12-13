@@ -935,6 +935,7 @@ private fun TreePaneRow(p: Pane, current: Pane?, choose: (Pane) -> Unit, openClo
             Column(Modifier.weight(1f).padding(vertical = 5.dp)) {
                 Copy(label, size = if (merged) 14 else 13, lines = 1)
                 if (secondary.isNotBlank()) Copy(secondary, size = 12, color = Ink.dim, lines = 1)
+                if (!active) PanePreview(p, 2)
             }
             // The leading icon already identifies a plain terminal, including for TalkBack.
             if (p.state != "terminal" || kind != AgentKind.SHELL) {
@@ -1004,6 +1005,8 @@ private fun AgentPicker(panes: List<Pane>, current: Pane?, choose: (Pane) -> Uni
                         }
                         Copy("${display(p.machine)} / ${p.place}", size = 12, color = Ink.dim)
                         Copy(p.activity.ifEmpty { "작업 요약 없음" }, color = if (p.selectable) Ink.glyph else Ink.dim)
+                        // The pane being viewed already fills the screen.
+                        if (!active) PanePreview(p, 3)
                     }
                 }
             }

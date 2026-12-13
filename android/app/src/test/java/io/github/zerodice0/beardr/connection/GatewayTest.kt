@@ -1737,6 +1737,36 @@ class GatewayTest {
         }
     }
 
+    @Test fun panePreviewIsASignedReadOfOnePaneAndNeverGuessesWithoutTheCapability() = Fixture.run {
+        val pane = Pane("local", "t1", "shell", "w1:p1")
+        val before = server.requestCount
+        assertNull(gateway.readPanePreview(pane))
+        assertEquals(before, server.requestCount)
+        nextSession("""["pane-preview"]""")
+        gateway.refreshCapabilities()
+        assertNotNull(takeProtected())
+        assertTrue(gateway.supportsPanePreview)
+        next("""{"text":"$ ls\nREADME"}""")
+        assertEquals("$ ls\nREADME", gateway.readPanePreview(pane))
+        val read = requireNotNull(takeProtected())
+        assertEquals("GET", read.method)
+        assertEquals("/api/pane/preview", read.requestUrl!!.encodedPath)
+        assertEquals(setOf("hostId", "paneId", "terminalId"), read.requestUrl!!.queryParameterNames)
+        assertEquals("w1:p1", read.requestUrl!!.queryParameter("paneId"))
+        assertNotNull(read.getHeader("Signature"))
+        // A pane that moved or closed is not an error to show: there is simply nothing to preview.
+        for (status in listOf(404, 409)) {
+            server.enqueue(MockResponse().setResponseCode(status).setBody("""{"error":{"code":"preview_target_changed"}}"""))
+            assertNull(gateway.readPanePreview(pane))
+            assertNotNull(takeProtected())
+        }
+        for (target in listOf("/api/pane/preview", "/api/pane/preview?hostId=a&paneId=b",
+            "/api/pane/preview?hostId=a&paneId=b&terminalId=c&since=1", "/api/pane/preview?hostId=a&hostId=a&paneId=b&terminalId=c")) {
+            assertTrue(target, runCatching { AppSignature.route("GET", target) }.isFailure)
+        }
+        assertNotNull(AppSignature.route("GET", "/api/pane/preview?hostId=a&paneId=b&terminalId=c"))
+    }
+
     private fun withPaneChallenge(block: suspend Fixture.(Gateway, Pane) -> Unit) = Fixture.run {
         val fetched = CountDownLatch(1)
         val observed = object : GatewayAuth by auth {
