@@ -26,6 +26,7 @@ internal class TerminalScreen(private val activity: Activity, private val record
     private lateinit var surface: TerminalSurface
     override lateinit var input: TerminalInputView
         private set
+    private var active = true
     private var open = false
     private var paused = true
     var displayed = false
@@ -80,7 +81,7 @@ internal class TerminalScreen(private val activity: Activity, private val record
         override fun inputReady(canAttachImage: Boolean) {
             this@TerminalScreen.inputReady = true
             this@TerminalScreen.canAttachImage = canAttachImage
-            input.setImeReady(true)
+            input.setImeReady(active)
         }
 
         override fun scrollOffset(offset: Long) {
@@ -107,7 +108,7 @@ internal class TerminalScreen(private val activity: Activity, private val record
             surface.generation = generation
             surface.graphicsScroll = 0
             input.setImeReady(false)
-            input.closeEditor()
+            input.closeEditor(hideKeyboard = active)
         }
     })
 
@@ -130,10 +131,13 @@ internal class TerminalScreen(private val activity: Activity, private val record
                     status = TerminalStatus(event.lowercase(), "네이티브 렌더러가 화면을 그리지 못했습니다.", true)
                 }
             }, connection::rendererContextLost)
-            input = TerminalInputView(activity, surface, connection::text, connection::keys, connection::scroll,
-                { pinchFont = it }, setFont, connection::interact, onLink,
+            input = TerminalInputView(activity, surface,
+                { if (active && inputReady) connection.text(it) },
+                { if (active && inputReady) connection.keys(it) },
+                { steps, column, row -> if (active && inputReady) connection.scroll(steps, column, row) },
+                { pinchFont = it }, setFont, { if (active) connection.interact() }, { if (active) onLink(it) },
                 mouseTarget = { cellWidth, cellHeight ->
-                    TerminalMouseTarget(grid.first, grid.second, cellWidth, cellHeight, inputReady,
+                    TerminalMouseTarget(grid.first, grid.second, cellWidth, cellHeight, active && inputReady,
                         connection.mouseScrollRevisionAtBottom)
                 }, mouseMode = { mouseMode.enabled }) {
                 copyTerminalText(activity, it)
@@ -152,7 +156,17 @@ internal class TerminalScreen(private val activity: Activity, private val record
     }
 
     override fun font(size: Int) { if (::surface.isInitialized) surface.setTerminalFontSize(size) }
-    fun graphicsEnabled(enabled: Boolean) = connection.graphicsEnabled(enabled)
+    fun graphicsEnabled(enabled: Boolean) = connection.graphicsEnabled(active && enabled)
+
+    fun setActive(value: Boolean, images: Boolean) {
+        active = value
+        if (open) {
+            input.setImeReady(active && inputReady)
+            if (!active) input.closeEditor()
+        }
+        graphicsEnabled(images)
+    }
+
     fun closeEditor() { if (open) input.closeEditor() }
     fun focusPane() = connection.focusPane()
     suspend fun awaitPaneSignature() = connection.awaitPaneSignature()

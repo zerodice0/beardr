@@ -1434,6 +1434,58 @@ class GatewayTest {
         }
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun splitKeepsBothAttachmentsUntilTheInactiveTerminalIsDestroyed() = Fixture.run {
+        checkCapabilities(true)
+        val dispatcher = StandardTestDispatcher()
+        val frames = LinkedBlockingQueue<Pair<String, JSONObject>>()
+        val left = Pane("local", "left", "left", "p1")
+        val right = Pane("local", "right", "right", "p2")
+        Dispatchers.setMain(dispatcher)
+        val first = testTerminalConnection(mutableListOf())
+        val second = testTerminalConnection(mutableListOf())
+        suspend fun expect(pane: Pane, type: String): JSONObject = withTimeout(2_000) {
+            while (frames.isEmpty()) {
+                dispatcher.scheduler.runCurrent()
+                if (frames.isEmpty()) delay(10)
+            }
+            val (socket, frame) = frames.remove()
+            assertEquals(pane.terminal, socket)
+            assertEquals(type, frame.getString("type"))
+            frame
+        }
+        try {
+            for ((pane, connection) in listOf(left to first, right to second)) {
+                server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                    override fun onMessage(webSocket: WebSocket, text: String) {
+                        frames.add(pane.terminal to JSONObject(text))
+                    }
+                    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
+                }))
+                connection.select(gateway, pane, {}, null, focus = pane == left)
+                connection.resize(40, 24)
+                connection.setRendererReady(true)
+                connection.setForeground(true)
+                val attach = expect(pane, "attach")
+                assertEquals(pane.terminal, attach.getString("terminalId"))
+                if (pane == right) assertFalse(attach.getBoolean("focus")) else assertFalse(attach.has("focus"))
+            }
+            second.focusPane()
+            expect(right, "focus-pane")
+            first.destroy()
+            expect(left, "detach")
+            second.focusPane()
+            expect(right, "focus-pane")
+            second.setForeground(false)
+            expect(right, "detach")
+        } finally {
+            first.destroy()
+            second.destroy()
+            dispatcher.scheduler.runCurrent()
+            Dispatchers.resetMain()
+        }
+    }
+
     @Test fun foregroundReconnectDoesNotFocusButManualRetryDoes() = checkFocusFrames(true, initialFocus = true)
 
     @Test fun deferredOpenDoesNotFocusButSelectingItAgainDoes() = checkFocusFrames(true, initialFocus = false)

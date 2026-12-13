@@ -121,7 +121,9 @@ class MainActivity : ComponentActivity() {
     private var started = false
     private var resumed by mutableStateOf(false)
     private val work = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private lateinit var terminal: TerminalScreen
+    private lateinit var slots: TerminalSlots<TerminalScreen>
+    private val terminal get() = slots.active.terminal
+    private fun newTerminal() = TerminalScreen(this, diagnostics::record, keys::size, ::terminalLink) { syncViewing() }
     private var terminalImeInsets by mutableStateOf(TerminalImeInsets())
 
     private fun tracksTerminalIme() = route == Route.TERMINAL && !settings && setupRoute == null
@@ -158,13 +160,14 @@ class MainActivity : ComponentActivity() {
     private var consent by mutableStateOf(CrashConsent.OFF)
     private var drawer by mutableStateOf(false)
     private var agentPicker by mutableStateOf(false)
-    private var selected by mutableStateOf<Pane?>(null)
+    private var selected: Pane?
+        get() = slots.active.pane
+        set(value) { slots.active.pane = value }
     private var closingPane = false
     private var commandOwner: PaneRefresh? = null
     private var choiceRevision = 0L
     private var recent by mutableStateOf(RecentPanes())
-    private var viewing: Pair<HostIdentity, RecentPaneId>? = null
-    private var notificationView: Triple<HostIdentity, String, String>? = null
+    private var viewing = emptyList<Pair<HostIdentity, RecentPaneId>>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -179,7 +182,7 @@ class MainActivity : ComponentActivity() {
         reporting = CrashReporting(applicationContext)
         runCatching { reporting.restore() }
         consent = reporting.consent
-        terminal = TerminalScreen(this, diagnostics::record, keys::size, ::terminalLink) { syncViewing() }
+        slots = TerminalSlots(newTerminal())
         val preferences = getSharedPreferences("local_settings", MODE_PRIVATE)
         inlineImages = preferences.getBoolean("beardr.inline-images.v1", true)
         terminal.graphicsEnabled(inlineImages)
@@ -324,6 +327,7 @@ class MainActivity : ComponentActivity() {
             if (route == Route.TERMINAL && next != Route.TERMINAL) {
                 gateway?.discardPaneChallenge()
                 clearPaneRefresh()
+                collapseSplit()
                 terminal.close(); selected = null; drawer = false; agentPicker = false
                 recent = RecentPanes()
             }
@@ -482,6 +486,7 @@ class MainActivity : ComponentActivity() {
         val destination = hostRemovalDestination(host, activeHost, settings && route == Route.TERMINAL, pairAgain)
         val removingActiveHost = savedHostFor(host, listOfNotNull(activeHost)) != null
         if (removingActiveHost) {
+            collapseSplit()
             terminal.close()
             clearConnection()
         }
@@ -560,7 +565,7 @@ class MainActivity : ComponentActivity() {
     private fun exitDemo() {
         navigate(Route.ADD)
         if (resumed) {
-            terminal.foreground()
+            slots.visible.forEach { it.terminal.foreground() }
             resumeLiveTerminal()
         }
         val launch = pendingLaunch
@@ -707,7 +712,7 @@ class MainActivity : ComponentActivity() {
 
         paneRefresh = PaneRefresh(work, catalog, client) { next, freshPanes ->
             catalog = next
-            selected = next.updateSelection(selected)
+            slots.refresh(next)
             syncViewing()
             if (started) {
                 applyPendingPush()
@@ -784,7 +789,17 @@ class MainActivity : ComponentActivity() {
                 if (target.kind == CloseKind.PANE) client.closePane(target.pane)
                 else client.closeTab(target.pane, target.members.map { it.terminal })
                 val removed = target.members.map { it.identity }.toSet()
-                if (current() && selected?.identity in removed) terminal.close()
+                if (current()) {
+                    val other = slots.other
+                    if (other?.pane?.identity in removed) collapseSplit()
+                    if (selected?.identity in removed) {
+                        val survivor = slots.other
+                        if (survivor == null) terminal.close() else {
+                            activateTerminal(survivor.terminal)
+                            collapseSplit()
+                        }
+                    }
+                }
                 val remaining = store.forgetRecentPanes(host, target.members.map { it.recentId }.toSet())
                 if (host == currentHost && route == Route.TERMINAL) recent = remaining
                 if (current()) {
@@ -840,6 +855,50 @@ class MainActivity : ComponentActivity() {
         showTerminal(latest, explicitChoice = explicitChoice)
     }
 
+    private fun splitPane(pane: Pane) {
+        val client = gateway ?: return
+        val next = catalog.find(pane) ?: return
+        val config = resources.configuration
+        if (!resumed || route != Route.TERMINAL || !canSplit(config.smallestScreenWidthDp, config.screenWidthDp)) return
+        if (!slots.split(next, ::newTerminal)) return
+        val screen = checkNotNull(slots.other).terminal
+        choiceRevision++
+        panePush.onExplicitChoice()
+        deferredRestore = null
+        client.discardPaneChallenge()
+        drawer = false
+        try {
+            screen.setActive(false, inlineImages)
+            screen.foreground()
+            screen.resume()
+            screen.open(client, next, viewed = {}, initialFailure = null, focus = false)
+        } catch (_: LinkageError) {
+            collapseSplit()
+            setStatus("native_link", "네이티브 라이브러리를 불러오지 못했습니다.")
+        } catch (_: Exception) {
+            collapseSplit()
+            setStatus("native_init", "두 번째 터미널을 열지 못했습니다.")
+        }
+    }
+
+    private fun activateTerminal(target: WorkbenchTerminal, focus: Boolean = true, tapped: Boolean = false) {
+        val previous = terminal
+        val next = slots.other?.terminal?.takeIf { it === target } ?: return
+        val keyboard = tapped || previous.input.isFocused
+        choiceRevision++
+        previous.setActive(false, inlineImages)
+        slots.activate(next)
+        next.setActive(true, inlineImages)
+        if (focus) next.focusPane()
+        if (keyboard && resumed && !settings && !drawer && !agentPicker && dialog == null) next.input.showKeyboard()
+        syncViewing(revisit = true)
+    }
+
+    private fun collapseSplit() {
+        slots.collapse()?.destroy() ?: return
+        syncViewing()
+    }
+
     private fun applyPendingPush() {
         panePush.take(catalog.panes)?.let { choosePane(it, explicitChoice = false) }
     }
@@ -850,6 +909,12 @@ class MainActivity : ComponentActivity() {
         val host = currentHost ?: return
         if (!pane.selectable) return
         choiceRevision++
+        if (slots.other?.pane?.identity == pane.identity) {
+            activateTerminal(checkNotNull(slots.other).terminal, focus)
+            client.discardPaneChallenge()
+            if (updatePanels) { drawer = openPanel; agentPicker = false }
+            return
+        }
         val switching = selected?.terminal != pane.terminal || selected?.host != pane.host
         val ticket = if (explicitChoice && switching && resumed && (drawer || agentPicker)) client.selectPaneChallenge() else null
         if (ticket == null && updatePanels && !openPanel) client.discardPaneChallenge()
@@ -862,7 +927,7 @@ class MainActivity : ComponentActivity() {
             if (route != Route.TERMINAL) navigate(Route.TERMINAL)
             if (switching) {
                 selected = pane
-                terminal.open(client, pane, viewed = { store.remember(host, pane.host, pane.id) },
+                terminal.open(client, pane, viewed = { if (selected?.identity == pane.identity) store.remember(host, pane.host, pane.id) },
                     initialFailure = if (restoring) ::failure else null, focus = focus, ticket = ticket)
             } else {
                 if (focus) terminal.focusPane()
@@ -873,10 +938,12 @@ class MainActivity : ComponentActivity() {
                 agentPicker = false
             }
         } catch (_: LinkageError) {
+            collapseSplit()
             selected = null
             syncViewing()
             failure("native_link", "네이티브 라이브러리를 불러오지 못했습니다.")
         } catch (_: Exception) {
+            collapseSplit()
             selected = null
             syncViewing()
             failure("native_init", "터미널을 열지 못했습니다.")
@@ -884,17 +951,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun syncViewing(revisit: Boolean = false) {
-        val pane = viewedPane(selected, resumed, visibleRoute == Route.TERMINAL, settings,
-            displayed = terminal.displayed, connected = terminal.connected)
-        val host = currentHost
-        val pushPane = pane?.let(catalog::notificationPane)
-        val pushTarget = if (host != null && pushPane != null) Triple(host, pushPane.host, pushPane.id) else null
-        if (pushTarget != notificationView || revisit) {
-            notificationView = pushTarget
-            push.viewing(host, pushPane, revisit)
+        // The active pane comes last so it wins the recent and restore order.
+        val panes = listOfNotNull(slots.other, slots.active).mapNotNull { slot ->
+            viewedPane(slot.pane, resumed, visibleRoute == Route.TERMINAL, settings,
+                displayed = slot.terminal.displayed, connected = slot.terminal.connected)
         }
-
-        val next = if (host != null && pane != null) host to pane.recentId else null
+        val host = currentHost
+        push.viewing(host, panes.map(catalog::notificationPane), revisit)
+        val next = if (host == null) emptyList() else panes.map { host to it.recentId }
         val previous = viewing
         if (next == previous && !revisit) return
         viewing = next
@@ -905,8 +969,11 @@ class MainActivity : ComponentActivity() {
             if (gateway == currentHost && route == Route.TERMINAL) recent = updated
         }
         // Refresh the timestamp on exit too: the pane may have stayed on screen for hours.
-        if (previous != next) previous?.let(::remember)
-        next?.let(::remember)
+        (previous - next.toSet()).forEach(::remember)
+        next.forEach(::remember)
+        if (host != null && slots.other != null) {
+            selected?.takeIf { it in panes }?.let { store.remember(host, it.host, it.id) }
+        }
     }
 
     private fun refreshPanes() { paneRefresh?.refresh() }
@@ -991,6 +1058,7 @@ class MainActivity : ComponentActivity() {
             settings -> { settings = false; syncViewing(); prefetchPaneChoice() }
             agentPicker -> closePaneChoice(closeDrawer = false)
             drawer -> closePaneChoice(closeDrawer = true)
+            route == Route.TERMINAL && slots.other != null -> collapseSplit()
             route in setOf(Route.MANUAL, Route.CONFIRM, Route.HELP, Route.SCAN) -> showAdd()
             route == Route.FIRST -> firstConsent(CrashConsent.OFF)
             route == Route.DIAGNOSIS && hostSelection?.fromSettings == true -> returnToHostSettings()
@@ -1137,7 +1205,8 @@ class MainActivity : ComponentActivity() {
                             },
                             backLabel = if (selection?.fromSettings == true) "설정" else "호스트 목록")
                     }
-                    Route.TERMINAL -> CompositionLocalProvider(LocalPanePreview provides previewReader) { Workbench(terminal, keys, selected, recent.visible(selected, catalog.visiblePanes),
+                    Route.TERMINAL -> CompositionLocalProvider(LocalPanePreview provides previewReader) { Workbench(terminal, keys, selected,
+                        recent.visible(selected, catalog.visiblePanes).filterNot { it.identity == slots.other?.pane?.identity },
                         catalog.visiblePanes, drawer && !settings && !covering, agentPicker && !settings && !covering,
                         toggleDrawer = {
                             terminal.closeEditor()
@@ -1151,6 +1220,8 @@ class MainActivity : ComponentActivity() {
                             paneRefresh?.refreshMenu(prefetchPaneChoice())
                         }, closeAgents = { closePaneChoice(closeDrawer = false) }, choose = ::choosePane,
                         settings = ::showSettings, notice = showNotice,
+                        split = SplitControls(slots.visible.map { it.terminal to it.pane }, ::splitPane,
+                            { activateTerminal(it, tapped = true) }, ::collapseSplit),
                         bindings = bindings, covered = settings || covering || dialog != null, images = rememberImageAttachment(terminal, selected),
                         command = if (herdrAvailable) ::runHerdrCommand else null,
                         herdrKeys = herdrKeys, interceptHerdr = keys.interceptHerdr && resumed,
@@ -1213,14 +1284,14 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         started = true
-        if (route != Route.DEMO) terminal.foreground()
+        if (route != Route.DEMO) slots.visible.forEach { it.terminal.foreground() }
         paneRefresh?.start()
     }
 
     override fun onStop() {
         started = false
         paneRefresh?.stop()
-        if (route != Route.DEMO) terminal.background()
+        if (route != Route.DEMO) slots.visible.forEach { it.terminal.background() }
         super.onStop()
     }
     override fun onPause() {
@@ -1228,7 +1299,7 @@ class MainActivity : ComponentActivity() {
         resumed = false
         syncViewing()
         gateway?.discardPaneChallenge()
-        if (route != Route.DEMO) terminal.pause()
+        if (route != Route.DEMO) slots.visible.forEach { it.terminal.pause() }
         super.onPause()
     }
     override fun onResume() {
@@ -1241,16 +1312,17 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun resumeLiveTerminal() {
-        terminal.resume()
+        slots.visible.forEach { it.terminal.resume() }
         pushPermitted = push.permitted()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        if (route != Route.DEMO) terminal.configurationChanged()
+        if (!canSplit(newConfig.smallestScreenWidthDp, newConfig.screenWidthDp)) collapseSplit()
+        if (route != Route.DEMO) slots.visible.forEach { it.terminal.configurationChanged() }
     }
 
-    override fun onDestroy() { endSetup(); terminal.destroy(); clearConnection(); work.cancel(); super.onDestroy() }
+    override fun onDestroy() { endSetup(); slots.visible.forEach { it.terminal.destroy() }; clearConnection(); work.cancel(); super.onDestroy() }
 
 }
 

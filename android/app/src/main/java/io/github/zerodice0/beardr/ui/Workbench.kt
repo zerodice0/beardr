@@ -166,8 +166,8 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
     bindings: PiBindings, covered: Boolean, images: ImageAttachment = NoImageAttachment, exitDemo: (() -> Unit)? = null,
     closePane: ((CloseTarget) -> Unit)? = null, closePreview: ClosePreview? = null, hostPicker: HostPicker? = null,
     manageHosts: (() -> Unit)? = null, imeViewport: ((Density) -> TerminalImeViewport)? = null,
-    command: ((Pane, HerdrAction) -> Unit)? = null, herdrKeys: HerdrKeys? = null, interceptHerdr: Boolean = false,
-    outputSearch: OutputSearch? = null) {
+    split: SplitControls? = null, command: ((Pane, HerdrAction) -> Unit)? = null, herdrKeys: HerdrKeys? = null,
+    interceptHerdr: Boolean = false, outputSearch: OutputSearch? = null) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val rail = maxWidth >= 840.dp
         val railWidth = 280.dp
@@ -210,6 +210,9 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
         val profile = KeyProfile.forPane(current)
         val caps = keys.bars[profile].orEmpty().filterNot { it.isHerdr && command == null }
         val configuration = LocalConfiguration.current
+        val splitControls = split?.takeIf {
+            current != null && canSplit(configuration.smallestScreenWidthDp, configuration.screenWidthDp)
+        }
         val hardware = configuration.keyboard == Configuration.KEYBOARD_QWERTY &&
             configuration.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO
         val mouseMode = terminal.mouseMode
@@ -283,7 +286,7 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
         Row(Modifier.fillMaxSize()) {
             if (rail) {
                 Panel(railWidth, current, recent, panes, choose, openAgents, settings, demo = exitDemo != null,
-                    openClose = openClose, command = command, hostPicker = hostPicker, manageHosts = manageHosts)
+                    openClose = openClose, command = command, hostPicker = hostPicker, manageHosts = manageHosts, split = splitControls)
                 Box(Modifier.fillMaxHeight().width(railSeam).background(Ink.seam))
             }
             Column(Modifier.weight(1f).fillMaxHeight()) {
@@ -301,14 +304,14 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
                 }
                 Box(Modifier.weight(1f).fillMaxWidth().background(Ink.screen)) {
                     val overlays = remember { TerminalOverlays() }
-                    if (pane != null) {
+                    if (current != null) TerminalRow(terminal, current, split) { screen, target, active ->
                         AndroidView(factory = {
-                            terminal.input.also { (it.parent as? ViewGroup)?.removeView(it) }
+                            screen.input.also { (it.parent as? ViewGroup)?.removeView(it) }
                         }, modifier = Modifier.fillMaxSize()
                             .padding(start = if (wide) 16.dp else 8.dp, end = if (wide) 12.dp else 4.dp,
                                 top = if (wide) 12.dp else 6.dp, bottom = if (wide) 4.dp else 2.dp)
                             .layout { measurable, constraints ->
-                                terminal.input.imeViewport = imeViewport?.invoke(this) ?: TerminalImeViewport()
+                                screen.input.imeViewport = imeViewport?.invoke(this) ?: TerminalImeViewport()
                                 val child = measurable.measure(constraints)
                                 layout(child.width, child.height) { child.placeRelative(0, 0) }
                             },
@@ -323,8 +326,17 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
                                 it.keyNotice = {}
                             },
                             update = { input ->
-                                terminal.font(keys.font)
-                                input.paneAgent = current?.agent
+                                screen.font(keys.font)
+                                input.paneAgent = target.agent
+                                if (!active) {
+                                    input.caretCoveredInWindow = null
+                                    input.dismissDpadOnTap = null
+                                    input.keyLatches = { emptySet() }
+                                    input.herdrKey = { false }
+                                    input.cancelHerdr = {}
+                                    input.keyNotice = {}
+                                    return@AndroidView
+                                }
                                 // D-pad dismissal already consumes the first tap outside its buttons.
                                 input.caretCoveredInWindow = { x, y ->
                                     covered || picking || sheet != null || confirm != null || (!rail && drawer) || overlays.covers(x, y)
@@ -404,10 +416,12 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
                         .semantics { liveRegion = LiveRegionMode.Polite }, color = Ink.amber, size = 12)
                 }
                 if (menu) HerdrMenu(herdrKeys, { menu = false }, run)
-                if (!keys.collapsed) TerminalBar(terminal, keys, current, wide, images, actions, bindings, caps,
-                    held, toggleLatch = { menu = false; held = if (it in held) held - it else held + it }, sendChord = sendChord,
-                    dpadOpen = dpadOpen, dpadAvailable = dpadAvailable,
-                    toggleDpad = { menu = false; changeDpad(DpadMode::tapKeyBar) }, sendDpad = sendDpad)
+                if (!keys.collapsed) key(terminal) {
+                    TerminalBar(terminal, keys, current, wide, images, actions, bindings, caps,
+                        held, toggleLatch = { menu = false; held = if (it in held) held - it else held + it }, sendChord = sendChord,
+                        dpadOpen = dpadOpen, dpadAvailable = dpadAvailable,
+                        toggleDpad = { menu = false; changeDpad(DpadMode::tapKeyBar) }, sendDpad = sendDpad)
+                }
             }
         }
         if (!rail && drawer) {
@@ -415,7 +429,7 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
                 onClickLabel = "pane 목록 닫기", onClick = closeDrawer))
             Row {
                 Panel(drawerWidth, current, recent, panes, choose, openAgents, settings, closeDrawer, demo = exitDemo != null,
-                    openClose = openClose, command = command, notice = notice, hostPicker = hostPicker, manageHosts = manageHosts)
+                    openClose = openClose, command = command, notice = notice, hostPicker = hostPicker, manageHosts = manageHosts, split = splitControls)
                 Box(Modifier.fillMaxHeight().width(1.dp).background(Ink.edge))
             }
         }
@@ -810,7 +824,16 @@ private fun ColumnScope.PanelList(scroll: ScrollState, reveal: Boolean, onReveal
 internal fun Panel(width: Dp, selected: Pane?, recent: List<Pane>, panes: List<Pane>, choose: (Pane) -> Unit,
     openAgents: () -> Unit, settings: (() -> Unit)?, close: (() -> Unit)? = null, demo: Boolean = false,
     openClose: ((Pane) -> Unit)? = null, notice: @Composable () -> Unit = {}, hostPicker: HostPicker? = null,
-    manageHosts: (() -> Unit)? = null, command: ((Pane, HerdrAction) -> Unit)? = null) {
+    manageHosts: (() -> Unit)? = null, command: ((Pane, HerdrAction) -> Unit)? = null,
+    split: SplitControls? = null) {
+    var choosingSecond by remember(selected?.identity, split?.divided) { mutableStateOf(false) }
+    val pick: (Pane) -> Unit = if (choosingSecond && split != null) { target ->
+        if (target.identity != selected?.identity) {
+            choosingSecond = false
+            split.open(target)
+            close?.invoke()
+        }
+    } else choose
     var hostsExpanded by remember(hostPicker?.current) { mutableStateOf(false) }
     val expandedHosts = hostPicker?.takeIf { hostsExpanded }
     val paneScroll = rememberScrollState()
@@ -836,6 +859,17 @@ internal fun Panel(width: Dp, selected: Pane?, recent: List<Pane>, panes: List<P
             PanelAgents(Modifier.padding(horizontal = 8.dp), openAgents)
             Box(Modifier.padding(horizontal = 16.dp)) { notice() }
         }
+        if (expandedHosts == null && split != null && (split.divided || panes.any { it.selectable && it.identity != selected?.identity })) {
+            val label = when {
+                split.divided -> "선택한 pane만 보기"
+                choosingSecond -> "오른쪽 pane 선택 취소"
+                else -> "두 번째 pane 선택"
+            }
+            Action(label, Modifier.fillMaxWidth().padding(horizontal = 8.dp), takeFocus = false) {
+                if (split.divided) { split.collapse(); close?.invoke() }
+                else choosingSecond = !choosingSecond
+            }
+        }
         PanelList(expandedScroll ?: paneScroll, revealPane != null, { initialPane = null }) { target ->
             fun position(pane: Pane) = if (pane.identity == revealPane) target else Modifier
             if (expandedHosts != null) {
@@ -850,7 +884,7 @@ internal fun Panel(width: Dp, selected: Pane?, recent: List<Pane>, panes: List<P
             }
             if (recent.isNotEmpty()) {
                 Copy("최근 pane", Modifier.padding(start = 8.dp, top = 8.dp), size = 12, color = Ink.dim, weight = FontWeight.SemiBold)
-                for (pane in recent) TreePaneRow(pane, selected, choose, openClose, 0, pane.drawerName, pane.place)
+                for (pane in recent) TreePaneRow(pane, selected, pick, openClose, 0, pane.drawerName, pane.place)
                 Seam()
             }
             if (panes.isEmpty()) Copy("열 수 있는 pane 없음", Modifier.padding(8.dp), color = Ink.dim)
@@ -875,7 +909,7 @@ internal fun Panel(width: Dp, selected: Pane?, recent: List<Pane>, panes: List<P
                     if (group.size == 1) {
                         val p = group.single()
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            TreePaneRow(p, selected, choose, openClose, depth, workspace.label,
+                            TreePaneRow(p, selected, pick, openClose, depth, workspace.label,
                                 listOf(p.drawerName, p.activity.ifEmpty { p.agent }).filter(String::isNotBlank)
                                     .distinct().joinToString(" · "), merged = true, modifier = Modifier.weight(1f).then(position(p)))
                             add?.invoke()
@@ -891,7 +925,7 @@ internal fun Panel(width: Dp, selected: Pane?, recent: List<Pane>, panes: List<P
                         for ((index, tab) in tabs.withIndex()) {
                             val named = tabs.size > 1
                             if (named) TreeHeading(tab.first().tabName.ifEmpty { "탭 ${index + 1}" }, "", depth + 1, caption = true)
-                            for (p in tab) TreePaneRow(p, selected, choose, openClose, depth + if (named) 2 else 1,
+                            for (p in tab) TreePaneRow(p, selected, pick, openClose, depth + if (named) 2 else 1,
                                 p.drawerName, p.activity.ifEmpty { display(p.agent) }, modifier = position(p))
                         }
                     }

@@ -200,7 +200,7 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
         isFocusableInTouchMode = true
         if (requestFocus()) scheduleImeCheck(showKeyboard = true)
     }
-    fun closeEditor() {
+    fun closeEditor(hideKeyboard: Boolean = true) {
         cancelHerdr()
         cancelPaste()
         cancelMouseDrag()
@@ -208,7 +208,7 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
         clearSelection()
         pinch?.let { cancelPreview(it) }
         connection?.discard(); connection = null
-        imm.hideSoftInputFromWindow(windowToken, 0)
+        if (hideKeyboard) imm.hideSoftInputFromWindow(windowToken, 0)
         clearFocus()
     }
     override fun onCheckIsTextEditor() = true

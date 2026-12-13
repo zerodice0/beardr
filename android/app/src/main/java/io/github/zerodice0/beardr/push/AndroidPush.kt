@@ -62,7 +62,7 @@ internal class AndroidPush private constructor(private val context: Context) {
     val available = tokens != null && lifecycle != null
     private val notifications = context.getSystemService(NotificationManager::class.java)
     private val notificationLock = Any()
-    private var viewedTags: PaneNotificationTags? = null
+    private var viewedTags = emptySet<PaneNotificationTags>()
     private val jobs = context.getSystemService(JobScheduler::class.java)
     private val tokenMutex = Mutex()
     private var runningJob = false
@@ -226,15 +226,17 @@ internal class AndroidPush private constructor(private val context: Context) {
         }
     }
 
-    fun viewing(host: HostIdentity?, pane: Pane?, revisit: Boolean) {
+    fun viewing(host: HostIdentity?, panes: List<Pane>, revisit: Boolean) {
         if (!available) return
-        val tags = if (host != null && pane != null) paneNotificationTags(CredentialCipher.id(host), pane.host, pane.id) else null
+        val tags = if (host == null) emptySet() else panes.mapTo(mutableSetOf()) {
+            paneNotificationTags(CredentialCipher.id(host), it.host, it.id)
+        }
         synchronized(notificationLock) {
             if (tags == viewedTags && !revisit) return
             viewedTags = tags
-            if (tags != null) {
-                notifications.cancel(tags.pane, NOTIFICATION_ID)
-                notifications.cancel(tags.summary, NOTIFICATION_ID)
+            tags.forEach {
+                notifications.cancel(it.pane, NOTIFICATION_ID)
+                notifications.cancel(it.summary, NOTIFICATION_ID)
             }
         }
     }
@@ -269,7 +271,7 @@ internal class AndroidPush private constructor(private val context: Context) {
             }.build()
         // Serialize posting with the view transition so a racing delivery cannot outlive its cancellation.
         synchronized(notificationLock) {
-            if (viewedTags?.suppresses(tag) == true) return
+            if (viewedTags.any { it.suppresses(tag) }) return
             if (Build.VERSION.SDK_INT < 33 || context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
                 PackageManager.PERMISSION_GRANTED) notifications.notify(tag, NOTIFICATION_ID, notification)
         }
