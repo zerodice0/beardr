@@ -85,6 +85,8 @@ enum Refusal {
     Missing,
     Changed,
     SnapshotUnavailable,
+    /// herdr does not know the RPC, so it ran nothing.
+    Unsupported,
     /// The request may or may not have reached herdr.
     OutcomeUnknown,
 }
@@ -95,6 +97,7 @@ impl Refusal {
             Self::Missing => (StatusCode::NOT_FOUND, "command_target_not_found"),
             Self::Changed => (StatusCode::CONFLICT, "command_target_changed"),
             Self::SnapshotUnavailable => (StatusCode::BAD_GATEWAY, "command_snapshot_failed"),
+            Self::Unsupported => (StatusCode::BAD_GATEWAY, "herdr_command_unsupported"),
             Self::OutcomeUnknown => (StatusCode::BAD_GATEWAY, "herdr_command_failed"),
         };
         error(status, code)
@@ -144,10 +147,16 @@ fn rejected(err: &anyhow::Error, codes: &[&str]) -> bool {
         .is_some_and(|reply| codes.contains(&reply.code.as_str()))
 }
 
-/// An RPC that was refused because its target is gone is a definite answer; anything else
-/// leaves the effect unknown once the request was written.
+/// An RPC refused because its target is gone, or because herdr does not know the method, is a
+/// definite answer that nothing ran; anything else leaves the effect unknown once the request
+/// was written.
 fn failure(err: &anyhow::Error, on_missing: Refusal) -> Refusal {
-    if rejected(
+    if err
+        .downcast_ref::<HerdrRejected>()
+        .is_some_and(|reply| reply.unknown_method)
+    {
+        Refusal::Unsupported
+    } else if rejected(
         err,
         &["pane_not_found", "tab_not_found", "workspace_not_found"],
     ) {

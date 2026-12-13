@@ -1755,12 +1755,15 @@ class GatewayTest {
         gateway.refreshCapabilities()
         assertNotNull(takeProtected())
         val pane = Pane("local", "t1", "shell", "w1:p1", workspaceId = "w1")
-        for ((status, code) in listOf(200 to "no_neighbor", 200 to "single_tab", 200 to "tab_edge",
-            409 to "command_target_changed", 502 to "command_snapshot_failed", 502 to "herdr_command_failed")) {
+        for ((status, code) in listOf(200 to "no_neighbor", 200 to "single_tab",
+            409 to "command_target_changed", 502 to "command_snapshot_failed", 502 to "herdr_command_unsupported",
+            502 to "herdr_command_failed")) {
             next(if (status == 200) """{"pane":null,"reason":"$code"}""" else """{"error":{"code":"$code"}}""", status)
             val before = server.requestCount
             val failure = runCatching { gateway.herdrCommand(pane, HerdrAction.SPLIT_DOWN) }.exceptionOrNull() as GatewayFailure
             assertEquals(code, failure.code)
+            // Only a proven refusal says nothing ran; an unreadable outcome must not claim that.
+            assertEquals(code == "herdr_command_unsupported", failure.guidance.contains("아무것도 실행하지 않았"))
             assertEquals("/api/herdr/command", takeProtected()?.path)
             assertEquals(2, server.requestCount - before) // One challenge and one write.
         }

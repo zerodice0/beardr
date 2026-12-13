@@ -373,7 +373,6 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             val result = JSONObject(body(response, 64 * 1024))
             val target = result.optJSONObject("pane") ?: throw when (val reason = result.optString("reason")) {
                 "single_tab" -> GatewayFailure(reason, "이 워크스페이스에는 탭이 하나뿐입니다.")
-                "tab_edge" -> GatewayFailure(reason, "더 이동할 탭이 없습니다.")
                 "no_neighbor" -> GatewayFailure(reason, "그 방향에 pane이 없습니다.")
                 else -> versionFailure()
             }
@@ -1105,6 +1104,7 @@ private fun responseFailure(response: Response, stage: Stage): GatewayFailure {
         "command_target_not_found", "command_target_changed" -> failure(code, "대상이 바뀌었습니다. 목록에서 pane을 다시 확인하세요.")
         "command_snapshot_failed" -> failure(code, "목록을 읽지 못해 herdr 명령을 보내지 않았습니다.")
         "invalid_command" -> failure(code, "명령이 올바르지 않습니다. 앱과 게이트웨이 버전을 확인하세요.")
+        "herdr_command_unsupported" -> failure(code, "이 머신의 herdr가 이 명령을 지원하지 않아 아무것도 실행하지 않았습니다. herdr를 업데이트하세요.")
         "herdr_command_failed" -> failure(code, "명령 결과를 확인하지 못했습니다. 목록을 먼저 확인하세요.")
         "close_target_not_found", "close_target_changed" -> failure(code, "닫을 대상이 바뀌었습니다. 목록에서 대상을 다시 확인하세요.")
         "close_requires_herdr" -> failure(code, "이 대상은 다른 워크트리에도 영향을 줄 수 있습니다. PC의 herdr에서 직접 확인하세요.")

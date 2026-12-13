@@ -1832,6 +1832,11 @@ async fn herdr_commands_act_on_the_verified_pane_through_the_control_api() {
         json!({"tab":{"tab_id":"w1:t4","workspace_id":"w1"},"root_pane":{"pane_id":"w1:p6","terminal_id":"t6"}}),
     );
     let error_of = |code: &str| json!({"error":{"code":code}});
+    let unknown_method = |method: &str| {
+        json!({"error":{"code":"invalid_request","message":format!(
+            "invalid request: unknown variant `{method}`, expected one of `ping`, `server.stop` at line 1 column 53"
+        )}})
+    };
     let split_reply = ok(
         json!({"pane":{"pane_id":"w1:p7","terminal_id":"t7","tab_id":"w1:t1","workspace_id":"w1"}}),
     );
@@ -1937,6 +1942,71 @@ async fn herdr_commands_act_on_the_verified_pane_through_the_control_api() {
                 "tab.create",
                 json!({"workspace_id":"w1","focus":false}),
                 error_of("unexpected"),
+            )],
+            502,
+            json!({"error":{"code":"herdr_command_failed"}}),
+        ),
+        // herdr 0.9.5 names an unknown method in an `invalid_request` message. That proves
+        // nothing ran, for the one RPC each command sends (and for the reads before it).
+        case(
+            command_body("new-tab", json!({}), json!({})),
+            vec![(
+                "tab.create",
+                json!({"workspace_id":"w1","focus":false}),
+                unknown_method("tab.create"),
+            )],
+            502,
+            json!({"error":{"code":"herdr_command_unsupported"}}),
+        ),
+        case(
+            command_body("split", json!({}), json!({"direction":"down"})),
+            vec![(
+                "pane.split",
+                json!({"target_pane_id":"w1:p1","direction":"down","focus":false}),
+                unknown_method("pane.split"),
+            )],
+            502,
+            json!({"error":{"code":"herdr_command_unsupported"}}),
+        ),
+        case(
+            command_body("pane-neighbor", json!({}), json!({"direction":"left"})),
+            vec![(
+                "pane.neighbor",
+                json!({"pane_id":"w1:p1","direction":"left"}),
+                unknown_method("pane.neighbor"),
+            )],
+            502,
+            json!({"error":{"code":"herdr_command_unsupported"}}),
+        ),
+        // The same code without that message, or naming another method, stays unknown:
+        // malformed parameters and other parse failures prove less than a missing method.
+        case(
+            command_body("new-tab", json!({}), json!({})),
+            vec![(
+                "tab.create",
+                json!({"workspace_id":"w1","focus":false}),
+                error_of("invalid_request"),
+            )],
+            502,
+            json!({"error":{"code":"herdr_command_failed"}}),
+        ),
+        case(
+            command_body("new-tab", json!({}), json!({})),
+            vec![(
+                "tab.create",
+                json!({"workspace_id":"w1","focus":false}),
+                unknown_method("pane.split"),
+            )],
+            502,
+            json!({"error":{"code":"herdr_command_failed"}}),
+        ),
+        case(
+            command_body("new-tab", json!({}), json!({})),
+            vec![(
+                "tab.create",
+                json!({"workspace_id":"w1","focus":false}),
+                json!({"error":{"code":"invalid_request","message":
+                    "invalid request: missing field `workspace_id` at line 1 column 52"}}),
             )],
             502,
             json!({"error":{"code":"herdr_command_failed"}}),

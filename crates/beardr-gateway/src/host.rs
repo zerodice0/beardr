@@ -522,9 +522,11 @@ impl Herdr {
             let mut reply: Value = serde_json::from_slice(&response)?;
             ensure!(reply["id"] == "beardr", "unexpected herdr reply ID");
             if let Some(error) = reply.get("error").filter(|error| !error.is_null()) {
+                let code = error["code"].as_str().unwrap_or("unknown");
                 return Err(HerdrRejected {
                     method: method.into(),
-                    code: error["code"].as_str().unwrap_or("unknown").into(),
+                    code: code.into(),
+                    unknown_method: names_unknown_method(code, error["message"].as_str(), method),
                 }
                 .into());
             }
@@ -866,6 +868,21 @@ pub fn pane_not_found(error: &anyhow::Error) -> bool {
 pub struct HerdrRejected {
     method: String,
     pub code: String,
+    /// herdr could not decode the request's method name, so it ran nothing.
+    pub unknown_method: bool,
+}
+
+/// herdr 0.9.5 answers a method it does not know with the generic `invalid_request` code and
+/// a message that begins "invalid request: unknown variant `<method>`, expected one of …".
+/// The code alone also covers malformed parameters, so the method name in the message is the
+/// evidence; a bare code or a different message is not treated as an unsupported method.
+fn names_unknown_method(code: &str, message: Option<&str>, method: &str) -> bool {
+    code == "invalid_request"
+        && message.is_some_and(|message| {
+            message.starts_with(&format!(
+                "invalid request: unknown variant `{method}`, expected one of "
+            ))
+        })
 }
 
 impl std::fmt::Display for HerdrRejected {
@@ -1323,6 +1340,41 @@ mod tests {
             error.downcast_ref::<HerdrRejected>().unwrap().code,
             "pane_not_found"
         );
+    }
+
+    #[tokio::test]
+    async fn rpc_recognises_only_an_unknown_method_as_one_herdr_did_not_run() {
+        for (reply, unknown) in [
+            (
+                "{\"id\":\"beardr\",\"error\":{\"code\":\"invalid_request\",\"message\":\"invalid request: unknown variant `pane.get`, expected one of `ping`, `server.stop` at line 1 column 53\"}}\n",
+                true,
+            ),
+            // The code alone, another method's name or another parse failure is not enough.
+            ("{\"id\":\"beardr\",\"error\":{\"code\":\"invalid_request\"}}\n", false),
+            (
+                "{\"id\":\"beardr\",\"error\":{\"code\":\"invalid_request\",\"message\":\"invalid request: unknown variant `pane.list`, expected one of `ping`\"}}\n",
+                false,
+            ),
+            (
+                "{\"id\":\"beardr\",\"error\":{\"code\":\"invalid_request\",\"message\":\"invalid request: missing field `pane_id` at line 1 column 52\"}}\n",
+                false,
+            ),
+            (
+                "{\"id\":\"beardr\",\"error\":{\"code\":\"command_failed\",\"message\":\"invalid request: unknown variant `pane.get`, expected one of `ping`\"}}\n",
+                false,
+            ),
+        ] {
+            let (_dir, herdr, _server) = fake_herdr(reply).await;
+            let error = herdr
+                .rpc("pane.get", json!({"pane_id":"p1"}))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<HerdrRejected>().unwrap().unknown_method,
+                unknown,
+                "{reply}"
+            );
+        }
     }
 
     #[tokio::test]

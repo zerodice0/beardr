@@ -10,6 +10,7 @@ const errorText: Record<string, string> = {
   command_target_not_found: '대상 패널을 찾을 수 없습니다.',
   command_target_changed: '대상 패널이 바뀌었습니다. 목록을 확인하세요.',
   command_snapshot_failed: '패널 상태를 확인하지 못해 명령을 보내지 않았습니다.',
+  herdr_command_unsupported: '이 머신의 herdr가 이 명령을 지원하지 않아 아무것도 실행하지 않았습니다. herdr를 업데이트하세요.',
   herdr_command_failed: '명령 결과를 확인하지 못했습니다. 다시 실행하기 전에 패널 목록을 확인하세요.',
   image_too_large: '이미지는 32 MiB까지 첨부할 수 있습니다.',
   invalid_image_format: 'PNG, JPEG, GIF, WebP만 이미지로 첨부할 수 있습니다.',
