@@ -1,6 +1,7 @@
 package io.github.zerodice0.beardr
 
 import android.view.KeyEvent
+import android.view.Window
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import androidx.activity.ComponentActivity
@@ -30,6 +31,42 @@ class TerminalInputPasteTest {
                 body(harness)
             }
         }
+    }
+
+    @Test fun windowPreemptsOnlyHandledHardwareKeysForAnActiveUnfocusedTerminal() = withInput { h ->
+        val window = (h.input.context as ComponentActivity).window
+        val original = window.callback
+        var forwarded = 0
+        window.callback = object : Window.Callback by original {
+            override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+                forwarded++
+                return false
+            }
+        }
+        var active = false
+        window.interceptHerdrKeys { h.input.takeIf { active } }
+        fun dispatch(action: Int = KeyEvent.ACTION_DOWN, repeat: Int = 0, flags: Int = 0) =
+            window.callback.dispatchKeyEvent(KeyEvent(1, 1, action, KeyEvent.KEYCODE_P, repeat, KeyEvent.META_CTRL_ON, 7, 0, flags))
+        var commands = 0
+        h.input.herdrKey = { commands++; true }
+        h.input.isFocusable = false
+        assertFalse(dispatch())
+        active = true
+        assertFalse(dispatch(flags = KeyEvent.FLAG_SOFT_KEYBOARD))
+        assertTrue(dispatch())
+        assertTrue(dispatch(repeat = 1))
+        assertTrue(dispatch(KeyEvent.ACTION_UP))
+        assertEquals(1, commands)
+        assertEquals(2, forwarded)
+
+        h.input.isFocusableInTouchMode = true
+        assertTrue(h.input.requestFocus())
+        assertFalse(dispatch())
+        assertEquals(1, commands)
+        h.input.isFocusable = false
+        h.input.herdrKey = { false }
+        assertFalse(dispatch())
+        assertEquals(4, forwarded)
     }
 
     @Test fun herdrConsumesOnlyHardwareAndNeverStealsCompositionLatchesOrPaste() = withInput { h ->

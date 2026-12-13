@@ -10,7 +10,11 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.view.KeyEvent
+import android.view.KeyboardShortcutGroup
+import android.view.Menu
 import android.view.MotionEvent
+import android.view.Window
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -74,6 +78,23 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+internal fun Window.interceptHerdrKeys(activeInput: () -> TerminalInputView?) {
+    val previous = callback
+    callback = object : Window.Callback by previous {
+        override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+            // A hardware keyboard can send shortcuts before the first tap focuses the IME view.
+            val input = activeInput()
+            if (input != null && !input.isFocused && input.interceptHerdr(event)) return true
+            return previous.dispatchKeyEvent(event)
+        }
+
+        // Kotlin delegation skips Java interface methods with default implementations.
+        override fun onPointerCaptureChanged(hasCapture: Boolean) = previous.onPointerCaptureChanged(hasCapture)
+        override fun onProvideKeyboardShortcuts(data: MutableList<KeyboardShortcutGroup>, menu: Menu?, deviceId: Int) =
+            previous.onProvideKeyboardShortcuts(data, menu, deviceId)
+    }
+}
 
 class MainActivity : ComponentActivity() {
     private enum class Route { FIRST, LOADING, HOSTS, ADD, SCAN, MANUAL, CONFIRM, HELP, DEMO, DIAGNOSIS, TERMINAL }
@@ -166,6 +187,10 @@ class MainActivity : ComponentActivity() {
             pendingLaunch = intent
             resetLaunchIntent()
             route = Route.FIRST
+        }
+        window.interceptHerdrKeys {
+            if (route == Route.TERMINAL && selected != null && terminal.inputReady && resumed &&
+                !drawer && !agentPicker && !settings && dialog == null) terminal.input else null
         }
         setContent { BeardrTheme { Content() } }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -1165,13 +1190,6 @@ class MainActivity : ComponentActivity() {
             }
             dialog?.invoke()
         }
-    }
-
-    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
-        // A connected keyboard does not necessarily focus the IME view until the first tap.
-        if (route == Route.TERMINAL && selected != null && terminal.inputReady && resumed && !drawer && !agentPicker && !settings && dialog == null &&
-            !terminal.input.isFocused && terminal.input.interceptHerdr(event)) return true
-        return super.dispatchKeyEvent(event)
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
