@@ -366,12 +366,18 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
         try {
             expectResponse(response, Stage.HERDR)
         } catch (failure: GatewayFailure) {
-            if (failure.code != "gateway_http_error") throw failure
-            if (response.code == 404) {
-                // The gateway may have been rolled back. Only re-read capabilities, never repeat a command.
-                refreshCapabilities()
-                if (!supportsHerdrCommands) throw versionFailure()
-            } else if (response.code >= 500 && response.request.url.encodedPath == AppSignature.HERDR_COMMAND) {
+            val command = response.request.url.encodedPath == AppSignature.HERDR_COMMAND
+            if ((response.code == 400 && failure.code == "invalid_app_request") ||
+                (response.code == 404 && failure.code == "gateway_http_error")) {
+                // Older gateways reject unknown signed routes before routing. Confirm via the session, never replay.
+                try {
+                    refreshCapabilities()
+                } catch (_: IOException) {
+                    throw failure
+                }
+                val supported = if (command) supportsHerdrCommands else supportsHerdrKeys
+                if (!supported) throw versionFailure()
+            } else if (command && response.code >= 500 && failure.code == "gateway_http_error") {
                 throw commandOutcomeUnknown(response.code)
             }
             throw failure

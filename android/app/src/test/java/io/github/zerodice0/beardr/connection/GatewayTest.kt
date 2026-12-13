@@ -1845,6 +1845,57 @@ class GatewayTest {
         assertNull(client.selectPaneChallenge())
     }
 
+    @Test fun signedCommandRollbackDisablesMenuAndKeysWithoutReplay() = withPaneChallenge { client, pane ->
+        val generation = client.capabilities.value.keyGeneration
+        next("""{"error":{"code":"invalid_app_request"}}""", 400)
+        nextSession()
+        val before = server.requestCount
+        val error = runCatching { client.herdrCommand(pane, HerdrAction.NEW_TAB) }.exceptionOrNull() as GatewayFailure
+        assertEquals("gateway_version_unsupported", error.code)
+        assertFalse(client.supportsHerdrCommands)
+        assertFalse(client.supportsHerdrKeys)
+        assertNotEquals(generation, client.capabilities.value.keyGeneration)
+        assertNull(client.selectPaneChallenge())
+        assertNull(client.readHerdrKeys(pane.host))
+        assertTrue(runCatching { client.herdrCommand(pane, HerdrAction.NEW_TAB) }.isFailure)
+        assertEquals(listOf("/api/herdr/command", "/api/session"), List(2) { takeProtected()?.path })
+        assertEquals(4, server.requestCount - before) // Two challenges, one command, one session read.
+    }
+
+    @Test fun signedKeyRollbackInvalidatesKeysButKeepsAdvertisedCommands() = withPaneChallenge { client, pane ->
+        val generation = client.capabilities.value.keyGeneration
+        next("""{"error":{"code":"invalid_app_request"}}""", 400)
+        nextSession("""["herdr-commands"]""")
+        val before = server.requestCount
+        val error = runCatching { client.readHerdrKeys(pane.host) }.exceptionOrNull() as GatewayFailure
+        assertEquals("gateway_version_unsupported", error.code)
+        assertTrue(client.supportsHerdrCommands)
+        assertFalse(client.supportsHerdrKeys)
+        assertNotEquals(generation, client.capabilities.value.keyGeneration)
+        assertNull(client.selectPaneChallenge())
+        assertNull(client.readHerdrKeys(pane.host))
+        assertEquals("/api/herdr/keys", takeProtected()?.requestUrl?.encodedPath)
+        assertEquals("/api/session", takeProtected()?.path)
+        assertEquals(4, server.requestCount - before)
+    }
+
+    @Test fun ambiguousSignedCommandFailureKeepsOriginalErrorUnlessRollbackIsConfirmed() = withPaneChallenge { client, pane ->
+        val initial = client.capabilities.value
+        for (sessionAvailable in listOf(true, false)) {
+            next("""{"error":{"code":"invalid_app_request"}}""", 400)
+            if (sessionAvailable) nextSession("""["herdr-commands","herdr-keys","pane-close","pane-close-programs"]""")
+            else next("", 503)
+            val before = server.requestCount
+            val error = runCatching { client.herdrCommand(pane, HerdrAction.NEW_TAB) }.exceptionOrNull() as GatewayFailure
+            assertEquals("invalid_app_request", error.code)
+            assertEquals(400, error.httpStatus)
+            assertEquals(initial, client.capabilities.value)
+            assertEquals(listOf("/api/herdr/command", "/api/session"), List(2) { takeProtected()?.path })
+            assertEquals(4, server.requestCount - before)
+            assertNull(client.selectPaneChallenge())
+        }
+    }
+
     @Test fun rolledBackHerdrRouteRefreshesCapabilitiesWithoutReplayingCommand() = Fixture.run {
         nextSession("""["herdr-commands","herdr-keys"]""")
         gateway.refreshCapabilities()
@@ -1865,6 +1916,7 @@ class GatewayTest {
         assertNotNull(takeProtected())
         val pane = Pane("local", "t1", "shell", "w1:p1", workspaceId = "w1")
         for ((status, code) in listOf(200 to "no_neighbor", 200 to "single_tab",
+            400 to "invalid_command", 403 to "invalid_app_request",
             409 to "command_target_changed", 502 to "command_snapshot_failed", 502 to "herdr_command_unsupported",
             502 to "herdr_command_failed", 502 to "machine_auth_required", 503 to "app_auth_unavailable")) {
             next(if (status == 200) """{"pane":null,"reason":"$code"}""" else """{"error":{"code":"$code"}}""", status)

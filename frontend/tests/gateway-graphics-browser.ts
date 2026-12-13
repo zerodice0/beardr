@@ -448,11 +448,9 @@ export async function testGatewayGraphics() {
           const data = new ArrayBuffer(4 + json.length);
           new DataView(data).setUint32(0, json.length, true);
           new Uint8Array(data, 4).set(json);
-          // This synthetic frame has no corresponding server ACK window.
-          const ws = latest!;
-          const send = ws.send;
-          ws.send = () => {};
-          try { ws.dispatchEvent(new MessageEvent('message', { data })); } finally { ws.send = send; }
+          // The client ACKs asynchronously, after it has applied the packet. The socket wrapper below
+          // pairs each ACK with its packet in order and drops the ones that answer synthetic frames.
+          latest!.dispatchEvent(new MessageEvent('message', { data }));
         } });
         window.WebSocket = new Proxy(window.WebSocket, {
           construct(target, args: ConstructorParameters<typeof WebSocket>) {
@@ -461,7 +459,15 @@ export async function testGatewayGraphics() {
             if (path === '/api/ws') terminal = socket;
             if (path === '/api/graphics') {
               latest = socket;
+              // The client consumes packets and sends one ACK per packet, strictly in arrival order.
+              const synthetic: boolean[] = [];
+              const send = socket.send.bind(socket);
+              socket.send = (data: Parameters<WebSocket['send']>[0]) => {
+                if (data === '{"type":"graphics-ack"}' && synthetic.shift()) return;
+                send(data);
+              };
               socket.addEventListener('message', event => {
+                if (event.data instanceof ArrayBuffer) synthetic.push(!event.isTrusted);
                 if (!event.isTrusted || !(event.data instanceof ArrayBuffer)) return;
                 const size = new DataView(event.data).getUint32(0, true);
                 const scene = JSON.parse(new TextDecoder().decode(new Uint8Array(event.data, 4, size)));
