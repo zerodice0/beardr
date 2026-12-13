@@ -2023,6 +2023,31 @@ class GatewayTest {
         }
     }
 
+    @Test fun reopeningAnApprovalOnlyPreviewsTheOriginalRequest() = Fixture.run {
+        nextSession("""["approval-review"]""")
+        gateway.refreshCapabilities()
+        takeProtected()
+        val before = server.requestCount
+
+        // Closing the review makes no decision. Reopening asks for the same request again.
+        repeat(2) {
+            next(previewBody().toString())
+            val preview = gateway.previewApproval(approvalTarget) as ApprovalPreview
+            assertEquals(approvalTarget, preview.decision.target)
+            val request = requireNotNull(takeProtected())
+            assertSignedJsonRequest(request, "/api/approval/preview")
+            assertEquals(approvalTarget.requestId, JSONObject(request.body.readUtf8()).getString("requestId"))
+        }
+
+        // Even a complete preview for a newer request on this pane must not get decision buttons.
+        next(previewBody().put("requestId", "ef".repeat(16)).toString())
+        assertEquals(ApprovalResult.Unreviewable, gateway.previewApproval(approvalTarget))
+        val request = requireNotNull(takeProtected())
+        assertSignedJsonRequest(request, "/api/approval/preview")
+        assertEquals(approvalTarget.requestId, JSONObject(request.body.readUtf8()).getString("requestId"))
+        assertEquals(6, server.requestCount - before) // Three nonce/preview pairs, no decision POST.
+    }
+
     @Test fun approvalRefusalsDoNotReplayOnEitherEndpoint() = Fixture.run {
         nextSession("""["approval-review"]""")
         gateway.refreshCapabilities()

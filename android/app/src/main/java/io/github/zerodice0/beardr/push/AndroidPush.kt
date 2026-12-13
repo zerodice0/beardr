@@ -62,6 +62,21 @@ internal interface PushTokenSource {
 
 internal data class PushStatus(val linked: Boolean, val retryAt: Long, val limited: Boolean, val block: PushBlock?, val sendRetryAt: Long?)
 
+private const val APPROVAL_REVIEW = "io.github.zerodice0.beardr.PUSH_APPROVAL_REVIEW"
+
+internal fun approvalReviewAction(context: Context, sealedTarget: String): Notification.Action {
+    val launch = Intent(context, ApprovalActivity::class.java).setAction(APPROVAL_REVIEW)
+        // Android matches PendingIntents without comparing extras. Keep each posted action separate.
+        .setData(Uri.parse("beardr-approval-review:${UUID.randomUUID()}"))
+        // Start a fresh standard Activity if the previous review is still showing a status.
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP).putExtra("target", sealedTarget)
+    // Opening a review has no decision side effect. The decision itself is reserved before sending.
+    val pending = PendingIntent.getActivity(context, 0, launch, PendingIntent.FLAG_IMMUTABLE)
+    return Notification.Action.Builder(null, "내용 확인", pending).apply {
+        if (Build.VERSION.SDK_INT >= 31) setAuthenticationRequired(true)
+    }.build()
+}
+
 internal class AndroidPush private constructor(private val context: Context) {
     private val identity = IdentityStore(context)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -308,7 +323,9 @@ internal class AndroidPush private constructor(private val context: Context) {
         message.approval?.takeIf { message.machine != null && message.pane != null && it.active(System.currentTimeMillis()) }?.let { offer ->
             // The review action stays private and expires with the request.
             builder.setTimeoutAfter((offer.expiresAtMs - System.currentTimeMillis()).coerceAtLeast(1))
-            builder.addAction(approvalAction(target, offer))
+            val sealed = disk.seal(APPROVAL_SEAL, JSONObject(target.toString()).put("requestId", offer.requestId)
+                .put("expiresAtMs", offer.expiresAtMs)).toString()
+            builder.addAction(approvalReviewAction(context, sealed))
         }
         val notification = builder.build()
         // Serialize posting with the view transition so a racing delivery cannot outlive its cancellation.
@@ -317,18 +334,6 @@ internal class AndroidPush private constructor(private val context: Context) {
             if (Build.VERSION.SDK_INT < 33 || context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
                 PackageManager.PERMISSION_GRANTED) notifications.notify(tag, NOTIFICATION_ID, notification)
         }
-    }
-
-    private fun approvalAction(target: JSONObject, offer: ApprovalOffer): Notification.Action {
-        val sealed = disk.seal(APPROVAL_SEAL, JSONObject(target.toString()).put("requestId", offer.requestId)
-            .put("expiresAtMs", offer.expiresAtMs)).toString()
-        val launch = Intent(context, ApprovalActivity::class.java).setAction(APPROVAL_REVIEW)
-            .setData(Uri.parse("beardr-approval-review:${UUID.randomUUID()}"))
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("target", sealed)
-        val pending = PendingIntent.getActivity(context, 0, launch, PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE)
-        return Notification.Action.Builder(null, "내용 확인", pending).apply {
-            if (Build.VERSION.SDK_INT >= 31) setAuthenticationRequired(true)
-        }.build()
     }
 
     private fun unlocked(): Boolean {
@@ -483,7 +488,6 @@ internal class AndroidPush private constructor(private val context: Context) {
         private const val NOTIFICATION_ID = 1
         private const val JOB = 0x626561
         internal const val TAP = "io.github.zerodice0.beardr.PUSH_TAP"
-        private const val APPROVAL_REVIEW = "io.github.zerodice0.beardr.PUSH_APPROVAL_REVIEW"
         private const val APPROVAL_SEAL = "approval-review"
         private fun now() = System.currentTimeMillis() / 1000
         @SuppressLint("StaticFieldLeak") // Holds the application context, not an activity.
