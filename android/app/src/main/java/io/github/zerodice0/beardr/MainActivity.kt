@@ -164,7 +164,7 @@ class MainActivity : ComponentActivity() {
         if (preferences.contains("crash_consent") || preferences.getBoolean("crash_prompt_seen", false)) boot(intent)
         else {
             pendingLaunch = intent
-            setIntent(Intent(Intent.ACTION_MAIN))
+            resetLaunchIntent()
             route = Route.FIRST
         }
         setContent { BeardrTheme { Content() } }
@@ -215,6 +215,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun resetLaunchIntent() {
+        // Keep the launcher component and category without retaining incoming data or extras.
+        setIntent(Intent.makeMainActivity(componentName))
+    }
+
     private fun boot(launch: Intent) {
         navigate(Route.LOADING)
         launchTask?.cancel()
@@ -223,7 +228,7 @@ class MainActivity : ComponentActivity() {
             if (receiveLink(launch)) return@launch
             val (notification, remembered) = withContext(Dispatchers.IO) { push.tap(launch) to store.rememberedPane() }
             val target = launchPaneTarget(notification, remembered)
-            if (notification != null) setIntent(Intent(Intent.ACTION_MAIN))
+            if (notification != null) resetLaunchIntent()
             val host = target?.gateway(savedHosts)
             if (host != null) connect(host, null, restore = remembered, notification = notification) else showHosts()
         }
@@ -250,7 +255,7 @@ class MainActivity : ComponentActivity() {
                     if (receiveLink(intent)) return@resolveTap null
                     withContext(Dispatchers.IO) { push.tap(intent) }
                 } ?: return@launch
-                setIntent(Intent(Intent.ACTION_MAIN))
+                resetLaunchIntent()
                 val host = target.gateway(savedHosts) ?: return@launch
                 if (route == Route.TERMINAL && host == currentHost) {
                     endSetup()
@@ -267,7 +272,7 @@ class MainActivity : ComponentActivity() {
     private fun receiveLink(intent: Intent): Boolean {
         if (intent.action != Intent.ACTION_VIEW) return false
         // Do not retain the original intent, even when it violates the address-only contract.
-        setIntent(Intent(Intent.ACTION_MAIN))
+        resetLaunchIntent()
         val address = intent.dataString?.let(Pairing::addLink)
         if (address == null) {
             if (route != Route.TERMINAL) {
