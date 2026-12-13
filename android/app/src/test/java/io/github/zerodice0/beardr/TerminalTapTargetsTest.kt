@@ -139,6 +139,12 @@ class TerminalTapTargetsTest {
         assertFalse(reader.tap(cursorAboveTap).second)
     }
 
+    @Test fun shellRowUsesTapVisibilityEvenWithinCursorPadding() {
+        val reader = Reader()
+        assertTrue(reader.tap(cursorNearTap) { x, y -> x == 191f && y == 63f }.second)
+        assertFalse(reader.tap(cursorNearTap) { x, y -> x == 185f && y == 70f }.second)
+    }
+
     @Test fun clientMouseModePreservesCursorPaddingButDisablesTheLargerShellArea() {
         val reader = Reader()
         assertTrue(reader.tap(cursorAboveTap).second)

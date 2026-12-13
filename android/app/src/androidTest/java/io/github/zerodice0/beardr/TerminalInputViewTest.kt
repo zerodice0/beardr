@@ -49,9 +49,10 @@ class TerminalInputViewTest {
 
             var tapX = 0f
             var tapY = 0f
-            var covered = true
+            var coveredPoint: Pair<Float, Float>? = null
             val visibilityChecks = mutableListOf<Pair<Float, Float>>()
             lateinit var windowCenter: Pair<Float, Float>
+            lateinit var windowTap: Pair<Float, Float>
             val click = "\u001b[<0;4;2M\u001b[<0;4;2m"
             scenario.onActivity {
                 val rect = checkNotNull(surface.cursorPositions())
@@ -63,11 +64,13 @@ class TerminalInputViewTest {
                 val location = IntArray(2)
                 input.getLocationInWindow(location)
                 windowCenter = (location[0] + rect[0] + rect[2] / 2f) to (location[1] + tapY)
+                windowTap = (location[0] + tapX) to (location[1] + tapY)
                 // Cover just the cursor center, not the tap in the neighboring cell.
+                coveredPoint = windowCenter
                 input.caretCoveredInWindow = { x, y ->
                     val point = x to y
                     visibilityChecks.add(point)
-                    covered && point == windowCenter
+                    point == coveredPoint
                 }
                 tap(input, tapX, tapY)
             }
@@ -75,7 +78,7 @@ class TerminalInputViewTest {
             scenario.onActivity {
                 assertEquals(listOf(windowCenter, windowCenter), visibilityChecks)
                 assertFalse(input.isFocusableInTouchMode)
-                covered = false
+                coveredPoint = null
                 visibilityChecks.clear()
                 tap(input, tapX, tapY)
             }
@@ -89,14 +92,21 @@ class TerminalInputViewTest {
                 input.closeEditor()
                 input.isFocusableInTouchMode = false
                 input.paneAgent = null
-                covered = true
-                visibilityChecks.clear()
+                // The shell row depends on the tap's visibility, not the cursor center's.
+                coveredPoint = windowTap
                 tap(input, tapX, tapY)
             }
             assertEquals(click to false, clicks.poll(5, TimeUnit.SECONDS))
             scenario.onActivity {
-                assertFalse(windowCenter in visibilityChecks)
+                assertFalse("A covered shell tap must not request the keyboard", input.isFocusableInTouchMode)
+                coveredPoint = windowCenter
+                tap(input, tapX, tapY)
+            }
+            assertEquals(click to false, clicks.poll(5, TimeUnit.SECONDS))
+            scenario.onActivity {
+                assertTrue("A visible shell tap should request the keyboard after the click", input.isFocusableInTouchMode)
                 assertTrue("The visible shell row is a target in the attach alternate screen", input.isFocused)
+                assertTrue(clicks.isEmpty())
             }
         }
     }
