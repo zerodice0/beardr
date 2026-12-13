@@ -11,6 +11,7 @@
     "lint": "oxlint --deny-warnings src tests",
     "test": "node --disable-warning=ExperimentalWarning --experimental-strip-types --test tests/*.test.ts",
     "test:browser": "node --disable-warning=ExperimentalWarning --experimental-strip-types tests/browser.ts",
+    "test:attention": "node --disable-warning=ExperimentalWarning --experimental-strip-types tests/attention-return-browser.ts",
     "test:gateway": "node --disable-warning=ExperimentalWarning --experimental-strip-types tests/gateway-browser.ts",
     "test:gateway:close": "node --disable-warning=ExperimentalWarning --experimental-strip-types tests/gateway-pane-close.ts",
     "test:gateway:commands": "node --disable-warning=ExperimentalWarning --experimental-strip-types tests/gateway-herdr-commands.ts",

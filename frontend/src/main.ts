@@ -15,6 +15,7 @@ import { chordFromData, chordName, physicalChord, physicalOptionText, resolveCho
 import { connectTerminalGraphics, graphicsPreference, graphicsReplaced, type GraphicsViewer } from './terminal-graphics.ts';
 import { bindPaneCloseGesture, createPaneClose, replacementPane } from './pane-close.ts';
 import { agentStatus, displayText, headingStateNames, paneHeading, statusNames, tabName, terminalRowName, workspaceName } from './pane-display.ts';
+import { createAttentionReturn } from './attention-return.ts';
 import { bindPaneHeadingGesture } from './pane-heading-gesture.ts';
 import { createPaneShortcuts, paneKey } from './pane-shortcuts.ts';
 import './pane-shortcuts.css';
@@ -884,6 +885,7 @@ export async function start(transport: Transport, options: {
     session = current;
     void herdr.load();
     agentPicker.update(panes, hosts, pane);
+    attention.update(panes, hosts, pane);
     shortcuts.selected(pane);
     shortcuts.update(panes, hosts, pane);
     try {
@@ -1332,6 +1334,7 @@ export async function start(transport: Transport, options: {
       hosts = nextHosts;
       renderPanes();
       agentPicker.update(panes, hosts, session?.pane);
+      attention.update(panes, hosts, session?.pane);
       const current = session;
       const fresh = current && panes.find(pane => paneKey(pane) === paneKey(current.pane));
       if (current && fresh) {
@@ -1477,6 +1480,7 @@ export async function start(transport: Transport, options: {
       const hadChipFocus = chips.contains(document.activeElement);
       renderPanes();
       agentPicker.update(panes, hosts, session?.pane);
+      attention.update(panes, hosts, session?.pane);
       shortcuts.update(panes, hosts, session?.pane);
       if (hadChipFocus && chips.hidden) sidebarFallback().focus({ preventScroll: true });
       void refreshPanes(true);
@@ -1490,8 +1494,13 @@ export async function start(transport: Transport, options: {
     beforeOpen: () => { invalidateCommand(); discardComposition(); },
     refresh: () => { void refreshPanes(); },
   });
+  const attentionNext = byId<HTMLButtonElement>('attention-next');
+  const attentionBack = byId<HTMLButtonElement>('attention-back');
+  for (const button of [attentionNext, attentionBack]) button.addEventListener('pointerdown', keepCompositionFocused);
+  const attention = createAttentionReturn(attentionNext, attentionBack, choosePane);
   renderPanes();
   agentPicker.update(panes, hosts);
+  attention.update(panes, hosts);
   function pushedPane() {
     return findSelectablePane(panes, hosts, pendingPush);
   }

@@ -187,6 +187,25 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
         val siblings = if (current != null && reachable.any { it.identity == current.identity }) {
             reachable.filter { it.group == current.group }
         } else emptyList()
+        var attentionJump by remember { mutableStateOf<AttentionJump?>(null) }
+        LaunchedEffect(current?.identity) {
+            // The return path only lasts while the user stays on the pane the jump reached.
+            if (attentionJump?.target != current?.identity) attentionJump = null
+        }
+        val waiting = blockedAgents(panes).count { it.identity != current?.identity }
+        val returnPane = returnTarget(attentionJump, current, panes)
+        val jumpNext: () -> Unit = {
+            nextBlockedAgent(panes, current)?.let { target ->
+                val started = startAttentionJump(attentionJump, current, target)
+                choose(target)
+                attentionJump = started
+            }
+        }
+        val jumpBack: () -> Unit = {
+            val target = returnPane
+            attentionJump = null
+            if (target != null) choose(target)
+        }
         val profile = KeyProfile.forPane(current)
         val caps = keys.bars[profile].orEmpty().filterNot { it.isHerdr && command == null }
         val configuration = LocalConfiguration.current
@@ -263,7 +282,8 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
                 Box(Modifier.fillMaxHeight().width(railSeam).background(Ink.seam))
             }
             Column(Modifier.weight(1f).fillMaxHeight()) {
-                Header(current, recent.firstOrNull(), siblings, !rail, toggleDrawer, choose, exitDemo)
+                Header(current, recent.firstOrNull(), siblings, !rail, toggleDrawer, choose, exitDemo,
+                    waiting = waiting, returnPane = returnPane, jumpNext = jumpNext, jumpBack = jumpBack)
                 if (current != null && siblings.size > 1) {
                     ChipStrip(siblings, current, choose,
                         closePane?.let { { target ->
@@ -435,7 +455,8 @@ private fun GridReadout(visible: Boolean, grid: Pair<Int, Int>, font: Int, previ
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun Header(pane: Pane?, previous: Pane?, peers: List<Pane>, menu: Boolean, openMenu: () -> Unit,
-    choose: (Pane) -> Unit, exitDemo: (() -> Unit)?) {
+    choose: (Pane) -> Unit, exitDemo: (() -> Unit)?, waiting: Int, returnPane: Pane?, jumpNext: () -> Unit,
+    jumpBack: () -> Unit) {
     val currentOpenMenu by rememberUpdatedState(openMenu)
     val currentChoose by rememberUpdatedState(choose)
     val lastPane = previous?.takeIf { it.selectable }
@@ -495,6 +516,14 @@ private fun Header(pane: Pane?, previous: Pane?, peers: List<Pane>, menu: Boolea
                 Copy(pane.activity.ifEmpty { pane.name }, Modifier.padding(start = if (showState) 16.dp else 0.dp),
                     color = Ink.dim, size = 12, lines = 1)
             }
+        }
+        if (returnPane != null) {
+            Action("← 원래 pane", Modifier.padding(start = 4.dp), outline = true, takeFocus = false,
+                label = "원래 pane으로 복귀: ${returnPane.name}", onClick = jumpBack)
+        }
+        if (waiting > 0) {
+            Action("응답 필요 $waiting", Modifier.padding(start = 4.dp), destructive = true, takeFocus = false,
+                label = "응답이 필요한 에이전트 ${waiting}개, 다음 에이전트로 이동", onClick = jumpNext)
         }
         if (exitDemo != null) {
             Copy("데모", Modifier.background(Ink.screen, RoundedCornerShape(5.dp)).padding(horizontal = 6.dp, vertical = 3.dp),

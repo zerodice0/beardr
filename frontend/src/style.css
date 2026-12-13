@@ -111,6 +111,8 @@ button:not(:disabled):hover { border-color: rgba(255, 255, 255, .24); }
    the terminal carries the words). */
 .topbar { grid-row: 1; grid-column: -2; display: flex; align-items: center; gap: 2px; min-width: 0; padding: env(safe-area-inset-top) max(4px, env(safe-area-inset-right)) 0 max(4px, env(safe-area-inset-left)); border-bottom: 1px solid var(--seam); }
 .pane-heading { flex: 1; min-width: 0; display: grid; align-content: center; gap: 1px; height: 48px; min-height: 0; padding: 0 8px; text-align: left; border-color: transparent; background: transparent; border-radius: 8px; touch-action: pan-y pinch-zoom; user-select: none; }
+.attention-button { flex: none; min-height: 36px; padding: 0 10px; border-radius: 8px; font-size: var(--text-meta, 13px); white-space: nowrap; }
+.attention-next { color: var(--coral); border-color: var(--coral); }
 .pane-heading:not(:disabled):hover { border-color: transparent; background: var(--key); }
 .pane-heading:active { background: var(--key); }
 .pane-line { display: flex; align-items: center; gap: 6px; min-width: 0; white-space: nowrap; }
