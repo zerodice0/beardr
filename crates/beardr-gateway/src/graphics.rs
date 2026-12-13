@@ -835,4 +835,53 @@ mod tests {
         assert!(hidden.meta.placements.is_empty());
         assert_eq!(hidden.meta.retained.len(), 1);
     }
+
+    // A full herdr listen queue must delay the hello, not fail the connection.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn connect_waits_for_a_full_listen_queue_and_sends_one_hello() {
+        use crate::host::full_queue_fixture::full_backlog_socket;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("herdr-client.sock");
+        let (listener, queued) = full_backlog_socket(&path);
+        let listener = tokio::net::UnixListener::from_std(listener).unwrap();
+        let call = connect(&path, geometry(80, 24));
+        tokio::pin!(call);
+        assert!(futures_util::poll!(&mut call).is_pending());
+        let serve = async {
+            for _ in &queued {
+                listener.accept().await.unwrap();
+            }
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut hello = Vec::new();
+            frame(&mut stream, &mut hello).await.unwrap();
+            assert_eq!(hello[0], 20);
+            let mut wire = Reader(&hello[1..]);
+            assert_eq!(wire.text().unwrap(), "endpoint.hello.v1");
+            let welcome = json!({"generation":1, "error":null, "surface_codec":"shell.surface.v1"})
+                .to_string();
+            let mut reply = vec![20, "endpoint.welcome.v1".len() as u8];
+            reply.extend_from_slice(b"endpoint.welcome.v1");
+            reply.push(welcome.len() as u8);
+            reply.extend_from_slice(welcome.as_bytes());
+            stream.write_u32_le(reply.len() as u32).await.unwrap();
+            stream.write_all(&reply).await.unwrap();
+            // Exactly one hello was sent: the next read ends when the client closes.
+            let mut rest = Vec::new();
+            stream.read_to_end(&mut rest).await.unwrap();
+            assert!(rest.is_empty());
+        };
+        let client = async {
+            let stream = call.await;
+            drop(stream.unwrap());
+        };
+        timeout_5s(async { tokio::join!(client, serve) }).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn timeout_5s(future: impl std::future::Future<Output = ((), ())>) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), future)
+            .await
+            .unwrap();
+    }
 }

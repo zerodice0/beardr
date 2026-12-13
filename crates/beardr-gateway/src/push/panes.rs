@@ -317,3 +317,58 @@ async fn watch_generation(
         }
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use tokio::io::AsyncBufReadExt;
+
+    // A full herdr listen queue must delay the subscription, not fail it.
+    #[tokio::test]
+    async fn subscribe_waits_for_a_full_listen_queue_and_sends_one_request() {
+        use crate::host::full_queue_fixture::full_backlog_socket;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("herdr.sock");
+        let (listener, queued) = full_backlog_socket(&path);
+        let listener = tokio::net::UnixListener::from_std(listener).unwrap();
+        let herdr = Herdr {
+            socket: path,
+            binary: "herdr".into(),
+            label: "test".into(),
+            remote: None,
+            tab_focus: Arc::new(tokio::sync::Mutex::new(())),
+        };
+        let call = subscribe(&herdr, &[]);
+        tokio::pin!(call);
+        assert!(futures_util::poll!(&mut call).is_pending());
+        let serve = async {
+            for _ in &queued {
+                listener.accept().await.unwrap();
+            }
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["method"], "events.subscribe");
+            stream
+                .get_mut()
+                .write_all(
+                    b"{\"id\":\"beardr-push\",\"result\":{\"type\":\"subscription_started\"}}\n",
+                )
+                .await
+                .unwrap();
+            line.clear();
+            assert_eq!(stream.read_line(&mut line).await.unwrap(), 0);
+        };
+        let client = async {
+            drop(call.await.unwrap());
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(client, serve)
+        })
+        .await
+        .unwrap();
+    }
+}
