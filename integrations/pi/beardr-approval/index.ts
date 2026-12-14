@@ -5,10 +5,12 @@
 // process decides whether a decision still applies. See docs/approval.ko.md.
 //
 // Settings (environment variables):
-//   BEARDR_APPROVAL_TOOLS     comma-separated tool names to ask about; default "bash";
-//                             "*" asks about every tool; empty disables the extension.
+//   BEARDR_APPROVAL_TOOLS     comma-separated tool names to ask about; unset or empty asks
+//                             about nothing; "*" asks about every tool.
 //   BEARDR_APPROVAL_HEADLESS  "allow" (default) lets gated tools run when pi has no terminal UI;
-//                             "deny" blocks them.
+//                             "deny" blocks them. With TOOLS unset, "deny" still blocks bash
+//                             when pi has no terminal UI (it never prompts); TOOLS set to an
+//                             empty string disables the extension entirely.
 //   BEARDR_APPROVAL_REMOTE    "0" keeps the prompt local and never opens the socket.
 //   BEARDR_APPROVAL_DIR       socket directory; must match the gateway's.
 
@@ -24,7 +26,7 @@ const BLOCKED_EVENT = "herdr:blocked";
 const BLOCKED_LABEL = "Approval needed";
 
 function gatedTools(env: NodeJS.ProcessEnv): "all" | Set<string> {
-  const raw = env.BEARDR_APPROVAL_TOOLS ?? "bash";
+  const raw = env.BEARDR_APPROVAL_TOOLS ?? "";
   const names = raw.split(",").map((name) => name.trim()).filter(Boolean);
   return names.includes("*") ? "all" : new Set(names);
 }
@@ -62,8 +64,12 @@ export default function (pi: ExtensionAPI) {
 
   const env = process.env;
   const gated = gatedTools(env);
-  if (gated !== "all" && gated.size === 0) return;
   const denyHeadless = env.BEARDR_APPROVAL_HEADLESS === "deny";
+  // Unset TOOLS used to mean bash. Keep only the non-interactive block for a deployment that
+  // asked for it with HEADLESS=deny; nothing is ever prompted for bash by default.
+  const headlessBashDeny = env.BEARDR_APPROVAL_TOOLS === undefined && denyHeadless;
+  const prompts = gated === "all" || gated.size > 0;
+  if (!prompts && !headlessBashDeny) return;
   const herdrSocket = env.HERDR_SOCKET_PATH;
   const paneId = env.HERDR_PANE_ID;
   const directory = defaultDirectory(env);
@@ -81,7 +87,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_start", async (_event, ctx) => {
     // Only the interactive root session answers for the pane. Headless children share its
     // HERDR_PANE_ID and must not take its socket.
-    if (ctx.mode === "tui" && remote) await ensureBroker();
+    if (ctx.mode === "tui" && remote && prompts) await ensureBroker();
   });
 
   pi.on("session_shutdown", async () => {
@@ -91,7 +97,11 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("tool_call", async (event, ctx) => {
-    if (gated !== "all" && !gated.has(event.toolName)) return undefined;
+    const listed = gated === "all" || gated.has(event.toolName);
+    if (ctx.mode !== "tui" && !listed && headlessBashDeny && event.toolName === "bash") {
+      return { block: true, reason: "Blocked: approval needs an interactive session" };
+    }
+    if (!listed) return undefined;
     if (ctx.mode !== "tui") {
       return denyHeadless
         ? { block: true, reason: "Blocked: approval needs an interactive session" }

@@ -11,4 +11,9 @@ gateway and the app.
 See `docs/approval.ko.md` for the protocol, environment variables and manual install steps.
 Nothing here installs itself.
 
+No tool is asked about by default. Set `BEARDR_APPROVAL_TOOLS` (for example `bash`, or `*` for
+every tool) to choose the tools that need approval; an empty string disables the extension.
+With `BEARDR_APPROVAL_TOOLS` unset, `BEARDR_APPROVAL_HEADLESS=deny` still blocks `bash` when pi has
+no terminal UI, and never prompts.
+
     npm test    # node --test test/

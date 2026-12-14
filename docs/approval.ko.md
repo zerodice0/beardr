@@ -72,8 +72,8 @@ pi가 도구를 실행하기 전에 묻는 승인 요청을, 잠금을 푼 Andro
 
 | 변수 | 기본값 | 설명 |
 | --- | --- | --- |
-| `BEARDR_APPROVAL_TOOLS` | `bash` | 확인할 도구 이름(쉼표 구분). `*`은 모든 도구, 빈 값은 확장을 끈다. |
-| `BEARDR_APPROVAL_HEADLESS` | `allow` | 터미널 UI가 없는 pi(print·RPC 모드)에서 대상 도구를 `allow`로 실행할지 `deny`로 막을지 정한다. |
+| `BEARDR_APPROVAL_TOOLS` | 없음(확인하는 도구 없음) | 확인할 도구 이름(쉼표 구분). 지정한 도구만 확인한다. `*`은 모든 도구, 빈 문자열은 확장을 끈다. |
+| `BEARDR_APPROVAL_HEADLESS` | `allow` | 터미널 UI가 없는 pi(print·RPC 모드)에서 대상 도구를 `allow`로 실행할지 `deny`로 막을지 정한다. `TOOLS`를 지정하지 않고 `deny`만 두면 확인창은 띄우지 않고, 터미널 UI가 없을 때의 `bash`만 계속 막는다. `TOOLS`를 빈 문자열로 두면 이 차단도 없다. |
 | `BEARDR_APPROVAL_REMOTE` | 켬 | `0`이면 확인창은 로컬에만 두고 소켓을 열지 않는다. |
 | `BEARDR_APPROVAL_DIR` | 위 참고 | 소켓 디렉터리. |
 
@@ -84,7 +84,7 @@ pi가 도구를 실행하기 전에 묻는 승인 요청을, 잠금을 푼 Andro
 이 저장소는 아래를 대신 실행하지 않는다.
 
 1. 확장 복사 또는 링크: `integrations/pi/beardr-approval/`를 pi 확장 디렉터리(예: `~/.pi/agent/extensions/beardr-approval/`)에 둔다. pi가 `package.json`의 `pi.extensions`를 읽는다.
-2. 필요하면 pi를 시작하는 환경에 위 변수를 지정한다.
+2. 승인을 받을 도구가 있으면 pi를 시작하는 환경에 `BEARDR_APPROVAL_TOOLS`(예: `bash`)를 지정한다. 지정하지 않으면 확장은 어떤 도구도 확인하지 않는다. 그 밖의 변수는 필요할 때만 지정한다.
 3. 게이트웨이와 앱을 이 변경이 포함된 빌드로 업데이트한다. 푸시를 켠 앱 기기에서만 `내용 확인` 동작이 나타난다.
 4. 확인: `GET /api/session`의 `capabilities`에 `approval-review`가 있는지 본다(`approval-actions`는 더 이상 없다).
 

@@ -67,6 +67,7 @@ test("a gated tool call is approved from the gateway socket and the local prompt
     HERDR_SOCKET_PATH: "/tmp/herdr.sock",
     HERDR_PANE_ID: "w1:p1",
     BEARDR_APPROVAL_DIR: directory,
+    BEARDR_APPROVAL_TOOLS: "bash",
   });
   let promptClosed = false;
   const ctx = {
@@ -96,7 +97,7 @@ test("a gated tool call is approved from the gateway socket and the local prompt
 
 test("denying from the gateway blocks the call with a reason", async () => {
   const directory = dir();
-  const handlers = await load({ HERDR_ENV: "1", HERDR_SOCKET_PATH: "/s", HERDR_PANE_ID: "p", BEARDR_APPROVAL_DIR: directory });
+  const handlers = await load({ HERDR_ENV: "1", HERDR_SOCKET_PATH: "/s", HERDR_PANE_ID: "p", BEARDR_APPROVAL_DIR: directory, BEARDR_APPROVAL_TOOLS: "bash" });
   const ctx = { mode: "tui", ui: { confirm: (_t: string, _m: string, o: { signal: AbortSignal }) => new Promise<boolean>((r) => o.signal.addEventListener("abort", () => r(false))) } };
   await handlers.get("session_start")!({}, ctx);
   const socket = path.join(directory, socketName("/s", "p"));
@@ -107,22 +108,47 @@ test("denying from the gateway blocks the call with a reason", async () => {
   await handlers.get("session_shutdown")!({}, ctx);
 });
 
-test("local prompts work without herdr and ungated tools are not asked", async () => {
+test("by default no tool is asked about and the extension stays idle", async () => {
   const handlers = await load({});
-  const ctx = { mode: "tui", ui: { confirm: async () => false } };
+  assert.equal(handlers.size, 0);
+  const handlers2 = await load({ BEARDR_APPROVAL_HEADLESS: "allow" });
+  assert.equal(handlers2.size, 0);
+});
+
+test("local prompts work without herdr for tools named explicitly and others are not asked", async () => {
+  const handlers = await load({ BEARDR_APPROVAL_TOOLS: "bash" });
+  let asked = 0;
+  const ctx = { mode: "tui", ui: { confirm: async () => (asked++, false) } };
   assert.deepEqual(await handlers.get("tool_call")!(call, ctx), { block: true, reason: "Denied by user" });
   assert.equal(await handlers.get("tool_call")!({ ...call, toolName: "read" }, ctx), undefined);
+  assert.equal(asked, 1);
+});
+
+test("an interactive session does not prompt for bash when TOOLS is unset, even with HEADLESS=deny", async () => {
+  for (const env of [{}, { BEARDR_APPROVAL_HEADLESS: "deny" }]) {
+    const handlers = await load(env);
+    const ctx = { mode: "tui", ui: { confirm: async () => assert.fail("must not prompt") } };
+    assert.equal(await handlers.get("tool_call")?.(call, ctx), undefined);
+  }
 });
 
 test("headless sessions run gated tools unless configured to deny", async () => {
   const ctx = { mode: "print", ui: {} };
-  assert.equal(await (await load({})).get("tool_call")!(call, ctx), undefined);
-  const strict = await load({ BEARDR_APPROVAL_HEADLESS: "deny" });
+  assert.equal(await (await load({ BEARDR_APPROVAL_TOOLS: "bash" })).get("tool_call")!(call, ctx), undefined);
+  const strict = await load({ BEARDR_APPROVAL_TOOLS: "bash", BEARDR_APPROVAL_HEADLESS: "deny" });
   assert.equal((await strict.get("tool_call")!(call, ctx)).block, true);
 });
 
-test("an empty tool list disables the extension", async () => {
+test("HEADLESS=deny with TOOLS unset keeps blocking headless bash only", async () => {
+  const handlers = await load({ BEARDR_APPROVAL_HEADLESS: "deny" });
+  const ctx = { mode: "print", ui: {} };
+  assert.deepEqual(await handlers.get("tool_call")!(call, ctx), { block: true, reason: "Blocked: approval needs an interactive session" });
+  assert.equal(await handlers.get("tool_call")!({ ...call, toolName: "read" }, ctx), undefined);
+});
+
+test("an empty tool list disables the extension, including the headless block", async () => {
   assert.equal((await load({ BEARDR_APPROVAL_TOOLS: "" })).size, 0);
+  assert.equal((await load({ BEARDR_APPROVAL_TOOLS: "", BEARDR_APPROVAL_HEADLESS: "deny" })).size, 0);
 });
 
 // herdr's pi integration counts these events: active:true adds a blocked prompt and
@@ -135,11 +161,11 @@ const hung = () => ({
       new Promise<boolean>((resolve) => o.signal.addEventListener("abort", () => resolve(false))),
   },
 });
-const remoteEnv = (directory: string) => ({ HERDR_ENV: "1", HERDR_SOCKET_PATH: "/b", HERDR_PANE_ID: "p", BEARDR_APPROVAL_DIR: directory });
+const remoteEnv = (directory: string) => ({ HERDR_ENV: "1", HERDR_SOCKET_PATH: "/b", HERDR_PANE_ID: "p", BEARDR_APPROVAL_DIR: directory, BEARDR_APPROVAL_TOOLS: "bash" });
 const tick = () => new Promise((resolve) => setTimeout(resolve, 10));
 
 test("blocked is reported only while the dialog is open and cleared after a local answer", async () => {
-  const handlers = await load({});
+  const handlers = await load({ BEARDR_APPROVAL_TOOLS: "bash" });
   let answer!: (approved: boolean) => void;
   let opened = false;
   const ctx = {
@@ -186,7 +212,7 @@ test("blocked is cleared when the gateway decides and when the run is cancelled"
 });
 
 test("blocked is cleared when the dialog fails to open or rejects", async () => {
-  const handlers = await load({});
+  const handlers = await load({ BEARDR_APPROVAL_TOOLS: "bash" });
   const throwing = { mode: "tui", ui: { confirm: () => { throw new Error("no ui"); } } };
   assert.deepEqual(await handlers.get("tool_call")!(call, throwing), { block: true, reason: "Denied by user" });
   const rejecting = { mode: "tui", ui: { confirm: () => Promise.reject(new Error("closed")) } };
@@ -199,6 +225,7 @@ test("a throwing event bus does not change the approval outcome", async () => {
   const handlers = new Map<string, Handler>();
   try {
     for (const key of Object.keys(process.env)) if (key.startsWith("BEARDR_") || key.startsWith("HERDR_")) delete process.env[key];
+    process.env.BEARDR_APPROVAL_TOOLS = "bash";
     const { default: extension } = await import(`../index.ts?${Math.random()}`);
     extension({
       on: (name: string, handler: Handler) => handlers.set(name, handler),
@@ -254,7 +281,7 @@ test("shutting down while the dialog is open clears blocked", async () => {
 });
 
 test("a call that is already cancelled never reports blocked", async () => {
-  const handlers = await load({});
+  const handlers = await load({ BEARDR_APPROVAL_TOOLS: "bash" });
   const controller = new AbortController();
   controller.abort();
   const ctx = { mode: "tui", signal: controller.signal, ui: { confirm: async () => true } };
