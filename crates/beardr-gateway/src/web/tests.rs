@@ -387,6 +387,7 @@ async fn proxy_web_pairing_build_probe_and_cookie_never_need_localapi() {
         router.clone().oneshot(
             req("GET", path, OWNER)
                 .header("cookie", cookie)
+                .header("prefer", "include-build-id")
                 .body(body())
                 .unwrap(),
         )
@@ -439,6 +440,7 @@ async fn proxy_web_pairing_build_probe_and_cookie_never_need_localapi() {
     let session: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
     assert_eq!(session["role"], "device");
+    assert!(session.get("buildId").is_none());
     assert!(session["capabilities"]
         .as_array()
         .unwrap()
@@ -6035,6 +6037,7 @@ async fn owner_policy_gates_http_and_closes_only_automatic_upgrades() {
 #[tokio::test]
 async fn device_management_requires_a_paired_admin_with_either_owner_policy() {
     let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("index.html"), BUILD_META).unwrap();
     let app = default_app(dir.path(), dir.path().join("no-herdr.sock"));
     let router = tailscale_test_router(app.clone());
     let local = fake_local(&app.local.0).await;
@@ -6082,6 +6085,7 @@ async fn device_management_requires_a_paired_admin_with_either_owner_policy() {
             )
             .unwrap();
             assert_eq!(session["role"], role);
+            assert!(session.get("buildId").is_none());
             assert_eq!(session["ownerAutoAuth"], enabled);
             assert_eq!(session["canManageDevices"], admin);
             assert!(session["capabilities"]
@@ -7003,6 +7007,101 @@ mod signed_app {
         .await;
         client.token = Some(paired["token"].as_str().unwrap().into());
         (client, paired["device_id"].as_str().unwrap().into())
+    }
+
+    async fn read_with_preferences(
+        router: &Router,
+        client: &Client,
+        path: &str,
+        index: u8,
+        preferences: &[&str],
+    ) -> Response {
+        let nonce = nonce(router, client, index).await;
+        let mut request = client.request("GET", path, b"", &nonce, "http");
+        for value in preferences {
+            request
+                .headers_mut()
+                .append("prefer", value.parse().unwrap());
+        }
+        router.clone().oneshot(request).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn signed_session_reports_the_current_build_only_on_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path(), dir.path().join("no-herdr.sock"));
+        let router = proxy_test_router(app.clone());
+        let (client, id) = pair_proxy(&app, &router, 1).await;
+        let hint = ["include-build-id"];
+        let index = dir.path().join("index.html");
+        for (html, n) in [(b"initial build".as_slice(), 2), (b"new build", 4)] {
+            std::fs::write(&index, html).unwrap();
+            let response = read_with_preferences(&router, &client, "/api/session", n, &hint).await;
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            let session = json(response, StatusCode::OK).await;
+            let build = json(
+                read_with_preferences(&router, &client, "/api/build", n + 1, &[]).await,
+                StatusCode::OK,
+            )
+            .await;
+            assert_eq!(session["role"], "app_device");
+            assert_eq!(session["deviceId"], id);
+            assert_eq!(session["buildId"], build_id(html));
+            assert_eq!(session["buildId"], build["id"]);
+        }
+        std::fs::remove_file(&index).unwrap();
+        for (is_directory, n) in [(false, 6), (true, 8)] {
+            if is_directory {
+                std::fs::create_dir(&index).unwrap();
+            }
+            let session = json(
+                read_with_preferences(&router, &client, "/api/session", n, &hint).await,
+                StatusCode::OK,
+            )
+            .await;
+            assert!(session.get("buildId").is_none());
+            assert_eq!(
+                json(
+                    read_with_preferences(&router, &client, "/api/build", n + 1, &[]).await,
+                    StatusCode::NOT_FOUND
+                )
+                .await["error"]["code"],
+                "build_unavailable"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn signed_session_needs_an_unambiguous_build_hint_and_valid_authentication() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path(), dir.path().join("no-herdr.sock"));
+        let router = proxy_test_router(app.clone());
+        let (client, id) = pair_proxy(&app, &router, 1).await;
+        std::fs::write(dir.path().join("index.html"), "build fixture").unwrap();
+        for (n, preferences) in [
+            (2, [].as_slice()),
+            (3, ["return=minimal"].as_slice()),
+            (4, ["include-build-id, return=minimal"].as_slice()),
+            (5, ["include-build-id", "include-build-id"].as_slice()),
+        ] {
+            let session = json(
+                read_with_preferences(&router, &client, "/api/session", n, preferences).await,
+                StatusCode::OK,
+            )
+            .await;
+            assert_eq!(session["role"], "app_device");
+            assert_eq!(session["deviceId"], id);
+            assert!(session.get("buildId").is_none());
+        }
+        let unused_nonce = URL_SAFE_NO_PAD.encode([0; 24]);
+        let mut unverified = client.request("GET", "/api/session", b"", &unused_nonce, "http");
+        unverified
+            .headers_mut()
+            .insert("prefer", HeaderValue::from_static("include-build-id"));
+        assert_eq!(
+            router.clone().oneshot(unverified).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     #[tokio::test]

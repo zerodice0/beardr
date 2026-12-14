@@ -696,6 +696,12 @@ class MainActivity : ComponentActivity() {
                 expectedGatewayId = expected, routeRestore = routeRestore)
         }
         currentHost = host
+        if (autoOpen && resumed && !TerminalFonts.isReady) {
+            val appResources = applicationContext.resources
+            work.launch(Dispatchers.IO) {
+                TerminalFonts.prepareForOpen(appResources)
+            }
+        }
         fun active() = ticket == epoch && !isDestroyed && gateway === client
         work.launch {
             val result = runCatching {
@@ -766,7 +772,7 @@ class MainActivity : ComponentActivity() {
             navigate(Route.TERMINAL)
             drawer = true
         } else showTerminal(first, restoring = restoring && restored != null, openPanel = showPanel || restored == null,
-            observerOnly = routeRestore)
+            observerOnly = routeRestore, prefetchInitial = true)
         if (route != Route.TERMINAL) return
 
         paneRefresh = PaneRefresh(work, catalog, client) { next, freshPanes ->
@@ -964,7 +970,7 @@ class MainActivity : ComponentActivity() {
 
     private fun showTerminal(pane: Pane, restoring: Boolean = false, openPanel: Boolean = false,
         updatePanels: Boolean = true, focus: Boolean = true, explicitChoice: Boolean = false,
-        observerOnly: Boolean = false) {
+        observerOnly: Boolean = false, prefetchInitial: Boolean = false) {
         val client = gateway ?: return
         val host = currentHost ?: return
         if (!pane.selectable) return
@@ -976,8 +982,13 @@ class MainActivity : ComponentActivity() {
             return
         }
         val switching = selected?.terminal != pane.terminal || selected?.host != pane.host
-        val ticket = if (explicitChoice && switching && resumed && (drawer || agentPicker)) client.selectPaneChallenge() else null
-        if (ticket == null && updatePanels && !openPanel) client.discardPaneChallenge()
+        val menuTicket = if (explicitChoice && switching && resumed && (drawer || agentPicker)) client.selectPaneChallenge() else null
+        if (menuTicket == null && updatePanels && !openPanel) client.discardPaneChallenge()
+        val ticket = menuTicket ?: if (prefetchInitial && switching && started && resumed && terminal.awaitingSurface) {
+            // This selection is final for the first open. Overlap only authentication, not the
+            // upgrade or attach, with navigation and the first native grid layout.
+            client.prefetchInitialPaneChallenge()
+        } else null
         fun failure(code: String, guidance: String) {
             if (ticket != null) client.discardPaneChallenge(ticket)
             if (restoring) showHosts()

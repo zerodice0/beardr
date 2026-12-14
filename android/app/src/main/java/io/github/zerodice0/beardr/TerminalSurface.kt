@@ -132,8 +132,8 @@ internal class TerminalSurface(context: Context, private val onSize: (IntArray, 
     }
 
     init {
-        fun font(id: Int) = resources.openRawResource(id).use { it.readBytes() }
-        NativeBridge.install(font(R.font.d2coding_regular), font(R.font.d2coding_bold), font(R.font.herdr_symbols))
+        // A failed install must reach the caller before a renderer thread is started.
+        TerminalFonts.ensureInstalled(context.applicationContext.resources)
         setEGLContextClientVersion(3)
         preserveEGLContextOnPause = true
         setRenderer(object : Renderer {

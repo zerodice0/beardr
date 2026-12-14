@@ -32,6 +32,7 @@ internal class TerminalScreen(private val activity: Activity, private val record
     var displayed = false
         private set
     val connected get() = connection.connected
+    val awaitingSurface get() = !::input.isInitialized || !input.isAttachedToWindow || grid.first <= 0 || grid.second <= 0
 
     private fun updateDisplayed(value: Boolean) {
         if (value == displayed) return

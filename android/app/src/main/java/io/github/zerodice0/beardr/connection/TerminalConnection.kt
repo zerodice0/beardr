@@ -101,7 +101,13 @@ internal class TerminalConnection(private val listener: Listener) {
 
     fun rendererFailed() {
         rendererFailed = true
+        discardPendingChallenge()
         graphics.detach()
+    }
+
+    private fun discardPendingChallenge() {
+        requestedOpen?.ticket?.let { target?.gateway?.discardPaneChallenge(it) }
+        requestedOpen = requestedOpen?.copy(ticket = null)
     }
 
     fun graphicsEnabled(value: Boolean) = graphics.enabled(value)
@@ -190,7 +196,7 @@ internal class TerminalConnection(private val listener: Listener) {
     // Without a ticket, the WS must sign a challenge first. Let it sign the upgrade
     // too before the automatic pi read competes for the same key. Never wait for PTY.
     suspend fun awaitPaneSignature() {
-        if (requestedOpen?.ticket != null || openingTicket != null) return
+        if (openingTicket != null) return
         val attempt = generation
         withTimeoutOrNull(GATEWAY_CALL_TIMEOUT_MS) {
             attaching?.join()
@@ -222,7 +228,7 @@ internal class TerminalConnection(private val listener: Listener) {
                 val request = requestedOpen
                 requestedOpen = null
                 val takeOver = recovery?.takeOver ?: request?.takeOver ?: false
-                openingTicket = request?.ticket
+                openingTicket = request?.ticket?.let(selection.gateway::readyPaneChallenge)
                 session = selection.gateway.attach(selection.pane, cols, rows, object : Gateway.Session.Callbacks {
                     override fun output(bytes: ByteArray, snapshot: Boolean, consume: () -> Unit) {
                         listener.output(ticket, bytes, snapshot) {
@@ -291,8 +297,8 @@ internal class TerminalConnection(private val listener: Listener) {
     }
 
     private fun detach() {
-        (requestedOpen?.ticket ?: openingTicket)?.let { target?.gateway?.discardPaneChallenge(it) }
-        requestedOpen = requestedOpen?.copy(ticket = null)
+        discardPendingChallenge()
+        openingTicket?.let { target?.gateway?.discardPaneChallenge(it) }
         openingTicket = null
         generation++
         attaching?.cancel(); attaching = null

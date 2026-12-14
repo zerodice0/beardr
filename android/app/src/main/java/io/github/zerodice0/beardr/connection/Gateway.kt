@@ -357,12 +357,16 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                     throw failure
                 }
             }
-            publishCapabilities(request("/api/session").use(::readCapabilities))
+            val session = send(builder("/api/session").header("Prefer", "include-build-id").authenticated())
+                .use(::readSession)
+            publishCapabilities(session.flags)
             notify(Diagnostic(Stage.AUTH)); stage = Stage.VERSION
-            request("/api/build").use {
+            // Absence alone identifies a peer that needs the old version probe.
+            val buildId = session.buildId ?: request("/api/build").use {
                 expectResponse(it, Stage.VERSION)
-                if (!HEX.matches(JSONObject(body(it, 4096)).optString("id"))) throw versionFailure()
+                JSONObject(body(it, 4096)).optString("id")
             }
+            if (buildId !is String || !HEX.matches(buildId)) throw versionFailure()
             notify(Diagnostic(Stage.VERSION)); stage = Stage.HERDR
             val catalog = listCatalog(::request) ?: PaneCatalog(
                 request("/api/panes").use(::parsePanes), request("/api/hosts").use(::parseHosts))
@@ -397,7 +401,9 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
         }
     }
 
-    private fun readCapabilities(response: Response): Set<String> {
+    private data class SessionDetails(val flags: Set<String>, val buildId: Any?)
+
+    private fun readSession(response: Response): SessionDetails {
         expectResponse(response, Stage.AUTH)
         val data = try { JSONObject(body(response, 4096)) } catch (_: JSONException) { throw appUnsupported(response.code) }
         auth.checkSession(data)
@@ -407,7 +413,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
         val id = authenticatedGatewayId(host, data, flags)
         if (expectedGatewayId != null && id != expectedGatewayId) throw routeMismatch()
         gatewayId = id
-        return flags
+        return SessionDetails(flags, data.opt("buildId"))
     }
 
     internal suspend fun refreshCapabilities() = refreshCapabilities(http)
@@ -421,7 +427,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) = continuation.resumeWithException(e)
                 override fun onResponse(call: Call, response: Response) =
-                    continuation.resumeWith(runCatching { response.use(::readCapabilities) })
+                    continuation.resumeWith(runCatching { response.use(::readSession).flags })
             })
         }
         publishCapabilities(next)
@@ -765,8 +771,24 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
     internal fun prefetchPaneChallenge(): Job? {
         if (closed.get()) return null
         val ticket = auth.beginPaneChallenge() ?: return null
+        return fetchPaneChallenge(ticket)
+    }
+
+    internal fun prefetchInitialPaneChallenge(): PaneChallenge? {
+        if (closed.get()) return null
+        val ticket = auth.beginPaneChallenge(forInitialPane = true) ?: return null
+        fetchPaneChallenge(ticket)
+        return ticket
+    }
+
+    private fun fetchPaneChallenge(ticket: PaneChallenge): Job {
         val signing = CompletableDeferred<Unit>()
         cleanup.schedule({ auth.discardPaneChallenge(ticket) }, PaneChallenge.MAX_AGE_MS, TimeUnit.MILLISECONDS)
+        if (closed.get()) {
+            auth.discardPaneChallenge(ticket)
+            signing.complete(Unit)
+            return signing
+        }
         prefetchWorkers.launch {
             try {
                 auth.fetchPaneChallenge(ticket) { signed ->
@@ -786,6 +808,8 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
     }
 
     internal fun selectPaneChallenge(): PaneChallenge? = auth.selectPaneChallenge()
+
+    internal fun readyPaneChallenge(ticket: PaneChallenge): PaneChallenge? = auth.readyPaneChallenge(ticket)
 
     internal fun discardPaneChallenge(ticket: PaneChallenge? = null) = auth.discardPaneChallenge(ticket)
 

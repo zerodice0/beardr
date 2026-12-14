@@ -27,9 +27,10 @@ internal interface GatewayAuth {
     fun pair(input: PairingInput, send: (Request) -> Response): Boolean
     fun checkSession(body: JSONObject)
     fun execute(request: Request, send: (Request) -> Response, proceed: (Request) -> Response): Response
-    fun beginPaneChallenge(): PaneChallenge? = null
+    fun beginPaneChallenge(forInitialPane: Boolean = false): PaneChallenge? = null
     fun fetchPaneChallenge(ticket: PaneChallenge, send: (Request) -> Response) = Unit
     fun selectPaneChallenge(): PaneChallenge? = null
+    fun readyPaneChallenge(ticket: PaneChallenge): PaneChallenge? = null
     fun discardPaneChallenge(ticket: PaneChallenge? = null) = Unit
 }
 
@@ -121,7 +122,8 @@ internal class SignedGatewayAuth(
     private class Registration(val identity: Identity, val credential: StoredCredential.App)
     private data class Nonce(val value: String, val start: Long)
     private data class Time(val seconds: Long, val received: Long, val sent: Long)
-    private class Prefetch(val ticket: PaneChallenge, val registration: Registration, val start: Long) {
+    private class Prefetch(val ticket: PaneChallenge, val registration: Registration, val start: Long,
+        val forInitialPane: Boolean) {
         var fetching = false
         var nonce: String? = null
         var selected = false
@@ -134,11 +136,11 @@ internal class SignedGatewayAuth(
     private var registration: Registration? = null
     private var prefetch: Prefetch? = null
 
-    override fun beginPaneChallenge(): PaneChallenge? = synchronized(lock) {
+    override fun beginPaneChallenge(forInitialPane: Boolean): PaneChallenge? = synchronized(lock) {
         val current = registration ?: return@synchronized null
         val now = elapsed()
         if (prefetch != null || !challengeBudget.available(host, now)) return@synchronized null
-        PaneChallenge().also { prefetch = Prefetch(it, current, now) }
+        PaneChallenge().also { prefetch = Prefetch(it, current, now, forInitialPane) }
     }
 
     override fun fetchPaneChallenge(ticket: PaneChallenge, send: (Request) -> Response) {
@@ -170,12 +172,21 @@ internal class SignedGatewayAuth(
 
     override fun selectPaneChallenge(): PaneChallenge? = synchronized(lock) {
         val pending = prefetch ?: return@synchronized null
-        if (activePrefetch(pending.ticket) == null || pending.selected || pending.nonce == null) {
-            discardPaneChallenge(pending.ticket)
+        if (pending.forInitialPane || pending.selected) return@synchronized null
+        pending.selected = true
+        readyPaneChallenge(pending.ticket)
+    }
+
+    // Check the exact ticket at attach time. Never wait for an in-flight prefetch or claim a
+    // replacement ticket; losing this race simply leaves the upgrade on its normal auth path.
+    override fun readyPaneChallenge(ticket: PaneChallenge): PaneChallenge? = synchronized(lock) {
+        val pending = activePrefetch(ticket)
+        if (pending?.nonce == null || (!pending.forInitialPane && !pending.selected)) {
+            discardPaneChallenge(ticket)
             return@synchronized null
         }
         pending.selected = true
-        pending.ticket
+        ticket
     }
 
     override fun discardPaneChallenge(ticket: PaneChallenge?) = synchronized(lock) {

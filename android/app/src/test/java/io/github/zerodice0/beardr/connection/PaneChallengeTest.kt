@@ -88,6 +88,51 @@ class PaneChallengeTest {
         assertEquals(4, challenges)
     }
 
+    @Test fun initialChallengeIsReservedForItsPaneAndSkipsTheUpgradeChallengeWhenReady() {
+        val auth = newAuth()
+        val ticket = checkNotNull(auth.beginPaneChallenge(forInitialPane = true))
+        assertNull(auth.selectPaneChallenge())
+        assertNull(auth.beginPaneChallenge())
+        auth.fetchPaneChallenge(ticket) { challenge(it, prefetched) }
+        assertNull(auth.selectPaneChallenge())
+        assertSame(ticket, auth.readyPaneChallenge(ticket))
+        assertNonce(prefetched, upgrade(auth, ticket) { error("The initial selection already has a ready challenge") })
+        assertEquals(1, challenges)
+        assertNull(auth.readyPaneChallenge(ticket))
+        assertNotNull(auth.beginPaneChallenge())
+    }
+
+    @Test fun initialAttachAbandonsAnInFlightChallengeWithoutWaitingForItsReply() {
+        val auth = newAuth()
+        val ticket = checkNotNull(auth.beginPaneChallenge(forInitialPane = true))
+        var cancelled = false
+        assertTrue(ticket.bind { cancelled = true })
+        auth.fetchPaneChallenge(ticket) { request ->
+            val ready = auth.readyPaneChallenge(ticket)
+            assertNull(ready)
+            assertTrue(cancelled)
+            assertNonce(fresh, upgrade(auth, ready))
+            challenge(request, prefetched)
+        }
+        assertNull(auth.readyPaneChallenge(ticket))
+        assertNull(auth.beginPaneChallenge()) // A sent but abandoned speculative request may have minted a nonce.
+        assertEquals(2, challenges)
+    }
+
+    @Test fun expiredOrReplacedInitialTicketCannotAffectAnotherMenuSelection() {
+        val auth = newAuth()
+        val old = checkNotNull(auth.beginPaneChallenge(forInitialPane = true))
+        auth.fetchPaneChallenge(old) { challenge(it, prefetched) }
+        now += PaneChallenge.MAX_AGE_MS
+        assertNull(auth.readyPaneChallenge(old))
+        now += 70_000
+        val replacement = warm(auth)
+        assertNull(auth.readyPaneChallenge(old))
+        assertSame(replacement, auth.selectPaneChallenge())
+        assertNonce(prefetched, upgrade(auth, replacement))
+        assertEquals(2, challenges)
+    }
+
     @Test fun prefetchedChallengeCannotBeUsedByAnotherHostOrCredential() {
         val auth = newAuth()
         val ticket = warm(auth)
@@ -272,14 +317,19 @@ class PaneChallengeTest {
         }
     }
 
+    @Test fun detachingBeforeTheSurfaceIsReadyDiscardsTheSelectedMenuTicket() = checkDetach(forInitialPane = false)
+
+    @Test fun detachingBeforeTheSurfaceIsReadyDiscardsTheInitialTicket() = checkDetach(forInitialPane = true)
+
     @OptIn(ExperimentalCoroutinesApi::class)
-    @Test fun detachingBeforeTheSurfaceIsReadyDiscardsTheSelectedTicket() {
+    private fun checkDetach(forInitialPane: Boolean) {
         Dispatchers.setMain(StandardTestDispatcher())
         try {
             val auth = newAuth()
             Gateway(host, auth).use { gateway ->
-                val ticket = warm(auth)
-                assertSame(ticket, auth.selectPaneChallenge())
+                val ticket = checkNotNull(auth.beginPaneChallenge(forInitialPane))
+                auth.fetchPaneChallenge(ticket) { challenge(it, prefetched) }
+                if (!forInitialPane) assertSame(ticket, auth.selectPaneChallenge())
                 val connection = TerminalConnection(object : TerminalConnection.Listener {
                     override fun invalidated(generation: Int) = Unit
                     override fun attaching(pane: Pane) = error("Surface is not ready")

@@ -19,7 +19,7 @@ use axum::{
         ConnectInfo, DefaultBodyLimit, Extension, FromRequest, FromRequestParts, Path, Query,
         Request, State, WebSocketUpgrade,
     },
-    http::{header, request::Parts, HeaderMap, HeaderValue, StatusCode, Uri, Version},
+    http::{header, request::Parts, HeaderMap, HeaderValue, Method, StatusCode, Uri, Version},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -689,7 +689,17 @@ pub fn router(app: Shared) -> Router {
         .with_state(app)
 }
 
+#[derive(Clone, Copy)]
+struct IncludeBuildId;
+
 async fn accept_ingress(mut req: axum::extract::Request, next: Next) -> Response {
+    // Signed dispatch strips raw headers. Carry only this response preference forward.
+    if req.method() == Method::GET
+        && req.uri().path() == "/api/session"
+        && one(req.headers(), "prefer") == Some("include-build-id")
+    {
+        req.extensions_mut().insert(IncludeBuildId);
+    }
     let rejection = || {
         if app_dispatch::marked(&req) {
             Failure::Unauthorized.response()
@@ -872,6 +882,7 @@ async fn session(
     GatewayAccess { access, .. }: GatewayAccess,
     request: IngressRequest,
     node: Option<Extension<NodeIdentity>>,
+    include_build_id: Option<Extension<IncludeBuildId>>,
 ) -> Response {
     if let Access::AppDevice(id) = access {
         let mut data = json!({"role":"app_device","deviceId":id,"capabilities":CAPABILITIES});
@@ -882,6 +893,12 @@ async fn session(
                 .as_array_mut()
                 .unwrap()
                 .push(json!("gateway-id"));
+        }
+        // Prefer only controls the response shape after app authentication.
+        if include_build_id.is_some() {
+            if let Some(build_id) = read_build_id(&app.dist).await {
+                data["buildId"] = json!(build_id);
+            }
         }
         return Json(data).into_response();
     }
@@ -1552,6 +1569,11 @@ fn build_id(index: &[u8]) -> String {
     hex::encode(<sha2::Sha256 as sha2::Digest>::digest(index))
 }
 
+async fn read_build_id(dist: &std::path::Path) -> Option<String> {
+    let index = tokio::fs::read(dist.join("index.html")).await.ok()?;
+    Some(build_id(&index))
+}
+
 #[derive(Deserialize)]
 struct BuildQuery {
     probe: Option<String>,
@@ -1572,10 +1594,9 @@ async fn build(
             return err.response();
         }
     }
-    let Ok(index) = tokio::fs::read(app.dist.join("index.html")).await else {
+    let Some(id) = read_build_id(&app.dist).await else {
         return error(StatusCode::NOT_FOUND, "build_unavailable");
     };
-    let id = build_id(&index);
     if let Some(key) = query.probe {
         let nonce = app
             .auth
