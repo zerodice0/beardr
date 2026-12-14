@@ -27,6 +27,10 @@ pub enum Route {
     PushGet,
     PushDelete,
     Read,
+    /// Signed read of the shared agent overview. Unlike `Read`, it neither
+    /// extends the device's idle lifetime nor issues a follow-up nonce, so a
+    /// background poll cannot keep a registration alive or accumulate nonces.
+    Overview,
     Socket,
     Image,
     /// Signed JSON body for a gateway action.
@@ -42,6 +46,7 @@ impl Route {
             ("PUT", "/api/app/v1/push-registration") => (Self::PushPut, &[], &[]),
             ("GET", "/api/app/v1/push-registration") => (Self::PushGet, &[], &[]),
             ("DELETE", "/api/app/v1/push-registration") => (Self::PushDelete, &[], &[]),
+            ("GET", "/api/app/v1/overview") => (Self::Overview, &[], &[]),
             ("GET", "/api/ws" | "/api/graphics") => (Self::Socket, &[], &[]),
             (
                 "GET",

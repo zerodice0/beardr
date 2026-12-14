@@ -8,7 +8,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-internal data class PaneHost(val id: String, val status: String, val stale: Boolean, val platform: String) {
+internal data class PaneHost(val id: String, val status: String, val stale: Boolean, val platform: String,
+    val updatedAtSeconds: Long? = null) {
     val selectable get() = !stale && (status == "local" || status == "connected")
 }
 
@@ -57,6 +58,8 @@ internal class PaneRefresh(
     constructor(scope: CoroutineScope, initial: PaneCatalog, gateway: Gateway, update: (PaneCatalog, Boolean) -> Unit) :
         this(scope, initial, gateway::listPanes, gateway::listHosts, update, gateway::listCatalog)
 
+    // Report actual observations separately from the selectable UI's last-pane fallback.
+    var observeCatalog: ((PaneCatalog?, Long, String?) -> Unit)? = null
     private var catalog = initial
     private var visible = false
     private var closed = false
@@ -119,19 +122,27 @@ internal class PaneRefresh(
     }
 
     private suspend fun reload(afterCommand: Boolean, signing: Job? = null): PaneCatalog? {
+        val at = System.currentTimeMillis()
         var fresh = true
-        val next = read {
+        var failureCode: String? = null
+        fun failed(error: Exception) { failureCode = (error as? GatewayFailure)?.code }
+        val next = read(::failed) {
             listCatalog(signing) ?: run {
-                val panes = read(listPanes)
+                val panes = read(::failed, listPanes)
                 fresh = panes != null
                 if (afterCommand && !fresh) return@read null
-                PaneCatalog(panes ?: catalog.entries, read(listHosts))
+                PaneCatalog(panes ?: catalog.entries, read(::failed, listHosts))
             }
         }
-        if (closed || (afterCommand && next == null)) return null
+        if (closed) return null
+        if (afterCommand && next == null) {
+            observeCatalog?.invoke(null, at, failureCode)
+            return null
+        }
         catalog = next ?: PaneCatalog(catalog.entries, hosts = null)
         schedule()
         update(catalog, next != null && fresh)
+        observeCatalog?.invoke(next?.takeIf { fresh && it.hosts != null }, at, failureCode)
         return next
     }
 
@@ -148,11 +159,12 @@ internal class PaneRefresh(
         }
     }
 
-    private suspend fun <T> read(load: suspend () -> T): T? = try {
+    private suspend fun <T> read(failed: (Exception) -> Unit, load: suspend () -> T): T? = try {
         load()
     } catch (cancelled: CancellationException) {
         throw cancelled
-    } catch (_: Exception) {
+    } catch (error: Exception) {
+        failed(error)
         null
     }
 

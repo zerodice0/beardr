@@ -80,7 +80,8 @@ internal fun Notice(code: String, guidance: String) {
 
 @Composable
 internal fun HostList(hosts: List<HostIdentity>, connect: (HostIdentity) -> Unit, manage: (HostIdentity) -> Unit,
-    add: () -> Unit, settings: () -> Unit, notice: @Composable () -> Unit) = Entry("호스트 목록") {
+    add: () -> Unit, settings: () -> Unit, notice: @Composable () -> Unit,
+    openOverview: (() -> Unit)? = null) = Entry("호스트 목록") {
     notice()
     hosts.forEach { host ->
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -95,6 +96,7 @@ internal fun HostList(hosts: List<HostIdentity>, connect: (HostIdentity) -> Unit
         }
         Seam()
     }
+    if (openOverview != null && hosts.isNotEmpty()) Action("에이전트 모아보기", Modifier.fillMaxWidth(), onClick = openOverview)
     Action("호스트 추가", Modifier.fillMaxWidth(), primary = true, onClick = add)
     Action("설정", Modifier.fillMaxWidth(), onClick = settings)
 }

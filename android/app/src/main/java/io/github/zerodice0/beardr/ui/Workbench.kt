@@ -2,6 +2,10 @@ package io.github.zerodice0.beardr.ui
 
 import android.content.res.Configuration
 import android.view.ViewGroup
+import io.github.zerodice0.beardr.overview.OverviewView
+import io.github.zerodice0.beardr.overview.overviewLiveRows
+import io.github.zerodice0.beardr.overview.OverviewTarget
+import io.github.zerodice0.beardr.overview.OverviewRow
 import io.github.zerodice0.beardr.HerdrAction
 import io.github.zerodice0.beardr.HerdrEffect
 import io.github.zerodice0.beardr.HerdrKeys
@@ -167,7 +171,8 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
     closePane: ((CloseTarget) -> Unit)? = null, closePreview: ClosePreview? = null, hostPicker: HostPicker? = null,
     manageHosts: (() -> Unit)? = null, imeViewport: ((Density) -> TerminalImeViewport)? = null,
     split: SplitControls? = null, command: ((Pane, HerdrAction) -> Unit)? = null, herdrKeys: HerdrKeys? = null,
-    interceptHerdr: Boolean = false, outputSearch: OutputSearch? = null) {
+    interceptHerdr: Boolean = false, outputSearch: OutputSearch? = null,
+    overviewPicker: (@Composable () -> Unit)? = null) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val rail = maxWidth >= 840.dp
         val railWidth = 280.dp
@@ -433,7 +438,9 @@ internal fun Workbench(terminal: WorkbenchTerminal, keys: WorkbenchKeys, pane: P
                 Box(Modifier.fillMaxHeight().width(1.dp).background(Ink.edge))
             }
         }
-        if (picking) AgentPicker(panes, current, choose, closeAgents)
+        if (picking) {
+            if (overviewPicker == null) AgentPicker(panes, current, choose, closeAgents) else overviewPicker()
+        }
         val sheetTarget = sheet?.let { closeTarget(CloseKind.PANE, it, panes) }
         if (!covered && openClose != null && sheetTarget != null) {
             PaneCloseSheet(sheetTarget, closeTarget(CloseKind.TAB, sheetTarget.pane, panes), closePreview, { sheet = null },
@@ -987,7 +994,6 @@ private fun TreePaneRow(p: Pane, current: Pane?, choose: (Pane) -> Unit, openClo
             Column(Modifier.weight(1f).padding(vertical = 5.dp)) {
                 Copy(label, size = if (merged) 14 else 13, lines = 1)
                 if (secondary.isNotBlank()) Copy(secondary, size = 12, color = Ink.dim, lines = 1)
-                if (!active) PanePreview(p, 2)
             }
             // The leading icon already identifies a plain terminal, including for TalkBack.
             if (p.state != "terminal" || kind != AgentKind.SHELL) {
@@ -997,9 +1003,33 @@ private fun TreePaneRow(p: Pane, current: Pane?, choose: (Pane) -> Unit, openClo
     }
 }
 
+private data class PickerRow(val pane: Pane, val overview: OverviewRow? = null, val liveLabel: String? = null,
+    val liveGroup: String? = null) {
+    val group get() = (overview?.target?.binding?.group ?: liveGroup).orEmpty() to pane.host
+    val gatewayLabel get() = overview?.gatewayLabel ?: liveLabel
+}
+
+@Composable
+internal fun OverviewPicker(view: OverviewView, liveGroup: String?, livePanes: List<Pane>, current: Pane?,
+    choose: (OverviewTarget) -> Unit, chooseLive: (Pane) -> Unit, close: () -> Unit, retry: () -> Unit, error: String?) {
+    val label = if (liveGroup == null) null else view.sources.firstOrNull { it.id == liveGroup }?.gatewayLabel ?: "연결 중인 게이트웨이"
+    val saved = overviewLiveRows(view, liveGroup).map { PickerRow(it.pane, it) }
+    val live = livePanes.filter { it.agent.isNotBlank() }.map { PickerRow(it, liveLabel = label, liveGroup = liveGroup) }
+    AgentPickerContent(live + saved,
+        activeRow = { it.overview == null && it.pane.id == current?.id && it.pane.identity == current?.identity },
+        choose = { row -> row.overview?.target?.let(choose) ?: chooseLive(row.pane) }, close = close, view = view, retry = retry, error = error)
+}
+
 @Composable
 private fun AgentPicker(panes: List<Pane>, current: Pane?, choose: (Pane) -> Unit, close: () -> Unit) {
-    val agents = panes.filter { it.agent.isNotEmpty() }
+    AgentPickerContent(panes.filter { it.agent.isNotEmpty() }.map { PickerRow(it) },
+        { it.pane.identity == current?.identity }, { choose(it.pane) }, close)
+}
+
+@Composable
+private fun AgentPickerContent(agents: List<PickerRow>, activeRow: (PickerRow) -> Boolean,
+    choose: (PickerRow) -> Unit, close: () -> Unit, view: OverviewView? = null,
+    retry: (() -> Unit)? = null, error: String? = null) {
     val allMachine = "모든 머신"; val allProject = "모든 프로젝트"; val allState = "모든 상태"
     val sorts = listOf("주의 필요순", "머신별 최근 상태 변경순")
     var term by remember { mutableStateOf("") }
@@ -1007,8 +1037,9 @@ private fun AgentPicker(panes: List<Pane>, current: Pane?, choose: (Pane) -> Uni
     var projectFilter by remember { mutableStateOf(allProject) }
     var state by remember { mutableStateOf(allState) }
     var sort by remember { mutableStateOf(sorts.first()) }
-    val machines = listOf(allMachine) + agents.map { display(it.machine) }.distinct()
-    val projects = listOf(allProject) + agents.map { display(it.project.ifEmpty { it.place }) }.distinct()
+    fun machineName(row: PickerRow) = listOfNotNull(row.gatewayLabel, display(row.pane.machine)).joinToString(" / ")
+    val machines = listOf(allMachine) + agents.map(::machineName).distinct()
+    val projects = listOf(allProject) + agents.map { display(it.pane.project.ifEmpty { it.pane.place }) }.distinct()
     val machine = machineFilter.takeIf { it in machines } ?: allMachine
     val project = projectFilter.takeIf { it in projects } ?: allProject
     SideEffect {
@@ -1016,19 +1047,37 @@ private fun AgentPicker(panes: List<Pane>, current: Pane?, choose: (Pane) -> Uni
         projectFilter = project
     }
     val urgency = listOf("blocked", "working", "done", "idle", "unknown")
-    val matches = agents.filter { p -> (machine == allMachine || display(p.machine) == machine) &&
-        (project == allProject || display(p.project.ifEmpty { p.place }) == project) &&
-        (state == allState || stateNames[p.state] == state) &&
-        listOf(p.name, p.place, p.machine, p.activity, p.agent).any { it.contains(term, ignoreCase = true) } }
+    val matches = agents.filter { row ->
+        val p = row.pane
+        (machine == allMachine || machineName(row) == machine) &&
+            (project == allProject || display(p.project.ifEmpty { p.place }) == project) &&
+            (state == allState || stateNames[p.state] == state) &&
+            listOf(p.name, p.place, machineName(row), p.activity, p.agent, p.project).any { it.contains(term, ignoreCase = true) }
+    }
     val filtered = term.isNotEmpty() || machine != allMachine || project != allProject || state != allState
-    val list = if (sort == sorts.first()) matches.sortedBy { urgency.indexOf(it.state) }
-        else matches.groupBy { it.host }.values.flatMap { it.sortedByDescending(Pane::stateChange) }
+    val list = if (sort == sorts.first()) matches.sortedBy { urgency.indexOf(it.pane.state) }
+        else matches.groupBy { it.group }.values.flatMap { it.sortedByDescending { row -> row.pane.stateChange } }
     Modal(close, width = 544) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Copy("에이전트 선택", Modifier.weight(1f), size = 20, weight = Strong)
+            Copy(if (view == null) "에이전트 선택" else "에이전트 모아보기", Modifier.weight(1f), size = 20, weight = Strong)
+            if (retry != null) Action("새로고침", onClick = retry)
             Action("닫기", onClick = close)
         }
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (error != null) Copy(error, color = Ink.amber)
+            if (view != null) {
+                val counts = view.counts
+                val worked = counts.working?.toString() ?: "확인 불가"
+                val blocked = counts.blocked?.toString() ?: "확인 불가"
+                Copy("작업 중 $worked · 응답 필요 $blocked", weight = Strong)
+                if (counts.unknown > 0) Copy("확인하지 못한 게이트웨이 또는 머신 ${counts.unknown}곳", size = 12, color = Ink.amber)
+                if (counts.pendingWorking) Copy("아직 확인하지 못한 작업 진행 신호가 있습니다.", size = 12, color = Ink.dim)
+                view.sources.forEach { source ->
+                    val time = source.checkedAtMs?.let { java.text.DateFormat.getDateTimeInstance().format(java.util.Date(it)) }
+                    val status = if (source.issue != null || source.unavailable > 0) "확인하지 못한 항목 있음" else "확인됨"
+                    Copy(listOfNotNull(source.gatewayLabel, status, time?.let { "마지막 확인 $it" }).joinToString(" · "), size = 12, color = Ink.dim)
+                }
+            }
             Field("이름 검색", term, { term = it })
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Select("머신", machine, machines, Modifier.weight(1f)) { machineFilter = it }
@@ -1040,25 +1089,36 @@ private fun AgentPicker(panes: List<Pane>, current: Pane?, choose: (Pane) -> Uni
             }
             Copy("에이전트 ${list.size}개", size = 12, color = Ink.dim)
             if (list.isEmpty()) {
-                Copy(if (filtered) "검색 조건에 맞는 에이전트가 없습니다." else "표시할 에이전트가 없습니다.", color = Ink.dim)
+                val empty = when {
+                    filtered -> "검색 조건에 맞는 에이전트가 없습니다."
+                    view != null && view.counts.unknown > 0 -> "현재 확인된 에이전트가 없습니다."
+                    else -> "표시할 에이전트가 없습니다."
+                }
+                Copy(empty, color = Ink.dim)
             }
-            list.forEach { p ->
+            list.forEach { row ->
+                val p = row.pane
                 Seam()
-                val active = p.identity == current?.identity
+                val active = activeRow(row)
                 val shape = RoundedCornerShape(8.dp)
-                Tap(Modifier.fillMaxWidth(), enabled = p.selectable, onClick = { choose(p) }) { pressed ->
+                Tap(Modifier.fillMaxWidth(), enabled = p.selectable, onClick = { choose(row) }) { pressed ->
                     Column(Modifier.fillMaxWidth().background(if (active || pressed) Ink.key else Color.Transparent, shape)
                         .then(if (active) Modifier.border(1.dp, Ink.mint, shape) else Modifier).padding(8.dp),
                         verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Copy(p.name + if (p.selectable) "" else " (연결할 수 없음)", Modifier.weight(1f), weight = Strong,
                                 color = if (p.selectable) Ink.glyph else Ink.dim)
-                            Copy(stateNames[p.state].orEmpty(), size = 12, color = if (p.selectable) stateColors[p.state] ?: Ink.dim else Ink.dim)
+                            val stateName = stateNames[p.state].orEmpty()
+                            val stale = row.overview?.current == false
+                            Copy(if (stale) "마지막 상태: $stateName" else stateName, size = 12,
+                                color = if (p.selectable && !stale) stateColors[p.state] ?: Ink.dim else Ink.dim)
                         }
-                        Copy("${display(p.machine)} / ${p.place}", size = 12, color = Ink.dim)
-                        Copy(p.activity.ifEmpty { "작업 요약 없음" }, color = if (p.selectable) Ink.glyph else Ink.dim)
-                        // The pane being viewed already fills the screen.
-                        if (!active) PanePreview(p, 3)
+                        Copy("${machineName(row)} / ${p.place}", size = 12, color = Ink.dim)
+                        if (row.overview == null) {
+                            Copy(p.activity.ifEmpty { "작업 요약 없음" }, color = if (p.selectable) Ink.glyph else Ink.dim)
+                            // The pane being viewed already fills the screen.
+                            if (!active) PanePreview(p, 3)
+                        }
                     }
                 }
             }

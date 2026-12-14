@@ -92,6 +92,13 @@ class GatewayAuthTest {
         assertEquals(0, keys.newKeys)
     }
 
+    @Test fun restoredRegistrationMatchesReloadedCredentialValuesButNotARotatedToken() {
+        val credential = store.credential as StoredCredential.App
+        val restored = auth().apply { restore() }
+        assertTrue(restored.usesCredential(StoredCredential.App(credential.hostId, credential.deviceId, credential.keyId, credential.token)))
+        assertFalse(restored.usesCredential(StoredCredential.App(credential.hostId, credential.deviceId, credential.keyId, "22".repeat(32))))
+    }
+
     @Test fun pushChallengeDistinguishesProxyUnauthorizedFromDeviceRejection() {
         val request = Request.Builder().url(host.origin + AppSignature.PUSH).build()
         for ((structured, expected) in listOf(false to "gateway_http_error", true to "unauthenticated")) {

@@ -2183,6 +2183,44 @@ class GatewayTest {
         assertTrue(failure is IOException)
     }
 
+    @Test fun overviewOnlyUsesSignedReadAndItsChallengeAndValidatesTheRoute() = Fixture.run {
+        val id = "a".repeat(64)
+        fun response(identity: String = id, path: String = "tailscale", observed: String = "1700000000000000") =
+            """{"gatewayId":"$identity","gatewayPath":"$path","observedUs":$observed,"panes":[],"hosts":[{"id":"local","status":"local","stale":false}]}"""
+        repeat(5) { scenario ->
+            val count = server.requestCount
+            when (scenario) {
+                0 -> next(response())
+                1 -> next(response(identity = "b".repeat(64)))
+                2 -> next(response(path = "lan"))
+                3 -> next(response(observed = "1700000000.5"))
+                else -> server.enqueue(appError(400, "invalid_app_request"))
+            }
+            val result = runCatching { gateway.readOverview(id) { } }
+            when (scenario) {
+                0 -> assertEquals(1_700_000_000_000_000L, result.getOrThrow()?.observedUs)
+                1, 2 -> assertEquals("gateway_identity_changed", (result.exceptionOrNull() as GatewayFailure).code)
+                3 -> assertTrue(result.isFailure)
+                else -> assertNull(result.getOrThrow())
+            }
+            assertEquals(AppSignature.CHALLENGE, server.takeRequest(2, SECONDS)?.path)
+            val request = requireNotNull(server.takeRequest(2, SECONDS))
+            assertEquals(AppSignature.OVERVIEW, request.path)
+            assertEquals("GET", request.method)
+            assertNotNull(request.getHeader("Signature"))
+            assertEquals("Beardr $TEST_TOKEN", request.getHeader("Authorization"))
+            assertEquals(count + 2, server.requestCount)
+        }
+    }
+
+    @Test fun overviewDoesNotFallBackOnAnAuthenticatedRefusal() = Fixture.run {
+        server.enqueue(appError(401, "unauthenticated"))
+        val failure = runCatching { gateway.readOverview("a".repeat(64)) { } }.exceptionOrNull() as GatewayFailure
+        assertEquals("unauthenticated", failure.code)
+        assertEquals(AppSignature.OVERVIEW, takeProtected()?.path)
+        assertEquals(2, server.requestCount)
+    }
+
     @Test fun aWrongLanKeyIsNotAReasonToTryAnotherRoute() = Fixture.run(pin = "ab".repeat(32)) {
         val failure = runCatching { gateway.refreshCapabilitiesIfReachable() }.exceptionOrNull()
         assertTrue(failure is IOException)

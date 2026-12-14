@@ -24,6 +24,7 @@ import org.json.JSONObject
 /** Credentials, request signatures and nonce acquisition share one verified HTTPS transport. */
 internal interface GatewayAuth {
     fun restore()
+    fun usesCredential(credential: StoredCredential.App): Boolean = false
     fun pair(input: PairingInput, send: (Request) -> Response): Boolean
     fun checkSession(body: JSONObject)
     fun execute(request: Request, send: (Request) -> Response, proceed: (Request) -> Response): Response
@@ -219,6 +220,13 @@ internal class SignedGatewayAuth(
         registration = Registration(identity, credential)
     }
 
+    override fun usesCredential(credential: StoredCredential.App): Boolean = synchronized(lock) {
+        registration?.credential?.let { saved ->
+            saved.hostId == credential.hostId && saved.deviceId == credential.deviceId &&
+                saved.keyId == credential.keyId && saved.token == credential.token
+        } == true
+    }
+
     override fun checkSession(body: JSONObject) {
         if (body.opt("role") != "app_device") throw appUnsupported()
         val current = synchronized(lock) { registration?.credential }
@@ -302,7 +310,7 @@ internal class SignedGatewayAuth(
         val ticket = request.tag(PaneChallenge::class.java)?.takeIf { request.method == "GET" && path == "/api/ws" }
         val socket = path in setOf("/api/ws", "/api/graphics")
         return try {
-            withNonce(current.identity, current.credential.token, request, send, fresh = socket, proceed = proceed,
+            withNonce(current.identity, current.credential.token, request, send, fresh = socket || path == AppSignature.OVERVIEW, proceed = proceed,
                 prefetched = ticket?.let { takePaneChallenge(it, current) }, ticket = ticket)
         } finally {
             if (ticket != null) discardPaneChallenge(ticket)

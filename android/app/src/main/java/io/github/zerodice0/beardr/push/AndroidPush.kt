@@ -31,6 +31,7 @@ import io.github.zerodice0.beardr.connection.GatewayRoutes
 import io.github.zerodice0.beardr.connection.HostIdentity
 import io.github.zerodice0.beardr.connection.Pane
 import io.github.zerodice0.beardr.connection.SignedGatewayAuth
+import io.github.zerodice0.beardr.overview.AgentOverview
 import io.github.zerodice0.beardr.storage.CredentialCipher
 import io.github.zerodice0.beardr.storage.IdentityStore
 import io.github.zerodice0.beardr.storage.LastPane
@@ -105,9 +106,15 @@ internal class AndroidPush private constructor(private val context: Context) {
 
     private fun publish(book: PushBook) {
         mutableStatus.value = book.slots.mapValues { (_, slot) -> PushStatus(slot.linked, slot.retryAt, slot.limited, slot.block, slot.sendRetryAt) }
+        AgentOverview.get(context).presentationChanged()
     }
 
+    internal fun overviewPushConsent(): Set<String> = if (!available || !permitted())
+        emptySet() else state.snapshot().slots.filterValues { it.linked && it.block == null }.keys
+
     fun start() {
+        // Upgrades can leave an old progress notification behind even when push is off.
+        runCatching { clearRetiredProgress() }
         if (!available) return
         scope.launch {
             safely {
@@ -118,6 +125,14 @@ internal class AndroidPush private constructor(private val context: Context) {
                 afterChange()
             }
         }
+    }
+
+    private fun clearRetiredProgress() = synchronized(notificationLock) {
+        notifications.cancel("beardr-overview", 2)
+        notifications.activeNotifications.filter { it.id == NOTIFICATION_ID &&
+            it.notification.channelId == CHANNEL &&
+            it.notification.extras.getString(Notification.EXTRA_TEMPLATE) == "android.app.Notification\$ProgressStyle" }
+            .forEach { notifications.cancel(it.tag, it.id) }
     }
 
     suspend fun enable(host: HostIdentity) {
@@ -272,7 +287,11 @@ internal class AndroidPush private constructor(private val context: Context) {
                 val host = hosts.firstOrNull { CredentialCipher.id(it) == localId } ?: return@receivePush
                 val owner = GatewayRoutes(hosts, identity::gatewayId).notificationHost(host, state.snapshot().slots.keys)
                 if (owner != host) return@receivePush
-                if ((identity.load(host) as? StoredCredential.App)?.hostId == slot.hostId) show(localId, host.origin, slot, message)
+                if ((identity.load(host) as? StoredCredential.App)?.hostId != slot.hostId) return@receivePush
+                // Process the individual alert, then refresh the overview even for silent transitions.
+                try { show(localId, host.origin, slot, message) } finally {
+                    AgentOverview.get(context).verifiedPush(host, slot.hostId, message.machine, message.pane, message.state, message.changedUs)
+                }
             }
         }
     }
@@ -295,14 +314,16 @@ internal class AndroidPush private constructor(private val context: Context) {
     // POST_NOTIFICATIONS is declared only in the Firebase overlay; receive() also checks availability.
     @SuppressLint("NotificationPermission")
     private fun show(localId: String, hostLabel: String, slot: PushSlot, message: PushMessage) {
-        notifications.createNotificationChannel(NotificationChannel(CHANNEL, "pane 알림", NotificationManager.IMPORTANCE_DEFAULT))
-        if (!permitted()) return
+        // A delayed start from the old delivery mode is only a refresh signal. It may be
+        // older than a standard alert, which carries no comparable state timestamp.
+        if (message.state == "working") return
         val tag = notificationTag(localId, message.tag)
         if (message.state == "cancel") {
             synchronized(notificationLock) { notifications.cancel(tag, NOTIFICATION_ID) }
             return
         }
-        if (message.state == "working" && !supportsLiveUpdates(Build.VERSION.SDK_INT)) return
+        notifications.createNotificationChannel(NotificationChannel(CHANNEL, "pane 알림", NotificationManager.IMPORTANCE_DEFAULT))
+        if (!permitted()) return
         val target = JSONObject().put("localId", localId).put("epoch", slot.epoch).put("id", slot.registration?.relay?.id)
             .put("machine", message.machine).put("pane", message.pane)
         val launch = Intent(context, MainActivity::class.java).setAction(TAP).setData(Uri.parse("beardr-push:$tag"))
@@ -315,11 +336,6 @@ internal class AndroidPush private constructor(private val context: Context) {
             .setContentTitle(message.title).setContentText(message.body).setSubText(hostLabel)
             .setContentIntent(pending).setAutoCancel(true).setPublicVersion(publicVersion)
             .setVisibility(Notification.VISIBILITY_PRIVATE)
-            .apply {
-                if (Build.VERSION.SDK_INT >= 36 && message.state == "working") {
-                    liveUpdate(requireNotNull(message.changedUs) / 1000)
-                }
-            }
         message.approval?.takeIf { message.machine != null && message.pane != null && it.active(System.currentTimeMillis()) }?.let { offer ->
             // The review action stays private and expires with the request.
             builder.setTimeoutAfter((offer.expiresAtMs - System.currentTimeMillis()).coerceAtLeast(1))

@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item name="overview_widget_row_inactive" type="layout">@layout/overview_widget_row</item>
+
+    <color name="overview_widget_background">#192123</color>
+    <color name="overview_widget_text">#EAF3F0</color>
+    <color name="overview_widget_focus">#A2E4CB</color>
+    <color name="overview_widget_muted">#B6C7C4</color>
+    <color name="overview_widget_attention">#FFCC8B</color>
+    <color name="overview_widget_divider">#425352</color>
+
+    <string name="overview_title">에이전트 모아보기</string>
+    <string name="overview_counts_unchecked">작업 중 미확인 · 응답 필요 미확인</string>
+    <string name="overview_counts">작업 중 %1$s · 응답 필요 %2$s</string>
+    <string name="overview_count_unchecked">미확인</string>
+    <string name="overview_count_unknown">확인 불가 %1$d곳</string>
+    <string name="overview_pending_working">최근 작업 신호 · 현재 미확인</string>
+    <string name="overview_checked_at">마지막 확인 %1$s</string>
+    <string name="overview_widget_waiting">에이전트 상태를 확인하지 못했습니다.</string>
+    <string name="overview_widget_empty">표시할 에이전트가 없습니다.</string>
+    <string name="overview_widget_agent">에이전트</string>
+    <string name="overview_widget_blocked">응답 필요</string>
+    <string name="overview_widget_last_status">마지막 상태: %1$s · %2$s</string>
+    <string name="overview_widget_working">작업 중</string>
+    <string name="overview_widget_done">미확인 완료</string>
+    <string name="overview_widget_idle">대기</string>
+    <string name="overview_widget_unknown">상태 미확인</string>
+    <string name="overview_widget_unavailable">확인 불가</string>
+</resources>

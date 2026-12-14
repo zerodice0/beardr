@@ -326,6 +326,29 @@ class PaneRefreshTest {
         }
     }
 
+    @Test fun sharedStateObserverReceivesFreshDataButNeverReceivesPaneFallbackAsSuccess() = runTest {
+        val fresh = PaneCatalog(listOf(pane.copy(summary = "live summary")), listOf(local))
+        var fail = false
+        var observed: Pair<PaneCatalog?, String?>? = null
+        var selected: PaneCatalog? = null
+        PaneRefresh(backgroundScope, fresh, { error("unexpected split read") }, { error("unexpected split read") },
+            { list, _ -> selected = list }, {
+                if (fail) throw GatewayFailure("unauthenticated", "registration invalid")
+                fresh
+            }).use {
+            it.observeCatalog = { catalog, _, code -> observed = catalog to code }
+            it.start()
+            runCurrent()
+            assertSame(fresh, observed!!.first)
+            fail = true
+            it.refresh()
+            runCurrent()
+            assertEquals("live summary", selected!!.panes.single().summary)
+            assertNull(observed!!.first)
+            assertEquals("unauthenticated", observed!!.second)
+        }
+    }
+
     @Test fun missingCurrentPaneLeavesLastKnownHeadingAndDoesNotSelectAnyOtherPane() {
         val fresh = pane.copy(label = "Renamed", agent = "codex", agentStatus = "done")
         val other = fresh.copy(terminal = "other-term")

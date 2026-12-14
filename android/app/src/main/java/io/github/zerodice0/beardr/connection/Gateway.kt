@@ -214,6 +214,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
     }
 
     internal fun supports(capability: String): Boolean = capability in capabilities.value.flags
+    internal fun usesCredential(credential: io.github.zerodice0.beardr.storage.StoredCredential.App) = auth.usesCredential(credential)
     internal val supportsHerdrCommands get() = capabilities.value.herdrCommands
     internal val supportsHerdrKeys get() = capabilities.value.herdrKeys
     internal val supportsPaneCatalog get() = supports("pane-catalog")
@@ -325,7 +326,11 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
 
     private fun Request.Builder.authenticated(): Request = tag(SignedWrite::class.java, SignedWrite()).build()
 
-    internal suspend fun list(input: PairingInput?, notify: (Diagnostic) -> Unit): PaneCatalog = withContext(Dispatchers.IO) {
+    internal suspend fun list(input: PairingInput?, notify: (Diagnostic) -> Unit): PaneCatalog =
+        list(input, allowUnavailable = false, notify = notify)
+
+    internal suspend fun list(input: PairingInput?, allowUnavailable: Boolean, guard: ApprovalSendGuard? = null,
+        notify: (Diagnostic) -> Unit): PaneCatalog = withContext(Dispatchers.IO) {
         var stage = Stage.DNS
         try {
             val monitor = object : EventListener() {
@@ -346,7 +351,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             }
             val checked = client(monitor)
             fun send(request: Request): Response = send(checked, request).also { monitor.advance(Stage.AUTH) }
-            fun request(path: String): Response = send(builder(path).authenticated())
+            fun request(path: String): Response = send(builder(path).tag(ApprovalSendGuard::class.java, guard).authenticated())
             if (input != null) {
                 oldRegistrationRevocationUnconfirmed = !auth.pair(input, ::send)
                 pairingCompleted = true
@@ -357,7 +362,8 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                     throw failure
                 }
             }
-            val session = send(builder("/api/session").header("Prefer", "include-build-id").authenticated())
+            val session = send(builder("/api/session").tag(ApprovalSendGuard::class.java, guard)
+                .header("Prefer", "include-build-id").authenticated())
                 .use(::readSession)
             publishCapabilities(session.flags)
             notify(Diagnostic(Stage.AUTH)); stage = Stage.VERSION
@@ -370,7 +376,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             notify(Diagnostic(Stage.VERSION)); stage = Stage.HERDR
             val catalog = listCatalog(::request) ?: PaneCatalog(
                 request("/api/panes").use(::parsePanes), request("/api/hosts").use(::parseHosts))
-            if (catalog.panes.none { it.selectable } && catalog.hosts?.any { it.status == "local_unavailable" } == true) {
+            if (!allowUnavailable && catalog.panes.none { it.selectable } && catalog.hosts?.any { it.status == "local_unavailable" } == true) {
                 throw GatewayFailure("herdr_unavailable", "호스트에서 herdr 세션이 실행 중인지 확인하세요.")
             }
             notify(Diagnostic(Stage.HERDR))
@@ -456,6 +462,40 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
             throw error
         } catch (error: IOException) {
             if (!connected.get() && routeUnreachable(error, isLan)) false else throw error
+        }
+    }
+
+    internal data class OverviewRead(val catalog: PaneCatalog, val observedUs: Long)
+
+    // This method deliberately never probes session/build/catalog, not even to diagnose rollback.
+    internal suspend fun readOverview(id: String, guard: ApprovalSendGuard): OverviewRead? {
+        withContext(Dispatchers.IO) { guard.check(); auth.restore() }
+        return suspendCancellableCoroutine { continuation ->
+            val call = http.newCall(builder(AppSignature.OVERVIEW).tag(ApprovalSendGuard::class.java, guard).authenticated())
+            continuation.invokeOnCancellation { call.cancel() }
+            if (closed.get()) call.cancel()
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) = continuation.resumeWithException(e)
+                override fun onResponse(call: Call, response: Response) = continuation.resumeWith(runCatching {
+                    response.use {
+                        val code = if (it.isSuccessful) null else gatewayError(it)?.optString("code")
+                        if (it.code == 400 && code == "invalid_app_request" || it.code == 404 && code == "unknown_endpoint") {
+                            return@use null
+                        }
+                        expectResponse(it, Stage.AUTH, requireBeardrUnauthorized = true)
+                        if (it.code != 200) throw versionFailure()
+                        val data = JSONObject(body(it, PANE_LIMIT + HOST_LIMIT + 4096))
+                        if (authenticatedGatewayId(host, data, setOf("gateway-id")) != id) throw routeMismatch()
+                        val observed = when (val value = data.opt("observedUs")) {
+                            is Long -> value
+                            is Int -> value.toLong()
+                            else -> throw versionFailure()
+                        }
+                        if (observed <= 0) throw versionFailure()
+                        OverviewRead(PaneCatalog(parsePanes(data.getJSONArray("panes")), parseHosts(data.getJSONArray("hosts"))), observed)
+                    }
+                })
+            })
         }
     }
 
@@ -744,7 +784,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
         return List(entries.length()) { i ->
             val host = entries.getJSONObject(i)
             PaneHost(host.getString("id"), host.optString("status"), host.opt("stale") != false,
-                host.optString("platform"))
+                host.optString("platform"), (host.opt("updatedAt") as? Number)?.toLong()?.takeIf { it > 0 })
         }
     }
 
@@ -885,7 +925,7 @@ class Gateway internal constructor(private val host: HostIdentity, private val a
                                     else -> null
                                 } else null
                                 RemotePushStatus(state, retryAt?.takeIf { it in 0..(Long.MAX_VALUE / 1000) },
-                                    json.opt("live_updates") as? Boolean)
+                                    json.opt("live_updates") == true)
                             } else if (method != "GET" && it.code == 204) null
                             else throw appUnsupported(it.code)
                         }

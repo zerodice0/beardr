@@ -65,9 +65,14 @@ import io.github.zerodice0.beardr.diagnostics.Stage
 import io.github.zerodice0.beardr.push.AndroidPush
 import io.github.zerodice0.beardr.push.notificationPane
 import io.github.zerodice0.beardr.push.viewedPane
+import io.github.zerodice0.beardr.overview.AgentOverview
+import io.github.zerodice0.beardr.overview.OverviewTarget
+import io.github.zerodice0.beardr.connection.ApprovalSendGuard
+import io.github.zerodice0.beardr.ui.OverviewPicker
 import io.github.zerodice0.beardr.storage.CredentialCipher
 import io.github.zerodice0.beardr.storage.DeferredPaneRestore
 import io.github.zerodice0.beardr.storage.IdentityStore
+import io.github.zerodice0.beardr.storage.StoredCredential
 import io.github.zerodice0.beardr.storage.LastPane
 import io.github.zerodice0.beardr.storage.launchPaneTarget
 import io.github.zerodice0.beardr.ui.*
@@ -162,6 +167,11 @@ class MainActivity : ComponentActivity() {
     private var consent by mutableStateOf(CrashConsent.OFF)
     private var drawer by mutableStateOf(false)
     private var agentPicker by mutableStateOf(false)
+    private val overview by lazy { AgentOverview.get(this) }
+    private var overviewLookup: Job? = null
+    private val widgetRowResume = WidgetRowTerminalResume()
+    private var overviewRefresh by mutableIntStateOf(0)
+    private var overviewError by mutableStateOf<String?>(null)
     private var selected: Pane?
         get() = slots.active.pane
         set(value) { slots.active.pane = value }
@@ -256,6 +266,16 @@ class MainActivity : ComponentActivity() {
         launchTask?.cancel()
         launchTask = work.launch {
             savedHosts = withContext(Dispatchers.IO) { store.hosts() }
+            if (AgentOverview.owns(launch)) {
+                val entry = withContext(Dispatchers.IO) { overviewEntry(launch) }
+                if (entry != null) {
+                    showHosts()
+                    handleOverviewLaunch(entry)
+                    return@launch
+                }
+                // Ignore forged overview actions and continue the ordinary launcher restoration.
+                resetLaunchIntent()
+            }
             if (receiveLink(launch)) return@launch
             val (notification, remembered) = withContext(Dispatchers.IO) { push.tap(launch) to store.rememberedPane() }
             val target = launchPaneTarget(notification, remembered)
@@ -267,6 +287,19 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (AgentOverview.owns(intent)) {
+            if (intent.action == AgentOverview.ROW && route == Route.TERMINAL) {
+                handleWarmWidgetRow(intent)
+                return
+            }
+            work.launch {
+                val entry = withContext(Dispatchers.IO) { overviewEntry(intent) } ?: return@launch
+                if (route in setOf(Route.FIRST, Route.LOADING) || visibleRoute == Route.DEMO) {
+                    if (route == Route.LOADING) boot(intent) else pendingLaunch = intent
+                } else handleOverviewLaunch(entry)
+            }
+            return
+        }
         if (visibleRoute == Route.DEMO) {
             // Keep the latest external request in memory without opening it during playback.
             if (intent.action == Intent.ACTION_VIEW || intent.action == AndroidPush.TAP) pendingLaunch = intent
@@ -278,6 +311,10 @@ class MainActivity : ComponentActivity() {
     private fun handleLaunch(intent: Intent) {
         if (route == Route.FIRST) pendingLaunch = intent
         else if (route == Route.LOADING) boot(intent)
+        else if (AgentOverview.owns(intent)) work.launch {
+            val entry = withContext(Dispatchers.IO) { overviewEntry(intent) } ?: return@launch
+            handleOverviewLaunch(entry)
+        }
         else {
             launchTask?.cancel()
             launchTask = work.launch {
@@ -297,6 +334,118 @@ class MainActivity : ComponentActivity() {
                     }
                 } else connect(host, null, notification = target)
             }
+        }
+    }
+
+    private fun showAgentOverview() {
+        choiceRevision++
+        endSetup()
+        settings = false
+        dialog = null
+        terminal.closeEditor()
+        overviewError = null
+        agentPicker = true
+        overviewRefresh++
+    }
+
+    private class OverviewEntry(val target: OverviewTarget?)
+
+    private fun overviewEntry(intent: Intent): OverviewEntry? = when {
+        overview.isListLaunch(intent) -> OverviewEntry(null)
+        else -> overview.resolve(intent)?.let(::OverviewEntry)
+    }
+
+    private fun beginOverviewLaunch(): Boolean {
+        resetLaunchIntent()
+        if (removingHost) return false
+        launchTask?.cancel()
+        showAgentOverview()
+        return true
+    }
+
+    private fun handleOverviewLaunch(entry: OverviewEntry) {
+        if (!beginOverviewLaunch()) return
+        overviewLookup?.cancel()
+        if (entry.target != null) overviewLookup = work.launch { openOverviewTarget(entry.target) }
+    }
+
+    private fun handleWarmWidgetRow(intent: Intent) {
+        // onResume can run while the widget token or the target catalog is still being checked.
+        // Keep the renderer paused until the selected slot has changed or the request is rejected.
+        val hold = widgetRowResume.hold()
+        overviewLookup?.cancel()
+        overviewLookup = work.launch {
+            try {
+                val target = withContext(Dispatchers.IO) { overview.resolve(intent) } ?: return@launch
+                if (beginOverviewLaunch()) openOverviewTarget(target)
+            } finally {
+                if (widgetRowResume.release(hold) && resumed && !isDestroyed) resumeLiveTerminal()
+            }
+        }
+    }
+
+    private suspend fun openOverviewTarget(target: OverviewTarget) {
+        if (removingHost || !agentPicker) return
+        val ticket = ++choiceRevision
+        val connectionEpoch = epoch
+        val startedWall = System.currentTimeMillis()
+        val startedAt = SystemClock.elapsedRealtime()
+        val host = withContext(Dispatchers.IO) { overview.host(target) }
+        fun current() = ticket == choiceRevision && connectionEpoch == epoch && agentPicker && !removingHost && !isDestroyed
+        if (!current()) return
+        if (host == null) {
+            overviewError = "저장된 게이트웨이 또는 기기 등록이 바뀌었습니다."
+            return
+        }
+        val job = kotlinx.coroutines.currentCoroutineContext()[Job]
+        val guard = ApprovalSendGuard {
+            if (job?.isActive != true || overview.host(target) != host) throw GatewayFailure("app_repair_required", "저장한 기기 등록이 바뀌었습니다.")
+        }
+        val candidate = Gateway(host, SignedGatewayAuth(host, store), expectedGatewayId = target.binding.gatewayId)
+        var adopted = false
+        try {
+            val fresh = candidate.list(null, allowUnavailable = true, guard = guard) { }
+            val pane = fresh.takeIf { candidate.gatewayId == target.binding.gatewayId }?.let(target::find)
+            val active = gateway
+            val (stillBound, reuse) = withContext(Dispatchers.IO) {
+                val credential = store.load(host) as? StoredCredential.App
+                val bound = overview.host(target) == host && credential?.let(candidate::usesCredential) == true
+                bound to (bound && credential?.let { active?.usesCredential(it) } == true)
+            }
+            if (!current()) return
+            if (pane == null || !stillBound) {
+                overviewError = "최신 목록에서 같은 터미널을 확인하지 못했습니다. 목록을 새로고침하세요."
+                overviewRefresh++
+                return
+            }
+            if (!(reuse && route == Route.TERMINAL && currentHost == host)) {
+                store.rememberGateway(host, candidate.gatewayId)
+                push.refresh(host, recentCheckOk = true, connected = true)
+            }
+            overview.connected(host, candidate, fresh, startedWall)
+            if (reuse && route == Route.TERMINAL && currentHost == host && active?.gatewayId == candidate.gatewayId) {
+                catalog = fresh
+                panePush.onExplicitChoice()
+                deferredRestore = null
+                showTerminal(pane, explicitChoice = true, exactIdentity = true)
+            } else {
+                navigate(Route.DIAGNOSIS)
+                resetConnectionState()
+                connection.replace { candidate }
+                adopted = true
+                currentHost = host
+                running = false
+                ready = true
+                catalog = fresh
+                enterWorkbench(null, null, startedAt, restoring = false, showPanel = false, exactPane = pane)
+            }
+            agentPicker = false
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            if (current()) overviewError = "터미널 목록을 확인하지 못했습니다. 연결 상태를 확인하고 다시 시도하세요."
+        } finally {
+            if (!adopted) candidate.close()
         }
     }
 
@@ -322,6 +471,8 @@ class MainActivity : ComponentActivity() {
 
     private fun navigate(next: Route) {
         val inPairingForms = visibleRoute in pairingPages
+        if (agentPicker) choiceRevision++
+        agentPicker = false
         if (setupRoute != null && next in pairingPages) {
             setupRoute = next
         } else {
@@ -536,6 +687,7 @@ class MainActivity : ComponentActivity() {
                 return@launch
             }
             savedHosts = checkNotNull(updatedHosts)
+            overview.presentationChanged()
             when (destination) {
                 HostRemovalDestination.KEEP_SETTINGS -> Unit
                 HostRemovalDestination.PAIR_OVER_SETTINGS -> {
@@ -684,6 +836,7 @@ class MainActivity : ComponentActivity() {
         val expected = if (input == null) store.gatewayId(host) else null
         if (requireGatewayId && expected == null) return
         val startedAt = SystemClock.elapsedRealtime()
+        val startedWall = System.currentTimeMillis()
         val autoOpen = restore != null || notification != null
         endSetup()
         navigate(Route.DIAGNOSIS)
@@ -728,6 +881,7 @@ class MainActivity : ComponentActivity() {
                 catalog = result.getOrElse { PaneCatalog() }
                 if (ready) {
                     store.rememberGateway(host, client.gatewayId)
+                    overview.connected(host, client, catalog, startedWall)
                     push.refresh(host, recentCheckOk = true, connected = true)
                 }
                 when {
@@ -759,20 +913,22 @@ class MainActivity : ComponentActivity() {
         restoring = false, showPanel = hostSelection?.fromSettings != true)
 
     private fun enterWorkbench(remembered: LastPane?, notification: LastPane?, startedAt: Long,
-        restoring: Boolean, showPanel: Boolean = !restoring, routeRestore: Boolean = false) {
+        restoring: Boolean, showPanel: Boolean = !restoring, routeRestore: Boolean = false, exactPane: Pane? = null) {
         if (route != Route.DIAGNOSIS) return
         val client = gateway ?: return
         val host = currentHost ?: return
         recent = store.recentPanes(host)
-        val (target, pushed, restored, first) = initialPane(host, remembered, notification, catalog.panes)
+        val (target, pushed, restored, first) = initialPane(host, remembered, notification,
+            if (exactPane == null) catalog.panes else listOf(exactPane))
         panePush.pending = notification?.takeIf { pushed == null }
         deferredRestore = target?.takeIf { pushed == null && it.hostId != "local" && !catalog.allows(it.hostId) }
             ?.let { DeferredPaneRestore(it, startedAt) }
         if (first == null) {
             navigate(Route.TERMINAL)
             drawer = true
-        } else showTerminal(first, restoring = restoring && restored != null, openPanel = showPanel || restored == null,
-            observerOnly = routeRestore, prefetchInitial = true)
+        } else showTerminal(first, restoring = restoring && restored != null,
+            openPanel = exactPane == null && (showPanel || restored == null), explicitChoice = exactPane != null,
+            observerOnly = routeRestore, prefetchInitial = true, exactIdentity = exactPane != null)
         if (route != Route.TERMINAL) return
 
         paneRefresh = PaneRefresh(work, catalog, client) { next, freshPanes ->
@@ -784,7 +940,14 @@ class MainActivity : ComponentActivity() {
                 deferredRestore?.take(if (freshPanes) next.panes else emptyList(), SystemClock.elapsedRealtime())
                     ?.let { showTerminal(it, updatePanels = false, focus = false, observerOnly = routeRestore) }
             }
-        }.also { if (started) it.start(refreshNow = panePush.pending != null) }
+        }.also { refresh ->
+            refresh.observeCatalog = { confirmed, at, failureCode ->
+                if (currentHost == host && gateway === client) {
+                    overview.connected(host, client, confirmed, at, periodic = true, failureCode = failureCode)
+                }
+            }
+            if (started) refresh.start(refreshNow = panePush.pending != null)
+        }
         prefetchPaneChoice()
     }
 
@@ -908,7 +1071,11 @@ class MainActivity : ComponentActivity() {
 
     private fun closePaneChoice(closeDrawer: Boolean) {
         gateway?.discardPaneChallenge()
-        if (closeDrawer) drawer = false else agentPicker = false
+        if (closeDrawer) drawer = false else {
+            choiceRevision++
+            overviewLookup?.cancel()
+            agentPicker = false
+        }
     }
 
     private fun choosePane(pane: Pane) = choosePane(pane, explicitChoice = true)
@@ -970,18 +1137,18 @@ class MainActivity : ComponentActivity() {
 
     private fun showTerminal(pane: Pane, restoring: Boolean = false, openPanel: Boolean = false,
         updatePanels: Boolean = true, focus: Boolean = true, explicitChoice: Boolean = false,
-        observerOnly: Boolean = false, prefetchInitial: Boolean = false) {
+        observerOnly: Boolean = false, prefetchInitial: Boolean = false, exactIdentity: Boolean = false) {
         val client = gateway ?: return
         val host = currentHost ?: return
         if (!pane.selectable) return
         choiceRevision++
-        if (slots.other?.pane?.identity == pane.identity) {
+        if (slots.other?.pane?.identity == pane.identity && (!exactIdentity || slots.other?.pane?.id == pane.id)) {
             activateTerminal(checkNotNull(slots.other).terminal, focus)
             client.discardPaneChallenge()
             if (updatePanels) { drawer = openPanel; agentPicker = false }
             return
         }
-        val switching = selected?.terminal != pane.terminal || selected?.host != pane.host
+        val switching = selected?.terminal != pane.terminal || selected?.host != pane.host || exactIdentity && selected?.id != pane.id
         val menuTicket = if (explicitChoice && switching && resumed && (drawer || agentPicker)) client.selectPaneChallenge() else null
         if (menuTicket == null && updatePanels && !openPanel) client.discardPaneChallenge()
         val ticket = menuTicket ?: if (prefetchInitial && switching && started && resumed && terminal.awaitingSurface) {
@@ -1164,7 +1331,10 @@ class MainActivity : ComponentActivity() {
             DemoScreen(resumed, ::exitDemo)
             return
         }
-        BackHandler(visibleRoute != Route.HOSTS || settings || dialog != null, ::back)
+        BackHandler(visibleRoute != Route.HOSTS || settings || agentPicker || dialog != null, ::back)
+        LaunchedEffect(agentPicker, resumed, overviewRefresh) {
+            if (agentPicker && resumed) overview.refreshForeground()
+        }
         SideEffect { syncViewing() }
         val expiration = recent.nextExpiryAt
         val recentHost = currentHost
@@ -1259,7 +1429,8 @@ class MainActivity : ComponentActivity() {
                 when (route) {
                     Route.FIRST -> FirstConsent(reporting.available, ::firstConsent)
                     Route.LOADING -> Unit
-                    Route.HOSTS -> HostList(savedHosts, { connect(it, null) }, ::manageHost, ::showAdd, ::showSettings, showNotice)
+                    Route.HOSTS -> HostList(savedHosts, { connect(it, null) }, ::manageHost, ::showAdd, ::showSettings, showNotice,
+                        openOverview = ::showAgentOverview)
                     Route.ADD, Route.SCAN, Route.MANUAL, Route.CONFIRM, Route.HELP -> SetupContent(route, showNotice, privacyPolicy)
                     Route.DEMO -> Unit // Handled before constructing the real workbench state.
                     Route.DIAGNOSIS -> {
@@ -1288,7 +1459,7 @@ class MainActivity : ComponentActivity() {
                                 paneRefresh?.refreshMenu(prefetchPaneChoice())
                             }
                         }, closeDrawer = { closePaneChoice(closeDrawer = true) }, openAgents = {
-                            choiceRevision++; terminal.closeEditor(); agentPicker = true
+                            showAgentOverview()
                             paneRefresh?.refreshMenu(prefetchPaneChoice())
                         }, closeAgents = { closePaneChoice(closeDrawer = false) }, choose = ::choosePane,
                         settings = ::showSettings, notice = showNotice,
@@ -1301,6 +1472,7 @@ class MainActivity : ComponentActivity() {
                         closePreview = gateway?.takeIf { it.supportsClosePreview }?.let { it::previewClose },
                         hostPicker = HostPicker.forHosts(savedHosts, currentHost) { selectHost(it, fromSettings = false) },
                         manageHosts = { drawer = false; showSettings() }, imeViewport = imeViewport.takeIf { trackIme },
+                        overviewPicker = { AgentOverviewContent() },
                         outputSearch = selected?.let { target ->
                             gateway?.takeIf { it.supportsOutputSearch }?.let { source ->
                                 OutputSearch { query -> source.searchOutput(target, query) }
@@ -1343,8 +1515,38 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
+            if (agentPicker && route != Route.TERMINAL) AgentOverviewContent()
             dialog?.invoke()
         }
+    }
+
+    @Composable
+    private fun AgentOverviewContent() {
+        val view by overview.view.collectAsState()
+        val host = currentHost.takeIf { route == Route.TERMINAL }
+        val client = gateway.takeIf { host != null }
+        val liveGroup = host?.let { client?.gatewayId ?: CredentialCipher.id(it) }
+        OverviewPicker(view, liveGroup, if (client == null) emptyList() else catalog.visiblePanes, selected, choose = { target ->
+            overviewError = null
+            overviewLookup?.cancel()
+            overviewLookup = work.launch { openOverviewTarget(target) }
+        }, chooseLive = { pane ->
+            if (host != null && client != null) {
+                val revision = ++choiceRevision
+                overviewError = null
+                overviewLookup?.cancel()
+                overviewLookup = work.launch {
+                    val target = withContext(Dispatchers.IO) { runCatching { overview.target(host, client, pane) }.getOrNull() }
+                    if (agentPicker && revision == choiceRevision && currentHost == host && gateway === client) {
+                        if (target != null) openOverviewTarget(target)
+                        else overviewError = "저장된 게이트웨이 또는 기기 등록이 바뀌었습니다."
+                    }
+                }
+            }
+        }, close = { closePaneChoice(closeDrawer = false) }, retry = {
+            paneRefresh?.refresh()
+            overviewRefresh++
+        }, error = overviewError)
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
@@ -1369,8 +1571,9 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
     override fun onPause() {
-        choiceRevision++
         resumed = false
+        overviewLookup?.cancel()
+        choiceRevision++
         syncViewing()
         gateway?.discardPaneChallenge()
         if (route != Route.DEMO) slots.visible.forEach { it.terminal.pause() }
@@ -1378,16 +1581,19 @@ class MainActivity : ComponentActivity() {
     }
     override fun onResume() {
         super.onResume()
-        if (route != Route.DEMO) resumeLiveTerminal()
+        if (route != Route.DEMO) {
+            resumeLiveTerminal()
+            pushPermitted = push.permitted()
+        }
         resumed = true
+        if (route != Route.DEMO) overview.requestRefresh()
         if (route == Route.TERMINAL) currentHost?.let { recent = store.recentPanes(it) }
         syncViewing()
         prefetchPaneChoice()
     }
 
     private fun resumeLiveTerminal() {
-        slots.visible.forEach { it.terminal.resume() }
-        pushPermitted = push.permitted()
+        widgetRowResume.whenReady { slots.visible.forEach { it.terminal.resume() } }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -1398,6 +1604,23 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() { endSetup(); slots.visible.forEach { it.terminal.destroy() }; clearConnection(); work.cancel(); super.onDestroy() }
 
+}
+
+// Main-thread only. A superseded lookup must not restore the terminal during the next row lookup.
+internal class WidgetRowTerminalResume {
+    private var pending: Any? = null
+
+    fun hold(): Any = Any().also { pending = it }
+
+    fun release(hold: Any): Boolean {
+        if (pending !== hold) return false
+        pending = null
+        return true
+    }
+
+    fun whenReady(resume: () -> Unit) {
+        if (pending == null) resume()
+    }
 }
 
 // Scoped to one gateway, host, capability generation and manual reload. Failed reads can retry on attach.

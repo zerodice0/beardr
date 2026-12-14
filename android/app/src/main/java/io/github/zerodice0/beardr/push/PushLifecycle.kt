@@ -127,12 +127,11 @@ internal interface PushRelay {
     suspend fun delete(manage: String)
 }
 
-internal data class RemotePushStatus(val state: String, val retryAt: Long?, val liveUpdates: Boolean? = null)
+internal data class RemotePushStatus(val state: String, val retryAt: Long?, val legacyLiveDelivery: Boolean = false)
 
 internal interface PushGateway {
     suspend fun state(): RemotePushStatus
-    val liveUpdates: Boolean
-    suspend fun put(registration: PushRegistration, liveUpdates: Boolean? = null)
+    suspend fun put(registration: PushRegistration)
     suspend fun delete()
 }
 
@@ -187,10 +186,10 @@ internal class PushLifecycle(
                     registration = null
                 }
             }
-            // Older gateways reject unknown PUT fields. Negotiate only when GET advertised support.
-            val liveUpdates = remote.liveUpdates?.let { gateway.liveUpdates }
             if (registration != null && current()?.linked == true) {
-                if (remote.liveUpdates != liveUpdates) gateway.put(registration, liveUpdates)
+                // An omitted capability defaults to standard delivery, including on older gateways.
+                // Reuse the existing registration so changing delivery does not rotate keys or quota.
+                if (remote.legacyLiveDelivery) gateway.put(registration)
                 update { success(it, remote.retryAt) }
                 return@serialized
             }
@@ -208,7 +207,7 @@ internal class PushLifecycle(
                 } ?: return@serialized
             }
             if (current() == null) return@serialized
-            gateway.put(registration, liveUpdates)
+            gateway.put(registration)
             update { success(it) }
         } catch (error: CancellationException) {
             throw error

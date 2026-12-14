@@ -715,6 +715,22 @@ impl Apps {
         row.created_at = row.observed;
     }
 
+    /// Makes the device look unused for `idle` seconds without expiring it.
+    #[cfg(test)]
+    pub fn force_idle(&mut self, id: &str, idle: u64) {
+        let now = clock::sample().unwrap();
+        let row = self
+            .records
+            .as_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|row| row.id == id)
+            .unwrap();
+        row.observed = now.wall.as_secs() - idle;
+        row.last_used_at = row.observed;
+        row.created_at = row.observed;
+    }
+
     #[cfg(test)]
     pub fn force_clock_suspension(&mut self) {
         let now = clock::sample().unwrap();

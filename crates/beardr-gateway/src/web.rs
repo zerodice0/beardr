@@ -9,7 +9,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -653,6 +653,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/devices/{id}", delete(revoke))
         .route("/api/panes", get(panes))
         .route("/api/catalog", get(catalog))
+        .route("/api/app/v1/overview", get(overview))
         .route("/api/close", post(close::handle))
         .route("/api/close/preview", post(close::handle))
         .route("/api/approval", post(approval::handle))
@@ -877,6 +878,9 @@ const CAPABILITIES: &[&str] = &[
     PTY_BINARY,
 ];
 
+/// Signed app devices only: the shared agent overview, `GET /api/app/v1/overview`.
+const OVERVIEW_CAPABILITY: &str = "app-overview";
+
 async fn session(
     State(app): State<Shared>,
     GatewayAccess { access, .. }: GatewayAccess,
@@ -889,10 +893,11 @@ async fn session(
         if let Some((gateway, path)) = app.app_auth.lock().unwrap().route(&id) {
             data["gatewayId"] = json!(gateway);
             data["gatewayPath"] = json!(path);
+            // The overview names the gateway, so it is offered under the same condition.
             data["capabilities"]
                 .as_array_mut()
                 .unwrap()
-                .push(json!("gateway-id"));
+                .extend([json!("gateway-id"), json!(OVERVIEW_CAPABILITY)]);
         }
         // Prefer only controls the response shape after app authentication.
         if include_build_id.is_some() {
@@ -1396,6 +1401,44 @@ async fn catalog(State(app): State<Shared>, _: GatewayAccess) -> Response {
     let local = local_panes(&app).await;
     let (remote_panes, remote_hosts) = app.machines.catalog();
     Json(catalog_body(&app, local, remote_panes, remote_hosts)).into_response()
+}
+
+/// Shared agent overview for signed app devices: the catalog plus the gateway
+/// identity and the time the state was read. It reads state only; the dispatcher
+/// neither touches the device's last use nor issues a next nonce for it.
+async fn overview(
+    State(app): State<Shared>,
+    GatewayAccess { access, .. }: GatewayAccess,
+) -> Response {
+    let Access::AppDevice(id) = &access else {
+        return unauth();
+    };
+    if let Err(failure) = app.check_access(&access) {
+        return failure.response();
+    }
+    let identity = app
+        .app_auth
+        .lock()
+        .unwrap()
+        .route(id)
+        .map(|(gateway, path)| (gateway.to_owned(), path));
+    // Without a gateway identity (proxy registrations) the client could not
+    // bind the answer to a gateway, so it is refused like an unknown endpoint.
+    let Some((gateway_id, gateway_path)) = identity else {
+        return Failure::Invalid.response();
+    };
+    // Taken before reading, so everything reported is at least this recent.
+    let observed_us = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64;
+    let local = local_panes(&app).await;
+    let (remote_panes, remote_hosts) = app.machines.catalog();
+    let mut body = catalog_body(&app, local, remote_panes, remote_hosts);
+    body["gatewayId"] = json!(gateway_id);
+    body["gatewayPath"] = json!(gateway_path);
+    body["observedUs"] = json!(observed_us);
+    Json(body).into_response()
 }
 
 /// The local status comes from this request's own list result, not from the

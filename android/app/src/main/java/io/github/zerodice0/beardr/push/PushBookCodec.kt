@@ -15,7 +15,8 @@ internal object PushBookCodec {
             PushSlot(slot.getString("hostId"), slot.getString("epoch"), registration, slot.getBoolean("linked"),
                 slot.getLong("retryAt"), slot.getBoolean("limited"), slot.getJSONObject("nonces").longs(),
                 PushBlock.entries.firstOrNull { it.name == slot.optString("block") },
-                slot.optInt("failures").coerceIn(0, 7), slot.optLong("checkedAt").takeIf { slot.has("checkedAt") },
+                // A check made by an older app has not verified standard delivery yet.
+                slot.optInt("failures").coerceIn(0, 7), slot.optLong("standardDeliveryCheckedAt").takeIf { slot.has("standardDeliveryCheckedAt") },
                 slot.optLong("sendRetryAt").takeIf { slot.has("sendRetryAt") }, slot.optBoolean("postUncertain"),
                 slot.optJSONObject("changes")?.longs().orEmpty())
         }, json.getJSONObject("cleanup").longs())
@@ -33,7 +34,7 @@ internal object PushBookCodec {
             }
             slots.put(localId, JSONObject().put("hostId", slot.hostId).put("epoch", slot.epoch).put("registration", registration)
                 .put("linked", slot.linked).put("retryAt", slot.retryAt).put("limited", slot.limited).put("nonces", JSONObject(slot.nonces))
-                .put("block", slot.block?.name).put("failures", slot.failures).put("checkedAt", slot.checkedAt).put("sendRetryAt", slot.sendRetryAt).put("postUncertain", slot.postUncertain)
+                .put("block", slot.block?.name).put("failures", slot.failures).put("standardDeliveryCheckedAt", slot.checkedAt).put("sendRetryAt", slot.sendRetryAt).put("postUncertain", slot.postUncertain)
                 .put("changes", JSONObject(slot.changes)))
         }
         return JSONObject().put("slots", slots).put("cleanup", JSONObject(book.cleanup))

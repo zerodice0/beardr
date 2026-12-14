@@ -8143,6 +8143,222 @@ mod signed_app {
         api.await.unwrap();
     }
 
+    fn last_used(app: &App, id: &str) -> u64 {
+        app.app_auth
+            .lock()
+            .unwrap()
+            .devices()
+            .iter()
+            .find(|row| row["id"] == id)
+            .unwrap()["lastUsedAt"]
+            .as_u64()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn signed_overview_reads_the_catalog_without_using_the_device_or_issuing_a_nonce() {
+        const PATH: &str = "/api/app/v1/overview";
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let local = fake_local(&dir.join("local.sock")).await;
+        let app = app(dir, dir.join("herdr.sock"));
+        let router = tailscale_test_router(app.clone());
+        let (client, id) = pair_by_code(&app, &router, 10).await;
+        let send = |req| router.clone().oneshot(req);
+
+        // Only a signed request reaches it. Web credentials, cookies and an
+        // unsigned request are all refused before the handler.
+        for request in [
+            req("GET", PATH, OWNER).body(Body::empty()).unwrap(),
+            req("GET", PATH, OWNER)
+                .header("cookie", "beardr_session=synthetic")
+                .body(Body::empty())
+                .unwrap(),
+        ] {
+            let status = send(request).await.unwrap().status();
+            assert!([400, 401, 403].contains(&status.as_u16()), "{status}");
+        }
+
+        // The session offers the capability only to a signed app device.
+        let session_nonce = nonce(&router, &client, 12).await;
+        let session = json(
+            send(client.request("GET", "/api/session", b"", &session_nonce, "http"))
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        assert!(session["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("app-overview")));
+        let owner = json(
+            send(
+                req("GET", "/api/session", OWNER)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        assert!(!owner["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("app-overview")));
+
+        // A read neither extends the idle lifetime nor leaves a spare nonce.
+        app.app_auth.lock().unwrap().force_idle(&id, 3 * 24 * 3600);
+        let before = last_used(&app, &id);
+        let usable = nonce(&router, &client, 14).await;
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as u64;
+        let response = send(client.request("GET", PATH, b"", &usable, "http"))
+            .await
+            .unwrap();
+        assert!(!response.headers().contains_key("beardr-next-nonce"));
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let body = json(response, StatusCode::OK).await;
+        let finished = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as u64;
+        assert_eq!(last_used(&app, &id), before);
+        assert_eq!(body["gatewayId"].as_str().unwrap().len(), 64);
+        assert_eq!(body["gatewayPath"], "tailscale");
+        let observed = body["observedUs"].as_u64().unwrap();
+        assert!((started..=finished).contains(&observed));
+        assert!(body["panes"].is_array());
+        assert_eq!(body["hosts"][0]["id"], "local");
+        let mut keys: Vec<_> = body.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            ["gatewayId", "gatewayPath", "hosts", "observedUs", "panes"]
+        );
+        // Same shape as the catalog, and the session names the same gateway.
+        let catalog_nonce = nonce(&router, &client, 16).await;
+        let catalog = json(
+            send(client.request("GET", "/api/catalog", b"", &catalog_nonce, "http"))
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(catalog["panes"], body["panes"]);
+        assert_eq!(catalog["hosts"], body["hosts"]);
+        assert_eq!(session["gatewayId"], body["gatewayId"]);
+        // The catalog, an ordinary read, is a use of the device.
+        assert!(last_used(&app, &id) > before);
+
+        local.abort();
+    }
+
+    #[tokio::test]
+    async fn signed_overview_spends_its_nonce_once_and_refuses_inactive_devices() {
+        const PATH: &str = "/api/app/v1/overview";
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let local = fake_local(&dir.join("local.sock")).await;
+        let app = app(dir, dir.join("herdr.sock"));
+        let router = tailscale_test_router(app.clone());
+        let (client, id) = pair_by_code(&app, &router, 10).await;
+        let send = |req| router.clone().oneshot(req);
+        let usable = nonce(&router, &client, 12).await;
+        assert_eq!(
+            send(client.request("GET", PATH, b"", &usable, "http"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        // A nonce is spent once, and the path takes no query or body.
+        let replay = send(client.request("GET", PATH, b"", &usable, "http"))
+            .await
+            .unwrap();
+        assert_eq!(
+            json(replay, StatusCode::UNAUTHORIZED).await["error"]["code"],
+            "app_nonce_invalid"
+        );
+        let query = nonce(&router, &client, 18).await;
+        let target = format!("{PATH}?hostId=local");
+        assert_eq!(
+            send(client.request("GET", &target, b"", &query, "http"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let post = nonce(&router, &client, 20).await;
+        assert_eq!(
+            send(client.request("POST", PATH, b"{}", &post, "http"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // An expired or revoked device is refused even with a fresh nonce.
+        let expiring = nonce(&router, &client, 22).await;
+        app.app_auth.lock().unwrap().force_expiry(&id);
+        let expired = send(client.request("GET", PATH, b"", &expiring, "http"))
+            .await
+            .unwrap();
+        assert_eq!(expired.status(), StatusCode::UNAUTHORIZED);
+        assert!(!expired.headers().contains_key("beardr-next-nonce"));
+        let (second, other) = pair_by_code(&app, &router, 30).await;
+        let revoked = nonce(&router, &second, 32).await;
+        assert!(app.app_auth.lock().unwrap().revoke(&other).unwrap());
+        assert_eq!(
+            send(second.request("GET", PATH, b"", &revoked, "http"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        local.abort();
+    }
+
+    #[tokio::test]
+    async fn signed_overview_is_not_offered_without_a_gateway_identity() {
+        const PATH: &str = "/api/app/v1/overview";
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path(), dir.path().join("herdr.sock"));
+        let router = proxy_test_router(app.clone());
+        let (client, _) = pair_proxy(&app, &router, 20).await;
+        let usable = nonce(&router, &client, 22).await;
+        let session = json(
+            router
+                .clone()
+                .oneshot(client.request("GET", "/api/session", b"", &usable, "http"))
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        assert!(!session["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("app-overview")));
+        // A gateway that cannot name itself answers like one without the path.
+        let usable = nonce(&router, &client, 24).await;
+        let response = router
+            .clone()
+            .oneshot(client.request("GET", PATH, b"", &usable, "http"))
+            .await
+            .unwrap();
+        assert!(!response.headers().contains_key("beardr-next-nonce"));
+        assert_eq!(
+            json(response, StatusCode::BAD_REQUEST).await["error"]["code"],
+            "invalid_app_request"
+        );
+    }
+
     #[tokio::test]
     async fn signed_push_registration_validates_and_is_idempotent() {
         const PATH: &str = "/api/app/v1/push-registration";

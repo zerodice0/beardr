@@ -11,6 +11,7 @@ internal object AppSignature {
     const val PAIR = "/api/app/v1/pair"
     const val DEVICE = "/api/app/v1/device"
     const val PUSH = "/api/app/v1/push-registration"
+    const val OVERVIEW = "/api/app/v1/overview"
     const val IMAGE = "/api/pane/image"
     const val LOCAL_PAGE = "/api/local-page"
     const val HERDR_COMMAND = "/api/herdr/command"
@@ -79,7 +80,7 @@ internal object AppSignature {
                 "POST" to APPROVAL, "POST" to APPROVAL_PREVIEW -> "http" to JSON
             "GET" to "/api/ws", "GET" to "/api/graphics" -> "ws" to null
             "GET" to "/api/session", "GET" to "/api/build", "GET" to "/api/panes", "GET" to "/api/hosts",
-            "GET" to CATALOG, "GET" to HERDR_KEYS, "GET" to PANE_PREVIEW, "GET" to "/api/keybindings", "DELETE" to DEVICE -> "http" to null
+            "GET" to OVERVIEW, "GET" to CATALOG, "GET" to HERDR_KEYS, "GET" to PANE_PREVIEW, "GET" to "/api/keybindings", "DELETE" to DEVICE -> "http" to null
             else -> throw IllegalArgumentException("Unsupported signature target")
         }
         return Route(path, query, "beardr-app-$tag-v1", type)

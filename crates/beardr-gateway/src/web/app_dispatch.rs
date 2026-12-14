@@ -387,7 +387,7 @@ async fn signed(app: &App, req: Request, next: Next) -> Result<Response, Failure
             }
             Ok(response)
         }
-        Route::Read | Route::Socket | Route::Image | Route::Action => {
+        Route::Read | Route::Overview | Route::Socket | Route::Image | Route::Action => {
             let id = scope.device.as_deref().ok_or(Failure::Unauthorized)?;
             let gateway = GatewayAccess {
                 access: Access::AppDevice(id.to_owned()),
@@ -413,7 +413,9 @@ async fn signed(app: &App, req: Request, next: Next) -> Result<Response, Failure
                 body
             };
             let mut response = next.run(Request::from_parts(parts, body)).await;
-            if response.status().is_success() {
+            // The overview is a pure read: it is not a use of the device and
+            // leaves no unused nonce behind.
+            if response.status().is_success() && signed.route != Route::Overview {
                 let mut apps = app.app_auth.lock().unwrap();
                 if signed.route == Route::Read {
                     apps.use_device(id)?;

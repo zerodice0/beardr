@@ -22,25 +22,58 @@ import org.junit.Assert.*
 import org.junit.Test
 
 internal class PushLifecycleTest {
-    @Test fun liveUpdatesNegotiateOnlyWithSupportingGatewaysAndUpgradeExistingLinks() = fixture {
-        assertFalse(supportsLiveUpdates(35))
-        assertTrue(supportsLiveUpdates(36))
-        queueRegistration("b")
-        sync()
-        assertEquals("GET", request(gatewayServer).method)
-        val old = JSONObject(request(gatewayServer).body.readUtf8())
-        assertFalse(old.has("live_updates"))
-        gatewayServer.enqueue(response(200, """{"state":"linked","live_updates":false}"""))
+    @Test fun newAndAlreadyStandardLinksDoNotRequestLiveDelivery() = fixture {
+        gatewayServer.enqueue(response(200, """{"state":"none","live_updates":false}"""))
+        relayServer.enqueue(receipt("b"))
         gatewayServer.enqueue(response(204))
         sync()
         assertEquals("GET", request(gatewayServer).method)
-        val updated = JSONObject(request(gatewayServer).body.readUtf8())
-        assertTrue(updated.getBoolean("live_updates"))
-        assertEquals(old.getString("registration_id"), updated.getString("registration_id"))
+        assertFalse(JSONObject(request(gatewayServer).body.readUtf8()).has("live_updates"))
+        for (status in listOf("""{"state":"linked","live_updates":false}""", """{"state":"linked"}""")) {
+            gatewayServer.enqueue(response(200, status))
+            sync()
+            assertEquals("GET", request(gatewayServer).method)
+            assertNull(gatewayServer.takeRequest(10, TimeUnit.MILLISECONDS))
+        }
         assertEquals(1, relayServer.requestCount)
     }
 
-    @Test fun completedPaneDoesNotRestartOnOutOfOrderDeliveryEvenAfterRestart() = fixture {
+    @Test fun liveLinkMigratesOnUpgradeWithoutRotatingRegistrationAndRetriesAfterFailure() = fixture {
+        queueRegistration("b")
+        sync()
+        assertEquals("GET", request(gatewayServer).method)
+        val original = request(gatewayServer).body.readUtf8()
+        assertFalse(JSONObject(original).has("live_updates")) // also accepted by older gateways
+        val oldBook = PushBookCodec.encode(book)
+        oldBook.getJSONObject("slots").getJSONObject("host").apply {
+            put("checkedAt", remove("standardDeliveryCheckedAt"))
+        }
+        book = PushBookCodec.decode(oldBook)
+        val legacyStatus = """{"state":"linked","live_updates":true,"retry_at":2000}"""
+        gatewayServer.enqueue(response(200, legacyStatus))
+        gatewayServer.enqueue(response(502))
+        sync(recentCheckOk = true)
+        assertEquals("GET", request(gatewayServer).method)
+        assertEquals(original, request(gatewayServer).body.readUtf8())
+        val retry = checkNotNull(slot).retryAt
+        assertTrue(retry > now)
+        restart()
+        sync(recentCheckOk = true)
+        assertNull(gatewayServer.takeRequest(10, TimeUnit.MILLISECONDS))
+        now = retry
+        gatewayServer.enqueue(response(200, legacyStatus))
+        gatewayServer.enqueue(response(204))
+        sync(recentCheckOk = true)
+        assertEquals("GET", request(gatewayServer).method)
+        assertEquals(original, request(gatewayServer).body.readUtf8())
+        assertEquals(2000L, slot?.sendRetryAt)
+        assertEquals(1, relayServer.requestCount)
+        restart()
+        sync(recentCheckOk = true)
+        assertNull(gatewayServer.takeRequest(10, TimeUnit.MILLISECONDS))
+    }
+
+    @Test fun legacyStateEventsRejectOutOfOrderDeliveryEvenAfterRestart() = fixture {
         queueRegistration("b")
         sync()
         val chronology = mutableListOf<String?>()
@@ -63,7 +96,6 @@ internal class PushLifecycleTest {
         deliver("cancel", 6)
         assertEquals(listOf("working", "blocked", "done", "working", "cancel"), chronology)
         assertThrows(IllegalArgumentException::class.java) { message("unexpected", 7) }
-        assertEquals(3_600_000L, LIVE_TIMEOUT_MS)
     }
 
     @Test fun disabledHostDoesNotRequestATokenOrUseEitherEndpoint() = fixture {
@@ -366,7 +398,7 @@ internal class PushLifecycleTest {
                 }
             }
             gatewayClient = Gateway(host, auth, client)
-            gateway = GatewayPushTransport(gatewayClient, liveUpdates = true)
+            gateway = GatewayPushTransport(gatewayClient)
             lifecycle = PushLifecycle(state, relay, { now }, jitter = { it })
             state.enable("host", seedId)
         }
