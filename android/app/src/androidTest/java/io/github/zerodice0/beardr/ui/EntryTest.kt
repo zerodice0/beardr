@@ -2,6 +2,7 @@ package io.github.zerodice0.beardr.ui
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.height
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
@@ -22,6 +23,7 @@ import io.github.zerodice0.beardr.connection.HostIdentity
 import io.github.zerodice0.beardr.connection.Pairing
 import io.github.zerodice0.beardr.connection.Pane
 import io.github.zerodice0.beardr.connection.PaneCatalog
+import io.github.zerodice0.beardr.overview.OverviewView
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -169,6 +171,23 @@ class EntryTest {
         ui.onNodeWithText("Remote workspace").assertDoesNotExist()
         ui.runOnIdle { selected.value = merged.copy(terminal = "missing"); open.value = true }
         ui.onNodeWithText("최근 pane").assertIsDisplayed()
+    }
+
+    @Test fun overviewShowsLiveSummariesWithoutReadingTerminalInput() {
+        val pane = Pane("local", "t1", "Agent", "p1", agent = "omp", summary = "빌드를 확인합니다.")
+        val other = pane.copy(terminal = "t2", id = "p2", label = "Other", summary = "")
+        var reads = 0
+        val reader = PanePreviewReader { reads++; "────────\n입력 중인 내용\n────────" }
+        ui.setContent {
+            BeardrTheme {
+                CompositionLocalProvider(LocalPanePreview provides reader) {
+                    OverviewPicker(OverviewView(), "local", listOf(pane, other), null, {}, {}, {}, {}, null)
+                }
+            }
+        }
+        ui.onNodeWithText("빌드를 확인합니다.").performScrollTo().assertIsDisplayed()
+        ui.onNodeWithText("작업 요약 없음").performScrollTo().assertIsDisplayed()
+        ui.runOnIdle { assertEquals(0, reads) }
     }
 
     @Test fun railDoesNotScrollToTheCurrentPaneOnEntry() {

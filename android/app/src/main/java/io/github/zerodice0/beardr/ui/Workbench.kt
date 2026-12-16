@@ -1116,8 +1116,8 @@ private fun AgentPickerContent(agents: List<PickerRow>, activeRow: (PickerRow) -
                         Copy("${machineName(row)} / ${p.place}", size = 12, color = Ink.dim)
                         if (row.overview == null) {
                             Copy(p.activity.ifEmpty { "작업 요약 없음" }, color = if (p.selectable) Ink.glyph else Ink.dim)
-                            // The pane being viewed already fills the screen.
-                            if (!active) PanePreview(p, 3)
+                            // The pane being viewed already fills the screen; the overview lists summaries only.
+                            if (view == null && !active) PanePreview(p, 3)
                         }
                     }
                 }
