@@ -1,0 +1,14 @@
+{
+  "name": "beardr-alerts",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "OMP extension that tells the beardr gateway when a provider login is disabled or recovered, or a subagent or retry is routed to another model",
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test test/*.test.ts"
+  },
+  "omp": {
+    "extensions": ["./index.ts"]
+  }
+}

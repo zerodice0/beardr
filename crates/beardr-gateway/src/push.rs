@@ -369,8 +369,8 @@ impl Push {
         loop {
             tokio::select! {
                 _ = tick.tick(), if deliveries.len() < 8 => {
-                    let due = self.notifications.take_due(Instant::now(), 8 - deliveries.len());
-                    for payload in due {
+                    let now = Instant::now();
+                    for payload in self.notifications.take_due(now, 8 - deliveries.len()) {
                         let rows = self.store.lock().unwrap().subscriptions.clone();
                         deliveries.push(async move {
                             let payload = &payload;
@@ -490,6 +490,8 @@ struct Observation {
     viewers: HashMap<TerminalKey, usize>,
     app: relay::Events,
     live: relay::Events,
+    /// Alerts from omp. Viewing, pane state changes and forgotten machines never touch them.
+    omp: relay::OmpAlerts,
 }
 
 #[derive(Default)]
@@ -517,6 +519,11 @@ impl Notifications {
         self.0.lock().unwrap().local_socket = Some(socket.to_owned());
     }
 
+    /// Queues an already validated omp alert for Web Push and the Android relay.
+    pub(crate) fn omp_alert(&self, notice: crate::omp_alert::Notice) {
+        self.0.lock().unwrap().omp.push(notice, Instant::now());
+    }
+
     /// The request the pi extension of a local pane is waiting on, asked at send time.
     async fn pending_approval(&self, machine: &str, pane: &str) -> Option<Approval> {
         let directory = crate::approval::directory()?;
@@ -542,6 +549,15 @@ impl Notifications {
             request_id: pending.request_id,
             expires_at_ms: pending.expires_at_ms,
         })
+    }
+
+    /// What Web Push would send now for omp alerts, as the app-visible JSON payloads.
+    #[cfg(test)]
+    pub(crate) fn take_omp_for_test(&self) -> Vec<serde_json::Value> {
+        self.take_due(Instant::now(), 32)
+            .iter()
+            .map(|payload| serde_json::to_value(payload).unwrap())
+            .collect()
     }
 
     #[cfg(test)]
@@ -647,6 +663,10 @@ impl Notifications {
     fn take_due(&self, now: Instant, limit: usize) -> Vec<Payload> {
         let mut state = self.0.lock().unwrap();
         let mut due = Vec::new();
+        // Reserve at most one slot before pane notifications, then fill spare slots.
+        if limit > 0 {
+            state.omp.take_web(now, 1, &mut due);
+        }
         state.waiting.retain(|item| {
             if item.deadline > now || due.len() >= limit {
                 return true;
@@ -665,6 +685,7 @@ impl Notifications {
             });
             false
         });
+        state.omp.take_web(now, limit, &mut due);
         due
     }
 }

@@ -4,12 +4,15 @@ use super::{
     relay_store::Store,
     Approval, Notifications, PaneKey, Payload, State, TerminalKey,
 };
-use crate::app_auth::{profile::hex_form, Apps, Failure};
+use crate::{
+    app_auth::{profile::hex_form, Apps, Failure},
+    omp_alert::Notice,
+};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     io,
     path::Path,
     sync::{
@@ -23,6 +26,9 @@ use tokio::time::Instant;
 const TTL: Duration = Duration::from_secs(300);
 const MAX_EVENTS: usize = 256;
 const MAX_ATTEMPTS: u8 = 4;
+/// Alerts from omp wait in their own bounded queue, apart from pane state notifications.
+const MAX_OMP_ALERTS: usize = 64;
+const MAX_OMP_PENDING: usize = 16;
 
 pub(super) fn unix_seconds() -> u64 {
     SystemTime::now()
@@ -294,15 +300,16 @@ impl PushRelay {
                 _ = tick.tick() => {
                     let now = unix_seconds();
                     let instant = Instant::now();
-                    let (events, live) = {
-                        let mut observation = notifications.0.lock().unwrap();
-                        (observation.app.due(instant), observation.live.due(instant))
-                    };
                     let Ok((links, cleanup, pause)) = self.store.read(|data| (data.links.clone(), data.cleanup.clone(), data.paused_until)) else { continue; };
+                    let (events, live, omp) = {
+                        let mut observation = notifications.0.lock().unwrap();
+                        (observation.app.due(instant), observation.live.due(instant), observation.omp.take_app(instant))
+                    };
                     queues.retain(|device, queue| links.get(device).is_some_and(|link| queue.matches(link)));
                     for (device, link) in links {
                         let queue = queues.entry(device.clone()).or_insert_with(|| Queue::new(&link));
                         queue.add(if queue.live_updates { &live } else { &events }, instant);
+                        queue.add_omp(&omp);
                         if queue.busy || sends.len() >= 16 || pause > now || !link.ready(now) { continue; }
                         let Some(mut message) = queue.take(instant, now) else { continue; };
                         queue.busy = true;
@@ -552,12 +559,77 @@ impl Events {
     }
 }
 
+/// One validated omp alert. It is never tied to a pane's viewing or state, only to its TTL.
+pub(super) struct OmpAlert {
+    notice: Notice,
+    created: Instant,
+}
+
+impl OmpAlert {
+    fn valid(&self, now: Instant) -> bool {
+        now < self.created + TTL
+    }
+
+    /// Independent tag, no approval; an empty pane means the alert has no pane to open.
+    pub(super) fn payload(&self) -> Payload {
+        let pane = (!self.notice.pane.is_empty()).then(|| self.notice.pane.clone());
+        Payload {
+            title: self.notice.title.clone(),
+            body: self.notice.body,
+            tag: self.notice.tag.clone(),
+            machine_id: pane.as_ref().map(|_| "local".to_owned()),
+            pane_id: pane,
+            approval: None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct OmpAlerts {
+    web: VecDeque<Arc<OmpAlert>>,
+    app: VecDeque<Arc<OmpAlert>>,
+}
+
+impl OmpAlerts {
+    pub fn push(&mut self, notice: Notice, now: Instant) {
+        let alert = Arc::new(OmpAlert {
+            notice,
+            created: now,
+        });
+        for queue in [&mut self.web, &mut self.app] {
+            if queue.len() == MAX_OMP_ALERTS {
+                queue.pop_front();
+            }
+        }
+        self.web.push_back(alert.clone());
+        self.app.push_back(alert);
+    }
+
+    pub fn take_web(&mut self, now: Instant, limit: usize, due: &mut Vec<Payload>) {
+        while due.len() < limit {
+            let Some(alert) = self.web.pop_front() else {
+                break;
+            };
+            if alert.valid(now) {
+                due.push(alert.payload());
+            }
+        }
+    }
+
+    fn take_app(&mut self, now: Instant) -> VecDeque<Arc<OmpAlert>> {
+        self.app.retain(|alert| alert.valid(now));
+        std::mem::take(&mut self.app)
+    }
+}
+
 struct Queue {
     registration: String,
     live_updates: bool,
     busy: bool,
     pending: HashMap<PaneKey, Event>,
     retry: Option<Message>,
+    omp: VecDeque<Arc<OmpAlert>>,
+    omp_retry: Option<Message>,
 }
 
 impl Queue {
@@ -573,6 +645,17 @@ impl Queue {
             busy: false,
             pending: HashMap::new(),
             retry: None,
+            omp: VecDeque::new(),
+            omp_retry: None,
+        }
+    }
+
+    fn add_omp(&mut self, alerts: &VecDeque<Arc<OmpAlert>>) {
+        for alert in alerts {
+            if self.omp.len() == MAX_OMP_PENDING {
+                self.omp.pop_front();
+            }
+            self.omp.push_back(alert.clone());
         }
     }
 
@@ -591,14 +674,64 @@ impl Queue {
     }
 
     fn requeue(&mut self, message: Message, now: Instant) {
-        if !message.valid(now) {
+        if message.omp.is_some() {
+            // Retry the same ciphertext until the alert's TTL or the attempt limit.
+            if message.valid(now) && message.attempts < MAX_ATTEMPTS {
+                self.omp_retry = Some(message);
+            }
+        } else if !message.valid(now) {
             self.restore(message, now);
         } else if message.attempts < MAX_ATTEMPTS {
             self.retry = Some(message);
         }
     }
 
+    fn input_waiting(&self, now: Instant) -> bool {
+        self.pending
+            .values()
+            .any(|event| event.valid(now) && event.state == State::Blocked)
+            || self.retry.as_ref().is_some_and(|retry| {
+                retry.valid(now)
+                    && retry
+                        .events
+                        .iter()
+                        .any(|event| event.state == State::Blocked)
+            })
+    }
+
+    fn take_omp(&mut self, now: Instant, wall: u64) -> Option<Message> {
+        if let Some(retry) = self.omp_retry.take() {
+            if retry.valid(now) {
+                if retry.not_before > wall {
+                    self.omp_retry = Some(retry);
+                    return None;
+                }
+                return Some(retry);
+            }
+        }
+        self.omp.retain(|alert| alert.valid(now));
+        Some(Message {
+            events: Vec::new(),
+            omp: Some(self.omp.pop_front()?),
+            approval: None,
+            ciphertext: String::new(),
+            attempts: 0,
+            not_before: 0,
+        })
+    }
+
     fn take(&mut self, now: Instant, wall: u64) -> Option<Message> {
+        // A pane waiting for input still goes ahead of an omp alert.
+        if !self.input_waiting(now) {
+            if let Some(message) = self.take_omp(now, wall) {
+                return Some(message);
+            }
+        }
+        self.take_pane(now, wall)
+            .or_else(|| self.take_omp(now, wall))
+    }
+
+    fn take_pane(&mut self, now: Instant, wall: u64) -> Option<Message> {
         if let Some(retry) = self.retry.take() {
             let preempt = retry
                 .events
@@ -644,6 +777,7 @@ impl Queue {
         };
         (!events.is_empty()).then_some(Message {
             events,
+            omp: None,
             approval: None,
             ciphertext: String::new(),
             attempts: 0,
@@ -654,6 +788,7 @@ impl Queue {
 
 struct Message {
     events: Vec<Event>,
+    omp: Option<Arc<OmpAlert>>,
     approval: Option<Approval>,
     ciphertext: String,
     attempts: u8,
@@ -663,9 +798,13 @@ struct Message {
 impl Message {
     fn valid(&self, now: Instant) -> bool {
         self.events.iter().all(|event| event.valid(now))
+            && self.omp.as_ref().is_none_or(|alert| alert.valid(now))
     }
 
     fn payload(&self) -> Payload {
+        if let Some(alert) = &self.omp {
+            return alert.payload();
+        }
         let blocked = self
             .events
             .iter()

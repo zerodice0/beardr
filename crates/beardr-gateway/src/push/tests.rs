@@ -227,6 +227,92 @@ async fn sends_encrypted_transition_and_test_then_removes_404_and_410() {
     assert!(server.await.unwrap_err().is_cancelled());
 }
 
+#[tokio::test]
+async fn omp_alerts_use_their_own_payload_and_ignore_viewing_and_pane_alerts() {
+    let (observed, mut messages) = mpsc::unbounded_channel();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let service = Router::new().route(
+        "/{status}",
+        post(
+            move |RoutePath(status): RoutePath<u16>, headers: HeaderMap, body: Bytes| {
+                let observed = observed.clone();
+                async move {
+                    observed.send((headers, body)).unwrap();
+                    StatusCode::from_u16(status).unwrap()
+                }
+            },
+        ),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+    let directory = tempfile::tempdir().unwrap();
+    let push = Push::load(directory.path()).unwrap();
+    let public_key = push.public_key().unwrap();
+    let (sub, keys, auth) = browser_subscription(format!("{origin}/201"));
+    push.register("phone", sub, || true).unwrap();
+    let notice = |pane: &str, tag: &str| crate::omp_alert::Notice {
+        pane: pane.into(),
+        terminal: if pane.is_empty() {
+            String::new()
+        } else {
+            "t1".into()
+        },
+        title: "omp 제공자".into(),
+        body: "제공자를 사용할 수 없습니다",
+        tag: tag.into(),
+    };
+    // The terminal is being viewed and the pane has a pending completion of its own.
+    let _viewing = push.notifications.viewing("local", "t1");
+    transition(
+        &push.notifications,
+        State::Done,
+        Instant::now() - Duration::from_secs(60),
+    );
+    let mut received = Vec::new();
+    for (pane, tag) in [("w1:p1", "omp-alert/a"), ("", "omp-alert/b")] {
+        push.notifications.omp_alert(notice(pane, tag));
+        let receive = tokio::time::timeout(Duration::from_secs(4), messages.recv());
+        let (headers, body) = tokio::select! {
+            () = push.run(|_| true) => panic!("delivery loop returned"),
+            message = receive => message.unwrap().unwrap(),
+        };
+        let urgency = headers
+            .get("urgency")
+            .map(|value| value.to_str().unwrap().to_owned());
+        received.push((
+            urgency,
+            verify(headers, body, &public_key, &origin, &keys, &auth),
+        ));
+    }
+    assert_eq!(
+        received,
+        [
+            (
+                Some("high".to_owned()),
+                json!({"title":"omp 제공자","body":"제공자를 사용할 수 없습니다","tag":"omp-alert/a","machine_id":"local","pane_id":"w1:p1"})
+            ),
+            (
+                None,
+                json!({"title":"omp 제공자","body":"제공자를 사용할 수 없습니다","tag":"omp-alert/b","machine_id":null,"pane_id":null})
+            ),
+        ]
+    );
+    // Sent once; the viewed pane's completion stays cancelled and nothing repeats.
+    assert!(tokio::time::timeout(Duration::from_millis(700), async {
+        tokio::select! {
+            () = push.run(|_| true) => {},
+            message = messages.recv() => { message.unwrap(); }
+        }
+    })
+    .await
+    .is_err());
+    push.notifications.omp_alert(notice("w1:p1", "omp-alert/c"));
+    let alerts = push.notifications.take_omp_for_test();
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0]["tag"], "omp-alert/c");
+    server.abort();
+}
+
 fn private_file(path: &std::path::Path, bytes: &[u8], mode: u32) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::write(path, bytes).unwrap();

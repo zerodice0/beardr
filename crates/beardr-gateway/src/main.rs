@@ -9,6 +9,8 @@ mod image;
 mod lan;
 mod machine_cli;
 mod machines;
+mod omp_alert;
+mod omp_control;
 mod owner_auth;
 mod pi_reply;
 mod plugin;
@@ -72,11 +74,12 @@ fn resolved_executable() -> Option<PathBuf> {
 impl Config {
     async fn load(command: &str) -> Result<Self> {
         let status_only = command == "status";
+        let read_only = status_only || command == "omp-alert";
         let home = absolute(env::var_os("HOME").context("missing HOME")?, "HOME")?;
         let executable = resolved_executable();
         let maintenance = matches!(
             command,
-            "machines" | "devices" | "owner-auth" | "proxy" | "lan" | "serve-cli"
+            "machines" | "devices" | "owner-auth" | "proxy" | "lan" | "serve-cli" | "omp-alert"
         );
         let installed_root = (command == "phone" || maintenance)
             .then(|| executable.as_deref().and_then(plugin::installed_root))
@@ -88,7 +91,7 @@ impl Config {
             Some(value) => value,
             None => env::current_dir()?,
         };
-        let settings_file = if status_only {
+        let settings_file = if read_only {
             Some(plugin::plugin_env_path(&home))
         } else {
             plugin::settings_path()
@@ -129,7 +132,7 @@ impl Config {
         let state = state_path(&home, &key, override_path.as_deref())?;
         let devices_dir = if let Some(path) = plugin_dir
             .as_ref()
-            .filter(|_| !status_only && override_path.is_none())
+            .filter(|_| !read_only && override_path.is_none())
         {
             let dir = absolute(path.clone(), "herdr plugin state directory")?;
             // herdr's state directory may not yet exist on first start.
@@ -425,6 +428,19 @@ impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, Trus
 }
 
 async fn control(listener: UnixListener, app: Arc<App>, status: String) {
+    let alerts = omp_control::Service::load(&app.state_dir);
+    tokio::join!(
+        alerts.flush(&app),
+        accept_commands(listener, &app, status, &alerts),
+    );
+}
+
+async fn accept_commands(
+    listener: UnixListener,
+    app: &Arc<App>,
+    status: String,
+    alerts: &Arc<omp_control::Service>,
+) {
     loop {
         let Ok((mut socket, _)) = listener.accept().await else {
             break;
@@ -437,6 +453,7 @@ async fn control(listener: UnixListener, app: Arc<App>, status: String) {
         }
         let app = app.clone();
         let status = status.clone();
+        let alerts = alerts.clone();
         tokio::spawn(async move {
             let mut command = String::new();
             if !matches!(
@@ -452,7 +469,9 @@ async fn control(listener: UnixListener, app: Arc<App>, status: String) {
             ) {
                 return;
             }
-            let response = if let Some(response) = machine_cli::control(&app, &command).await {
+            let response = if let Some(request) = command.strip_prefix(omp_control::PREFIX) {
+                alerts.receive(&app, request).await.to_owned()
+            } else if let Some(response) = machine_cli::control(&app, &command).await {
                 response
             } else if let Some(response) = lan::control(&app, &command).await {
                 response
@@ -809,6 +828,14 @@ async fn main() -> Result<()> {
         plugin::report_noninteractive_phone();
         return Ok(());
     }
+    if command == "omp-alert" {
+        return async {
+            let config = Config::load(&command).await?;
+            omp_control::cli(&config).await
+        }
+        .await
+        .map_err(|_| anyhow::anyhow!("OMP event refused"));
+    }
     let config = Config::load(&command).await.map_err(|err| {
         if matches!(command.as_str(), "phone" | "phone-setup")
             && err.downcast_ref::<diagnostic::Issue>().is_none()
@@ -872,7 +899,7 @@ async fn main() -> Result<()> {
         "owner-auth" => machine_cli::owner_auth(&config, env::args().skip(2)).await,
         "app-clock" => machine_cli::app_clock(&config, env::args().skip(2)).await,
         _ => bail!(
-            "usage: beardr-gateway [run|start|stop|status|phone [--code] [--path proxy|tailscale|lan]|doctor|machines|devices|owner-auth|proxy|lan|app-clock]"
+            "usage: beardr-gateway [run|start|stop|status|phone [--code] [--path proxy|tailscale|lan]|doctor|machines|devices|owner-auth|proxy|lan|app-clock|omp-alert]"
         ),
     }
 }

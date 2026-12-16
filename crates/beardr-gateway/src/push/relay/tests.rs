@@ -1009,3 +1009,223 @@ async fn approval_controls_ride_only_a_single_blocked_alert_with_a_live_request(
         .get("approval")
         .is_none());
 }
+
+fn notice(pane: &str, tag: &str) -> Notice {
+    Notice {
+        pane: pane.into(),
+        terminal: if pane.is_empty() {
+            String::new()
+        } else {
+            format!("terminal-{pane}")
+        },
+        title: "omp 제공자".into(),
+        body: "제공자를 사용할 수 없습니다",
+        tag: tag.into(),
+    }
+}
+
+fn load_omp(notifications: &Notifications, queue: &mut Queue, now: Instant) {
+    queue.add_omp(&notifications.0.lock().unwrap().omp.take_app(now));
+}
+
+fn link(live_updates: bool) -> Link {
+    let mut credentials = credentials();
+    credentials.live_updates = live_updates;
+    Link {
+        host_id: "a".repeat(32),
+        credentials,
+        minute: 0,
+        count: 0,
+        not_before: 0,
+    }
+}
+
+#[test]
+fn omp_alert_plaintext_has_its_own_tag_and_no_state_for_both_app_modes() {
+    for live in [false, true] {
+        let notifications = Notifications::default();
+        notifications.omp_alert(notice("p", "omp-alert/a"));
+        notifications.omp_alert(notice("", "omp-alert/b"));
+        let now = Instant::now();
+        let link = link(live);
+        let mut queue = Queue::new(&link);
+        load_omp(&notifications, &mut queue, now);
+        let mut seen = Vec::new();
+        while let Some(message) = queue.take(now, NOW) {
+            assert!(message.events.is_empty() && message.approval.is_none());
+            let raw = B64.decode(message.encrypt(&link, NOW).unwrap()).unwrap();
+            let plain: Value = serde_json::from_slice(&decrypt(&raw).unwrap()).unwrap();
+            let object = plain.as_object().unwrap();
+            for key in ["state", "changed_us", "approval"] {
+                assert!(!object.contains_key(key), "{key}");
+            }
+            assert_eq!(plain["title"], "omp 제공자");
+            assert_eq!(plain["body"], "제공자를 사용할 수 없습니다");
+            assert_eq!(plain["host_id"], link.host_id);
+            assert_eq!(plain["sent_at"], NOW);
+            seen.push((
+                plain["tag"].as_str().unwrap().to_owned(),
+                plain["machine_id"].clone(),
+                plain["pane_id"].clone(),
+            ));
+        }
+        assert_eq!(
+            seen,
+            [
+                ("omp-alert/a".to_owned(), json!("local"), json!("p")),
+                ("omp-alert/b".to_owned(), Value::Null, Value::Null),
+            ]
+        );
+    }
+}
+
+#[test]
+fn omp_alerts_survive_viewing_and_pane_changes_and_keep_input_requests_first() {
+    let notifications = Notifications::default();
+    let instant = Instant::now();
+    event(&notifications, "first", "First", State::Blocked, instant);
+    event(&notifications, "second", "Second", State::Done, instant);
+    notifications.omp_alert(notice("first", "omp-alert/x"));
+    let _viewer = notifications.viewing("local", "first");
+    notifications.clear_blocked("local", None);
+    notifications.forget("local");
+    event(&notifications, "third", "Third", State::Blocked, instant);
+    let mut queue = queue();
+    queue.add(&notifications.0.lock().unwrap().app.due(instant), instant);
+    load_omp(&notifications, &mut queue, instant);
+    // Only the third pane survived; the viewed pane's own alert is gone but omp's is not.
+    let input = queue.take(instant, NOW).unwrap();
+    assert_eq!(input.payload().tag, "local/third");
+    let alert = queue.take(instant, NOW).unwrap();
+    assert_eq!(alert.payload().tag, "omp-alert/x");
+    assert_eq!(alert.payload().pane_id.as_deref(), Some("first"));
+    assert!(queue.take(instant, NOW).is_none());
+}
+
+#[test]
+fn omp_alert_goes_ahead_of_completions() {
+    let notifications = Notifications::default();
+    let now = Instant::now();
+    event(&notifications, "done", "Done", State::Done, now);
+    notifications.omp_alert(notice("p", "omp-alert/y"));
+    let mut queue = queue();
+    queue.add(&notifications.0.lock().unwrap().app.due(now), now);
+    load_omp(&notifications, &mut queue, now);
+    assert_eq!(queue.take(now, NOW).unwrap().payload().tag, "omp-alert/y");
+    assert_eq!(queue.take(now, NOW).unwrap().payload().tag, "local/done");
+}
+
+#[test]
+fn omp_alert_retry_keeps_ciphertext_waits_for_backoff_and_stops_at_ttl_or_limit() {
+    let notifications = Notifications::default();
+    notifications.omp_alert(notice("p", "omp-alert/retry"));
+    let now = Instant::now();
+    let mut queue = queue();
+    load_omp(&notifications, &mut queue, now);
+    let mut message = queue.take(now, NOW).unwrap();
+    message.ciphertext = "same-ciphertext".into();
+    message.attempts = 1;
+    message.not_before = NOW + 5;
+    queue.requeue(message, now);
+    // A pane event is not held back by the alert's backoff.
+    event(&notifications, "other", "Other", State::Done, now);
+    queue.add(&notifications.0.lock().unwrap().app.due(now), now);
+    assert_eq!(queue.take(now, NOW).unwrap().payload().tag, "local/other");
+    assert!(queue.take(now, NOW + 4).is_none());
+    let mut retry = queue.take(now, NOW + 5).unwrap();
+    assert_eq!(retry.ciphertext, "same-ciphertext");
+    assert_eq!(retry.attempts, 1);
+    retry.attempts = MAX_ATTEMPTS;
+    queue.requeue(retry, now);
+    assert!(queue.take(now, NOW + 100).is_none());
+
+    let notifications = Notifications::default();
+    notifications.omp_alert(notice("p", "omp-alert/expired"));
+    let now = Instant::now();
+    let mut queue = self::queue();
+    load_omp(&notifications, &mut queue, now);
+    let message = queue.take(now, NOW).unwrap();
+    queue.requeue(message, now + TTL + Duration::from_secs(1));
+    assert!(queue.take(now, NOW + 100).is_none());
+}
+
+#[test]
+fn omp_alert_queue_is_bounded_and_drops_the_oldest() {
+    let notifications = Notifications::default();
+    let now = Instant::now();
+    for index in 0..MAX_OMP_ALERTS + 6 {
+        notifications.omp_alert(notice("p", &format!("omp-alert/{index}")));
+    }
+    let alerts = notifications.0.lock().unwrap().omp.take_app(now);
+    assert_eq!(alerts.len(), MAX_OMP_ALERTS);
+    assert_eq!(alerts[0].payload().tag, "omp-alert/6");
+    assert!(notifications.0.lock().unwrap().omp.take_app(now).is_empty());
+    let web = notifications.take_due(now, 2);
+    assert_eq!(web.len(), 2);
+    assert_eq!(web[0].tag, "omp-alert/6");
+    assert_eq!(notifications.take_due(now, 1)[0].tag, "omp-alert/8");
+    let mut queue = queue();
+    queue.add_omp(&alerts);
+    assert_eq!(queue.omp.len(), MAX_OMP_PENDING);
+    assert_eq!(
+        queue.take(now, NOW).unwrap().payload().tag,
+        format!("omp-alert/{}", MAX_OMP_ALERTS + 6 - MAX_OMP_PENDING)
+    );
+}
+
+#[tokio::test]
+async fn omp_alert_reaches_a_legacy_app_and_retries_the_same_ciphertext() {
+    let (sent, mut requests) = mpsc::unbounded_channel();
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let worker = Router::new().route(
+        "/v1/send",
+        post(move |axum::Json(value): axum::Json<Value>| {
+            let sent = sent.clone();
+            let count = count.clone();
+            async move {
+                sent.send(value["ciphertext"].as_str().unwrap().to_owned())
+                    .unwrap();
+                if count.fetch_add(1, Ordering::Relaxed) == 0 {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        axum::Json(json!({"error":"fcm_unavailable"})),
+                    )
+                } else {
+                    (
+                        StatusCode::ACCEPTED,
+                        axum::Json(json!({"status":"accepted"})),
+                    )
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let (apps, device, host) = app_device(temp.path());
+    let relay = PushRelay::with_relay(temp.path(), local_relay(base));
+    relay
+        .link(&device, &host, credentials(), || Ok(()))
+        .unwrap();
+    let notifications = Notifications::default();
+    notifications.omp_alert(notice("p", "omp-alert/e2e"));
+    tokio::select! {
+        _ = async { axum::serve(listener, worker).await.unwrap() } => panic!(),
+        _ = relay.run(&notifications, &apps) => panic!(),
+        result = tokio::time::timeout(Duration::from_secs(10), async {
+            let first = requests.recv().await.unwrap();
+            let second = requests.recv().await.unwrap();
+            assert_eq!(first, second);
+            let plain: Value =
+                serde_json::from_slice(&decrypt(&B64.decode(first).unwrap()).unwrap()).unwrap();
+            assert_eq!(plain["tag"], "omp-alert/e2e");
+            assert_eq!(plain["machine_id"], "local");
+            assert_eq!(plain["pane_id"], "p");
+            assert!(!plain.as_object().unwrap().contains_key("state"));
+            assert!(tokio::time::timeout(Duration::from_millis(600), requests.recv()).await.is_err());
+        }) => result.unwrap(),
+    }
+}
