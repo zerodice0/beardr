@@ -68,14 +68,18 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
     private var startY = 0f
     private var lastX = 0f
     private var lastY = 0f
-    private var scrollY = 0f
+    private var dragY = 0f
     private var dragging = false
     private var dismissSelection = false
     private var downTime = 0L
     private val tapTargets = TerminalTapTargets(surface::readTapTarget)
     var paneAgent: String?
         get() = tapTargets.paneAgent
-        set(value) { tapTargets.paneAgent = value }
+        set(value) {
+            if (tapTargets.paneAgent == value) return
+            tapTargets.paneAgent = value
+            requestLayout()
+        }
     var caretCoveredInWindow: ((Float, Float) -> Boolean)? = null
     private class Tap(var first: TerminalTapTarget = TerminalTapTarget(null, false))
     private var tap: Tap? = null
@@ -104,12 +108,26 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
             requestLayout()
         }
 
+    private var panForIme = false
+
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val viewport = imeViewport.measure(MeasureSpec.getSize(widthMeasureSpec), MeasureSpec.getSize(heightMeasureSpec))
-        // The parent clips the extra backing pixels; the key bar stays in the normal layout.
+        val visibleHeight = MeasureSpec.getSize(heightMeasureSpec)
+        val viewport = imeViewport.measure(MeasureSpec.getSize(widthMeasureSpec), visibleHeight, paneAgent)
+        val pan = paneAgent == "omp" && viewport.height > visibleHeight
+        if (panForIme != pan) {
+            panForIme = pan
+            surface.observeCursor = pan || preedit.text.isNotEmpty()
+        }
+        // Clip the same full-height surface, selection and preedit together.
         surface.layoutParams.height = viewport.height
+        selection.highlight.layoutParams.height = viewport.height
         surface.setViewport(viewport)
         super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+    }
+
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        super.onLayout(changed, left, top, right, bottom)
+        if (panForIme || scrollY != 0) cursorChanged()
     }
 
     var dismissDpadOnTap: (() -> Boolean)? = null
@@ -162,7 +180,12 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
         if (hasWindowFocus && isFocused && imeReady) scheduleImeCheck(showKeyboard = false)
     }
     fun cursorChanged() {
-        val anchor = if (surface.observeCursor) preeditAnchor(surface.cursorPositions(), width, height) else null
+        val positions = surface.cursorPositions()
+        if (panForIme) {
+            val y = terminalImePan(height, surface.height, cellSize[1], positions?.get(5) ?: -1, scrollY)
+            scrollTo(0, y)
+        } else if (scrollY != 0) scrollTo(0, 0)
+        val anchor = if (preedit.text.isNotEmpty()) preeditAnchor(positions, width, surface.height) else null
         preedit.visibility = if (anchor != null) VISIBLE else GONE
         preedit.translationX = (anchor?.x ?: 0).toFloat()
         preedit.translationY = (anchor?.y ?: 0).toFloat()
@@ -170,7 +193,7 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
     private fun updateCursor() {
         val editor = connection?.takeIf { it.live() }
         val composition = editor?.preedit().orEmpty()
-        surface.observeCursor = composition.isNotEmpty()
+        surface.observeCursor = panForIme || composition.isNotEmpty()
         if (preedit.text != composition) preedit.text = composition
         cursorChanged()
         editor?.publish()
@@ -232,16 +255,25 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
         val covered = caretCoveredInWindow ?: return true
         val origin = IntArray(2)
         getLocationInWindow(origin)
-        return !covered(origin[0] + x, origin[1] + y)
+        return !covered(origin[0] + x, origin[1] + y - scrollY)
     }
 
     override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
         if (ev.actionMasked != MotionEvent.ACTION_DOWN) return false
         val button = selection.button
-        return button.visibility != VISIBLE || ev.x < button.left || ev.x >= button.right || ev.y < button.top || ev.y >= button.bottom
+        val y = ev.y + scrollY
+        return button.visibility != VISIBLE || ev.x < button.left || ev.x >= button.right || y < button.top || y >= button.bottom
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        // ViewGroup already offsets events to children, but not its own touch handler.
+        val offset = scrollY.toFloat()
+        if (offset == 0f) return terminalTouch(event)
+        event.offsetLocation(0f, offset)
+        return try { terminalTouch(event) } finally { event.offsetLocation(0f, -offset) }
+    }
+
+    private fun terminalTouch(event: MotionEvent): Boolean {
         val action = event.actionMasked
         if (mouseDrag.interruptIf(cancelled = action == MotionEvent.ACTION_CANCEL,
                 extraPointer = action == MotionEvent.ACTION_POINTER_DOWN)) clearSelection()
@@ -253,7 +285,7 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
             MotionEvent.ACTION_DOWN -> {
                 dismissSelection = selection.visible
                 clearSelection()
-                startX = event.x; startY = event.y; lastX = event.x; lastY = event.y; scrollY = event.y
+                startX = event.x; startY = event.y; lastX = event.x; lastY = event.y; dragY = event.y
                 downTime = event.eventTime
                 dragging = false
                 if (!dismissSelection) {
@@ -276,9 +308,9 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
                 } else if (selection.active) {
                     if (dragging) selection.extend(event.x, event.y)
                 } else if (dragging) {
-                    val steps = ((scrollY - event.y) / cellSize[1].coerceAtLeast(1)).toInt().coerceIn(-32, 32)
+                    val steps = ((dragY - event.y) / cellSize[1].coerceAtLeast(1)).toInt().coerceIn(-32, 32)
                     if (steps != 0) {
-                        scrollY -= steps * cellSize[1]
+                        dragY -= steps * cellSize[1]
                         // Dragging the content down reveals older rows (wheel up).
                         onScroll(-steps, (event.x / cellSize[0]).toInt().coerceAtLeast(0), (event.y / cellSize[1]).toInt().coerceAtLeast(0))
                     }
@@ -609,7 +641,7 @@ internal class TerminalInputView(context: Context, private val surface: Terminal
             batchDelivery = null
             clearContext()
             if (connection === this) {
-                surface.observeCursor = false
+                surface.observeCursor = panForIme
                 preedit.text = ""
                 preedit.visibility = GONE
             }

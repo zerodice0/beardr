@@ -76,6 +76,34 @@ class TerminalImeLayoutTest {
         assertEquals(1, TerminalImeViewport(0, 200, true).measure(320, 120).gridHeight)
     }
 
+    @Test fun ompKeepsItsGridAndFollowsTheEditorAcrossImeReversals() {
+        val full = 45 * 31
+        val inset = 17 * 31
+        var pan = 0
+        for (visible in listOf(0, 200, inset, 100, inset, 0)) {
+            val height = full - visible
+            val ime = TerminalImeViewport(visible, if (visible == inset) 0 else inset, true)
+            val viewport = ime.measure(93 * 13, height, "omp")
+            assertEquals(full, viewport.gridHeight)
+            pan = terminalImePan(height, viewport.gridHeight, 31, 42 * 31, pan)
+            assertEquals(visible, pan)
+            assertEquals(0, terminalImePan(height, full, 31, 10 * 31, pan))
+        }
+        val opened = TerminalImeViewport(inset, inset)
+        assertEquals(full, opened.measure(1209, full - inset, "omp").gridHeight)
+        for (agent in listOf(null, "pi", "codex")) {
+            assertEquals(full - inset, opened.measure(1209, full - inset, agent).gridHeight)
+        }
+    }
+
+    @Test fun historyKeepsItsPanUntilTheKeyboardClosesAndTinyWindowsKeepTheCaret() {
+        assertEquals(0, terminalImePan(868, 1395, 31, -1, 0))
+        assertEquals(527, terminalImePan(868, 1395, 31, -1, 527))
+        assertEquals(100, terminalImePan(1295, 1395, 31, -1, 527))
+        assertEquals(0, terminalImePan(1395, 1395, 31, -1, 100))
+        assertEquals(62, terminalImePan(31, 1395, 31, 62, 0))
+    }
+
     @Test fun drawSizeWaitsForMatchingBufferAndIgnoresEarlyFlagChanges() {
         val opened = TerminalViewport(320, 600, 360, true)
         assertNull(nextTerminalDrawSize(null, opened, 720, 600, 18f))

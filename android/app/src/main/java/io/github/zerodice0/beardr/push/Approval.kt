@@ -2,10 +2,8 @@ package io.github.zerodice0.beardr.push
 
 import android.app.Activity
 import android.app.KeyguardManager
-import android.graphics.Typeface
+import android.os.Build
 import android.os.Bundle
-import android.text.Layout
-import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
@@ -15,6 +13,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import io.github.zerodice0.beardr.R
 import io.github.zerodice0.beardr.connection.ApprovalPreview
 import io.github.zerodice0.beardr.connection.GatewayFailure
 import io.github.zerodice0.beardr.connection.HostIdentity
@@ -122,7 +121,14 @@ class ApprovalActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         selection = ApprovalSelection(savedInstanceState?.getBoolean("submitted") == true)
         if (selection.submitted) outcome = ApprovalOutcome.OutcomeUnknown
-        val scroll = ScrollView(this).apply { isSaveEnabled = false; isFillViewport = true }
+        val scroll = ScrollView(this).apply {
+            isSaveEnabled = false
+            isFillViewport = true
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                importantForContentCapture = View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS
+            }
+        }
         panel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; isSaveEnabled = false }
         scroll.addView(panel)
         setContentView(scroll)
@@ -248,32 +254,29 @@ class ApprovalActivity : Activity() {
         button("결정하지 않고 닫기", ::finish)
     }
 
-    private fun text(value: String, size: Float): TextView = TextView(this).apply {
+    private fun text(value: String, size: Float, view: TextView = TextView(this)): TextView = view.apply {
         text = value
         textSize = size
         setTextColor(0xffe9f2f5.toInt())
         setPadding(0, 8, 0, 8)
         isSaveEnabled = false
-        importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
-        if (android.os.Build.VERSION.SDK_INT >= 29) importantForContentCapture = View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS
         panel.addView(this)
     }
 
     private fun TextView.setAccessibilityHeadingCompat() { ViewCompat.setAccessibilityHeading(this, true) }
 
-    private fun code(value: String) = text(value, 16f).apply {
-        typeface = Typeface.MONOSPACE
-        gravity = Gravity.LEFT
-        textDirection = View.TEXT_DIRECTION_LTR
-        layoutDirection = View.LAYOUT_DIRECTION_LTR
-        breakStrategy = Layout.BREAK_STRATEGY_SIMPLE
-        hyphenationFrequency = Layout.HYPHENATION_FREQUENCY_NONE
+    private fun code(value: String) {
+        val field = layoutInflater.inflate(R.layout.approval_code, panel, false) as TextView
+        text(value, 16f, field)
     }
 
     private fun button(label: String, action: () -> Unit) {
         panel.addView(object : Button(this) {
-            override fun onFilterTouchEventForSecurity(event: MotionEvent): Boolean =
-                event.flags and MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED == 0 && super.onFilterTouchEventForSecurity(event)
+            override fun onFilterTouchEventForSecurity(event: MotionEvent): Boolean {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                    event.flags and MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED != 0) return false
+                return super.onFilterTouchEventForSecurity(event)
+            }
         }.apply {
             text = label
             isSaveEnabled = false

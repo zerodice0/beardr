@@ -137,12 +137,13 @@ internal class TerminalTouchSelection(private val parent: FrameLayout, private v
         val w = dp(64).coerceAtMost(parent.width)
         val h = dp(48).coerceAtMost(parent.height)
         val maxX = (parent.width - gap - w).coerceAtLeast(0)
-        val maxY = (parent.height - gap - h).coerceAtLeast(0)
+        val minY = parent.scrollY
+        val maxY = minY + (parent.height - gap - h).coerceAtLeast(0)
         val x = (last.right - w).coerceIn(minOf(gap, maxX), maxX)
         val at = listOf(x to last.bottom + gap, x to first.top - gap - h,
-            first.left - gap - w to first.top.coerceIn(0, maxY), last.right + gap to (last.bottom - h).coerceIn(0, maxY))
-            .firstOrNull { (left, top) -> left in 0..maxX && top in 0..maxY && marks.none { Rect.intersects(it, Rect(left, top, left + w, top + h)) } }
-            ?: (x to (last.bottom + gap).coerceIn(0, maxY))
+            first.left - gap - w to first.top.coerceIn(minY, maxY), last.right + gap to (last.bottom - h).coerceIn(minY, maxY))
+            .firstOrNull { (left, top) -> left in 0..maxX && top in minY..maxY && marks.none { Rect.intersects(it, Rect(left, top, left + w, top + h)) } }
+            ?: (x to (last.bottom + gap).coerceIn(minY, maxY))
         button.layoutParams = FrameLayout.LayoutParams(w, h).apply { leftMargin = at.first; topMargin = at.second }
         button.visibility = View.VISIBLE
     }

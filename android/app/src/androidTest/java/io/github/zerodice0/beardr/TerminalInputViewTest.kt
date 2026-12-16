@@ -111,6 +111,73 @@ class TerminalInputViewTest {
         }
     }
 
+    @Test fun ompKeyboardPansWithoutResizingAndTapsKeepTheirTerminalRow() {
+        val drawn = CountDownLatch(1)
+        val clicks = LinkedBlockingQueue<String>()
+        val sizes = LinkedBlockingQueue<Int>()
+        lateinit var input: TerminalInputView
+        lateinit var surface: TerminalSurface
+        var rows = 0
+        var cols = 0
+        var fullHeight = 0
+        ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                surface = TerminalSurface(activity, onSize = { grid, _, _ ->
+                    input.cellSize = grid.copyOfRange(2, 4)
+                    sizes.add(grid[1])
+                    if (rows == 0) {
+                        cols = grid[0]
+                        rows = grid[1]
+                        val snapshot = "\u001b[?1049h\u001b[${rows};1Hstatus\u001b[${rows - 2};2H\u001b[?25h"
+                        surface.receive(surface.generation, snapshot.encodeToByteArray(), snapshot = true) {}
+                    }
+                }, onCursor = {
+                    input.cursorChanged()
+                    if ((surface.cursorPositions()?.get(5) ?: -1) > 0) drawn.countDown()
+                }, onDiagnostic = {}, onContextLost = {})
+                input = TerminalInputView(activity, surface, onText = { clicks.add(it) }, onKeys = {},
+                    onScroll = { _, _, _ -> }, onPinch = {}, onFont = {}, onInteract = {}, onLink = {},
+                    mouseTarget = { w, h -> TerminalMouseTarget(cols, rows, w, h, true, 0) })
+                input.paneAgent = "omp"
+                surface.observeCursor = true
+                activity.setContentView(android.widget.FrameLayout(activity).apply { addView(input) })
+            }
+            assertTrue(drawn.await(10, TimeUnit.SECONDS))
+            fun keyboard(open: Boolean) {
+                val layout = CountDownLatch(1)
+                scenario.onActivity {
+                    if (open) fullHeight = input.height
+                    val inset = if (open) fullHeight / 3 else 0
+                    input.addOnLayoutChangeListener(object : android.view.View.OnLayoutChangeListener {
+                        override fun onLayoutChange(v: android.view.View, l: Int, t: Int, r: Int, b: Int,
+                            oldL: Int, oldT: Int, oldR: Int, oldB: Int) {
+                            v.removeOnLayoutChangeListener(this)
+                            layout.countDown()
+                        }
+                    })
+                    input.imeViewport = TerminalImeViewport(inset, inset)
+                    input.layoutParams = input.layoutParams.apply { height = fullHeight - inset }
+                }
+                assertTrue(layout.await(5, TimeUnit.SECONDS))
+            }
+            keyboard(true)
+            scenario.onActivity {
+                val (w, h) = input.cellSize
+                assertEquals(fullHeight, surface.height)
+                assertTrue(input.scrollY > 0)
+                assertEquals(rows * h, input.height + input.scrollY)
+                tap(input, 3.5f * w, (rows - 4.5f) * h - input.scrollY)
+            }
+            assertEquals("\u001b[<0;4;${rows - 4}M\u001b[<0;4;${rows - 4}m", clicks.poll(5, TimeUnit.SECONDS))
+            keyboard(false)
+            scenario.onActivity {
+                assertEquals(0, input.scrollY)
+                assertEquals(fullHeight, input.height)
+                assertEquals(listOf(rows), sizes.toList())
+            }
+        }
+    }
+
     private fun tap(view: TerminalInputView, x: Float, y: Float) {
         val time = SystemClock.uptimeMillis()
         for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {

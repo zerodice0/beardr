@@ -34,13 +34,22 @@ internal class TerminalImeAnimation<T : Any> {
 }
 
 internal data class TerminalImeViewport(val visibleInset: Int = 0, val targetInset: Int = 0, val early: Boolean = false) {
-    fun measure(width: Int, visibleHeight: Int): TerminalViewport {
+    fun measure(width: Int, visibleHeight: Int, agent: String? = null): TerminalViewport {
         val fullHeight = visibleHeight + visibleInset
-        return TerminalViewport(width, fullHeight, (fullHeight - targetInset).coerceAtLeast(1), early)
+        // OMP repaints in place under herdr. Growing its PTY leaves the editor at the old row.
+        val gridHeight = if (agent == "omp") fullHeight else fullHeight - targetInset
+        return TerminalViewport(width, fullHeight, gridHeight.coerceAtLeast(1), early)
     }
 }
 
 internal data class TerminalViewport(val width: Int, val height: Int, val gridHeight: Int, val early: Boolean)
+
+internal fun terminalImePan(visibleHeight: Int, gridHeight: Int, cellHeight: Int, caretY: Int, previous: Int): Int {
+    val limit = (gridHeight - visibleHeight).coerceAtLeast(0)
+    if (caretY < 0) return previous.coerceAtMost(limit)
+    // Leave room for the lower editor rule and status line, but never pan past the caret.
+    return (caretY + 3 * cellHeight - visibleHeight).coerceIn(0, minOf(caretY, limit))
+}
 
 // Set false to show the terminal background below the reduced grid while the IME opens.
 private const val RETAIN_IME_LOWER_ROWS = true
